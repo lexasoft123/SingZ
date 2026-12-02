@@ -217,7 +217,7 @@ export class VoiceTakeStore {
     return run.finally(() => { if (this.takeEdits.get(key) === run) this.takeEdits.delete(key) })
   }
   private readonly peakCache = new Map<string, { stepSec: number; durationSec: number; peaks: number[] }>()
-  /** Takes whose WAV and sidecar are still being finalized: peaks and moves wait (stop() clears `active` first). */
+  /** Takes whose files are opening, finalizing or canceling while `active` is unset. */
   private readonly finalizing = new Set<string>()
   private active: Active | null = null
   private starting = false
@@ -324,6 +324,7 @@ export class VoiceTakeStore {
     let captureAttempted = false
     let captureGeneration = generation
     this.starting = true
+    this.finalizing.add(takeId)
     this.monitoringDuringStart = this.monitoringOn
     try {
       if (this.disarming) await this.disarming
@@ -450,6 +451,7 @@ export class VoiceTakeStore {
       }
       return { ok: true, takeId }
     } finally {
+      this.finalizing.delete(takeId)
       if (captureAttempted && !this.active && !this.armed && this.options.native.stopCapture) await this.options.native.stopCapture(captureGeneration).catch(() => undefined)
       this.starting = false
     }
@@ -793,6 +795,7 @@ export class VoiceTakeStore {
     if (active.monitor) clearInterval(active.monitor)
     if (active.sampling) await active.sampling.catch(() => undefined)
     if (this.active !== active) return { ok: false, error: 'No recording is active.' }
+    this.finalizing.add(active.takeId)
     this.active = null
     if (active.monitor) clearInterval(active.monitor)
     try {
@@ -800,6 +803,7 @@ export class VoiceTakeStore {
       await Promise.all([rm(active.wavPath, { force: true }), rm(join(active.dir, `${active.takeId}.json`), { force: true })])
       return result
     } finally {
+      this.finalizing.delete(active.takeId)
       if (!this.armed && this.options.native.stopCapture) await this.options.native.stopCapture(active.generation).catch(() => undefined)
     }
   }

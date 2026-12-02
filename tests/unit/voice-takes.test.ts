@@ -106,7 +106,7 @@ describe('voice take storage', () => {
     const entry = logEntries().findLast(entry => entry.line.includes(takeId) && entry.line.startsWith('finalize failed'))
     expect(entry?.line).toContain('EPERM'); expect(entry?.line).not.toContain(root)
     sidecarPublication.enabled = false
-    expect(await store(root).list('song-1')).toMatchObject([{ takeId, status: 'recovered', durationSec: 1 }])
+    expect(await s.list('song-1')).toMatchObject([{ takeId, status: 'recovered', durationSec: 1 }])
   })
 
   it('does not retry unrelated sidecar I/O failures', async () => {
@@ -184,6 +184,49 @@ describe('voice take storage', () => {
     release()
     expect(await stopping).toMatchObject({ ok: true, take: { takeId, status: 'complete' } })
     expect(JSON.parse(readFileSync(sidecarPath, 'utf8')).status).toBe('complete')
+  })
+
+  it('does not recover a live WAV while start is still opening its take', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'singz-sidecar-')); roots.push(root)
+    let release = () => {}, opened = () => {}
+    const hold = new Promise<void>(resolve => { release = resolve })
+    const ready = new Promise<void>(resolve => { opened = resolve })
+    const base = fakeNative()
+    const native: VoiceTakeNative = { ...base, recordTake: async args => {
+      const result = await base.recordTake(args)
+      opened(); await hold
+      return result
+    } }
+    const s = new VoiceTakeStore({ rootDir: root, native })
+    const starting = s.start(request)
+    await ready
+    try {
+      expect(await s.list('song-1')).toEqual([])
+      expect(readdirSync(join(root, 'song-1')).filter(name => name.endsWith('.json'))).toEqual([])
+    } finally {
+      release()
+      await starting
+      await s.stop()
+    }
+  })
+
+  it('does not refresh the provisional sidecar while cancel is draining its take', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'singz-sidecar-')); roots.push(root)
+    let release = () => {}
+    const hold = new Promise<void>(resolve => { release = resolve })
+    const native: VoiceTakeNative = { ...fakeNative(), cancelTake: async () => { await hold; return { ok: true } } }
+    const s = new VoiceTakeStore({ rootDir: root, native })
+    const started = await s.start(request); expect(started.ok).toBe(true)
+    const takeId = started.ok ? started.takeId : ''
+    const sidecarPath = join(root, 'song-1', `${takeId}.json`)
+    const provisional = readFileSync(sidecarPath, 'utf8')
+    const canceling = s.cancel()
+    try {
+      await s.list('song-1')
+      expect(readFileSync(sidecarPath, 'utf8')).toBe(provisional)
+    } finally { release(); await canceling }
+    expect(await s.list('song-1')).toEqual([])
+    expect(readdirSync(join(root, 'song-1'))).toEqual([])
   })
 
   it('reads independent native transport state and callback seek/loop counters for boundary confirmation', async () => {
