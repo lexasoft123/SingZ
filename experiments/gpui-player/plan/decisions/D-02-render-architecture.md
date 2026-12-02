@@ -478,7 +478,7 @@ be shown to fail against the pre-change code or a deliberate negative control.
   - Visible, with C-07: 0 presented frames in 60 s for the three N5 states;
     idle CPU < 1% of one core over 60 s (N6), three runs.
   - Existing: every `$G/tests/test_native_*_ui.py` driver green;
-    `test_native_modal_backdrop` proves the freeze still holds.
+    `backdrop_clock.rs` retains the presentation freeze; the backdrop capture was removed on 2026-12-02 due to its memory cost, in favor of Electron’s no-blur dim layer.
 - **Acceptance**: N5 and N6 on the Mac by presented-frame count; the Windows
   field laptop run is listed as outstanding until its session.
 

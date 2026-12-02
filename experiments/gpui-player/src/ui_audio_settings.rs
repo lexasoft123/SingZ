@@ -234,6 +234,22 @@ fn run_preferences(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, 
                 handle.update(cx,|_,_,cx|view.update(cx,|p,cx|p.open_project(project.clone(),cx)))?;
                 let deadline=Instant::now()+Duration::from_secs(15);
                 loop {cx.background_executor().timer(Duration::from_millis(20)).await;if handle.update(cx,|_,_,cx|{let p=view.read(cx);!p.loading&&p.project.as_ref().is_some_and(|v|v.dir==project)&&p.last_playback_status.is_some()})?{break;}anyhow::ensure!(Instant::now()<deadline,"Keyboard song fixture did not load");}
+                // Exercise the real release dialog over the loaded player. The only
+                // readback here is the explicit test screenshot below.
+                handle.update(cx,|_,window,cx|->anyhow::Result<()>{
+                    view.update(cx,|p,cx|{
+                        p.quick_start.update(cx,|guide,cx|guide.close_for_test(cx));
+                        p.open_release_highlights(cx);
+                        p.whats_new.update(cx,|dialog,cx|dialog.set_animation_time(Some(0.25),cx));
+                    });
+                    draw_preferences(window,cx);
+                    let p=view.read(cx);
+                    anyhow::ensure!(p.screen==Screen::Player && p.whats_new.read(cx).is_open(), "Release dialog did not open over player");
+                    anyhow::ensure!(singz_uikit::modal_scrim().style().background == Some(rgba(0x080603d1).into()), "Unexpected modal dim colour");
+                    window.render_to_image()?.save(out.join("whats-new-over-player.png"))?;
+                    view.update(cx,|p,cx|p.whats_new.update(cx,|dialog,cx|dialog.close(cx)));
+                    Ok(())
+                })??;
                 for (width,height) in [(1280.,800.),(1060.,640.)] {
                     handle.update(cx,|_,window,_|window.resize(size(px(width),px(height))))?;
                     cx.background_executor().timer(Duration::from_millis(40)).await;

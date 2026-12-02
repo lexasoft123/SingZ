@@ -48,8 +48,6 @@ mod backdrop_clock;
 static UI_FRAME_REQUESTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg(feature = "ui-tests")]
 static UI_FRAME_DEMAND_BITS: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
-#[cfg(feature="ui-tests")]
-mod ui_modal_backdrop;
 mod analyze_provenance;
 mod project_key;
 mod desktop_actions;
@@ -633,7 +631,6 @@ struct Player {
     previous_screen: Screen,
     songs_catalog: bool,
     header: Entity<header::Header>,
-    backdrop: Rc<RefCell<singz_uikit::ModalBackdropCache>>,
     backdrop_clock: backdrop_clock::Clock,
     background: background::Background,
     transport: Entity<transport::Transport>,
@@ -1518,7 +1515,6 @@ impl Player {
             previous_screen: Screen::Library,
             songs_catalog: true,
             header,
-            backdrop: Default::default(),
             backdrop_clock: Default::default(),
             background: background::Background::new(),
             transport,
@@ -5564,33 +5560,6 @@ impl Player {
     fn display_position(&self) -> f64 {
         self.backdrop_clock.position(self.native_epoch, self.playhead.position())
     }
-    fn backdrop_content_revision(&self, cx: &App) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut hash = std::collections::hash_map::DefaultHasher::new();
-        let base = if matches!(self.screen, Screen::Settings | Screen::Log | Screen::Models) {
-            self.previous_screen
-        } else { self.screen };
-        (base as u8, self.native_epoch, self.native_lane_revision, self.native_carry_revision,
-            self.locale_revision, self.edit_seq, self.saved_seq).hash(&mut hash);
-        if base == Screen::Training {
-            // Loaded history/profile and persistence error changes share this
-            // store revision, including updates accepted behind a modal.
-            self.training_store_revision.hash(&mut hash);
-        }
-        self.library.read(cx).backdrop_revision().hash(&mut hash);
-        self.header.read(cx).backdrop_fingerprint(cx).hash(&mut hash);
-        (self.loaded_song, self.karaoke, self.duration.to_bits(),
-            self.view_start.to_bits(), self.view_end.to_bits()).hash(&mut hash);
-        self.gain.hash(&mut hash); self.muted.hash(&mut hash); self.solo.hash(&mut hash);
-        self.song_title.hash(&mut hash);
-        (Arc::as_ptr(&self.lyric_document) as usize).hash(&mut hash);
-        if let Some(project) = &self.project {
-            project.dir.hash(&mut hash); project.metadata_hash.hash(&mut hash);
-            (Arc::as_ptr(&project.pitch) as usize).hash(&mut hash);
-        }
-        if let Some(grid) = &self.paint_beats { (Rc::as_ptr(grid) as usize).hash(&mut hash); }
-        hash.finish()
-    }
 }
 
 impl Render for Player {
@@ -5657,8 +5626,7 @@ impl Render for Player {
         let backdrop_open = self.blurred_modal_open(cx);
         if backdrop_open && !self.backdrop_clock.is_open() {
             // Underlay popovers are deferred by GPUI and paint after the root.
-            // Close them before a dialog opens rather than capture them late or
-            // let an underlay menu paint above its modal.
+            // Close them before a dialog opens so they cannot paint above it.
             self.carry_open = false;
             self.metronome_open = false;
             self.transport.update(cx, |transport, cx| { transport.dismiss_popovers(cx); });
@@ -5832,7 +5800,6 @@ impl Render for Player {
                 cx,
             )
         });
-        if !backdrop_open { self.backdrop.borrow_mut().clear(window, cx); }
         let now = Instant::now();
         let dt = now.duration_since(self.last).as_secs_f32();
         self.last = now;
@@ -6018,9 +5985,6 @@ impl Render for Player {
                 self.track_probe("zoom-fit".into(),a11y::button(singz_uikit::zoom_button("zoom-fit",i18n::t("player.stack.full"),self.view_start==0.&&self.view_end==1.),i18n::t("player.stack.showWholeSongTitle"))).on_click(cx.listener(|this,_,_,cx|this.timeline_input(timeline_viewport::Input::Fit,cx))),
             ])));
         self.backdrop_clock.painted(self.native_epoch, self.playhead.position());
-        let backdrop_key = singz_uikit::ModalBackdropKey::new(
-            window.viewport_size(), window.scale_factor(), self.backdrop_content_revision(cx));
-        let backdrop = self.backdrop.clone();
         let content = match base_screen {
             Screen::Training => self.training.clone().into_any_element(),
             Screen::Library => self.library.clone().into_any_element(),
@@ -6310,16 +6274,6 @@ impl Render for Player {
                 }
             })
             .when(self.notice.is_none(),|root|root.child(self.success_toast.clone()))
-            .when(backdrop_open, |root| root.child(
-                canvas(|bounds, _, _| bounds, move |bounds, _, window, cx| {
-                    if let Err(error) = backdrop.borrow_mut().paint(
-                        backdrop_key, bounds, window, cx,
-                        |window| window.render_painted_prefix_to_image(),
-                    ) {
-                        diagnostics::log("ui", &format!("Modal backdrop capture failed: {error:#}"), diagnostics::Level::Warn);
-                    }
-                }).absolute().inset_0()
-            ))
             .when(self.whats_new.read(cx).is_open() && self.release_surface_available(cx),|root|{
                 root.child(self.whats_new.clone())
             })
@@ -6869,11 +6823,6 @@ fn main() {
         if let Some(directory) = std::env::var_os("SINGZ_GPUI_NATIVE_LYRICS") {
             assert!(background && std::env::var_os("SINGZ_MUTE").is_some());
             ui_native_lyrics::run(window_handle, view.clone(), directory.into(), cx);
-        }
-        #[cfg(feature = "ui-tests")]
-        if let Some(directory) = std::env::var_os("SINGZ_GPUI_MODAL_BACKDROP_REVIEW") {
-            assert!(background && std::env::var("SINGZ_MUTE").as_deref()==Ok("1"));
-            ui_modal_backdrop::run(window_handle, view.clone(), directory.into(), cx);
         }
         #[cfg(feature = "ui-tests")]
         if let Some(directory) = std::env::var_os("SINGZ_GPUI_INTEGRATION_TEST") {

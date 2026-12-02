@@ -490,3 +490,5 @@ Rust suite, actual signatures/relocation, muted native training, normal hidden
 startup and 29-image/four-app clean-environment functional checks. This is local
 preview verification; notarization, older systems/universal and other-platform
 packaging, real hardware/services and full parity/release gates remain open.
+
+Native dialogs use a plain `0x080603d1` dim layer, matching Electron’s no-blur scrim. The 2026-12-02 decision removed backdrop blur because of its memory cost.

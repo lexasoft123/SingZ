@@ -132,6 +132,7 @@ if '--preferences-only' in sys.argv[3:]:
                 if state=='unavailable-error':
                     assert metadata['error'] and all(label=='Saved channel · unavailable' for label in metadata['labels'].values())
         if keyboard:
+            assert (out/'whats-new-over-player.png').stat().st_size>0
             keyboard_receipt=json.loads((out/'keyboard-result.json').read_text())
             for required in ('tabAndShiftTab','selectCommitAndCancel','disabledDuplicateSkipped','typeahead','gainBurstAndLimits','checkbox','close','quickStart','songKeysContained','appCommandsContained','disabledFocusRecovery','unmountedFocusRecovery','focusedControlsVisible'):
                 assert keyboard_receipt[required],required

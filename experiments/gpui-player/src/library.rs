@@ -155,7 +155,6 @@ impl CatalogSong {
 }
 
 pub struct LibraryScreen {
-    backdrop_revision: u64,
     pub guides: singz_uikit::GuideAnchors,
     page_scroll: ScrollHandle,
     songs: Vec<CatalogSong>,
@@ -210,7 +209,6 @@ fn catalog_date(date: &str) -> String {
 impl EventEmitter<LibraryEvent> for LibraryScreen {}
 
 impl LibraryScreen {
-    pub fn backdrop_revision(&self) -> u64 { self.backdrop_revision }
     pub fn refresh_locale(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search.update(cx, |input, cx| input.set_placeholder(crate::i18n::t("library.dropScreen.searchPlaceholder"), window, cx));
         cx.notify();
@@ -240,13 +238,11 @@ impl LibraryScreen {
                 let query = state.read(cx).value().to_string();
                 if this.query != query {
                     this.query = query;
-                    this.backdrop_revision = this.backdrop_revision.wrapping_add(1);
                 }
                 cx.notify();
             }
         });
         Self {
-            backdrop_revision: 0,
             native_root: String::new(),
             delete_error: None,
             drive: Default::default(),
@@ -284,7 +280,6 @@ impl LibraryScreen {
     pub fn set_root(&mut self, root: String, cx: &mut Context<Self>) {
         if self.native_root != root {
             self.native_root = root;
-            self.backdrop_revision = self.backdrop_revision.wrapping_add(1);
             cx.notify();
         }
     }
@@ -298,7 +293,6 @@ impl LibraryScreen {
             } else if was_syncing && !self.drive_syncing() {
                 crate::a11y::announce(t(if self.drive.error.is_some() { "a11y.announce.driveSyncFailed" } else { "a11y.announce.driveSyncDone" }));
             }
-            self.backdrop_revision = self.backdrop_revision.wrapping_add(1);
             cx.notify();
         }
     }
@@ -489,7 +483,6 @@ impl LibraryScreen {
     pub fn set_delete_error(&mut self, error: Option<String>, cx: &mut Context<Self>) {
         if self.delete_error != error {
             self.delete_error = error;
-            self.backdrop_revision = self.backdrop_revision.wrapping_add(1);
             cx.notify();
         }
     }
@@ -511,7 +504,6 @@ impl LibraryScreen {
         if self.songs != songs {
             self.songs = songs;
             self.prune_card_focus();
-            self.backdrop_revision = self.backdrop_revision.wrapping_add(1);
             cx.notify();
         }
     }
@@ -606,7 +598,6 @@ impl LibraryScreen {
     pub fn set_open_song(&mut self, title: Option<SharedString>, cx: &mut Context<Self>) {
         if self.open_song != title {
             self.open_song = title;
-            self.backdrop_revision = self.backdrop_revision.wrapping_add(1);
             cx.notify();
         }
     }

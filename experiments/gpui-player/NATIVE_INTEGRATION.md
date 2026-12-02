@@ -800,7 +800,7 @@ search or modal input focus intact; explicit opening of another project still
 selects the player. The hidden title flow keeps library search focused through
 rename, and the controlled split flow leaves Settings open through completion
 (with microphone capture disabled for this navigation fixture). Other concurrent
-route/owner combinations and modal-backdrop freshness remain unqualified. CPU/footprint samples cover the GPUI process and GPU
+route/owner combinations remain unqualified. CPU/footprint samples cover the GPUI process and GPU
 counters are system-wide; hidden live FPS remains unmeasured.
 
 

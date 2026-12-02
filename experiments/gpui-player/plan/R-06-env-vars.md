@@ -117,7 +117,6 @@ Full list of gated names, with every reader site at base (`*TEST*` and `*GATE*` 
 | `SINGZ_GPUI_MODELS_TEST` | `src/main.rs:6265` | test gate |
 | `SINGZ_GPUI_MIGRATION_TEST` | `src/main.rs:6257` | test gate |
 | `SINGZ_GPUI_METRONOME_TEST` | `src/main.rs:6212` | test gate |
-| `SINGZ_GPUI_MODAL_BACKDROP_REVIEW` | `src/main.rs:6454` | test gate |
 | `SINGZ_GPUI_NATIVE_LYRICS` | `src/main.rs:6449` | test control |
 | `SINGZ_GPUI_INTEGRATION_TEST` | `src/main.rs:6459` | test gate |
 | `SINGZ_GPUI_UI_SMOKE` | `src/main.rs:6464` | test gate |
@@ -272,7 +271,6 @@ Each row is one name that appears only in gated code (section 2) or test-only co
 | `SINGZ_GPUI_METRONOME_TEST` | 1 | src/main.rs:6212 |
 | `SINGZ_GPUI_MICROPHONE_TEST` | 1 | src/main.rs:6434 |
 | `SINGZ_GPUI_MIGRATION_TEST` | 1 | src/main.rs:6257 |
-| `SINGZ_GPUI_MODAL_BACKDROP_REVIEW` | 1 | src/main.rs:6454 |
 | `SINGZ_GPUI_MODEL_CONTROL` | 6 | src/ui_lyrics_align.rs:299, src/ui_lyrics_align.rs:573, src/ui_lyrics_sidebar.rs:448, src/ui_lyrics_sidebar.rs:590 +2 more |
 | `SINGZ_GPUI_MODEL_FIXTURE` | 6 | src/model_service.rs:245, src/ui_lyrics_align.rs:298, src/ui_lyrics_align.rs:572, src/ui_lyrics_sidebar.rs:447 +2 more |
 | `SINGZ_GPUI_MODELS_KEYBOARD_TEST` | 1 | src/ui_models.rs:76 |
