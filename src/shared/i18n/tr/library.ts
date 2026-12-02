@@ -33,6 +33,7 @@ export const library: Translation<typeof en> = {
   "library.dropScreen.yourCatalog": "Arşiviniz.",
   "library.dropScreen.catalogHint": "Aşağıdaki projeden birini seçin, veya bu pencereye başka bir şarkıyı ekleyin — \"{song}\" yüklenmiş durumda kalacak.",
   "library.dropScreen.escHint": "veya Esc tuşuna basarak şarkınıza geri dönün",
+  "library.dropScreen.getSongs": "RuTracker sitesinden indir…",
   "library.dropScreen.dropASong": "Bir şarkı bırakın.",
   "library.dropScreen.dropHintDesc": "MP3, WAV, FLAC veya M4A — SingZ, şarkıları, davulları, bası ve diğer enstrümanları ayrı ses kanallarında bölerek, şarkı söylerken bunları kapatabilirsiniz.",
   "library.dropScreen.dragHint": "veya bu pencereye herhangi bir yere sürükleyebilirsiniz",

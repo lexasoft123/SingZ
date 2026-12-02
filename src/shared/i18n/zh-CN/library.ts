@@ -43,6 +43,7 @@ export const library: Translation<typeof en> = {
   // {song}: the name of the song still open behind this screen
   'library.dropScreen.catalogHint': '从下方选择一个项目，或将另一首歌拖到窗口的任意位置——在此之前，“{song}”会保持加载状态。',
   'library.dropScreen.escHint': '或按 Esc 回到当前歌曲',
+  'library.dropScreen.getSongs': '从 RuTracker 下载…',
   'library.dropScreen.dropASong': '拖入一首歌。',
   'library.dropScreen.dropHintDesc': 'MP3、WAV、FLAC 或 M4A——SingZ 会将它分离成人声、鼓、贝斯和其他乐器，让你在演唱时静音其中任意一条。',
   'library.dropScreen.dragHint': '或将它拖到窗口的任意位置',

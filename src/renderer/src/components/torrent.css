@@ -35,7 +35,7 @@
 .torrent-download-actions{display:flex;gap:12px;flex-wrap:wrap;margin-top:28px}
 .torrent-error{border-left:3px solid var(--accent);padding:12px;margin:12px 0;color:var(--text);background:color-mix(in srgb,var(--accent) 8%,var(--bg))}
 .torrent-busy{color:var(--dim);font-size:13px}
-@media(max-width:720px){.torrent-columns{grid-template-columns:1fr}.torrent-heading{flex-wrap:wrap}.torrent-dialog{padding:18px}.torrent-heading>div{width:100%}}
+@media(max-width:720px){.torrent-columns{grid-template-columns:1fr}.torrent-heading{flex-wrap:wrap}.torrent-dialog{padding:18px}.torrent-heading>div{width:100%}.torrent-strip{flex-wrap:wrap}}
 
 .torrent-download progress { appearance: none; -webkit-appearance: none; background: var(--line); border-radius: 4px; overflow: hidden; }
 .torrent-download progress::-webkit-progress-bar { background: var(--line); border-radius: 4px; }
@@ -47,4 +47,20 @@
 .torrent-song-fields { display: flex; flex-wrap: wrap; gap: 12px; }
 .torrent-song-fields input { flex: 1; min-width: 200px; padding: 12px; background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 12px; }
 .torrent-song-search article p, .torrent-song-search article small { overflow-wrap: anywhere; }
-.torrent-search-modes { display: flex; gap: 8px; margin-bottom: 12px; }
+.torrent-search-modes { display: flex; flex-wrap: wrap; gap: 8px 14px; margin-bottom: 12px; }
+
+/* the queue, one line, on every screen of the dialog but Downloads itself */
+.torrent-strip { display: flex; align-items: center; gap: 12px; margin: 0 0 16px; padding: 10px 14px; border: 1px solid var(--line); border-radius: 12px; font-size: 13px; }
+.torrent-strip[data-state='downloading'], .torrent-strip[data-state='ready'] { border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); background: color-mix(in srgb, var(--accent) 8%, var(--bg)); }
+.torrent-strip-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.torrent-strip progress { flex: 0 1 160px; min-width: 60px; }
+.torrent-count { font-variant-numeric: tabular-nums; color: var(--accent); }
+.torrent-note { color: var(--dim); font-size: 13px; }
+.torrent-error-action { margin-left: 12px; }
+
+/* a song's transfer: the same bar the strip uses */
+.torrent-download-item progress, .torrent-strip progress { appearance: none; -webkit-appearance: none; height: 6px; border: 0; border-radius: 4px; overflow: hidden; background: var(--line); accent-color: var(--accent); }
+.torrent-download-item progress { display: block; width: 100%; margin: 4px 0 12px; }
+.torrent-download-item progress::-webkit-progress-bar, .torrent-strip progress::-webkit-progress-bar { background: var(--line); border-radius: 4px; }
+.torrent-download-item progress::-webkit-progress-value, .torrent-strip progress::-webkit-progress-value { background: var(--accent); border-radius: 4px; }
+.torrent-download-item .pill + .pill { margin-left: 8px; }

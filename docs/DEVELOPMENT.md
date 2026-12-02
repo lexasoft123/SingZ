@@ -1292,7 +1292,14 @@ Latin American Spanish (`es-419`) includes Peruvian `es-PE` system tags. Brazili
   too (`intervalName` is stored and compared) — display them through
   `src/shared/music-labels.ts`.
 - **Bundles**: the renderer entry carries English only (it is every
-  fallback); `loadLocale()` fetches Russian/Chinese on demand. The phone
+  fallback); `loadLocale()` fetches Russian/Chinese on demand. Big dialogs keep
+  their strings in a lazy namespace of their own (`en/voice.ts` for the Voice
+  strip, `en/torrent.ts` for the song-download dialog): typed into `en`,
+  registered by `components/voice-strings.ts` / `torrent-strings.ts`, one file
+  per language, and gated by their own test (`voice-strip.test.ts`,
+  `torrent-i18n.test.ts`) because `i18n.test.ts` walks only the eager
+  dictionary. Only what is on screen before the dialog opens (a button) goes in
+  the eager `app` / `library` files. The phone
   bundles src/shared's training code, which therefore imports
   `i18n/training` (core + English training strings), never the index.
 - Suites that read component SOURCE use `tests/unit/i18n-source.ts`

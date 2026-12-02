@@ -34,6 +34,7 @@ export const library: Translation<typeof en> = {
   "library.dropScreen.yourCatalog": "你的目錄。",
   "library.dropScreen.catalogHint": "從下方選擇一個專案，或將另一首歌拖到視窗的任意位置——在此之前，“{song}”會保持載入狀態。",
   "library.dropScreen.escHint": "或按 Esc 回到當前歌曲",
+  "library.dropScreen.getSongs": "從 RuTracker 下載…",
   "library.dropScreen.dropASong": "拖入一首歌。",
   "library.dropScreen.dropHintDesc": "MP3、WAV、FLAC 或 M4A——SingZ 會將它分離成人聲、鼓、貝斯和其他樂器，讓你在演唱時靜音其中任意一條。",
   "library.dropScreen.dragHint": "或將它拖到視窗的任意位置",

@@ -143,6 +143,66 @@ body::after {
   opacity: 1;
 }
 
+/* Get songs / Downloads: the door to song downloads, next to Catalog. Idle it is
+   as quiet as Catalog; with work in the queue it takes the accent and a badge
+   (percent, paused, ready count, !). The thin bar along its foot is the
+   download's progress. Nothing animates, so there is no modal-open pause rule. */
+.torrent-btn {
+  position: relative;
+  /* clips the progress line to the pill's rounded foot; a flex item that clips
+     may shrink below its content, so say it keeps its width like Catalog does */
+  overflow: hidden;
+  flex: none;
+  color: var(--dim);
+}
+
+.torrent-btn svg {
+  display: block;
+  opacity: 0.75;
+}
+
+.torrent-btn:hover {
+  color: var(--text);
+}
+
+.torrent-btn:hover svg {
+  opacity: 1;
+}
+
+.torrent-btn[data-state='downloading'],
+.torrent-btn[data-state='ready'] {
+  background: var(--accent-soft);
+  border-color: rgba(255, 160, 40, 0.55);
+  color: var(--accent);
+}
+
+.torrent-btn[data-state='paused'] {
+  color: var(--text);
+}
+
+.torrent-btn[data-state='attention'] {
+  border-color: rgba(239, 105, 90, 0.65);
+  color: var(--text);
+}
+
+.torrent-btn[data-state='downloading'] svg,
+.torrent-btn[data-state='ready'] svg {
+  opacity: 1;
+}
+
+.torrent-btn-badge {
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+}
+
+.torrent-btn-bar {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  height: 2px;
+  background: var(--accent);
+}
+
 /* One rule, not two: this was declared here AND again ~1740 lines down, where
    the second copy added the flex row. Both are folded in — same computed
    result, but there is no longer a second place to edit and miss. */
@@ -192,7 +252,8 @@ body::after {
     gap: 6px;
   }
 
-  .catalog-btn .catalog-label {
+  .catalog-btn .catalog-label,
+  .torrent-btn .torrent-btn-label {
     display: none;
   }
 }
@@ -1000,6 +1061,15 @@ button.chip-status:hover {
 
 .browse {
   font-size: 14px;
+}
+
+/* Browse files… and Download from RuTracker… side by side, wrapping rather than
+   overflowing when a longer translation fills the row */
+.drop-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 10px;
 }
 
 .drop-hint {

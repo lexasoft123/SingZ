@@ -127,6 +127,7 @@ import type SetupModalComponent from './components/SetupModal'
 import SetupWizard from './components/SetupWizard'
 import TrackStack from './components/TrackStack'
 import WindowButtons from './components/WindowButtons'
+import TorrentEntry, { type TorrentDialogView } from './components/TorrentButton'
 import Transport from './components/Transport'
 import VoiceBoundary from './components/VoiceBoundary'
 import VocalTraining from './components/VocalTrainingRoute'
@@ -759,7 +760,8 @@ export default function App(): React.JSX.Element {
   const acceptedRegionUiRef = useRef({ selection, loopOn })
   const acceptedTrainingUiRef = useRef({ enabled: training, config: trainCfg })
   const songLoadRequests=useRef(new SongLoadRequestEpoch())
-  const [showTorrent, setShowTorrent] = useState(false)
+  /** The song-download dialog: which screen it opens on, or null while closed. */
+  const [showTorrent, setShowTorrent] = useState<TorrentDialogView | null>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const trackInputRef = useRef<HTMLInputElement>(null)
   /**
@@ -3705,6 +3707,14 @@ export default function App(): React.JSX.Element {
             <span className="catalog-label">{t('app.titlebar.catalog')}</span>
           </button>
         )}
+        {/* Always here — with a song open, on the drop screen, in Training —
+            and it carries the download queue's state, so a song fetching in the
+            background is visible without opening anything. */}
+        <TorrentEntry
+          onOpen={setShowTorrent}
+          // the open dialog already shows it finishing — the toast is for when it is closed
+          onFinished={(name) => { if (!showTorrent) setNotice(t('app.titlebar.downloadFinished', { name })) }}
+        />
         {update.state === 'ready' && (
           <button
             type="button"
@@ -4045,7 +4055,7 @@ export default function App(): React.JSX.Element {
           songName={song?.name}
           openName={showCatalog ? song?.name : undefined}
           onBrowse={openPicker}
-          onTorrent={() => setShowTorrent(true)}
+          onTorrent={() => setShowTorrent('search')}
           onOpenProject={(p) => void loadPath(p)}
           onManageStorage={() => setShowProjects(true)}
           onShowLog={() => setShowLog(true)}
@@ -4166,8 +4176,8 @@ export default function App(): React.JSX.Element {
         />
       )}
 
-      {showTorrent && <Suspense fallback={null}><TorrentDialog onClose={() => setShowTorrent(false)} onImport={file => {
-        setShowTorrent(false)
+      {showTorrent && <Suspense fallback={null}><TorrentDialog initialView={showTorrent} onClose={() => setShowTorrent(null)} onImport={file => {
+        setShowTorrent(null)
         void loadPath(file.path)
       }} /></Suspense>}
 
