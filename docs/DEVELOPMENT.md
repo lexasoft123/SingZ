@@ -65,7 +65,18 @@ npm run capture:verify                  # load + compiled identity check
 npm run dist                            # host package; builds/verifies addon
 npm run dist -- --mac --x64             # cross-architecture package input
 npm run dist -- --mac --universal       # builds arm64 + x64 capture inputs
+npm run dist:mac:signed                 # the macOS build for other people: Developer ID signed + notarized
 ```
+
+`npm run dist` on a Mac ends with an ad-hoc signature (`afterPack.cjs`) unless
+it is handed credentials. **A macOS build that goes to a person is made with
+`npm run dist:mac:signed`** (flags as for `dist`; default `--mac` plus the host
+architecture): it pulls the credentials from the SOPS store, signs and
+notarizes through a throwaway keychain, and fails unless `codesign`, `stapler`
+and `spctl` confirm the result. It does not build the native engines — run
+`scripts/vendor-llama.sh` and `scripts/vendor-crispasr.sh` for the target
+first (and `scripts/vendor-analyze.sh` for a non-host architecture). See
+[MACOS-SIGNING.md](MACOS-SIGNING.md).
 
 The script downloads Electron headers into ignored `.engines-src/`, builds
 with CMake under ignored `build/capture-<target>`, and publishes an immutable,
