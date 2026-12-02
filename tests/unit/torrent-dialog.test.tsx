@@ -172,6 +172,34 @@ describe('the queue is visible without leaving the search', () => {
     expect(publish).toHaveBeenCalled()
     expect(torrentQueue.getSummary().kind).toBe('downloading')
   })
+
+  it('never publishes its empty placeholder queue over a non-empty one while the real reply is pending', async () => {
+    // The real engine answers `status` with a job whenever the queue is not
+    // empty; the flow then clears busy BEFORE it has fetched the queue.
+    const running = job({ state: 'downloading', done: 1000 })
+    engine.queue = { paused: false, downloads: [running] }
+    engine.reply.status = () => ok(running)
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    engine.reply.queue = () => ok(engine.queue)
+    const answer = window.singz.torrentRequest
+    window.singz = {
+      torrentRequest: async (r: TorrentRequest) => {
+        if (r.op === 'queue') await gate
+        return answer(r)
+      }
+    } as unknown as typeof window.singz
+    torrentQueue.publish(engine.queue) // the store already knows the download
+    const publish = vi.spyOn(torrentQueue, 'publish')
+    publish.mockClear() // an earlier test's spy on the same method keeps its calls
+    await act(async () => { root.render(createElement(TorrentDialog, { onClose, onImport })) })
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)) })
+    expect(publish.mock.calls.every(([queue]) => queue.downloads.length > 0)).toBe(true)
+    expect(torrentQueue.getSummary().kind).toBe('downloading')
+    release()
+    await vi.waitFor(() => expect(host.querySelector('[role="status"].torrent-busy')).toBeNull())
+    expect(torrentQueue.getSummary().kind).toBe('downloading')
+  })
 })
 
 describe('finished songs', () => {

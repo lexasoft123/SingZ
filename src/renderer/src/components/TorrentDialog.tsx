@@ -68,9 +68,14 @@ export default function TorrentDialog({
   }, [])
   // The flow's copy of the queue is the freshest after its own actions
   // (Add to queue, Pause, Cancel): the titlebar button follows it at once.
+  // Keyed on the queue object alone: a busy/error flip must not republish a
+  // copy that predates the store's own polls (the flow does not poll while it
+  // is busy), and the flow's empty placeholder queue (same object until a real
+  // reply replaces it) must not be pushed over a non-empty store when the busy
+  // flag clears on open.
   useEffect(() => {
     if (state && !state.busy && !state.error) torrentQueue.publish(state.queue)
-  }, [state?.queue, state?.busy, state?.error]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [state?.queue]) // eslint-disable-line react-hooks/exhaustive-deps
   // Put the cursor where the next thing to do is, and keep it inside the dialog
   // when the control that had it goes away (a view switch unmounts its button).
   useEffect(() => {
