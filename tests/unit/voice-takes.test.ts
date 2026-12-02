@@ -14,6 +14,30 @@ import { VoiceMonitorStore, type VoiceMonitorNative } from '../../src/main/voice
 
 const voiceIpc = vi.hoisted(() => ({ handlers: new Map<string, (...args: any[]) => Promise<any>>(),
   conform: vi.fn(), invalidate: vi.fn(async () => {}), release: vi.fn(async () => {}) }))
+const sidecarPublication = vi.hoisted(() => ({ enabled: false, failures: [] as string[], permanent: '', attempts: 0,
+  statGate: null as null | { reached: () => void; hold: Promise<void> } }))
+vi.mock('node:fs/promises', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>()
+  return { ...actual,
+  stat: async (...args: Parameters<typeof actual.stat>) => {
+    const gate = sidecarPublication.statGate
+    if (gate && String(args[0]).endsWith('.wav')) { sidecarPublication.statGate = null; gate.reached(); await gate.hold }
+    return actual.stat(...args)
+  },
+  rename: async (...args: Parameters<typeof actual.rename>) => {
+    if (sidecarPublication.enabled && String(args[1]).endsWith('.json') &&
+        JSON.parse(await actual.readFile(args[0], 'utf8')).status === 'complete') {
+      sidecarPublication.attempts++
+      const code = sidecarPublication.failures.shift() ?? sidecarPublication.permanent
+      if (code) throw Object.assign(new Error('sidecar publication blocked'), { code })
+    }
+    return actual.rename(...args)
+  } }
+})
+beforeEach(() => {
+  sidecarPublication.enabled = false; sidecarPublication.failures = []
+  sidecarPublication.permanent = ''; sidecarPublication.attempts = 0; sidecarPublication.statGate = null
+})
 vi.mock('electron', async actual => ({ ...await actual<typeof import('electron')>(),
   ipcMain: { handle: (channel: string, handler: (...args: any[]) => Promise<any>) => voiceIpc.handlers.set(channel, handler) } }))
 vi.mock('../../src/main/voice-take-conform', async actual => ({ ...await actual<typeof import('../../src/main/voice-take-conform')>(),
@@ -51,6 +75,117 @@ const request = { songId: 'song-1', songTitle: 'Song', songArtist: 'Artist', inp
 const store = (root: string, now = new Date()) => new VoiceTakeStore({ rootDir: root, native: fakeNative(), now: () => now })
 
 describe('voice take storage', () => {
+  it.each(['EPERM', 'EACCES', 'EBUSY'])('finishes a take after transient %s sidecar replacement failures', async code => {
+    const root = mkdtempSync(join(tmpdir(), 'singz-sidecar-')); roots.push(root)
+    const s = store(root)
+    const started = await s.start(request); expect(started.ok).toBe(true)
+    const takeId = started.ok ? started.takeId : ''
+    sidecarPublication.enabled = true; sidecarPublication.failures = [code, code]
+    const stopped = await s.stop()
+    expect(stopped).toMatchObject({ ok: true, take: { takeId, status: 'complete' } })
+    expect(sidecarPublication.attempts).toBe(3)
+    expect(JSON.parse(readFileSync(join(root, 'song-1', `${takeId}.json`), 'utf8')).status).toBe('complete')
+    expect(readdirSync(join(root, 'song-1')).filter(name => name.endsWith('.tmp'))).toEqual([])
+    sidecarPublication.enabled = false
+    expect((await s.start(request)).ok).toBe(true)
+    expect((await s.stop()).ok).toBe(true)
+  })
+
+  it('bounds persistent sidecar denial, preserves the recovered take and logs the errno without paths', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'singz-sidecar-')); roots.push(root)
+    const s = store(root)
+    const started = await s.start(request); expect(started.ok).toBe(true)
+    const takeId = started.ok ? started.takeId : ''
+    sidecarPublication.enabled = true; sidecarPublication.permanent = 'EPERM'
+    const stopped = await s.stop()
+    expect(stopped).toMatchObject({ ok: false, reason: 'error', message: 'The take sidecar could not be published (EPERM).' })
+    expect(sidecarPublication.attempts).toBe(6)
+    expect(existsSync(join(root, 'song-1', `${takeId}.wav`))).toBe(true)
+    expect(JSON.parse(readFileSync(join(root, 'song-1', `${takeId}.json`), 'utf8')).status).toBe('recovered')
+    expect(readdirSync(join(root, 'song-1')).filter(name => name.endsWith('.tmp'))).toEqual([])
+    const entry = logEntries().findLast(entry => entry.line.includes(takeId) && entry.line.startsWith('finalize failed'))
+    expect(entry?.line).toContain('EPERM'); expect(entry?.line).not.toContain(root)
+    sidecarPublication.enabled = false
+    expect(await store(root).list('song-1')).toMatchObject([{ takeId, status: 'recovered', durationSec: 1 }])
+  })
+
+  it('does not retry unrelated sidecar I/O failures', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'singz-sidecar-')); roots.push(root)
+    const s = store(root)
+    const started = await s.start(request); expect(started.ok).toBe(true)
+    sidecarPublication.enabled = true; sidecarPublication.permanent = 'ENOSPC'
+    expect((await s.stop()).ok).toBe(false)
+    expect(sidecarPublication.attempts).toBe(1)
+  })
+
+  it('does not refresh the provisional sidecar of a take that is being finalized', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'singz-sidecar-')); roots.push(root)
+    let release = () => {}
+    const gate = new Promise<void>(resolve => { release = resolve })
+    let finishing = false
+    const base = fakeNative()
+    const native: VoiceTakeNative = { ...base, finishTake: async arg => { finishing = true; await gate; return base.finishTake(arg) } }
+    const s = new VoiceTakeStore({ rootDir: root, native, now: () => new Date() })
+    const started = await s.start(request); expect(started.ok).toBe(true)
+    const takeId = started.ok ? started.takeId : ''
+    const sidecarPath = join(root, 'song-1', `${takeId}.json`)
+    const provisional = readFileSync(sidecarPath, 'utf8')
+    const stopping = s.stop()
+    for (let wait = 0; !finishing && wait < 200; wait++) await new Promise(resolve => setTimeout(resolve, 5))
+    expect(finishing).toBe(true)
+    // The WAV already holds a second of audio, so an unguarded refresh rewrites the sidecar.
+    await s.list('song-1')
+    expect(readFileSync(sidecarPath, 'utf8')).toBe(provisional)
+    release()
+    expect(await stopping).toMatchObject({ ok: true, take: { takeId, status: 'complete' } })
+    expect(JSON.parse(readFileSync(sidecarPath, 'utf8')).status).toBe('complete')
+  })
+
+  it('does not rewrite a take whose finalization ends while the list is mid-refresh', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'singz-sidecar-')); roots.push(root)
+    let release = () => {}, letStat = () => {}, statReached = () => {}
+    const gate = new Promise<void>(resolve => { release = resolve })
+    const hold = new Promise<void>(resolve => { letStat = resolve })
+    const reached = new Promise<void>(resolve => { statReached = resolve })
+    const base = fakeNative()
+    const native: VoiceTakeNative = { ...base, finishTake: async arg => { await gate; return base.finishTake(arg) } }
+    const s = new VoiceTakeStore({ rootDir: root, native, now: () => new Date() })
+    const started = await s.start(request); expect(started.ok).toBe(true)
+    const takeId = started.ok ? started.takeId : ''
+    const sidecarPath = join(root, 'song-1', `${takeId}.json`)
+    const stopping = s.stop()
+    sidecarPublication.statGate = { reached: statReached, hold }
+    const listing = s.list('song-1')
+    // Unguarded, the list reaches its WAV stat while the take is still finalizing and parks there.
+    await Promise.race([listing, reached])
+    sidecarPublication.statGate = null // guarded, the list never got here; finalize must not park on it
+    release()
+    expect(await stopping).toMatchObject({ ok: true, take: { takeId, status: 'complete' } })
+    letStat()
+    await listing
+    expect(JSON.parse(readFileSync(sidecarPath, 'utf8')).status).toBe('complete')
+  })
+
+  it('does not recover a bare sidecar for a WAV whose take is still being finalized', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'singz-sidecar-')); roots.push(root)
+    let release = () => {}
+    const gate = new Promise<void>(resolve => { release = resolve })
+    const base = fakeNative()
+    const native: VoiceTakeNative = { ...base, finishTake: async arg => { await gate; return base.finishTake(arg) } }
+    const s = new VoiceTakeStore({ rootDir: root, native, now: () => new Date() })
+    const started = await s.start(request); expect(started.ok).toBe(true)
+    const takeId = started.ok ? started.takeId : ''
+    const sidecarPath = join(root, 'song-1', `${takeId}.json`)
+    // A take that never got a provisional sidecar has only the WAV until finalize publishes.
+    rmSync(sidecarPath)
+    const stopping = s.stop()
+    await s.list('song-1')
+    expect(existsSync(sidecarPath)).toBe(false)
+    release()
+    expect(await stopping).toMatchObject({ ok: true, take: { takeId, status: 'complete' } })
+    expect(JSON.parse(readFileSync(sidecarPath, 'utf8')).status).toBe('complete')
+  })
+
   it('reads independent native transport state and callback seek/loop counters for boundary confirmation', async () => {
     const call = vi.fn(async () => ({ transportTelemetryQuality: 'current', transportState: 'playing', seekCount: '2', loopCount: '3', format: { sampleRate: 48000 } }))
     const native = createVoiceTakeNative({ call } as unknown as typeof import('../../src/main/audio-process').desktopAudioProcess)
