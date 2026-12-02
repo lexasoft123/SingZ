@@ -20,6 +20,7 @@ export default function VoiceRecordButton({ controller }: { controller: VoiceCon
         <button
           type="button"
           className={`vs-rec-t${rec ? ' recording' : ''}${m.armed ? ' armed' : ''}`}
+          data-guide="record"
           aria-pressed={rec}
           aria-label={label}
           aria-disabled={disabled}

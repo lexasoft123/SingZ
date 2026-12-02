@@ -1,15 +1,15 @@
 import { useModalLock } from '@singz/ui'
 import { useLayoutEffect, useRef, useState } from 'react'
 import { useLocale } from '../i18n'
-import { quickStartCopy, latinDesktopGuideCopy } from '../../../shared/quick-start'
+import {
+  quickStartCopy,
+  latinDesktopGuideCopy,
+  desktopGuideSteps,
+  visibleGuideSteps
+} from '../../../shared/quick-start'
 import { placeGuide, type GuideRect } from '../../../shared/quick-start/placement'
 import './quick-start.css'
 
-interface Step {
-  target: string
-  title: string
-  body: string
-}
 function visibleTarget(selector: string): Element | undefined {
   return Array.from(document.querySelectorAll(selector)).find((node) => {
     const rect = node.getBoundingClientRect()
@@ -33,60 +33,9 @@ export default function QuickStart({
   const dialog = useRef<HTMLDialogElement>(null)
   const card = useRef<HTMLElement>(null)
   const heading = useRef<HTMLHeadingElement>(null)
-  const [steps] = useState(() => {
-    const candidates: Step[] = [
-      { target: '.browse', title: copy.steps.library[0], body: copy.steps.library[1] },
-      {
-        target: '.lib .src-row:first-child, .lib-head',
-        title: latin?.savedTitle ?? (ru ? 'Ваша библиотека' : 'Your saved songs'),
-        body: latin?.savedBody ?? (ru
-          ? 'Здесь находятся сохранённые проекты. Выберите песню, чтобы открыть её. После открытия повторите гид кнопкой «?», чтобы познакомиться с управлением песней.'
-          : 'Your saved projects live here. Choose a song to open it. Once it opens, replay this guide with ? to explore the player controls.')
-      },
-      {
-        target: '.split-control > button.primary',
-        title: copy.steps.split[0],
-        body: copy.steps.split[1]
-      },
-      { target: '.lane-controls', title: copy.steps.stems[0], body: copy.steps.stems[1] },
-      {
-        target: '.lyrics-panel .lp-header',
-        title: copy.steps.lyrics[0],
-        body: copy.steps.lyrics[1]
-      },
-      {
-        target: '.transport .karaoke',
-        title: latin?.lyricsTitle ?? (ru ? 'Режим караоке' : 'Show the lyrics'),
-        body: latin?.lyricsBody ?? (ru
-          ? 'Включите караоке этой кнопкой: рядом с дорожками появятся текст песни и индикатор высоты голоса.'
-          : 'Turn on Karaoke here to show synced lyrics and the pitch display alongside your tracks.')
-      },
-      {
-        target: '.transport .loop',
-        title: copy.steps.practice[0],
-        body: latin?.loopBody ?? (ru
-          ? 'Выделите фрагмент на волне и включите повтор этой кнопкой, чтобы разучить сложное место.'
-          : 'Select a passage on the waveform, then enable Loop here to practise that section repeatedly.')
-      },
-      {
-        target: '.transport-right',
-        title: latin?.tempoTitle ?? (ru ? 'Удобный темп и тональность' : 'Find your tempo and key'),
-        body: copy.steps.practice[1]
-      },
-      {
-        target: '[data-guide="training"]',
-        title: copy.steps.training[0],
-        body: copy.steps.training[1]
-      },
-      { target: '.src-row.sub', title: copy.steps.sync[0], body: copy.steps.sync[1] },
-      {
-        target: '[data-guide="settings"]',
-        title: copy.steps.settings[0],
-        body: copy.steps.settings[1]
-      }
-    ]
-    return candidates.filter((step) => visibleTarget(step.target))
-  })
+  const [steps] = useState(() =>
+    visibleGuideSteps(desktopGuideSteps(locale), (selector) => Boolean(visibleTarget(selector)))
+  )
   const step = steps[Math.max(0, index)]
   const [layout, setLayout] = useState<{
     rect: GuideRect | null
