@@ -212,4 +212,6 @@ export const player: Translation<typeof en> = {
   "player.pitch.micBlocked": "Blokado ang microphone  suriin ang mga setting ng sistema",
   "player.pitch.micMatch": "Magkatugma sa aking pag-awit",
   "player.track.untitled": "Sulat",
+
+
 }

@@ -59,9 +59,12 @@ function loopzBuildInputs(root) {
     return result.stdout
   }
   const top = git(['rev-parse', '--show-toplevel']).trim()
-  // The native realpath expands Windows 8.3 short names (RUNNER~1) and case, so
-  // git's long top-level path compares equal to a short-path child.
-  if (realpathSync.native(top) !== realpathSync.native(child)) {
+  // Native realpath expands Windows 8.3 short names; fold case there too.
+  const canonical = path => {
+    const resolved = realpathSync.native(path)
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+  }
+  if (canonical(top) !== canonical(child)) {
     throw new Error('LoopZ sources are not an initialized submodule checkout')
   }
   if (git(['rev-parse', '--verify', 'HEAD^{commit}']).trim() !== revision) {

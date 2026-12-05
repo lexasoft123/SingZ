@@ -212,4 +212,6 @@ export const player: Translation<typeof en> = {
   "player.pitch.micBlocked": "Mic bị chặn  kiểm tra Setting System",
   "player.pitch.micMatch": "Chọn cân của tôi",
   "player.track.untitled": "Đường bộ",
+
+
 }

@@ -212,4 +212,6 @@ export const player: Translation<typeof en> = {
   "player.pitch.micBlocked": "Mikrofon engellendi — Sistem Ayarlarını kontrol edin.",
   "player.pitch.micMatch": "Söylediğim tona uyarla",
   "player.track.untitled": "Ses kanalı",
+
+
 }

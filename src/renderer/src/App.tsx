@@ -118,6 +118,11 @@ const RetainedAudioControl = lazy(loadRetainedAudio)
 
 const TorrentDialog = lazy(() => import('./components/TorrentDialog'))
 const LyricsEditor = lazy(() => import('./components/LyricsEditor'))
+// The native-app offer stays out of the eager entry and out of the What's New
+// primary/recovery closures (check-renderer-split): its own lazy chunks, handed
+// to What's New as a slot.
+const NativeOfferCard = lazy(() => import('./components/NativeOfferCard'))
+const NativeOfferChip = lazy(() => import('./components/NativeOfferChip'))
 import PitchStrip, { type MelodyState } from './components/PitchStrip'
 import type ProjectPickerComponent from './components/ProjectPicker'
 import SettingsModal from './components/SettingsRoute'
@@ -3735,6 +3740,7 @@ export default function App(): React.JSX.Element {
             {t('app.update.get', { version: update.version })}
           </button>
         )}
+        {update.state !== 'ready' && <Suspense fallback={null}><NativeOfferChip /></Suspense>}
         {update.state === 'downloading' && (
           <span className="chip-status no-drag update-chip" title={t('app.update.downloadingTitle')}>
             <span className="dot idle" /> {t('app.update.downloading', { percent: update.percent })}
@@ -4097,7 +4103,7 @@ export default function App(): React.JSX.Element {
       )}
 
       {whatsNew && !wizard && !showSetup && !showLog && !showProjects && !showSettings && !showImport && (
-        <RecoverableWhatsNew notes={whatsNew} onClose={closeWhatsNew} />
+        <RecoverableWhatsNew notes={whatsNew} onClose={closeWhatsNew} offer={<Suspense fallback={null}><NativeOfferCard /></Suspense>} />
       )}
       {wizard && (
         <SetupWizard
