@@ -1333,7 +1333,10 @@ installs only on registered UDIDs: `fastlane ios add_device` then
 retroactively change an existing profile, and a profile covering zero
 devices looks exactly like a healthy one until an install fails on the
 phone. Every lane checks
-`MARKETING_VERSION` against `package.json` and refuses a mismatch, but does
+`MARKETING_VERSION` against `package.json` and refuses a mismatch — for a test
+pre-release (`0.27.0-test1`) against its `major.minor.patch` prefix, which only
+`validate` and `cache_warm` accept (they ship nothing; every other lane refuses
+a hyphenated `package.json`) — but does
 **not** bump it for you — still hand-bumped per the paragraph above. The
 **build number** is the one version CI does own end to end: it passes
 `github.run_number`, which never repeats and never goes backwards **for this
