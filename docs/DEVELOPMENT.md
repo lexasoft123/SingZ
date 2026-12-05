@@ -1195,7 +1195,13 @@ a push that was stopped.
    never "latest", so neither the updater nor the in-app pack URL ever picks
    one up — only the person handed the link installs it. That is how a single
    tester gets a build, and the tag may sit on a feature branch (bump
-   `package.json` to the full prerelease string).
+   `package.json` to the full prerelease string). Such a build needs no new
+   in-app highlights: `src/shared/release-content.json` stays at the last
+   released version, which `scripts/check-release-highlights.cjs` accepts for a
+   hyphenated `package.json` as long as it is not newer than the build, and the
+   desktop shows no What's New for a version carrying a suffix. It also needs no
+   `<!-- store:LOCALE -->` blocks (the Play `publish` job skips hyphenated tags),
+   so `--check` in step 3 only warns.
 5. CI (`.github/workflows/build.yml`) builds mac arm64+x64 dmg, win x64 NSIS,
    compiles the lyrics engines (llama-server, crispasr) and all three
    splitter packs, Developer ID-signs and
