@@ -98,15 +98,81 @@ unset.
 
 The `.p12` export password that `security import` wants is kept in the SOPS
 store as `mac_p12_password`, and `scripts/with-apple-secrets.sh` exports it as
-**`SINGZ_MAC_P12_PASSWORD`**. Nothing consumes it automatically — you hand it
-to `security import` yourself; every iOS lane runs fine without it.
+**`SINGZ_MAC_P12_PASSWORD`**. `scripts/dist-mac-signed.sh` (below) is what
+consumes it; every iOS lane runs fine without it.
 
 It is deliberately **not** called `CSC_KEY_PASSWORD`, even though that is the
-name electron-builder would recognise. `scripts/afterPack.cjs` reads
-`CSC_LINK || CSC_NAME || CSC_KEY_PASSWORD` as "real signing is configured"
-and skips its ad-hoc fallback — so exporting the password under that name on
-a machine with no importable identity would produce a build that is neither
-Developer ID-signed nor ad-hoc signed, i.e. one macOS refuses to open at all.
+name electron-builder would recognise: exporting the password under that name
+(with `CSC_LINK`) is what re-enters the keychain-password bug above, and a
+password in a name electron-builder reads would reach every build that merely
+runs under the wrapper. (An earlier revision of this section said
+`scripts/afterPack.cjs` also keys its ad-hoc fallback on `CSC_*`; it does not —
+it ad-hoc signs every final bundle first, and electron-builder's Developer ID
+pass, when it finds an identity, replaces that.)
+
+## Local signed + notarized builds: `npm run dist:mac:signed`
+
+Any macOS build that is handed to a person is made this way — **never
+ad-hoc**. An ad-hoc dmg is the "app is damaged"/"unidentified developer"
+build this page exists to get rid of.
+
+```bash
+npm run dist:mac:signed                    # --mac plus the host architecture
+npm run dist:mac:signed -- --mac --arm64   # or any flags `npm run dist` takes
+```
+
+It does not build the native engines on macOS (`dist.cjs` builds them only for
+Linux targets): run `scripts/vendor-llama.sh <target>` and
+`scripts/vendor-crispasr.sh <target>` first, or the app ships without the
+lyrics engines — and `scripts/vendor-analyze.sh <target>` for an architecture
+other than the host's (`worktree-setup.sh` builds the host one).
+
+The `.p12` is the Developer ID export from "Export and set the secrets" above,
+kept next to the SOPS store as `.keys/singz-mac-sign.p12` (gitignored), with its
+export password stored as `mac_p12_password`.
+
+One command, no environment to prepare. `scripts/dist-mac-signed.sh`:
+
+1. runs itself under `scripts/with-apple-secrets.sh` (skipped when the four
+   credentials are already in the environment, as in CI-like shells), and
+   finds the Developer ID `.p12` the way that script finds the store —
+   `.keys/singz-mac-sign.p12` in this checkout, else the one beside the main
+   checkout's git common dir (`SINGZ_MAC_P12` overrides);
+2. refuses unless **every** input is present — the `.p12`, its password, the
+   App Store Connect key id / issuer / `.p8` — so the notarization variables
+   are set all together or the build never starts. It cannot degrade to
+   ad-hoc, and a store without `mac_p12_password` is reported, not skipped;
+3. imports the `.p12` into a **throwaway keychain** (the keychain's own
+   password for `set-key-partition-list`, as `build.yml` does), puts it first
+   on the user search list, takes the `Developer ID Application` identity
+   from it (any other identity type, or another team's, is refused), and
+   exports `CSC_KEYCHAIN`, the bare `CSC_NAME`, and `APPLE_API_KEY` (a path
+   to the `.p8`) / `APPLE_API_KEY_ID` / `APPLE_API_ISSUER` / `APPLE_TEAM_ID`.
+   `CSC_LINK`, `CSC_KEY_PASSWORD` and `CSC_IDENTITY_AUTO_DISCOVERY` are
+   **unset**, whatever the caller exported — see the section above for why;
+4. runs `npm run dist -- <flags>` (not `exec`, so the rest still runs);
+5. verifies every `dist/mac*/…app` that **this run** produced, the way a
+   downloader's Gatekeeper sees it, and exits non-zero if any check fails:
+   `codesign --verify --deep --strict`, a `Developer ID Application`
+   authority with the hardened-runtime flag, `xcrun stapler validate`, and
+   `spctl -a -t exec -vv` reporting `source=Notarized Developer ID`. No app
+   produced by this run is itself a failure — an older `dist/` app never
+   passes in its place;
+6. **always** — success, failed build, failed check, Ctrl-C — restores the
+   keychain search list and deletes the throwaway keychain.
+
+Why the private keychain rather than whatever the login keychain holds: the
+login keychain on a dev Mac may carry only `Apple Distribution` identities
+(the iOS pipeline's), electron-builder's auto-discovery picks one, and the
+build dies with `errSecInternalComponent`.
+
+The script prints no secret. `security import` has no way to take the `.p12`
+password except as an argument, so it is visible to the same user's `ps` for
+the instant that command runs — the same as in CI. The dmg is neither signed
+nor stapled, which is expected (see the end of this page); the app inside is.
+
+Do not install the result anywhere you were not asked to, and do not copy it
+to another machine unless asked: it is a real, notarized release candidate.
 
 ## What actually signs and notarizes it
 
