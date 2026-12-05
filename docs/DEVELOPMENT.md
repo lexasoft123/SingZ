@@ -1135,7 +1135,8 @@ Four things are worth knowing before touching this code:
 ## Releasing
 
 Everything in steps 1-3 is committed and pushed **before** the tag exists. What
-checks them is uneven: step 1 is never checked at all; steps 2 and 3 warn on
+checks them is uneven: step 1 is checked only by the iOS workflow, and only
+`MARKETING_VERSION`; steps 2 and 3 warn on
 main and are *enforced* only by the Android publish job, which runs after the
 tag — and skipping step 2 does both, degrading the GitHub release silently
 while also redding that job. A missing piece is a red release to clean up, not
@@ -1157,11 +1158,14 @@ a push that was stopped.
      and the five mic testers at 28-32. Never set it to the semver: that reads
      far *lower* than the counter already installed.
 
-   Nothing in this repo checks either one. iOS refuses an install it reads as a
-   downgrade, and treats an install of a version it already has as nothing to
-   do — so a forgotten bump ships an `.ipa` that silently will not replace the
-   copy on the phone. Successive builds of *one* release are told apart by the
-   counter alone, which is why it moves per build and not per version.
+   Nothing checks `CURRENT_PROJECT_VERSION`; the iOS workflow checks
+   `MARKETING_VERSION` (exact for a plain `package.json`, the prefix for a
+   prerelease one, which only `validate` and `cache_warm` accept). iOS refuses
+   an install it reads as a downgrade, and treats an install of a version it
+   already has as nothing to do — so a forgotten bump ships an `.ipa` that
+   silently will not replace the copy on the phone. Successive builds of *one*
+   release are told apart by the counter alone, which is why it moves per build
+   and not per version.
 2. Write `docs/release-notes/v<version>.md` and commit it with the bump. First
    line is the release title, the rest (after a blank line) the body — both
    `build.yml` and `android.yml` read it at release-create time, so whichever
