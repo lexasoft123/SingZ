@@ -1,5 +1,4 @@
 #include "tools/native/gpui-monitor/audio_monitor_session.h"
-#include "tools/native/gpui-monitor/fixtures/native_audio_ownership.h"
 #include "allocation_trap.h"
 
 #include <algorithm>
@@ -562,16 +561,13 @@ void terminalPartialDeactivationRecovery() {
   CHECK(lifetime.destroys == 1);
 }
 
-void retainedFailedBeginKeepsGlobalLease() {
+void retainedFailedBeginRequiresRetriedEnd() {
   LifetimeTrace lifetime;
   singz::AudioMonitorTestHooks hooks;
   hooks.runnerShutdownFailures = 2;
   auto backend = std::make_unique<ManualAudioHostBackend>(
       &lifetime, singz::AudioHostMonitoringSuitability::LowLatency, true);
   singz::AudioMonitorSession session(std::move(backend), &hooks);
-  singz::NativeAudioOwnership ownership;
-  using Kind = singz::NativeAudioOwnerKind;
-  using Acquire = singz::NativeAudioAcquireResult;
 
   singz::AudioMonitorConfig config;
   config.inputDeviceUid = "manual:duplex";
@@ -582,27 +578,15 @@ void retainedFailedBeginKeepsGlobalLease() {
   config.bufferFrames = 128;
   config.maximumFrames = 256;
 
-  CHECK(ownership.acquire(Kind::Monitor, 100) == Acquire::Acquired);
   const singz::AudioMonitorResult failed = session.begin(config, 100);
   CHECK(!failed.ok && failed.error == singz::AudioMonitorError::GraphFailure);
   singz::AudioMonitorStatus status = session.status();
   CHECK(status.active && status.ownershipGeneration == 100);
-  CHECK(!singz::releaseUnretainedMonitorBeginLease(
-      &ownership, 100, status.ownershipGeneration));
-  CHECK(ownership.snapshot().kind == Kind::Monitor &&
-        ownership.acquire(Kind::Capture, 101) == Acquire::Busy);
 
   const singz::AudioMonitorResult failedCleanup = session.end(100);
-  CHECK(!failedCleanup.ok &&
-        !singz::releaseMonitorLeaseAfterEnd(
-            &ownership, 100, failedCleanup.ok) &&
-        ownership.snapshot().kind == Kind::Monitor &&
-        ownership.acquire(Kind::Capture, 101) == Acquire::Busy);
+  CHECK(!failedCleanup.ok);
   const singz::AudioMonitorResult retriedEnd = session.end(100);
-  CHECK(retriedEnd.ok && singz::releaseMonitorLeaseAfterEnd(
-                             &ownership, 100, retriedEnd.ok));
-  CHECK(ownership.acquire(Kind::Capture, 101) == Acquire::Acquired);
-  CHECK(ownership.release(Kind::Capture, 101));
+  CHECK(retriedEnd.ok);
 }
 
 }  // namespace
@@ -614,6 +598,6 @@ int main() {
   retryableTeardownAndFallbackOrder();
   partialDeactivationFreezesTelemetry();
   terminalPartialDeactivationRecovery();
-  retainedFailedBeginKeepsGlobalLease();
+  retainedFailedBeginRequiresRetriedEnd();
   return 0;
 }

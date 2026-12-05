@@ -6,6 +6,13 @@ import { resolve } from 'node:path'
 
 const LOCALES = ['ru', 'zh-CN', 'hi', 'ja', 'ko', 'th', 'id', 'vi', 'fil', 'ms', 'zh-TW', 'tr', 'es-419', 'pt-BR'] as const
 const holes = (s: string): string => [...s.matchAll(/\{(\w+)\}/g)].map((m) => m[1]).sort().join()
+// Exact filesystem literals in the Rust sources, rather than suffixes that
+// could also be legitimate translation keys (such as library.drive.download).
+const NON_KEY_LITERALS = new Set([
+  'library.json', 'library.lock', 'library.png', 'library.rs',
+  'lyrics.json', 'lyrics.json.bak', 'lyrics.json.bak.1', 'lyrics.json.bak.2', 'lyrics.json.bak.3',
+  'main.rs', 'player.png', 'settings.json', 'settings.png', 'update.download', 'update.zip'
+])
 
 describe('native-only strings', () => {
   it('resolves every translation-key literal used by the GPUI Rust sources', () => {
@@ -20,8 +27,7 @@ describe('native-only strings', () => {
       const source = readFileSync(resolve(root, file), 'utf8')
       for (const [, key] of source.matchAll(/"([A-Za-z][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)+)"/g)) {
         if (!namespaces.has(key.split('.')[0])) continue
-        // Rust also contains file names such as settings.json and lyrics.json.bak.
-        if (/\.(?:rs|json(?:\.bak(?:\.\d+)?)?|lock|png|zip|download)$/.test(key)) continue
+        if (NON_KEY_LITERALS.has(key)) continue
         if (!(key in dictionary) && !(`${key}_other` in dictionary)) missing.add(key)
       }
     }

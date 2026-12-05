@@ -650,12 +650,8 @@ add_library(singz_gpui_monitor STATIC EXCLUDE_FROM_ALL tools/native/gpui-monitor
 target_compile_features(singz_gpui_monitor PUBLIC cxx_std_20)
 target_link_libraries(singz_gpui_monitor PUBLIC singz_gpui_monitor_callback)
 if(SINGZ_CORE_TESTS)
-  # The restored suite includes the retired monitor lease/quarantine contract.
-  # Its original ownership implementation is a test-only fixture; Electron
-  # continues to link the current shared-service ownership implementation.
   add_executable(audio_monitor_session_tests
     tools/native/gpui-monitor/audio_monitor_session_tests.cpp
-    tools/native/gpui-monitor/fixtures/native_audio_ownership.cpp
     "${ZCORE_ROOT}/zdsp/tests/allocation_trap.cpp")
   target_compile_features(audio_monitor_session_tests PRIVATE cxx_std_20)
   target_include_directories(audio_monitor_session_tests PRIVATE
