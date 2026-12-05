@@ -78,6 +78,9 @@ struct StreamingLaneOptions {
   // Test-only decoder latency seam; invoked off the render thread.
   void (*beforeStageDecode)(void*) noexcept {nullptr};
   void* stageDecodeContext{nullptr};
+  // Test-only stage events: 1 = Armed, 2 = Adopted. Runs on the staging
+  // thread with the decoder mutex held; must not call into the session.
+  void (*observeStage)(void*, uint32_t event, uint64_t frame) noexcept {nullptr};
 };
 
 // Diagnostics. Every one of these is a thing that would otherwise be invisible
@@ -269,6 +272,7 @@ class StreamingLaneGroup {
     std::vector<float> interleaved;
     // Its own decoder, for the linear waveform pass.
     std::unique_ptr<StreamingAudioSource> analysis;
+    // Guarded by the group's waveformMutex_, never by the decoder mutex_.
     std::vector<float> waveformBuckets;
     std::atomic<bool> waveformReady{false};
     // Two rings of identical capacity: `live` is the one the window points
@@ -373,12 +377,16 @@ class StreamingLaneGroup {
   // reported from OUTSIDE the loop that stopped advancing.
   std::atomic<bool> waveformAlive_{false};
   std::chrono::steady_clock::time_point waveformStartedAt_{};
-  // The loop the transport wraps in, SOURCE frames. Feeder-thread state,
-  // guarded by mutex_.
+  // The loop the transport wraps in, SOURCE frames, guarded by loopMutex_.
+  // Decoder owners take mutex_ before loopMutex_; waveformMutex_ is never
+  // nested with either. Control callers take only their respective leaf lock.
   bool loopEnabled_{false};
   uint64_t loopStart_{0};
   uint64_t loopEnd_{0};
   mutable std::mutex mutex_;
+  mutable std::mutex loopMutex_;
+  // Guards every lane's waveformBuckets, independent of decoder ownership.
+  mutable std::mutex waveformMutex_;
   std::condition_variable wake_;
   std::atomic<bool> running_{false};
 

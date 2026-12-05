@@ -7,6 +7,7 @@
 #include <zdsp/scheduled_cue_source.h>
 
 #include "allocation_trap.h"
+#include "streaming_stage_test_harness.h"
 
 #include <algorithm>
 #include <array>
@@ -860,20 +861,16 @@ void decodedSeekThenStopKeepsItsTimePitchBoundaryPrepared() {
   std::remove(path.c_str());
 }
 
-void streamingSeekReturnsBeforeDecoder() {
-  struct DecoderGate {
-    std::atomic<bool> enabled{false};
-    std::atomic<bool> entered{false};
-    std::atomic<bool> released{false};
-  } gate;
+void streamingSeekReturnsBeforeDecoder(bool delayed = false) {
+  streaming_test::HangWatchdog watchdog(
+      delayed ? "streamingSeekReturnsBeforeDecoder (1500 ms)"
+              : "streamingSeekReturnsBeforeDecoder");
+  streaming_test::StageGate gate;
+  gate.delayed = delayed;
   singz::NativePlaybackTestHooks hooks{};
   hooks.context = &gate;
-  hooks.beforeStreamingStageDecode = [](void* context) noexcept {
-    auto& g = *static_cast<DecoderGate*>(context);
-    if (!g.enabled.load()) return;
-    g.entered.store(true);
-    while (!g.released.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  };
+  hooks.beforeStreamingStageDecode = streaming_test::StageGate::beforeDecode;
+  hooks.observeStreamingStage = streaming_test::StageGate::observe;
   std::vector<float> tone(1500000, 0.25F);
   const auto path = writeWav("slow-stage.wav", 1, tone, 44100);
   auto backend = std::make_unique<ManualOutputBackend>();
@@ -885,74 +882,85 @@ void streamingSeekReturnsBeforeDecoder() {
   lanes.push_back(lane("lead", path));
   CHECK(session.prepare(std::move(request), std::move(lanes), 1).ok);
   CHECK(session.openOutput(1).ok && session.start(1).ok);
-  for (int i = 0; i < 100; ++i) {
-    CHECK(fake->drive(256));
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  }
-  gate.enabled.store(true);
-  std::thread release([&] {
-    const auto safetyDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (!gate.released.load() && std::chrono::steady_clock::now() < safetyDeadline)
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    gate.released.store(true);
+  for (int i = 0; i < 8; ++i) CHECK(fake->drive(256));
+  watchdog.phase("wait for valid waveform");
+  gate.waitState([&] {
+    const auto peaks = session.lanePeaks(1);
+    return peaks.ok && peaks.lanes.size() == 1 && peaks.lanes[0].valid;
   });
-  const auto before = std::chrono::steady_clock::now();
-  const auto accepted = session.seek(1, 1000000);
-  const auto ms = std::chrono::duration<double, std::milli>(
-      std::chrono::steady_clock::now() - before).count();
-  std::fprintf(stderr, "blocked decoder: seek accepted in %.3f ms (decoder held through the scrub)\n", ms);
-  // Render old audio while the landing's decoder is blocked. A scrub drag
-  // must not block subsequent caller requests either; only its final target
-  // should be decoded once this in-flight stage is released.
-  if (ms < 50.0) {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
-    while (!gate.entered.load() && std::chrono::steady_clock::now() < deadline)
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    CHECK(gate.entered.load());
-    // A preceding loop edit must not pin the superseded seeks either.
-    CHECK(session.setLoop(1, 200000, 1400000).ok);
-    for (int i = 0; i < 128; ++i) {
-      const auto callAt = std::chrono::steady_clock::now();
-      CHECK(session.seek(1, 500000 + i * 1000).ok);
-      CHECK(std::chrono::steady_clock::now() - callAt < std::chrono::milliseconds(50));
+
+  // No helper can release this gate. A returning control call proves it did
+  // not wait for the in-flight stage decode, without measuring its duration.
+  gate.arm();
+  CHECK(session.seek(1, 1000000).ok);
+  watchdog.phase("wait for initial decoder gate");
+  gate.waitEntered();
+  watchdog.phase("setLoop while decoder held");
+  CHECK(session.setLoop(1, 200000, 1400000).ok);
+  watchdog.phase("lanePeaks while decoder held");
+  const auto peaks = session.lanePeaks(1);
+  CHECK(peaks.ok && peaks.lanes.size() == 1 && peaks.lanes[0].valid);
+  watchdog.phase("status while decoder held");
+  CHECK(session.status().generation == 1);
+  watchdog.phase("scrub while decoder held");
+  for (int i = 0; i < 128; ++i) {
+    CHECK(session.seek(1, 500000 + i * 1000).ok);
+    CHECK(fake->drive(64));
+  }
+  const auto waiting = session.status();
+  CHECK(waiting.seekCount == 0);
+  CHECK(waiting.renderedProjectFrame == 2048 + 8192);
+  CHECK(!waiting.loopEnabled);
+  CHECK(waiting.lanes[0].starvedBlocks == 0);
+  CHECK(gate.entryCount() == 1);
+
+  const auto landStaged = [&](uint64_t frame, uint64_t expectedSeekCount) {
+    const auto previousSeekCount = session.status().seekCount;
+    uint64_t serial = 0;
+    for (;;) {
+      watchdog.phase("wait for Armed landing");
+      serial = gate.waitEvent(1, frame, serial);
       CHECK(fake->drive(256));
+      const auto landed = session.status();
+      if (landed.seekCount == expectedSeekCount) {
+        CHECK(landed.renderedProjectFrame == static_cast<int64_t>(frame + 256));
+        return landed;
+      }
+      // kStageStale can reclaim a stage before the callback claims it. Only a
+      // newer Armed event permits another callback; retries spend no timeout
+      // frames while waiting for the feeder.
+      CHECK(landed.seekCount == previousSeekCount);
     }
-    const auto waiting = session.status();
-    CHECK(waiting.seekCount == 0 && waiting.renderedProjectFrame < 100000);
-    CHECK(!waiting.loopEnabled);
-    CHECK(waiting.lanes[0].starvedBlocks == 0);
-  }
-  gate.released.store(true);
-  release.join();
-  CHECK(accepted.ok);
-  CHECK(ms < 50.0);
-  CHECK(gate.entered.load());
-  for (int i = 0; i < 100; ++i) {
-    CHECK(fake->drive(256));
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  }
-  const auto after = session.status();
-  CHECK(after.seekCount == 129 && after.renderedProjectFrame >= 627000 &&
-        after.renderedProjectFrame < 700000);
-  CHECK(after.lanes[0].stagedJumps <= 3);
-  CHECK(after.lanes[0].stagedJumps > 0 && after.lanes[0].starvedBlocks == 0);
-
+  };
+  gate.release();
+  auto after = landStaged(627000, 129);
+  CHECK(after.seekCount == 129);
+  CHECK(after.renderedProjectFrame == 627000 + 256);
   CHECK(after.loopEnabled);
-  CHECK(session.clearLoop(1).ok && fake->drive(256));
+  watchdog.phase("wait for Adopted final scrub");
+  gate.waitEvent(2, 627000);
+  CHECK(session.status().lanes[0].stagedJumps == waiting.lanes[0].stagedJumps + 1);
+  watchdog.phase("render inside staged window");
+  for (int i = 0; i < 100; ++i) CHECK(fake->drive(256));
+  after = session.status();
+  CHECK(after.renderedProjectFrame == 627256 + 25600);
+  CHECK(after.lanes[0].starvedBlocks == 0);
 
-  // Pause overtakes the staging wait within one callback. Resume remains
-  // ordered after that seek, so it cannot restart the old position.
-  gate.entered.store(false);
-  gate.released.store(false);
+  CHECK(session.clearLoop(1).ok && fake->drive(256));
+  const auto parkedFrame = session.status().renderedProjectFrame;
+  gate.arm();
   CHECK(session.seek(1, 1100000).ok);
-  const auto pauseDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-  while (!gate.entered.load() && std::chrono::steady_clock::now() < pauseDeadline)
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  CHECK(gate.entered.load());
+  watchdog.phase("wait for pause decoder gate");
+  gate.waitEntered();
+  watchdog.phase("pause and resume while decoder held");
   CHECK(session.pause(1).ok && fake->drive(256));
-  const auto paused = session.status();
-  CHECK(paused.transportState == singz::NativePlaybackTransportState::Paused);
-  CHECK(paused.seekCount == 129 && paused.renderedProjectFrame < 700000);
+  const auto checkPaused = [&] {
+    const auto paused = session.status();
+    CHECK(paused.transportState == singz::NativePlaybackTransportState::Paused);
+    CHECK(paused.seekCount == 129);
+    CHECK(paused.renderedProjectFrame == parkedFrame);
+  };
+  checkPaused();
   CHECK(std::all_of(fake->left.begin(), fake->left.begin() + 256,
                     [](float sample) { return sample == 0.0F; }));
   CHECK(std::all_of(fake->right.begin(), fake->right.begin() + 256,
@@ -960,55 +968,21 @@ void streamingSeekReturnsBeforeDecoder() {
   CHECK(session.resume(1).ok);
   for (int i = 0; i < 2; ++i) {
     CHECK(fake->drive(256));
-    const auto stillWaiting = session.status();
-    CHECK(stillWaiting.transportState == singz::NativePlaybackTransportState::Paused);
-    CHECK(stillWaiting.seekCount == 129 &&
-          stillWaiting.renderedProjectFrame == paused.renderedProjectFrame);
+    checkPaused();
   }
-  gate.released.store(true);
-  for (int i = 0; i < 100; ++i) {
-    CHECK(fake->drive(256));
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  }
-  const auto resumed = session.status();
-  CHECK(resumed.seekCount == 130 && resumed.renderedProjectFrame >= 1100000 &&
-        resumed.renderedProjectFrame < 1200000);
+  gate.release();
+  const auto resumed = landStaged(1100000, 130);
   CHECK(resumed.transportState == singz::NativePlaybackTransportState::Playing);
+  CHECK(resumed.renderedProjectFrame == 1100256);
   CHECK(resumed.lanes[0].starvedBlocks == 0);
 
-  // A decoder that never arms cannot wedge a paused transport. The bounded
-  // output-frame deadline advances even though no source samples are read.
-  CHECK(session.pause(1).ok && fake->drive(256));
-  gate.entered.store(false);
-  gate.released.store(false);
-  CHECK(session.seek(1, 1400000).ok);
-  const auto decoderDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-  while (!gate.entered.load() && std::chrono::steady_clock::now() < decoderDeadline)
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  CHECK(gate.entered.load());
-  for (int i = 0; i < 190; ++i) CHECK(fake->drive(256));
-  const auto timedOut = session.status();
-  CHECK(timedOut.seekCount == 131 && timedOut.renderedProjectFrame == 1400000);
-  CHECK(timedOut.transportState == singz::NativePlaybackTransportState::Paused);
-  CHECK(timedOut.lanes[0].starvedBlocks == 0);
-  gate.released.store(true);
-  // Release the timed-out decode, then block another stage. The first
-  // resumed callback may starve after that deliberate reactive fallback.
-  for (int i = 0; i < 100; ++i) {
-    CHECK(fake->drive(256));
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  }
-  CHECK(session.resume(1).ok && fake->drive(256));
-  gate.entered.store(false);
-  gate.released.store(false);
+  // The host's final callback is silent even while the next seek is blocked.
+  const auto beforeStop = session.status();
+  gate.arm();
   CHECK(session.seek(1, 200000).ok);
-  const auto stopDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-  while (!gate.entered.load() && std::chrono::steady_clock::now() < stopDeadline)
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  CHECK(gate.entered.load());
-  // A final hardware callback can race host quiescence; it must already be
-  // silent, with the pending seek cancelled rather than waiting to decode.
-  const auto starvationBeforeStop = session.status().lanes[0].starvedBlocks;
+  watchdog.phase("wait for stop decoder gate");
+  gate.waitEntered();
+  watchdog.phase("stop while decoder held");
   fake->renderDuringStop = true;
   CHECK(session.stop(1).ok);
   CHECK(fake->stopRenderSucceeded);
@@ -1018,9 +992,72 @@ void streamingSeekReturnsBeforeDecoder() {
                     [](float sample) { return sample == 0.0F; }));
   const auto stopped = session.status();
   CHECK(stopped.transportState == singz::NativePlaybackTransportState::Stopped);
-  CHECK(stopped.renderedProjectFrame >= 1400000 && stopped.seekCount == 132);
-  CHECK(stopped.lanes[0].starvedBlocks == starvationBeforeStop);
-  gate.released.store(true);
+  CHECK(stopped.seekCount == 131);
+  CHECK(stopped.renderedProjectFrame == beforeStop.renderedProjectFrame);
+  CHECK(stopped.lanes[0].starvedBlocks == beforeStop.lanes[0].starvedBlocks);
+  gate.release();
+  watchdog.phase("unload after stop");
+  CHECK(session.unload(1).ok);
+  std::remove(path.c_str());
+}
+
+void streamingJumpTimeoutLandsUnstagedAtExactFrame() {
+  streaming_test::HangWatchdog watchdog("streamingJumpTimeoutLandsUnstagedAtExactFrame");
+  streaming_test::StageGate gate;
+  singz::NativePlaybackTestHooks hooks{};
+  hooks.context = &gate;
+  hooks.beforeStreamingStageDecode = streaming_test::StageGate::beforeDecode;
+  hooks.observeStreamingStage = streaming_test::StageGate::observe;
+  std::vector<float> tone(1500000, 0.25F);
+  const auto path = writeWav("stage-timeout.wav", 1, tone, 44100);
+  auto backend = std::make_unique<ManualOutputBackend>();
+  auto* fake = backend.get();
+  singz::NativePlaybackSession session(std::move(backend), &hooks);
+  auto request = config();
+  request.streamLanes = true;
+  std::vector<singz::NativePlaybackLaneSource> lanes;
+  lanes.push_back(lane("lead", path));
+  CHECK(session.prepare(std::move(request), std::move(lanes), 1).ok);
+  CHECK(session.openOutput(1).ok && session.start(1).ok);
+  for (int i = 0; i < 8; ++i) CHECK(fake->drive(256));
+  CHECK(session.pause(1).ok && fake->drive(256));
+  const auto baseline = session.status();
+  CHECK(baseline.seekCount == 0);
+  CHECK(baseline.renderedProjectFrame == 2048);
+  gate.arm();
+  CHECK(session.seek(1, 1400000).ok);
+  watchdog.phase("wait for timeout decoder gate");
+  gate.waitEntered();
+  // The feeder adopts any prepared-start swap before entering this decode.
+  // Snapshot here so a delayed initial adoption is not counted as a timeout
+  // landing, and a reclaimed prepared-start stage need not be adopted at all.
+  const auto stagedBeforeTimeout = session.status().lanes[0].stagedJumps;
+  watchdog.phase("drive to timeout boundary");
+  for (int i = 0; i < 187; ++i) CHECK(fake->drive(256));
+  CHECK(fake->drive(127));
+  const auto checkWaiting = [&] {
+    const auto waiting = session.status();
+    CHECK(waiting.seekCount == 0);
+    CHECK(waiting.renderedProjectFrame == 2048);
+    CHECK(waiting.transportState == singz::NativePlaybackTransportState::Paused);
+  };
+  checkWaiting();
+  CHECK(fake->drive(1));  // Starts at 47999: still strictly below the timeout.
+  checkWaiting();
+  CHECK(fake->drive(1));  // Starts at 48000: exactly the first timed-out frame.
+  const auto timedOut = session.status();
+  CHECK(timedOut.seekCount == 1);
+  CHECK(timedOut.renderedProjectFrame == 1400000);
+  CHECK(timedOut.transportState == singz::NativePlaybackTransportState::Paused);
+  CHECK(timedOut.lanes[0].starvedBlocks == 0);
+  CHECK(timedOut.lanes[0].stagedJumps == stagedBeforeTimeout);
+  CHECK(gate.entryCount() == 1);
+  CHECK(!gate.hasArmed());
+  gate.release();
+  watchdog.phase("wait for Armed after timeout");
+  gate.waitEvent(1, 1400000);
+  watchdog.phase("stop and unload after timeout");
+  CHECK(session.stop(1).ok);
   CHECK(session.unload(1).ok);
   std::remove(path.c_str());
 }
@@ -8584,6 +8621,17 @@ void idleMeterDoesNotCarryClipsIntoTheNextSong() {
 } // namespace
 
 int main() {
+  if (const char* only = std::getenv("SINGZ_STREAMING_STAGE_REGRESSION_ONLY")) {
+    const std::string selection(only);
+    if (selection != "timeout") {
+      if (selection != "delay") streamingSeekReturnsBeforeDecoder();
+      streamingSeekReturnsBeforeDecoder(true);
+    }
+    if (selection != "seek" && selection != "delay")
+      streamingJumpTimeoutLandsUnstagedAtExactFrame();
+    std::puts("streaming stage regressions: ok");
+    return 0;
+  }
   playbackIsIndependentOfHostUptime();
   if (std::getenv("SINGZ_SERVICE_MASTER_IDLE_REGRESSION_ONLY")) {
     idleMeterDoesNotCarryClipsIntoTheNextSong(); return 0;
@@ -8607,6 +8655,8 @@ int main() {
 
   decodedSeekThenStopKeepsItsTimePitchBoundaryPrepared();
   streamingSeekReturnsBeforeDecoder();
+  streamingSeekReturnsBeforeDecoder(true);
+  streamingJumpTimeoutLandsUnstagedAtExactFrame();
   outputMeterSeparatesStereoEnergyFromPeaks();
   if (std::getenv("SINGZ_NATIVE_PLAYBACK_PROVIDER_DISPOSE_FAILURE") !=
       nullptr) {

@@ -8,6 +8,7 @@
 //
 // The reference is `prepareDecodedAudio`, the up-front decode this replaces.
 #include "streaming_lane_feeder.h"
+#include "streaming_stage_test_harness.h"
 
 #include <zcore/media/decoded_audio.h>
 #include <zcore/media/flac_io.h>
@@ -538,9 +539,50 @@ void checkResidentRequestSupersedesPendingStage() {
   std::remove(path.c_str());
 }
 
+void streamingControlCallsReturnWhileDecoderHeld() {
+  streaming_test::HangWatchdog watchdog("streamingControlCallsReturnWhileDecoderHeld");
+  streaming_test::StageGate gate;
+  const auto path = encodeFlac(kFrames, kRate, 2);
+  singz::StreamingLaneGroup group;
+  auto options = group.options();
+  options.beforeStageDecode = streaming_test::StageGate::beforeDecode;
+  options.stageDecodeContext = &gate;
+  options.observeStage = streaming_test::StageGate::observe;
+  group.setOptions(options);
+  check(group.addLane(openRead(path), {}, kRate) == singz::DecodedAudioStatus::Ok,
+        "blocked-decode control fixture opens");
+  check(group.prime(0) == singz::DecodedAudioStatus::Ok,
+        "blocked-decode control fixture primes");
+  std::vector<float> buckets(singz::kStreamingWaveformBuckets, 0.25F);
+  group.seedWaveform(0, buckets.data(), buckets.size());
+  group.start();
+  gate.arm();
+  check(group.requestJump(200000) != 0, "blocked-decode jump accepted");
+  watchdog.phase("wait for decoder gate");
+  gate.waitEntered();
+  watchdog.phase("setLoop while decoder held");
+  group.setLoop(100000, 300000);
+  watchdog.phase("clearLoop while decoder held");
+  group.clearLoop();
+  watchdog.phase("second setLoop while decoder held");
+  group.setLoop(120000, 320000);
+  watchdog.phase("waveform while decoder held");
+  check(group.waveform(0, buckets.data(), buckets.size()),
+        "seeded waveform returns while decode is held");
+  check(std::all_of(buckets.begin(), buckets.end(),
+                    [](float value) { return value == 0.25F; }),
+        "blocked-decode waveform preserves all seeded buckets");
+  gate.release();
+  watchdog.phase("stop after releasing decoder");
+  group.stop();
+  std::remove(path.c_str());
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+  streamingControlCallsReturnWhileDecoderHeld();
+  if (std::getenv("SINGZ_STREAMING_STAGE_REGRESSION_ONLY")) return failures ? 1 : 0;
   checkResidentRequestSupersedesPendingStage();
   if (std::getenv("SINGZ_STAGING_RESIDENT_ONLY") != nullptr) return failures ? 1 : 0;
   {
