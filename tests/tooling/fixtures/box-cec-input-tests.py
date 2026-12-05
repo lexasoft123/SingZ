@@ -2,6 +2,7 @@
 import contextlib
 import ctypes as C
 import errno
+import gc
 import importlib.util
 import io
 import json
@@ -10,12 +11,15 @@ from pathlib import Path
 import select
 import signal
 import sys
+import threading
+import time
+import tracemalloc
 import unittest
 from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[3]
-spec = importlib.util.spec_from_file_location('box_cec', ROOT / 'resources/linux/cec-input.py')
+spec = importlib.util.spec_from_file_location('box_cec', os.environ.get('SINGZ_CEC_TEST_HELPER', ROOT / 'resources/linux/cec-input.py'))
 cec = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = cec
 spec.loader.exec_module(cec)
@@ -157,8 +161,8 @@ class CecTests(unittest.TestCase):
         self.assertEqual(kernel.closed, [100, 101])
         self.assertEqual(kernel.configurations, [])
 
-    def test_disconnected_root_and_incapable_are_not_tx_candidates(self):
-        for physical, capability in [(0xffff, cec.REQUIRED_CAPS), (0, cec.REQUIRED_CAPS), (0x1000, 0)]:
+    def test_incapable_is_not_a_tx_candidate(self):
+        for physical, capability in [(0x1000, 0)]:
             kernel = FakeKernel({'/dev/cec0': (caps(capabilities=capability), physical)})
             with self.assertRaises(cec.Unavailable):
                 cec.choose_adapter(kernel, paths=list(kernel.devices))
@@ -193,8 +197,8 @@ class CecTests(unittest.TestCase):
         kernel.close(selected.fd)
 
     def test_changed_physical_address_during_claim_never_becomes_ready(self):
-        kernel = FakeKernel()
-        follower = kernel.follower()
+        kernel, output = FakeKernel(), []
+        follower = kernel.follower(output)
         original = kernel.ioctl
         def disconnect(fd, operation, buffer, mutate):
             result = original(fd, operation, buffer, mutate)
@@ -202,8 +206,10 @@ class CecTests(unittest.TestCase):
                 kernel.devices['/dev/cec0'] = (caps(), 0xffff)
             return result
         kernel.ioctl = disconnect
-        with self.assertRaisesRegex(cec.Unavailable, 'connection changed'):
-            follower.register()
+        follower.register()
+        follower.drain_events()
+        self.assertEqual(follower.mask, 0)
+        self.assertEqual([v['state'] for v in output if v['type'] == 'status'], ['unavailable'])
         follower.close()
         self.assertEqual(kernel.configurations[-1].num_log_addrs, 0)
 
@@ -312,13 +318,16 @@ class CecTests(unittest.TestCase):
         kernel.ioctl = ioctl
         old.close()
 
-    def test_claim_timeout_is_bounded_and_clears_only_owned_pending_claim(self):
+    def test_pending_claim_waits_without_repeated_address_requests(self):
         kernel = FakeKernel()
         kernel.claim = False
         follower = kernel.follower()
-        with self.assertRaisesRegex(cec.Unavailable, 'Timed out'):
-            follower.register()
-        self.assertLess(kernel.clock, 5.1)
+        follower.register()
+        for _ in range(50):
+            kernel.sleep(0.2)
+            follower.drain_events()
+        self.assertEqual(follower.mask, 0)
+        self.assertEqual(len(kernel.configurations), 1)
         follower.close()
         self.assertEqual(kernel.configurations[-1].num_log_addrs, 0)
 
@@ -412,8 +421,10 @@ class CecTests(unittest.TestCase):
         self.assertEqual(len(kernel.configurations), 1)  # unchanged topology never reclaims
         event.state_change.log_addr_mask = 1 << 8
         kernel.events.append(event)
-        with self.assertRaises(cec.Unavailable):
-            follower.drain_events()
+        kernel.logs.log_addr[0], kernel.logs.log_addr_mask = 8, 1 << 8
+        follower.drain_events()
+        self.assertEqual(follower.mask, 1 << 8)
+        self.assertEqual(len(kernel.configurations), 1)
         follower.close()
 
     def test_frames_filter_foreign_and_malformed(self):
@@ -446,7 +457,7 @@ class CecTests(unittest.TestCase):
         self.assertEqual([(v['code'], v['pressed']) for v in output], [(1, True), (1, True), (1, False), (255, True), (255, False)])
         follower.close()
 
-    def test_disconnect_and_lost_events_release_held_key_on_cleanup(self):
+    def test_disconnect_and_lost_events_release_held_key_in_place(self):
         for changed in (True, False):
             kernel, output = FakeKernel(), []
             follower = kernel.follower(output)
@@ -456,13 +467,15 @@ class CecTests(unittest.TestCase):
             if changed:
                 event.event, event.state_change.phys_addr = 1, 0xffff
                 kernel.logs.log_addr_mask = 0  # Kernel drops the mask on HDMI disconnect.
+                kernel.devices['/dev/cec0'] = (caps(), 0xffff)
             else:
                 event.event = 2
             kernel.events.append(event)
-            with self.assertRaises(cec.Unavailable):
-                follower.drain_events()
+            follower.drain_events()
+            self.assertEqual([v for v in output if v['type'] == 'key'][-1], {'type': 'key', 'code': 2, 'pressed': False})
+            self.assertEqual(kernel.closed, [])
+            self.assertEqual(len(kernel.configurations), 1)
             follower.close()
-            self.assertEqual(output[-1], {'type': 'key', 'code': 2, 'pressed': False})
             self.assertEqual(kernel.configurations[-1].num_log_addrs, 0)
 
     def test_cleanup_does_not_clear_replacement_configuration(self):
@@ -472,6 +485,274 @@ class CecTests(unittest.TestCase):
         kernel.logs.osd_name = b'Other owner'
         follower.close()
         self.assertEqual(len(kernel.configurations), 1)
+
+    def run_scripted(self, kernel, steps, output):
+        follower = kernel.follower(output)
+        class Poll:
+            rounds = 0
+            def register(self, fd, flags):
+                self.fd = fd
+            def poll(self, timeout):
+                assert timeout == 200
+                kernel.sleep(timeout / 1000)
+                step = steps[self.rounds]
+                self.rounds += 1
+                step(follower)
+                return [(self.fd, select.POLLIN | select.POLLPRI)]
+        poll = Poll()
+        try:
+            follower.run(lambda: poll.rounds == len(steps), lambda: poll)
+        finally:
+            follower.close()
+        self.assertEqual(kernel.opened, ['/dev/cec0'])
+        self.assertEqual(kernel.closed, [100])
+        return follower
+
+    def test_hotplug_cycles_keep_one_process_and_descriptor_and_recover_within_budget(self):
+        for invalid in (0, 0xffff):
+            for retained in (True, False):
+                with self.subTest(invalid=invalid, retained=retained):
+                    kernel, output, latencies = FakeKernel(), [], []
+                    returned_at = [None]
+                    def lose(follower):
+                        kernel.devices['/dev/cec0'] = (caps(), invalid)
+                        if retained:
+                            kernel.logs.log_addr_mask = 0
+                        else:
+                            kernel.logs = cec.LogAddrs()
+                        event = cec.Event()
+                        event.event, event.state_change.phys_addr = 1, invalid
+                        kernel.events.append(event)
+                    def restore(follower):
+                        # The address becomes valid just after the preceding poll.
+                        returned_at[0] = kernel.clock - 0.199
+                        kernel.devices['/dev/cec0'] = (caps(), 0x2000)
+                        kernel.messages.append(frame([0x04, 0x44, 1]))
+                    def observe(follower):
+                        latencies.append(kernel.clock - 0.2 - returned_at[0])
+                        self.assertEqual(follower.mask, 1 << 4)
+                        self.assertTrue(any(v.get('pressed') for v in output[-4:]))
+                    self.run_scripted(kernel, [lose, lose, restore, observe, lambda _: None], output)
+                    self.assertLessEqual(max(latencies), 2)
+                    self.assertEqual([v['state'] for v in output if v['type'] == 'status'], ['ready', 'unavailable', 'ready'])
+                    self.assertEqual([v.num_log_addrs for v in kernel.configurations], [1, 0, 1, 0] if retained else [1, 1, 0])
+                    print('fake-kernel recovery latency: %.0f ms' % (max(latencies) * 1000))
+
+    def test_cold_disconnected_start_waits_then_claims_on_same_descriptor(self):
+        for invalid in (0, 0xffff):
+            kernel, output = FakeKernel({'/dev/cec0': (caps(), invalid)}), []
+            def waiting(follower):
+                self.assertEqual(kernel.configurations, [])
+            def connect(follower):
+                kernel.devices['/dev/cec0'] = (caps(), 0x1000)
+                kernel.messages.append(frame([0x04, 0x44, 2]))
+            self.run_scripted(kernel, [waiting, waiting, connect, lambda _: None], output)
+            self.assertEqual([v['state'] for v in output if v['type'] == 'status'], ['unavailable', 'ready'])
+            self.assertTrue(any(v.get('pressed') for v in output))
+            self.assertEqual([v.num_log_addrs for v in kernel.configurations], [1, 0])
+
+    def test_real_poll_latency_from_valid_address_to_usable_remote(self):
+        kernel = FakeKernel({'/dev/cec0': (caps(), 0xffff)})
+        stamps = {}
+        def output(value):
+            if value.get('pressed'):
+                stamps['press'] = time.monotonic()
+        follower = kernel.follower()
+        follower.output, follower.clock, follower.sleep = output, time.monotonic, time.sleep
+        def connect():
+            stamps['valid'] = time.monotonic()
+            kernel.devices['/dev/cec0'] = (caps(), 0x1000)
+            kernel.messages.append(frame([0x04, 0x44, 1]))
+        class Poll:
+            def register(self, fd, flags):
+                pass
+            def poll(self, timeout):
+                time.sleep(timeout / 1000)
+                return []  # Recovery must also work without any driver event.
+        timer = threading.Timer(0.01, connect)
+        start = time.monotonic()
+        timer.start()
+        try:
+            follower.run(lambda: 'press' in stamps or time.monotonic() - start > 2, Poll)
+            self.assertIn('press', stamps)
+            latency = stamps['press'] - stamps['valid']
+            self.assertGreaterEqual(latency, 0)
+            self.assertLessEqual(latency, 2)
+            print('real 200 ms poll, fake-kernel valid-address-to-key: %.1f ms' % (latency * 1000))
+        finally:
+            timer.join()
+            follower.close()
+        self.assertEqual(kernel.opened, ['/dev/cec0'])
+        self.assertEqual(kernel.closed, [100])
+
+    def test_busy_retained_kernel_claim_waits_then_accepts_kernel_completion(self):
+        kernel, output = FakeKernel(), []
+        follower = kernel.follower(output)
+        follower.register()
+        kernel.logs.log_addr_mask = 0
+        original = kernel.ioctl
+        def busy(fd, operation, buffer, mutate):
+            if operation == cec.S_LOG:
+                raise OSError(errno.EBUSY, 'kernel is configuring')
+            return original(fd, operation, buffer, mutate)
+        kernel.ioctl = busy
+        follower.drain_events()
+        self.assertEqual(follower.mask, 0)
+        for _ in range(10):
+            follower.drain_events()
+        self.assertEqual(len(kernel.configurations), 1)
+        kernel.logs.log_addr[0], kernel.logs.log_addr_mask = 11, 1 << 11
+        follower.drain_events()
+        self.assertEqual(follower.mask, 1 << 11)
+        self.assertEqual([v['state'] for v in output if v['type'] == 'status'], ['unavailable', 'ready'])
+        kernel.ioctl = original
+        follower.close()
+
+    def test_kernel_cleared_pending_request_is_reclaimed_without_poll_rate_retries(self):
+        kernel = FakeKernel()
+        kernel.claim = False
+        follower = kernel.follower()
+        follower.register()
+        kernel.logs = cec.LogAddrs()
+        for _ in range(4):
+            kernel.sleep(0.2)
+            follower.drain_events()
+        self.assertEqual(len(kernel.configurations), 1)
+        kernel.claim = True
+        kernel.sleep(0.2)
+        follower.drain_events()
+        self.assertEqual(follower.mask, 1 << 4)
+        self.assertEqual(len(kernel.configurations), 2)
+        follower.close()
+
+    def test_hpd_loss_between_state_read_and_claim_waits_instead_of_exiting(self):
+        for error in (errno.EINVAL, getattr(errno, 'ENONET', 64)):
+            kernel, output = FakeKernel(), []
+            follower = kernel.follower(output)
+            original = kernel.ioctl
+            def lose(fd, operation, buffer, mutate):
+                if operation == cec.S_LOG:
+                    kernel.devices['/dev/cec0'] = (caps(), 0xffff)
+                    raise OSError(error, 'physical address disappeared')
+                return original(fd, operation, buffer, mutate)
+            kernel.ioctl = lose
+            follower.register()
+            follower.drain_events()
+            self.assertEqual(follower.mask, 0)
+            self.assertEqual([v['state'] for v in output if v['type'] == 'status'], ['unavailable'])
+            self.assertEqual(kernel.closed, [])
+            kernel.ioctl = original
+            kernel.devices['/dev/cec0'] = (caps(), 0x1000)
+            follower.drain_events()
+            self.assertEqual(follower.mask, 1 << 4)
+            follower.close()
+
+    def test_lost_events_resync_cleared_registration_and_playback_address_changes(self):
+        for lost_event, dropped in [(2, 0), (1, 2)]:
+            kernel, output = FakeKernel(), []
+            def lost(follower):
+                kernel.logs = cec.LogAddrs()
+                event = cec.Event()
+                event.event, event.flags = lost_event, dropped
+                kernel.events.append(event)
+            def move(follower):
+                self.assertEqual(follower.mask, 1 << 4)
+                kernel.logs.log_addr[0], kernel.logs.log_addr_mask = 8, 1 << 8
+                event = cec.Event()
+                event.event, event.state_change.phys_addr, event.state_change.log_addr_mask = 1, 0x2000, 1 << 8
+                kernel.events.append(event)
+                kernel.devices['/dev/cec0'] = (caps(), 0x2000)
+                kernel.messages += [frame([0x04, 0x44, 1]), frame([0x08, 0x44, 2])]
+            def observe(follower):
+                self.assertEqual(follower.mask, 1 << 8)
+                self.assertEqual([v['code'] for v in output if v.get('pressed')], [2])
+                self.assertEqual([v.num_log_addrs for v in kernel.configurations], [1, 1])
+            self.run_scripted(kernel, [lost, move, observe, lambda _: None], output)
+
+    def test_fifty_hotplug_cycles_do_not_grow_helper_memory_or_descriptors(self):
+        kernel = FakeKernel()
+        follower = kernel.follower()
+        follower.register()
+        def cycle():
+            kernel.devices['/dev/cec0'] = (caps(), 0xffff)
+            kernel.logs.log_addr_mask = 0
+            event = cec.Event()
+            event.event, event.state_change.phys_addr = 1, 0xffff
+            kernel.events.append(event)
+            follower.drain_events()
+            kernel.devices['/dev/cec0'] = (caps(), 0x1000)
+            follower.drain_events()
+            self.assertEqual(follower.mask, 1 << 4)
+            # Test receipt lists grow by design; exclude them from live memory.
+            kernel.operations.clear()
+            kernel.configurations.clear()
+        tracemalloc.start()
+        try:
+            cycle()
+            gc.collect()
+            before = tracemalloc.take_snapshot()
+            for _ in range(50):
+                cycle()
+            gc.collect()
+            after = tracemalloc.take_snapshot()
+            def helper_bytes(snapshot):
+                return sum(s.size for s in snapshot.statistics('filename') if s.traceback[0].filename == spec.origin)
+            growth = helper_bytes(after) - helper_bytes(before)
+            self.assertLessEqual(growth, 0)
+            self.assertEqual(kernel.opened, ['/dev/cec0'])
+            self.assertEqual(kernel.closed, [])
+            print('50 cycles: helper live allocation growth=%d bytes; descriptors=1' % growth)
+        finally:
+            tracemalloc.stop()
+            follower.close()
+        self.assertEqual(kernel.closed, [100])
+
+    def test_pollerr_hpd_low_and_missing_events_wait_without_busy_loop(self):
+        kernel, output = FakeKernel(), []
+        follower = kernel.follower(output)
+        class Poll:
+            rounds = 0
+            def register(self, fd, flags):
+                self.fd = fd
+            def poll(self, timeout):
+                self.rounds += 1
+                kernel.devices['/dev/cec0'] = (caps(), 0xffff)
+                kernel.logs.log_addr_mask = 0
+                event = cec.Event()
+                event.event = 5  # HPD low does not mean the device vanished.
+                kernel.events.append(event)
+                return [(self.fd, select.POLLERR | select.POLLHUP)]
+        poll = Poll()
+        follower.run(lambda: poll.rounds == 6, lambda: poll)
+        self.assertAlmostEqual(kernel.clock, 1.0)
+        self.assertEqual([v['state'] for v in output if v['type'] == 'status'], ['ready', 'unavailable'])
+        self.assertEqual(len(kernel.configurations), 1)
+        follower.close()
+
+    def test_main_vanished_foreign_and_internal_error_keep_exit_codes(self):
+        for error, code in [(errno.ENODEV, 2), (errno.ENXIO, 2), (errno.EBUSY, 2), (errno.EIO, 1), ('foreign', 2)]:
+            with self.subTest(error=error):
+                kernel = FakeKernel()
+                if error == 'foreign':
+                    kernel.logs.num_log_addrs, kernel.logs.osd_name = 1, b'Foreign'
+                else:
+                    original = kernel.ioctl
+                    def fail(fd, operation, buffer, mutate):
+                        if operation == cec.S_MODE:
+                            raise OSError(error, 'injected')
+                        return original(fd, operation, buffer, mutate)
+                    kernel.ioctl = fail
+                output = io.StringIO()
+                old_term, old_int = signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)
+                try:
+                    with patch.object(cec.sys, 'platform', 'linux'), patch.object(cec, 'Kernel', return_value=kernel), patch.object(cec.glob, 'glob', return_value=['/dev/cec0']), contextlib.redirect_stdout(output):
+                        self.assertEqual(cec.main([]), code)
+                finally:
+                    signal.signal(signal.SIGTERM, old_term)
+                    signal.signal(signal.SIGINT, old_int)
+                self.assertEqual(json.loads(output.getvalue())['state'], 'error' if code == 1 else 'unavailable')
+                self.assertEqual(kernel.configurations, [])
+                self.assertEqual(kernel.closed, [100])
 
     def test_main_sigterm_releases_and_deregisters_without_hardware(self):
         kernel = FakeKernel()

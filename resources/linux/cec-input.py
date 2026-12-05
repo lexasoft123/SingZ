@@ -157,19 +157,15 @@ def choose_adapter(kernel, device=None, paths=None):
                 if device is not None:
                     raise Unavailable("Selected CEC adapter cannot register a playback follower.")
                 continue
-            if physical in (0, 0xffff):
-                if device is not None:
-                    raise Unavailable("Selected HDMI output is disconnected or is not a transmitter.")
-                continue
             candidates.append(Adapter(fd, path, caps, physical))
         if not candidates:
             if access_error is not None:
                 # Report the access failure (e.g. missing video-group access)
                 # instead of claiming that no transmitter exists.
                 raise access_error
-            raise Unavailable("No connected HDMI CEC transmitter is available.")
+            raise Unavailable("No HDMI CEC transmitter is available.")
         if len(candidates) != 1:
-            raise Unavailable("Multiple HDMI CEC outputs are connected; choose one adapter.")
+            raise Unavailable("Multiple HDMI CEC transmitters are available; choose one adapter.")
         selected = candidates[0]
         opened.remove(selected.fd)
         return selected
@@ -192,6 +188,24 @@ class Follower:
         self.next_telemetry = 0
         self.last_power_reply = float('-inf')
         self.pending_power_reply = None
+        self.pending_claim = False
+        self.next_claim = 0
+        self.last_status = None
+
+    def transition(self, state, detail):
+        if self.last_status != state:
+            self.last_status = state
+            status(self.output, state, detail)
+
+    @staticmethod
+    def own_registration(current):
+        return (current.num_log_addrs == 1 and current.osd_name == OSD_NAME and
+                current.vendor_id == VENDOR_NONE and current.cec_version == 5 and
+                current.flags == 0 and current.primary_device_type[0] == 4 and
+                current.log_addr_type[0] == 3 and
+                (current.log_addr_mask == 0 or
+                 (current.log_addr[0] in (4, 8, 11) and
+                  current.log_addr_mask == 1 << current.log_addr[0])))
 
     def release(self):
         if self.held is not None:
@@ -205,19 +219,20 @@ class Follower:
             # Address registrations outlive their fd after an interrupted exit.
             # Only recover our exact registration after acquiring BOTH exclusive
             # roles above. A live owner fails S_MODE before any address mutation.
-            ours = (prior.num_log_addrs == 1 and prior.osd_name == OSD_NAME and
-                    prior.vendor_id == VENDOR_NONE and prior.cec_version == 5 and
-                    prior.flags == 0 and prior.primary_device_type[0] == 4 and
-                    prior.log_addr_type[0] == 3 and
-                    (prior.log_addr_mask == 0 or
-                     (prior.log_addr[0] in (4, 8, 11) and
-                      prior.log_addr_mask == 1 << prior.log_addr[0])))
-            if not ours:
+            if not self.own_registration(prior):
                 raise Unavailable("CEC adapter is already configured by another application.")
             self.owned = True
             self.kernel.request(self.adapter.fd, S_LOG, LogAddrs())
-        # Discard the initial unconfigured event before our asynchronous address claim.
+        # Startup recovery semantics stay unchanged; do not adopt a live claim.
         self.drain_events(initial=True)
+        if not stopping():
+            self.resync(publish=False)
+
+    def claim(self, current):
+        self.next_claim = self.clock() + 1
+        # Reclaim only a kernel-cleared mask, never clear a live address on HPD.
+        if current.num_log_addrs:
+            self.kernel.request(self.adapter.fd, S_LOG, LogAddrs())
         wanted = LogAddrs()
         wanted.cec_version, wanted.num_log_addrs = 5, 1  # CEC 1.4; one playback address
         wanted.vendor_id, wanted.osd_name = VENDOR_NONE, OSD_NAME
@@ -225,21 +240,76 @@ class Follower:
         # flags=0 deliberately disables global RC passthrough and unregistered fallback.
         self.kernel.request(self.adapter.fd, S_LOG, wanted)
         self.owned = True
-        deadline = self.clock() + 5
-        while not stopping() and self.clock() < deadline:
+        self.pending_claim = True
+
+    def resync(self, publish=True):
+        physical = self.kernel.request(self.adapter.fd, G_PHYS, C.c_uint16()).value
+        current = self.kernel.request(self.adapter.fd, G_LOG, LogAddrs())
+        if current.flags & 2:
+            raise Unavailable("CEC remote-control passthrough could not be disabled.")
+        if (current.num_log_addrs or current.log_addr_mask) and not self.own_registration(current):
+            raise Unavailable("CEC adapter is already configured by another application.")
+        if physical != self.adapter.physical or current.log_addr_mask != self.mask:
+            self.release()
+        self.adapter.physical = physical
+        if physical in (0, 0xffff):
+            self.mask = 0
+            self.pending_claim = False
+            if publish:
+                self.transition('unavailable', 'Waiting for an HDMI CEC physical address.')
+            return
+        if self.pending_claim and not current.num_log_addrs and self.clock() >= self.next_claim:
+            # A request cleared while it was pending needs a new claim, with
+            # at most one attempt per second rather than a poll-rate TX loop.
+            self.pending_claim = False
+        if not current.log_addr_mask and not self.pending_claim:
+            self.mask = 0
+            try:
+                self.claim(current)
+            except OSError as error:
+                if error.errno == errno.EBUSY:
+                    # The retained request may already be configuring after
+                    # HPD return. Our exclusive fd still owns both roles.
+                    current = self.kernel.request(self.adapter.fd, G_LOG, LogAddrs())
+                    if self.owned and (self.own_registration(current) or
+                                       (not current.num_log_addrs and not current.log_addr_mask)):
+                        self.pending_claim = True
+                        if publish:
+                            self.transition('unavailable', 'Waiting for a CEC playback address.')
+                        return
+                    raise
+                # HPD may disappear between G_PHYS and S_LOG. Only suppress a
+                # claim error if readback proves that particular race occurred.
+                if error.errno not in (errno.EINVAL, getattr(errno, 'ENONET', 64)):
+                    raise
+                physical = self.kernel.request(self.adapter.fd, G_PHYS, C.c_uint16()).value
+                if physical not in (0, 0xffff):
+                    raise
+                self.adapter.physical = physical
+                self.pending_claim = False
+                if publish:
+                    self.transition('unavailable', 'Waiting for an HDMI CEC physical address.')
+                return
+            # Nonblocking S_LOG may complete immediately, or on a later poll.
             current = self.kernel.request(self.adapter.fd, G_LOG, LogAddrs())
-            if current.log_addr_mask:
-                if current.num_log_addrs != 1 or current.log_addr[0] not in (4, 8, 11) or current.log_addr_mask != 1 << current.log_addr[0]:
-                    raise Unavailable("No playback logical address could be claimed.")
+            physical = self.kernel.request(self.adapter.fd, G_PHYS, C.c_uint16()).value
+            if physical in (0, 0xffff):
+                self.adapter.physical = physical
+                self.pending_claim = False
+                if publish:
+                    self.transition('unavailable', 'Waiting for an HDMI CEC physical address.')
+                return
+            if (current.num_log_addrs or current.log_addr_mask) and not self.own_registration(current):
                 if current.flags & 2:
                     raise Unavailable("CEC remote-control passthrough could not be disabled.")
-                self.mask = current.log_addr_mask
-                if self.kernel.request(self.adapter.fd, G_PHYS, C.c_uint16()).value != self.adapter.physical:
-                    raise Unavailable("HDMI CEC connection changed while claiming an address.")
-                return
-            self.sleep(0.05)
-        if not stopping():
-            raise Unavailable("Timed out claiming a playback logical address.")
+                raise Unavailable("No playback logical address could be claimed.")
+        self.mask = current.log_addr_mask
+        if self.mask:
+            self.pending_claim = False
+            if publish:
+                self.transition('ready', 'TV remote connected.')
+        elif publish:
+            self.transition('unavailable', 'Waiting for a CEC playback address.')
 
     def count(self, name):
         self.telemetry[name] = min(2147483647, self.telemetry[name] + 1)
@@ -336,19 +406,22 @@ class Follower:
                 event = self.kernel.request(self.adapter.fd, DQEVENT, Event())
             except OSError as error:
                 if error.errno == errno.EAGAIN:
-                    return
+                    break
                 raise
             if event.flags & 2 or event.event == 2:
-                raise Unavailable("CEC input events were lost; reconnect the remote.")
+                # The event queue is no longer authoritative. Drop any held key
+                # and read the actual adapter state below, including a cleared mask.
+                self.release()
             if event.event == 1:
                 changed = event.state_change
                 self.telemetry['lastStateChange'] = {
                     'physicalAddress': int(changed.phys_addr), 'logicalAddressMask': int(changed.log_addr_mask)}
-                if changed.phys_addr != self.adapter.physical or (not initial and changed.log_addr_mask != self.mask):
-                    self.report_telemetry(force=True)
-                    raise Unavailable("HDMI CEC connection changed.")
-            elif event.event == 5:
-                raise Unavailable("HDMI CEC output disconnected.")
+                if changed.phys_addr != self.adapter.physical or changed.log_addr_mask != self.mask:
+                    self.release()
+            # HPD pin events (5/6) are hints, not adapter removal. resync()
+            # reads authoritative state after draining the bounded event queue.
+        if not initial:
+            self.resync()
 
     def close(self):
         try:
@@ -370,21 +443,20 @@ class Follower:
         self.register(stopping)
         if stopping():
             return
-        status(self.output, 'ready', 'TV remote connected.')
+        self.resync()
         self.report_telemetry(force=True)
         poll = (poll_factory or select.poll)()
         poll.register(self.adapter.fd, select.POLLIN | select.POLLPRI | select.POLLERR | select.POLLHUP)
         while not stopping():
+            started = self.clock()
             events = poll.poll(200)
             if stopping():
                 break
-            for _, flags in events:
-                if flags & (select.POLLERR | select.POLLHUP | select.POLLNVAL):
-                    raise Unavailable("HDMI CEC adapter disconnected.")
+            if any(flags & select.POLLNVAL for _, flags in events):
+                raise OSError(errno.ENODEV, 'CEC adapter descriptor is invalid')
             self.drain_events()
-            # Recheck even if a driver misses its hotplug event.
-            if self.kernel.request(self.adapter.fd, G_PHYS, C.c_uint16()).value != self.adapter.physical:
-                raise Unavailable("HDMI CEC connection changed.")
+            # Recheck even if the driver misses an event or the queue overflowed.
+            # POLLERR/HUP alone can describe HPD loss; ioctls detect device removal.
             for _ in range(32):
                 try:
                     value = self.kernel.request(self.adapter.fd, RECEIVE, Message())
@@ -396,6 +468,10 @@ class Follower:
                     raise
                 self.message(value)
             self.report_telemetry()
+            if not self.mask or any(flags & (select.POLLERR | select.POLLHUP) for _, flags in events):
+                # Some drivers return POLLERR immediately while disconnected.
+                # Keep the existing 200 ms waiting cadence even in that case.
+                self.sleep(max(0, 0.2 - (self.clock() - started)))
 
 
 def main(argv=None):

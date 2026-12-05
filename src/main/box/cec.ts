@@ -205,7 +205,9 @@ export class BoxCecService {
           } else if (value.type === 'status' && ['ready', 'unavailable', 'error'].includes(value.state) &&
               typeof value.detail === 'string' && value.detail.length <= 240 && !/[\u0000-\u001f\u007f]/.test(value.detail)) {
             if (value.state !== 'ready') this.releaseKeys()
-            readyAt = value.state === 'ready' ? (readyAt ?? this.now()) : null
+            // Health belongs to this process run, including a later HDMI outage.
+            // An unavailable status means the live helper is waiting, not exiting.
+            if (value.state === 'ready') readyAt ??= this.now()
             this.state = { ...this.state, state: value.state, detail: value.detail }
           } else throw new Error()
         } catch { fault(); return }
