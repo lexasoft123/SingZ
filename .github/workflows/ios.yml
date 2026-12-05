@@ -43,11 +43,13 @@ on:
     # winning.
     #
     # Hyphenated prerelease tags (v0.20.0-test1, the "hand one tester a build"
-    # flow in docs/PROJECT-RULES.md) can NEVER succeed here: verify_marketing_version
-    # compares package.json against MARKETING_VERSION, and Apple's
+    # flow in docs/PROJECT-RULES.md) can NEVER ship from here: Apple's
     # CFBundleShortVersionString is at most three integers, so the suffix
-    # cannot be carried. Better to not start than to fail after checkout,
-    # npm ci and pod install.
+    # cannot be carried, and verify_marketing_version makes every lane that
+    # uploads or labels a build refuse a hyphenated package.json. Only
+    # validate and cache_warm, which ship nothing, accept one (against its
+    # major.minor.patch prefix) so a test version on main stays green. Better
+    # to not start than to fail after checkout, npm ci and pod install.
     tags:
       - 'v*'
       - '!v*-*'
@@ -175,6 +177,7 @@ jobs:
       - name: Verify iOS review pipeline
         run: |
           ruby mobile/ios/fastlane/tests/app-build-number-test.rb
+          ruby mobile/ios/fastlane/tests/marketing-version-test.rb
           ruby mobile/ios/fastlane/tests/review-pipeline-test.rb
           ruby mobile/ios/fastlane/tests/incremental-archive-test.rb
           node --test mobile/scripts/tests/*.test.cjs

@@ -450,9 +450,11 @@ touch the others.
 
 Every lane starts by checking `MARKETING_VERSION` in
 `mobile/ios/SingZPlayer.xcodeproj/project.pbxproj` against the root
-`package.json` version and refuses to build on a mismatch — that field is
-still hand-bumped (see the root `docs/PROJECT-RULES.md`), CI only refuses to ship a
-stale one.
+`package.json` version and refuses to build on a mismatch — for a test
+pre-release (`0.27.0-test1`) it compares against the `major.minor.patch` prefix,
+and only `validate` and `cache_warm` accept one; every lane that ships refuses
+it. That field is still hand-bumped (see the root `docs/PROJECT-RULES.md`), CI
+only refuses to ship a stale one.
 
 The **build number** (`CURRENT_PROJECT_VERSION`) is *not* hand-bumped for
 this path — the workflow passes `github.run_number`. That counter is
