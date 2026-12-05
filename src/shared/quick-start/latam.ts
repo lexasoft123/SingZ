@@ -105,6 +105,10 @@ export const desktopEs419 = {
   loopBody:
     "Selecciona un pasaje en la forma de onda y activa Repetir aquí para practicarlo varias veces.",
   tempoTitle: "Elige tu tempo y tonalidad",
+  record: [
+    "Graba tu voz",
+    "Pulsa Grabar (R) y canta con la canción. Tu voz se graba en la pista Voz, debajo de las demás; cada toma se apila en su propia fila y puedes seleccionar una para escucharla y compararla.",
+  ],
   welcomeBody:
     "Sigue las indicaciones junto a los controles de esta pantalla. Puedes repetir el recorrido desde Ajustes o con ? cuando quieras.",
 } as const;
@@ -126,6 +130,10 @@ export const desktopPtBR = {
   loopBody:
     "Selecione um trecho na forma de onda e ative Repetir aqui para praticá-lo várias vezes.",
   tempoTitle: "Escolha seu andamento e tonalidade",
+  record: [
+    "Grave sua voz",
+    "Pressione Gravar (R) e cante junto com a música. Sua voz é gravada na faixa Voz, abaixo das demais; cada take fica empilhado em sua própria linha, e você pode selecionar um para ouvir e comparar.",
+  ],
   welcomeBody:
     "Siga as indicações junto aos controles desta tela. Você pode repetir o guia pelos Ajustes ou com ? quando quiser.",
 } as const;

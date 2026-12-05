@@ -140,6 +140,127 @@ export function latinDesktopGuideCopy(locale: string) {
   return locale === 'es-419' ? desktopEs419 : locale === 'pt-BR' ? desktopPtBR : undefined
 }
 
+/** The Record step is desktop-only (the phone has no recording), so it lives beside the desktop copy. */
+const desktopRecord = {
+  en: [
+    'Record yourself',
+    'Press Record (R) and sing along. Your voice is captured on the Voice track; each take stacks in its own row, so you can select one to hear it and compare.'
+  ],
+  ru: [
+    'Запишите свой голос',
+    'Нажмите «Запись» (R) и пойте вместе с песней. Ваше пение записывается на дорожку «Голос»; каждый дубль ложится отдельной строкой, и любой можно выбрать, чтобы послушать и сравнить.'
+  ]
+} as const
+
+export function desktopRecordCopy(locale: string): readonly [string, string] {
+  return locale === 'es-419'
+    ? desktopEs419.record
+    : locale === 'pt-BR'
+      ? desktopPtBR.record
+      : locale === 'ru'
+        ? desktopRecord.ru
+        : desktopRecord.en
+}
+
+/** The stable hook on the transport's Record button (voice-record-button.tsx). */
+export const RECORD_GUIDE_TARGET = '[data-guide="record"]'
+
+export interface GuideStep {
+  id: string
+  target: string
+  title: string
+  body: string
+}
+
+/**
+ * The desktop tour in order, before the screen is consulted. The balloons only
+ * explain what is on screen, so the renderer keeps the steps whose target is
+ * visible (see `visibleGuideSteps`). Record sits after the practice controls
+ * and before Vocal training: first rehearse the passage (loop, tempo, key),
+ * then record yourself over it, then the training exercises, which also use the
+ * microphone.
+ */
+export function desktopGuideSteps(locale: string): GuideStep[] {
+  const copy = quickStartCopy(locale)
+  const latin = latinDesktopGuideCopy(locale)
+  const ru = locale === 'ru'
+  const record = desktopRecordCopy(locale)
+  return [
+    { id: 'browse', target: '.browse', title: copy.steps.library[0], body: copy.steps.library[1] },
+    {
+      id: 'saved',
+      target: '.lib .src-row:first-child, .lib-head',
+      title: latin?.savedTitle ?? (ru ? 'Ваша библиотека' : 'Your saved songs'),
+      body:
+        latin?.savedBody ??
+        (ru
+          ? 'Здесь находятся сохранённые проекты. Выберите песню, чтобы открыть её. После открытия повторите гид кнопкой «?», чтобы познакомиться с управлением песней.'
+          : 'Your saved projects live here. Choose a song to open it. Once it opens, replay this guide with ? to explore the player controls.')
+    },
+    {
+      id: 'split',
+      target: '.split-control > button.primary',
+      title: copy.steps.split[0],
+      body: copy.steps.split[1]
+    },
+    { id: 'stems', target: '.lane-controls', title: copy.steps.stems[0], body: copy.steps.stems[1] },
+    {
+      id: 'lyrics',
+      target: '.lyrics-panel .lp-header',
+      title: copy.steps.lyrics[0],
+      body: copy.steps.lyrics[1]
+    },
+    {
+      id: 'karaoke',
+      target: '.transport .karaoke',
+      title: latin?.lyricsTitle ?? (ru ? 'Режим караоке' : 'Show the lyrics'),
+      body:
+        latin?.lyricsBody ??
+        (ru
+          ? 'Включите караоке этой кнопкой: рядом с дорожками появятся текст песни и индикатор высоты голоса.'
+          : 'Turn on Karaoke here to show synced lyrics and the pitch display alongside your tracks.')
+    },
+    {
+      id: 'loop',
+      target: '.transport .loop',
+      title: copy.steps.practice[0],
+      body:
+        latin?.loopBody ??
+        (ru
+          ? 'Выделите фрагмент на волне и включите повтор этой кнопкой, чтобы разучить сложное место.'
+          : 'Select a passage on the waveform, then enable Loop here to practise that section repeatedly.')
+    },
+    {
+      id: 'tempo',
+      target: '.transport-right',
+      title: latin?.tempoTitle ?? (ru ? 'Удобный темп и тональность' : 'Find your tempo and key'),
+      body: copy.steps.practice[1]
+    },
+    { id: 'record', target: RECORD_GUIDE_TARGET, title: record[0], body: record[1] },
+    {
+      id: 'training',
+      target: '[data-guide="training"]',
+      title: copy.steps.training[0],
+      body: copy.steps.training[1]
+    },
+    { id: 'sync', target: '.src-row.sub', title: copy.steps.sync[0], body: copy.steps.sync[1] },
+    {
+      id: 'settings',
+      target: '[data-guide="settings"]',
+      title: copy.steps.settings[0],
+      body: copy.steps.settings[1]
+    }
+  ]
+}
+
+/** Keep the steps whose target is on screen right now; the rest drop out of the tour. */
+export function visibleGuideSteps(
+  steps: readonly GuideStep[],
+  isVisible: (selector: string) => boolean
+): GuideStep[] {
+  return steps.filter((step) => isVisible(step.target))
+}
+
 export function latinMobileGuideCopy(locale: string) {
   return locale === 'es-419' ? mobileEs419 : locale === 'pt-BR' ? mobilePtBR : undefined
 }
