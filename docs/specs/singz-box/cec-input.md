@@ -33,9 +33,19 @@ with Report Power Status: On, describing this running appliance.
 
 `SINGZ_BOX_CEC=0` disables the app bridge. Otherwise visible Linux Box launches
 start it automatically; hidden automated app runs disable hardware input.
-`SINGZ_BOX_CEC_DEVICE=/dev/cecN` optionally selects an adapter. By default exactly
-one capable HDMI **transmitter** is required, including when its output is
-disconnected. Multiple capable transmitters require an explicit choice.
+`SINGZ_BOX_CEC_DEVICE=/dev/cecN` optionally binds directly to one capable HDMI
+**transmitter**, including when disconnected. In automatic discovery:
+
+- One capable transmitter is selected even when disconnected.
+- With several capable transmitters, the sole connected output is selected.
+- If several transmitters are connected, discovery fails closed and asks for
+  an explicit adapter choice.
+- If several transmitters are all disconnected (physical address `0` or
+  `0xffff`), the helper stays alive with `unavailable` and the bounded detail
+  “Waiting for a connected HDMI CEC output.” It rescans every 200 ms, closing
+  every unselected descriptor after each scan, and binds when one output is
+  uniquely connected. No logical registration is claimed while discovery waits.
+
 Receiver adapters such as
 `snps_hdmirx` are rejected even when explicitly configured; an HDMI input cannot
 receive the remote for the TV's HDMI output.
@@ -51,8 +61,9 @@ may require recreating that container. The standard Debian Box package depends
 on Python 3 and ships `resources/box-audio/cec-input.py`. Infrastructure device
 exposure and kernel backport instructions belong in the `singz-box` repository.
 
-The helper moves from no adapter to waiting, claiming and ready. Once selected,
-it keeps one process and one open descriptor through HDMI loss and return.
+The helper moves from discovery waiting (when no output is uniquely selected)
+to adapter waiting, claiming and ready. Once selected, it keeps one process and
+one owned descriptor through HDMI loss and return on that output.
 Physical addresses `0` and `0xffff` mean waiting; it checks state every 200 ms
 without repeatedly requesting an address while a claim is pending. If the kernel
 clears the pending request itself, a new attempt is limited to once per second.
@@ -61,6 +72,14 @@ physical address, HPD pin event, lost event or playback address change among
 4, 8 and 11 resynchronizes state in place. A kernel-cleared logical mask can
 be reclaimed; a live logical address is never cleared for a physical change.
 An invalid physical address blocks key delivery even if a stale mask remains.
+In auto mode only, a disconnected bound output also checks other capable
+transmitters at most once per second, reusing its existing descriptor when
+inspecting the bound adapter. If another output is connected, it releases only
+its old registration and exits with code 2 and the detail “HDMI CEC output moved;
+restarting input discovery.” The next normal supervised restart selects the new
+output. A bound output with a valid physical address is never abandoned, even
+if another output connects. An explicit adapter choice never follows other
+outputs.
 
 Settings → Diagnostics reports disabled/starting/connected/unavailable/error
 and the latest recognized input time. The helper protocol still accepts exactly
@@ -110,8 +129,11 @@ transitions on both focus entry and exit.
   injected UAPI operations and filtering/telemetry/power-status negative controls,
   without opening hardware. It includes cold disconnected start, lost-event
   resynchronization, changed playback addresses and 50 simulated hot-plug cycles.
-  It reports simulated valid-address-to-input latency, checks one descriptor
-  throughout, and checks live helper allocations for growth. The Unix-only
+  Multi-output cases include two transmitters plus a receiver, mirrored cabling,
+  disconnected discovery, ambiguous connected outputs, explicit binding and
+  cable movement. It reports simulated valid-address-to-input latency, checks
+  one owned descriptor after selection and bounded descriptor use during
+  discovery, and checks live helper allocations for growth. The Unix-only
   fixture is skipped on Windows. Set `SINGZ_CEC_TEST_HELPER` to an old helper
   snapshot when demonstrating the hot-plug regressions reject old behavior.
 - `electron tests/e2e/box-cec-input-smoke.cjs` verifies real DOM key names,

@@ -120,7 +120,7 @@ def status(output, state, detail):
     output({"type": "status", "state": state, "detail": " ".join(detail.split())[:240]})
 
 
-def choose_adapter(kernel, device=None, paths=None):
+def choose_adapter(kernel, device=None, paths=None, bound=None):
     if device == 'auto':
         device = None
     if device is not None and not re.fullmatch(r"/dev/cec[0-9]+", device):
@@ -129,12 +129,20 @@ def choose_adapter(kernel, device=None, paths=None):
     opened = []
     access_error = None
     try:
+        # A waiting auto-bound follower can inspect the other outputs without
+        # opening a second descriptor on its own adapter. Never leave a live
+        # output, even if a second output was connected in the meantime.
+        if bound is not None and kernel.request(bound.fd, G_PHYS, C.c_uint16()).value not in (0, 0xffff):
+            return bound
         for path in ([device] if device is not None else sorted(paths if paths is not None else glob.glob('/dev/cec[0-9]*'))):
             if not re.fullmatch(r"/dev/cec[0-9]+", path):
                 continue
             try:
-                fd = kernel.open(path)
-                opened.append(fd)
+                if bound is not None and path == bound.path:
+                    fd = bound.fd
+                else:
+                    fd = kernel.open(path)
+                    opened.append(fd)
                 caps = kernel.request(fd, G_CAPS, Caps())
                 physical = None
                 identity = (bytes(caps.driver) + b" " + bytes(caps.name)).decode('ascii', 'replace').lower()
@@ -157,6 +165,10 @@ def choose_adapter(kernel, device=None, paths=None):
                 if device is not None:
                     raise Unavailable("Selected CEC adapter cannot register a playback follower.")
                 continue
+            if bound is not None and fd == bound.fd and physical not in (0, 0xffff):
+                # HPD can return between the early bound check and this read.
+                # Preserve the now-valid binding even if another output is live.
+                return bound
             candidates.append(Adapter(fd, path, caps, physical))
         if not candidates:
             if access_error is not None:
@@ -165,9 +177,16 @@ def choose_adapter(kernel, device=None, paths=None):
                 raise access_error
             raise Unavailable("No HDMI CEC transmitter is available.")
         if len(candidates) != 1:
-            raise Unavailable("Multiple HDMI CEC transmitters are available; choose one adapter.")
-        selected = candidates[0]
-        opened.remove(selected.fd)
+            connected = [candidate for candidate in candidates if candidate.physical not in (0, 0xffff)]
+            if not connected:
+                return None  # No unique output yet; close this scan and wait.
+            if len(connected) != 1:
+                raise Unavailable("Multiple HDMI CEC transmitters are connected; choose one adapter.")
+            selected = connected[0]
+        else:
+            selected = candidates[0]
+        if bound is None or selected.fd != bound.fd:
+            opened.remove(selected.fd)
         return selected
     finally:
         for fd in opened:
@@ -439,7 +458,7 @@ class Follower:
             finally:
                 self.kernel.close(self.adapter.fd)
 
-    def run(self, stopping, poll_factory=None):
+    def run(self, stopping, poll_factory=None, check_waiting=None):
         self.register(stopping)
         if stopping():
             return
@@ -447,6 +466,7 @@ class Follower:
         self.report_telemetry(force=True)
         poll = (poll_factory or select.poll)()
         poll.register(self.adapter.fd, select.POLLIN | select.POLLPRI | select.POLLERR | select.POLLHUP)
+        next_discovery = 0
         while not stopping():
             started = self.clock()
             events = poll.poll(200)
@@ -455,6 +475,9 @@ class Follower:
             if any(flags & select.POLLNVAL for _, flags in events):
                 raise OSError(errno.ENODEV, 'CEC adapter descriptor is invalid')
             self.drain_events()
+            if check_waiting is not None and self.adapter.physical in (0, 0xffff) and self.clock() >= next_discovery:
+                next_discovery = self.clock() + 1
+                check_waiting(self.adapter)
             # Recheck even if the driver misses an event or the queue overflowed.
             # POLLERR/HUP alone can describe HPD loss; ioctls detect device removal.
             for _ in range(32):
@@ -492,8 +515,34 @@ def main(argv=None):
         if sys.platform != 'linux' or C.sizeof(C.c_void_p) != 8:
             raise Unavailable("CEC input requires 64-bit Linux.")
         kernel = Kernel()
-        follower = Follower(kernel, choose_adapter(kernel, options.device))
-        follower.run(lambda: stopped)
+        adapter = None
+        waiting = False
+        while not stopped:
+            adapter = choose_adapter(kernel, options.device)
+            if adapter is not None:
+                break
+            if not waiting:
+                status(emit, 'unavailable', 'Waiting for a connected HDMI CEC output.')
+                waiting = True
+            time.sleep(0.2)
+        if adapter is None or stopped:
+            if adapter is not None:
+                kernel.close(adapter.fd)
+            return 0
+        follower = Follower(kernel, adapter)
+        if waiting:
+            follower.last_status = 'unavailable'
+
+        def check_waiting(bound):
+            selected = choose_adapter(kernel, bound=bound)
+            if selected is not None and selected.fd != bound.fd:
+                kernel.close(selected.fd)
+                if selected.physical not in (0, 0xffff):
+                    # Release the old owned registration in finally, then let
+                    # main's normal supervisor start discovery on the new port.
+                    raise Unavailable('HDMI CEC output moved; restarting input discovery.')
+
+        follower.run(lambda: stopped, check_waiting=check_waiting if options.device in (None, 'auto') else None)
     except Unavailable as error:
         if not stopped:
             status(emit, 'unavailable', str(error))
