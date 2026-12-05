@@ -149,6 +149,8 @@ end
 project 'SingZPlayer', 'Debug' => :debug, 'Release' => :release, 'AdHoc' => :release
 
 target 'SingZPlayer' do
+  # Pin the upstream 1.30.0 archive contents while its original host is unavailable.
+  pod 'onnxruntime-c', :podspec => './onnxruntime-c.podspec.json'
   config = use_native_modules!
 
   # Dormant Phase iOS-B1 composition. It exposes generation-bound commands to
