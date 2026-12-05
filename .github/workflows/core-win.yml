@@ -36,7 +36,16 @@ concurrency:
 jobs:
   msvc:
     runs-on: windows-latest
-    timeout-minutes: 20
+    # Budget, from this job's history (2026-11-05..12-05, hosted windows-latest,
+    # 4 vCPU): the whole job took 5-9 minutes until 11-14. When the voice-monitor
+    # tests landed the serial Build step went from ~3 to 10-17 minutes while ctest
+    # stayed at 4-5, and 12 of 17 runs since were cancelled at the old 20-minute
+    # limit (the step shown as cancelled is only the one running at minute 20).
+    # Slowest Build seen (17:00) + slowest ctest (4:51) + setup is about 22.5
+    # minutes serial, so no serial run could be trusted to fit in 20. Build is
+    # parallel now (below); 30 keeps headroom over that worst case should a
+    # runner give no speed-up.
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -46,7 +55,11 @@ jobs:
       - name: Configure
         run: cmake -S . -B build
       - name: Build
-        run: cmake --build build --config Release
+        # Without --parallel MSBuild builds one project at a time, and this tree
+        # has 143 projects (109 executables; each negative control is its own
+        # executable that recompiles a test source against a patched copy of the
+        # code under test). 4 = the runner's vCPUs and the repo's compile-edge cap.
+        run: cmake --build build --config Release --parallel 4
       - name: Host test suite (ctest)
         run: ctest --test-dir build -C Release --output-on-failure
       - name: singz-analyze answers

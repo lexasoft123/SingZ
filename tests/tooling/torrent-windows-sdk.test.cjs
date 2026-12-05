@@ -221,3 +221,74 @@ print('Run fixture passed')
   assert.equal(result.status, 0, result.stderr)
   assert.equal(result.stdout.trim(), 'Run fixture passed')
 })
+
+test('Windows SDK puts the MSVC linker ahead of Git link.exe in a reused Developer environment', () => {
+  // A `shell: bash` step after ilammy/msvc-dev-cmd hands Python a PATH with Git
+  // for Windows' usr\bin first. NMake runs the bare name `link`, so GNU link
+  // answered "extra operand 'setargv.obj'" while OpenSSL linked. The fake
+  // `which` walks PATH in order, so it can tell the orderings apart.
+  const driver = String.raw`
+import ntpath,runpy,subprocess,sys,tempfile
+from pathlib import Path
+from unittest import mock
+sdk=runpy.run_path(sys.argv[1],run_name='msvc_order_fixture')
+prepare=sdk['msvc_environment']
+git=r'C:\Program Files\Git\usr\bin'
+mingw=r'C:\Program Files\Git\mingw64\bin'
+msvc=r'C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Tools\MSVC\14.52.37025\bin\HostX64\x64'
+system=r'C:\Windows\system32'
+normal=lambda directory:ntpath.normcase(ntpath.normpath(directory.strip().strip('"')))
+contents={normal(git):{'link.exe','perl.exe'},normal(mingw):{'git.exe'},
+ normal(msvc):{'link.exe','cl.exe','nmake.exe'},normal(system):{'cmd.exe'}}
+def which(name,path=None):
+ for directory in (path or '').split(';'):
+  if name in contents.get(normal(directory),()):return ntpath.join(directory.strip('"'),name)
+def owner(env,name):return normal(ntpath.dirname(which(name,env.get('PATH',env.get('Path')))))
+def bash_environment(tools):
+ # Git's directories lead the PATH that bash passes to child processes.
+ return {'Path':';'.join([git,mingw,tools,system]),'Include':'headers','LIB':'libraries',
+  'VSCMD_ARG_TGT_ARCH':'x64','Fixture_Secret':'fixture-secret=never-print'}
+base=bash_environment(msvc)
+assert owner(base,'link.exe')==normal(git),'The fixture no longer reproduces GNU link shadowing MSVC'
+def unexpected(*args,**kwargs):raise AssertionError('a reused environment was recaptured')
+with mock.patch.object(sdk['shutil'],'which',which),mock.patch.object(subprocess,'check_output',unexpected):
+ result=prepare(base)
+ assert owner(result,'link.exe')==normal(msvc),result['PATH']
+ assert owner(result,'cl.exe')==owner(result,'nmake.exe')==normal(msvc)
+ entries=result['PATH'].split(';')
+ assert entries==[msvc,git,mingw,system],'Only the MSVC entry may move; the rest keep their order'
+ assert {key:value for key,value in result.items() if key!='PATH'}=={key.upper():value for key,value in base.items() if key!='Path'}
+ assert prepare(result)==result,'An environment that is already ordered must be left alone'
+ # Quotes, case and a trailing separator still name the same directory, and the
+ # caller's spelling of the entry is kept.
+ spelled=bash_environment('"'+msvc.lower()+'\\"')
+ assert owner(spelled,'link.exe')==normal(git)
+ moved=prepare(spelled)
+ assert moved['PATH'].split(';')==['"'+msvc.lower()+'\\"',git,mingw,system]
+ assert owner(moved,'link.exe')==normal(msvc)
+ # The environment NMake receives, after the native Perl is put in front of it.
+ strawberry=r'C:\Strawberry\perl\bin\perl.exe'
+ contents[normal(ntpath.dirname(strawberry))]={'perl.exe'}
+ seen=[]
+ def launch(args,cwd=None,env=None):
+  if args[0]=='node':return
+  if args[0]!='nmake':return
+  seen.append(owner(env,'link.exe'))
+  raise RuntimeError('mocked nmake boundary')
+ with tempfile.TemporaryDirectory(prefix='singz link order ') as temporary:
+  root=Path(temporary);build=sdk['build']
+  with mock.patch.object(Path,'is_file',lambda p:str(p)==strawberry),mock.patch.object(sdk['platform'],'system',lambda:'Windows'),mock.patch.object(subprocess,'check_output',lambda *a,**k:'MSWin32'),mock.patch.dict(build.__globals__,{'ROOT':root,'run':launch,'msvc_environment':lambda env:prepare(base),'source':lambda name:root/name,'patch_certificates':lambda lt:None}):
+   try:build('win32-x64',4)
+   except RuntimeError as error:assert str(error)=='mocked nmake boundary'
+   else:raise AssertionError('NMake was never reached')
+ assert seen==[normal(msvc)],seen
+print('Link order fixture passed')
+`
+  const result = spawnSync(python, ['-c', driver, join(source, 'vendor-torrent.py')], {
+    encoding: 'utf8', timeout: 15_000,
+  })
+  assert.ifError(result.error)
+  assert.equal(result.status, 0, result.stderr)
+  assert.equal(result.stdout.trim(), 'Link order fixture passed')
+  assert.equal(result.stderr, '')
+})
