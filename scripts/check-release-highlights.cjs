@@ -1,12 +1,25 @@
 const fs = require('node:fs')
 const path = require('node:path')
-const root = path.resolve(__dirname, '..')
+// An optional root lets tests/unit/release-highlights.test.ts run this against fixtures.
+const root = process.argv[2] ? path.resolve(process.argv[2]) : path.resolve(__dirname, '..')
 const data = JSON.parse(fs.readFileSync(path.join(root, 'src/shared/release-content.json'), 'utf8'))
 const version = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version
 const assert = (condition, message) => { if (!condition) throw new Error(`release-highlights: ${message}`) }
-assert(data.version === version, 'content version must match package.json')
+const SEMVER = /^\d+\.\d+\.\d+$/
+const compare = (a, b) => { const l = a.split('.').map(Number), r = b.split('.').map(Number); return l[0] - r[0] || l[1] - r[1] || l[2] - r[2] }
+assert(/^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/.test(version), `package.json version must be major.minor.patch with an optional -suffix: ${version}`)
+const base = version.replace(/-.*$/, '')
+assert(SEMVER.test(data.version), 'content version must be major.minor.patch')
+if (version === base) {
+  assert(data.version === version, 'content version must match package.json')
+} else {
+  // A hyphenated test build (v0.27.0-test1) is never announced in the app: the desktop's
+  // validReleaseVersion rejects the suffix, and phones bundle the content's own version.
+  // It carries the last released highlights, which must not be newer than the build itself.
+  assert(compare(data.version, base) <= 0, `content version ${data.version} is newer than ${version}`)
+}
 assert(Array.isArray(data.releases) && data.releases.length > 0, 'releases must be nonempty')
-assert(data.releases.some(release => release.version === version), 'current version needs highlights')
+assert(data.releases.some(release => release.version === data.version), 'current version needs highlights')
 const versions = new Set()
 for (const release of data.releases) {
   assert(/^\d+\.\d+\.\d+$/.test(release.version) && !versions.has(release.version), 'release versions must be valid and unique')
