@@ -34,6 +34,7 @@ export const library: Translation<typeof en> = {
   "library.dropScreen.yourCatalog": "あなたのカタログ",
   "library.dropScreen.catalogHint": "プロジェクトを下記に選んでください. またはこのウィンドウのどこでも別の曲を落としてください.    {song} 完成するまで読み込まれます.",
   "library.dropScreen.escHint": "曲に戻るには Esc を押してください",
+  "library.dropScreen.getSongs": "RuTracker からダウンロード…",
   "library.dropScreen.dropASong": "曲を歌って",
   "library.dropScreen.dropHintDesc": "MP3, WAV, FLAC または M4A  SingZ は,歌っている間に黙らせる声,ドラム,ベース,楽器に分けられます.",
   "library.dropScreen.dragHint": "窓に引っ張って",

@@ -18,6 +18,10 @@
     "tests/unit/train-popover.test.ts",
     "tests/unit/song-output-clips.test.ts",
     "tests/unit/view-frames.test.ts",
-    "tests/unit/box-*.test.ts"
+    "tests/unit/box-*.test.ts",
+    "tests/unit/torrent-queue.test.ts",
+    "tests/unit/torrent-entry.test.tsx",
+    "tests/unit/torrent-dialog.test.tsx",
+    "tests/unit/torrent-i18n.test.ts"
   ]
 }

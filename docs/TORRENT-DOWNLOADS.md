@@ -1,10 +1,25 @@
 # RuTracker song downloads
 
-The desktop drop screen and mobile catalog open **Search RuTracker**. Sign in
-in the real site browser (including any CAPTCHA), search releases ordered by
+Desktop reaches song downloads from two places: the **Get songs** button in the
+title bar, present on every screen (a song open, the drop screen, Training), and
+**Download from RuTracker…** on the drop screen. Once the queue has anything in
+it the title-bar button becomes **Downloads** with a badge (percent, Paused, the
+number of finished songs ready to open, or `!`) and a thin progress line, and a
+finished song raises a toast; clicking it opens the dialog on the Downloads
+screen. Every other screen of the dialog also carries a one-line queue summary
+with its progress bar. The queue is read by `src/renderer/src/torrent-queue.ts`:
+one `queue` request shortly after launch (the queue is persisted, so a restart
+can find paused or finished songs), then polls only while a song transfers; a
+build without the engine stays silent.
+
+The mobile catalog opens **Search RuTracker**. On both, sign in in the real site
+browser (including any CAPTCHA), search releases ordered by
 seeders descending, open a release and choose one audio file. The interface
 shows release size separately from the selected song size. It does not display
-or rank by leechers. Completed audio enters the existing Add song flow.
+or rank by leechers. Completed audio enters the existing Add song flow; on
+desktop that is **Open in SingZ** on the Downloads screen, which loads a copy as
+a loose song (save it from the player to put it in the library; the original
+stays under Ready to open until removed).
 
 Phones default to MP3 release searches; All formats includes lossless audio.
 Desktop exposes the same choice and defaults to All formats. MP3 adds the

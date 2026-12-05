@@ -34,6 +34,7 @@ export const library: Translation<typeof en> = {
   "library.dropScreen.yourCatalog": "आपका कैटलॉग.",
   "library.dropScreen.catalogHint": "नीचे एक प्रोजेक्ट चुनें, या इस खिड़की में कहीं भी एक और गीत छोड़ दें    {song} जब तक आप नहीं करते तब तक लोड रहता है।",
   "library.dropScreen.escHint": "या अपने गीत पर वापस जाने के लिए Esc दबाएं",
+  "library.dropScreen.getSongs": "RuTracker से डाउनलोड करें…",
   "library.dropScreen.dropASong": "एक गीत छोड़ दो.",
   "library.dropScreen.dropHintDesc": "MP3, WAV, FLAC या M4A  SingZ इसे स्वर, ड्रम, बेस और वाद्ययंत्रों में विभाजित करता है आप गाते समय मूक कर सकते हैं।",
   "library.dropScreen.dragHint": "या इसे इस खिड़की में कहीं भी खींचें",

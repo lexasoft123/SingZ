@@ -43,6 +43,15 @@ export const app: Translation<typeof en> = {
   'app.titlebar.renameSong': 'Сменить имя',
   'app.titlebar.logTooltip': 'Что приложение делает под капотом — скопируйте журнал, сообщая о проблеме',
   'app.titlebar.log': 'Журнал',
+  'app.titlebar.getSongs': 'Скачать песни',
+  'app.titlebar.getSongsTitle': 'Найти песню и скачать её с RuTracker',
+  'app.titlebar.downloads': 'Загрузки',
+  'app.titlebar.downloadsPaused': 'Пауза',
+  'app.titlebar.downloadingTitle': 'Загрузка «{name}» — {percent}%',
+  'app.titlebar.downloadsPausedTitle': 'Загрузки приостановлены',
+  'app.titlebar.downloadsReadyTitle': 'Скачанных песен, готовых к открытию: {n}',
+  'app.titlebar.downloadsAttentionTitle': 'Загрузка требует внимания',
+  'app.titlebar.downloadFinished': '«{name}» скачано — откройте «Загрузки», чтобы добавить песню в SingZ.',
   // the desktop Settings gear button — title AND aria-label both use this
   'app.titlebar.settings': 'Настройки',
 
