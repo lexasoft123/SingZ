@@ -34,8 +34,6 @@ on:
       - 'tests/tooling/ci-android-cache.test.cjs'
       - 'scripts/ccache-launcher.*'
       - 'scripts/restore-audio-api-prebuilts.cjs'
-      - 'scripts/native-build-lock.cjs'
-      - 'scripts/assert-native-build-lock.cjs'
       - 'scripts/with-native-build-lock.mjs'
       # editing the release notes should check the store text they generate
       - 'docs/release-notes/**'
@@ -77,8 +75,6 @@ on:
       - 'tests/tooling/ci-android-cache.test.cjs'
       - 'scripts/ccache-launcher.*'
       - 'scripts/restore-audio-api-prebuilts.cjs'
-      - 'scripts/native-build-lock.cjs'
-      - 'scripts/assert-native-build-lock.cjs'
       - 'scripts/with-native-build-lock.mjs'
       - 'docs/release-notes/**'
       - 'scripts/store-notes.cjs'
@@ -214,6 +210,14 @@ jobs:
 
       - name: Prove Gradle task and configuration caches
         run: node scripts/ci-android-cache-smoke.cjs
+
+      - name: Build C++ torrent SDKs for shipping ABIs
+        working-directory: .
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.1.12297006" > /dev/null
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.1.12297006"
+          python3 scripts/vendor-torrent.py android-armeabi-v7a
+          python3 scripts/vendor-torrent.py android-arm64-v8a
 
       - name: Cache-currency conformance (Kotlin)
         run: |
@@ -416,6 +420,14 @@ jobs:
       # is what CCACHE_COMPILERCHECK below is about; see the build step. The
       # fix does not depend on which image is current, only on the pin being
       # something the image does not already have.
+      - name: Build C++ torrent SDKs for shipping ABIs
+        working-directory: .
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.1.12297006" > /dev/null
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.1.12297006"
+          python3 scripts/vendor-torrent.py android-armeabi-v7a
+          python3 scripts/vendor-torrent.py android-arm64-v8a
+
       - name: Pinned NDK + CMake
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.1.12297006" "cmake;3.22.1" > /dev/null
 

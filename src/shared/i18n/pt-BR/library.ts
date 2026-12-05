@@ -41,6 +41,7 @@ export const library: Translation<typeof en> = {
   "library.dropScreen.yourCatalog": "Seu catálogo.",
   "library.dropScreen.catalogHint": "Selecione um projeto abaixo, ou adicione outra música aqui — a faixa \"{song}\" permanecerá carregada até que você escolha.",
   "library.dropScreen.escHint": "ou pressione Esc para retornar à sua música",
+  "library.dropScreen.getSongs": "Baixar do RuTracker…",
   "library.dropScreen.dropASong": "Carregar uma música.",
   "library.dropScreen.dropHintDesc": "MP3, WAV, FLAC ou M4A — O SingZ divide em: vocais, bateria, baixo e instrumentos, que você pode silenciar enquanto canta.",
   "library.dropScreen.dragHint": "ou arraste para qualquer lugar desta janela",

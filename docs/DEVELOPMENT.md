@@ -7,10 +7,18 @@ product/platform invariants. Load the runbooks below when the task needs them.
 `CLAUDE.md` is only an `@AGENTS.md` entry point; the instructions below explain
 the tooling.
 
+Settings > Audio groups the native output device and microphone controls under
+Audio route. Output choices persist a native UID; legacy browser sink IDs migrate
+by an unambiguous device match; if no match is available, the saved browser ID
+is retained for the next launch and the system default is used for this session
+with a notice. The route status shows only telemetry reported by playback. The old
+native-playback switch is ignored and no longer written; Web Audio fallback is
+retained until ADR 0015 WP3.
+
 ## Setup
 
 ```bash
-scripts/worktree-setup.sh --desktop-only  # installs deps + review hook, builds/verifies analyzer
+scripts/worktree-setup.sh --desktop-only  # installs deps + review hook, builds/verifies analyzer + capture addon
 scripts/vendor-llama.sh        # llama-server, the lyrics recogniser — once per machine (needs cmake)
 scripts/vendor-crispasr.sh     # crispasr, its word aligner — once per machine (needs cmake)
 scripts/build-onnx-pack.sh     # splitter pack for win32-x64 / darwin-x64
@@ -34,7 +42,7 @@ playback, renderer reload, stop/unload, pending-prepare cancellation, and helper
 crash. A successful mocked RPC test does not qualify hardware buffer sizes.
 
 Renderer reload retains song/relay audio but releases private microphone
-analysis and monitoring. The replacement screen exposes top-bar Stop controls
+analysis. The replacement screen exposes top-bar Stop controls
 for audio that remains active without a loaded song. Destroying the owning
 webContents releases its native ownership; app quit tears down the helper. A helper crash or
 control timeout fails closed and needs an app restart; status polls must not
@@ -57,7 +65,18 @@ npm run capture:verify                  # load + compiled identity check
 npm run dist                            # host package; builds/verifies addon
 npm run dist -- --mac --x64             # cross-architecture package input
 npm run dist -- --mac --universal       # builds arm64 + x64 capture inputs
+npm run dist:mac:signed                 # the macOS build for other people: Developer ID signed + notarized
 ```
+
+`npm run dist` on a Mac ends with an ad-hoc signature (`afterPack.cjs`) unless
+it is handed credentials. **A macOS build that goes to a person is made with
+`npm run dist:mac:signed`** (flags as for `dist`; default `--mac` plus the host
+architecture): it pulls the credentials from the SOPS store, signs and
+notarizes through a throwaway keychain, and fails unless `codesign`, `stapler`
+and `spctl` confirm the result. It does not build the native engines — run
+`scripts/vendor-llama.sh` and `scripts/vendor-crispasr.sh` for the target
+first (and `scripts/vendor-analyze.sh` for a non-host architecture). See
+[MACOS-SIGNING.md](MACOS-SIGNING.md).
 
 The script downloads Electron headers into ignored `.engines-src/`, builds
 with CMake under ignored `build/capture-<target>`, and publishes an immutable,
@@ -134,6 +153,27 @@ the path is retained (even if compiled identity is then refused) for the
 process lifetime because Windows may keep the DLL mapped. Bounded stale cleanup
 removes only old, strictly named, same-owner directories whose recorded PID is
 confirmed dead; every live PID (including another worktree's SingZ) is preserved.
+**Stale addon refuses to start.** Native playback is the only desktop path
+(ADR 0015), so at startup (`src/main/addon-startup-gate.ts`, wired in
+`src/main/index.ts` before any window or IPC) main checks the selected addon's
+manifest against this checkout. A provenance mismatch ("older or different
+checkout") or, in an unpackaged run, missing `current.json` metadata logs the
+reason, shows one error box with `npm run capture:addon -- <platform>-<arch>`
+and both fingerprints, and exits 1 before any window exists. With
+`SINGZ_E2E_HIDDEN` set there is no dialog: the reason goes to stderr and the
+exit code is 1. A packaged build treats the same failures as a corrupt install
+(reinstall message). Only two causes gate: the fingerprint mismatch and a
+manifest that is absent (ENOENT) or not JSON. Every other error, including I/O
+errors during the source-fingerprint walk (retried once), a missing binary, ABI
+and unsupported platform, is not gated and keeps the lazy-load behaviour. The
+fingerprint is computed once and passed to the audio process (only the
+unpackaged audio process honours it, and only a 40-hex value; main always
+walks the tree itself). It is cached for main's lifetime, so a rebuild after
+startup shows as a mismatch on audio-process respawn (conservative). `SINGZ_ALLOW_STALE_ADDON=1` opts out for tooling
+that deliberately loads a stale addon; it is ignored when `app.isPackaged`.
+Check: `node tests/e2e/mac/stale-addon-gate-e2e.cjs` (scratch manifest, needs
+a built `out/`).
+
 `SINGZ_CAPTURE_ADDON=/absolute/file.node` overrides the selected path
 for diagnostics only; it does not bypass identity checks. The file must match
 this checkout (in development) and carry its own matching
@@ -531,7 +571,7 @@ scripts/worktree-setup.sh --desktop-only  # skip mobile deps and Pods
 Bootstrap validates its mode and required tools before changing dependencies.
 On macOS, full mobile setup requires CocoaPods; it fails with an actionable
 message if `pod` is missing. Other hosts skip iOS downloads and integration.
-It holds the shared native build lock throughout provisioning, installs the
+It installs the
 Git review hook, links machine-local OAuth/Android configuration when available,
 and runs `npm ci` in the selected roots. Dependency directories, generated
 sources, Pods, Gradle state and native build products remain checkout-local.
@@ -551,7 +591,7 @@ After completing native tests, the capture producer can reuse that checkout's
 configured CMake build with `SINGZ_CAPTURE_BUILD_DIR=build/native/<name>`.
 The directory must be a real local directory under `build/`, with a regular cache
 naming this exact checkout; escapes and shared links are rejected. The producer
-still holds the native build lock, applies its own configuration and verifies
+applies its own configuration and verifies
 immutable output identity. Finish CTest first because addon configuration changes
 the enabled targets in the reused build. This avoids recompiling the same core
 under ARM64 emulation without sharing build state across checkouts.
@@ -571,31 +611,74 @@ with `reuse_lyrics_from` requires a matching receipt and fails explicitly when
 it cannot validate one, rather than silently rebuilding or blessing new bytes.
 Clear that input to build from the pinned sources in that case.
 Capture publishes immutable generations to local `build/capture-runtime/` and
-packaging snapshots to `build/capture-package/`; build it with
-`npm run capture:addon` when needed.
+packaging snapshots to `build/capture-package/`; bootstrap builds the
+host addon (skip with `SINGZ_SETUP_SKIP_ADDON=1`; rebuild with `npm run capture:addon`).
+On macOS it also adds Homebrew/nvm/fnm paths when node/npm/cmake are missing from PATH.
 
-### Shared native build lock
+### Persistent Box audio diagnostics
 
-The lock is `<git-common-dir>/singz-native-build.lock` for every worktree of a
-repository, independent of `TMPDIR`, `TEMP`, and task scratch directories.
-Exported trees without Git use `<root>/.singz-native-build.lock`. Producers
-validate inherited lock tokens rather than acquiring a second lock. Direct
-native commands (including Gradle and Xcode) must use the same wrapper:
+The developer console can read `await window.singz.box.diagnostics()`. With the
+persistent audio host, `value.audio.diagnostics` includes the song history,
+physical routing endpoints, output timestamp servo, and diagnostic capture
+receipt. Endpoint `audioDiagnostics` reports selected rate, base period and phase
+error, input/output block RMS, an approximate high-band RMS, actual resampler path
+counts and coefficient-table construction counts. Histories also report their
+published frame end, requested frame range, read-minus-write distance, and
+unpublished/expired/racing/absent sample lookups. Counters are decimal strings;
+coefficient-table construction counts are process-global, not per endpoint.
 
-```bash
-node scripts/with-native-build-lock.mjs --owner android-feature -- bash -c 'cd mobile/android && ./gradlew :app:assembleDebug'
+Energy snapshots marked unavailable have no published block yet or collided with
+a telemetry publication; they are not measured silence. High-band RMS uses a block-local two-pole Butterworth
+high-pass at 8 kHz, excluding the first 16 frames, so compare the same material and
+block profile rather than treating it as a brick-wall spectral measurement. The
+routing safety limiter is a memoryless hard clipper; `minimumSampleGain` describes
+its latest block, not a persistent release envelope.
+
+For an explicitly requested local diagnostic recording, use an explicit input UID
+and zero-based physical channel:
+
+```js
+await window.singz.box.captureTap({ seconds: 10, input: { uid: 'DEVICE_UID', channel: 0 } })
 ```
 
-Ordinary core/engine producers accept at most four compile edges; capture and
-codec producers retain their stricter limits. Compiler-cache settings stay
-per build as described above. A busy or interrupted lock fails with owner
-information; confirm that owner and its children have stopped before removing
-it. On Windows, interrupted builds retain the lock even after `taskkill /T`
-so the recorded owner/tree can be inspected. Normal direct commands must await
-all descendants before returning. On POSIX, the wrapper forwards signals to
-the complete child process group and retains the lock while that group exists.
-Stop all builds using the old temporary-directory lock scheme before switching
-versions. Never remove a live lock to make a second build start.
+The persistent host records at most 30 seconds of stereo output immediately
+before ALSA and the original selected physical capture channel. Both callback
+writers copy into preallocated bounded storage; an ordinary worker writes
+lossless float WAVs afterwards. The result names the files under the private
+`audio-diagnostics/capture-*` directory in the app data directory, with frame
+counts, first timestamps and discontinuity counts. The two files have independent
+first timestamps; do not assume their first samples are simultaneous. Destinations
+are generated by the host, existing files are never overwritten, and PCM never
+crosses the renderer or Box control RPC. Recording is a mutation; telemetry and
+capture-status polling remain observation-only in the protected-host recorder.
+The Box response omits estimated-servo fields when hardware-certified timing
+bypasses that estimator.
+
+Portable, hardware-free regression commands (after desktop bootstrap):
+
+```sh
+node scripts/with-native-build-lock.mjs --owner box-diagnostics -- cmake -S . -B build/native/box-diagnostics -DSINGZ_BOX_LOOPZ_ROUTING=ON -DCMAKE_BUILD_TYPE=Release
+node scripts/with-native-build-lock.mjs --owner box-diagnostics -- cmake --build build/native/box-diagnostics --parallel 4
+ctest --test-dir build/native/box-diagnostics --output-on-failure -R 'audio_uptime|diagnostic_capture|audio_.*accumulation|box_estimated_output_timeline'
+build/native/box-diagnostics/audio_accumulation_probe 48
+build/native/box-diagnostics/audio_history_accumulation_probe 48 50
+build/native/box-diagnostics/audio_energy_benchmark 48000
+```
+
+The first long probe advances every timestamp-servo callback and tagged-ring
+publication, rendering analytic tone checkpoints. The second advances every real
+stereo `AudioHistory` sample publication, including atomic frame tags and the
+clock/rate estimator, for the full simulated duration, and measures real stereo
+resampler checkpoints. Both are silent; their ordinary CTest smoke runs use short
+durations. These checks do not certify a physical USB device or its timestamp
+trace.
+
+### Native build lock (removed)
+
+The shared native build lock was removed so builds in different worktrees never
+wait on each other; `scripts/with-native-build-lock.mjs` remains only as a
+pass-through. Each build keeps its own compile-edge limit (four for ordinary
+core/engine producers; capture and codec producers are stricter).
 
 ### Review in Claude Code and Codex
 
@@ -835,7 +918,7 @@ the skeleton:
 const { _electron } = require('playwright-core')
 const app = await _electron.launch({
   executablePath: '<repo>/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron',
-  args: ['<repo>/out/main/index.js'],          // or a packaged .app binary
+  args: ['<repo>'],                          // package.json loads out/main/index.js
   env: { ...process.env, /* hooks below */ }
 })
 const win = await app.firstWindow()
@@ -845,6 +928,12 @@ await win.setInputFiles('input[type=file]', song)   // same path as drag-drop
 Rules learned the hard way:
 
 - `npm run build` before driving — drivers run `out/`, not `src/`.
+- Launch development builds from the package root. `app.getAppPath()` anchors
+  asset reads there; launching `out/main/index.js` directly points it at
+  `out/main`, so native microphone pitch cannot find `assets/pitch/crepe-tiny.bin`.
+- A hidden document deliberately suspends the Settings microphone preview.
+  Live meter checks use a visible, non-activating window (see
+  `tests/e2e/mac/capture-visibility.cjs`) and wait for `document.hidden === false`.
 - `npm run build` and `npm run dev` never install, so after a pull that moved
   `package-lock.json` (a new `@singz/ui` pin, most often) run `npm ci` first.
   Both refuse to start on a `node_modules` that is not the lockfile's
@@ -853,8 +942,17 @@ Rules learned the hard way:
   on the source where it describes those same files);
   `SINGZ_ALLOW_STALE_DEPS=1` builds anyway, for a package put there by hand at
   another version on purpose (a locally built kit, tried before its tag).
-- Driver runs get userData **"Electron"**, dev runs **"singz"**, packaged
-  **"SingZ"**: their stem caches are separate. Shared models are not.
+- Desktop driver, development and packaged launches all use `appData/SingZ`
+  for userData and Chromium sessionData. Set `SINGZ_USERDATA_DIR` for each
+  driver's isolated profile; shared models and packs have separate overrides.
+  Every E2E driver that launches the app does, through
+  `scratchProfileEnv()` in `tests/shared/scratch-profile.cjs` (a temp profile
+  removed on exit; `projectsRoot` seeds settings.json for library drivers), or
+  its own `SINGZ_USERDATA_DIR`; `tests/unit/e2e-scratch-profile.test.ts` fails a
+  launcher that does neither. Without it a driver runs in the real SingZ profile.
+  Bootstrap migrates a distinct lowercase `appData/singz` only if `SingZ`
+  is absent; if both exist it warns without merging, and if rename fails it
+  keeps using the legacy directory. Case-insensitive aliases are left untouched.
 - After clicking something that triggers an async re-render, wait for the
   *new* state (e.g. `.variant:has-text(...)`, or a button's label returning to
   idle) — stale rows accept clicks while disabled and the click silently dies.
@@ -880,7 +978,7 @@ Rules learned the hard way:
 | `SINGZ_NO_LAUNCH_SYNC=1` | the older, narrower opt-out: skips only the launch reconcile |
 | `SINGZ_SYNC_DEBOUNCE_MS` | shrink the 4 s coalescing window so a driver need not wait for it |
 | `SINGZ_GDRIVE_CONFIG` | JSON OAuth config — point the app at a fake Drive (`tests/shared/fake-drive-http.ts`) |
-| `SINGZ_USERDATA_DIR` | isolate userData (drivers sharing "Electron" crash each other) |
+| `SINGZ_USERDATA_DIR` | isolate userData and sessionData (drivers sharing the default SingZ profile crash each other); bypass profile migration |
 | `SINGZ_MODELS_DIR` | relocate the shared model cache |
 | `SINGZ_PACK_DIR` | relocate the GPU pack install dir |
 | `SINGZ_GPU_PACK_URL` | pack download URL (point at a local http server) |
@@ -1205,7 +1303,14 @@ Latin American Spanish (`es-419`) includes Peruvian `es-PE` system tags. Brazili
   too (`intervalName` is stored and compared) — display them through
   `src/shared/music-labels.ts`.
 - **Bundles**: the renderer entry carries English only (it is every
-  fallback); `loadLocale()` fetches Russian/Chinese on demand. The phone
+  fallback); `loadLocale()` fetches Russian/Chinese on demand. Big dialogs keep
+  their strings in a lazy namespace of their own (`en/voice.ts` for the Voice
+  strip, `en/torrent.ts` for the song-download dialog): typed into `en`,
+  registered by `components/voice-strings.ts` / `torrent-strings.ts`, one file
+  per language, and gated by their own test (`voice-strip.test.ts`,
+  `torrent-i18n.test.ts`) because `i18n.test.ts` walks only the eager
+  dictionary. Only what is on screen before the dialog opens (a button) goes in
+  the eager `app` / `library` files. The phone
   bundles src/shared's training code, which therefore imports
   `i18n/training` (core + English training strings), never the index.
 - Suites that read component SOURCE use `tests/unit/i18n-source.ts`
@@ -1272,6 +1377,16 @@ Field laptops (QHD+ panel + weak iGPU) taught these; keep them:
   GPU Chromium composites on strong enough for glass (`body.glass`,
   `src/main/glass.ts`). Every blur needs its `body.win:not(.glass)` twin;
   `tests/unit/windows-no-blur.test.ts` enforces it.
+- Fast meter delivery follows actual surface and document visibility; mounted but
+  hidden controls retain only slow state reads. Box hosts push on existing analysis
+  notifications at up to 30 Hz, with one unacknowledged update and one coalesced
+  maximum per client. Old host epochs retain fast reads, issued ahead of the next
+  display frame. The kit can paint on receipt when its 30 fps pixel budget allows.
+  Trace rows identify `delivery: read | push`; for push, `requestMs` is the mapped
+  host read start and clock uncertainty is inherited from read calibration.
+  `hostSendNs` is stamped when the coalesced push leaves its bounded queue. Diagnostic stats must not drain
+  peaks held for the visible meter, and stalled meter queries must leave the
+  transport control queue available.
 - The pitch strip repaints only when position/view/size/transpose/melody/mic
   trail change; idle karaoke must stay at ~0% GPU.
 

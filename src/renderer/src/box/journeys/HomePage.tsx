@@ -1,5 +1,5 @@
 import type { BoxPhoneState, BoxPlatformSnapshot, BoxStorageSnapshot } from '../../../../shared/box-contract'
-import { type JourneyAudioInventory, audioCounts, formatBytes, networkStateLabel, updateStateLabel } from './format'
+import { type JourneyAudioInventory, audioCounts, audioReadyText, phonesStatus, storageStatus, networkStateLabel, updateStateLabel } from './format'
 import { tJourney } from './i18n'
 import type { DriveStatus } from './useInventory'
 import { ErrorNotice, LoadingNotice, PageFrame, SettingRow } from './ui'
@@ -25,7 +25,7 @@ export function HomePage({ audio, platform, drive, phones, storage, loading, err
     <div className="journey-list">
       <SettingRow
         primary focus="journey-audio" title={tJourney('journey.home.audio')} help={tJourney('journey.home.audioHelp')}
-        status={audio?.ok && audio.physicalInputCount !== null ? tJourney('journey.setup.audioReady', counts) : tJourney('journey.unavailable')}
+        status={audio?.ok && audio.physicalInputCount !== null ? audioReadyText(counts) : tJourney('journey.unavailable')}
         onOpen={onOpenAudio}
       />
       <SettingRow
@@ -40,12 +40,12 @@ export function HomePage({ audio, platform, drive, phones, storage, loading, err
       />
       <SettingRow
         focus="journey-phones" title={tJourney('journey.home.phones')} help={tJourney('journey.home.phonesHelp')}
-        status={phones ? tJourney('journey.count', { count: phones.sessions.length }) : tJourney('journey.unavailable')}
+        status={phones ? phonesStatus(phones.sessions.length) : tJourney('journey.unavailable')}
         onOpen={() => onOpen('phones')}
       />
       <SettingRow
         focus="journey-storage" title={tJourney('journey.home.storage')} help={tJourney('journey.home.storageHelp')}
-        status={storage ? formatBytes(storage.cacheBytes) : tJourney('journey.unavailable')}
+        status={storageStatus(storage)}
         onOpen={() => onOpen('storage')}
       />
       <SettingRow

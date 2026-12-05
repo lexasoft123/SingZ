@@ -49,6 +49,8 @@ export const library = {
   // {song}: the name of the song still open behind this screen
   'library.dropScreen.catalogHint': 'Pick a project below, or drop another song anywhere in this window — “{song}” stays loaded until you do.',
   'library.dropScreen.escHint': 'or press Esc to go back to your song',
+  // opens the RuTracker song downloader; sits beside Browse files…
+  'library.dropScreen.getSongs': 'Download from RuTracker…',
   'library.dropScreen.dropASong': 'Drop a song.',
   'library.dropScreen.dropHintDesc': 'MP3, WAV, FLAC or M4A — SingZ splits it into vocals, drums, bass & instruments you can mute while you sing.',
   'library.dropScreen.dragHint': 'or drag it anywhere into this window',

@@ -184,9 +184,9 @@ test('an existing non-private parent is rejected without changing its mode', uni
 test('all read-only owner queries, routing state and private capture cleanup are allowed', unixOnly, async t => {
   const { recorder, connect } = await fixture(t)
   const client = await connect()
-  const methods = ['devices', 'hostDevices', 'microphoneMixStatus', 'monitorStatus', 'playbackProviders',
+  const methods = ['devices', 'hostDevices', 'microphoneMixStatus', 'playbackProviders',
     'playbackCapability', 'playbackStatus', 'state', 'stats', 'measurePlaybackLanes',
-    'rendererDetached', 'rendererGone', 'endMonitor']
+    'rendererDetached', 'rendererGone']
   recorder.start()
   for (const method of methods)
     await client.call('owner', method, [{ private: 'argument-is-not-retained' }])
@@ -199,6 +199,21 @@ test('all read-only owner queries, routing state and private capture cleanup are
   recorder.assertNoMutations()
   assert.equal(recorder.observedRequests, methods.length + 6)
   assert.deepEqual(recorder.mutations, [])
+  await client.close()
+})
+
+test('microphone level meter calls are read-only while stopRetained stays a mutation', unixOnly, async t => {
+  const { recorder, connect } = await fixture(t)
+  const client = await connect()
+  const methods = ['microphoneLevels', 'subscribeMicrophoneLevels', 'unsubscribeMicrophoneLevels', 'ackMicrophoneLevels']
+  recorder.start()
+  for (const method of methods) await client.call('service', method)
+  recorder.assertNoMutations()
+  assert.deepEqual(recorder.mutations, [])
+  assert.equal(recorder.observedRequests, methods.length)
+  await client.call('service', 'stopRetained')
+  assert.throws(() => recorder.assertNoMutations(), /stopRetained/)
+  assert.deepEqual(recorder.mutations, [{ target: 'service', method: 'stopRetained' }])
   await client.close()
 })
 

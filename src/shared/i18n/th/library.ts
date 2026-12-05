@@ -43,6 +43,7 @@ export const library: Translation<typeof en> = {
   "library.dropScreen.yourCatalog": "คาตลาจ์ของคุณ",
   "library.dropScreen.catalogHint": "เลือกโครงการด้านล่าง หรือปล่อยเพลงอื่นไปไหนก็ได้ในหน้าต่างนี้    {song} อยู่ที่โหลดจนกว่าคุณจะทํา",
   "library.dropScreen.escHint": "หรือกด Esc เพื่อกลับไปยังเพลงของคุณ",
+  "library.dropScreen.getSongs": "ดาวน์โหลดจาก RuTracker…",
   "library.dropScreen.dropASong": "ลงเพลง",
   "library.dropScreen.dropHintDesc": "MP3, WAV, FLAC หรือ M4A  SingZ แบ่งออกเป็นเสียง, ทรัม, บาส & อุปกรณ์ที่คุณสามารถเงียบขณะที่คุณร้องเพลง",
   "library.dropScreen.dragHint": "หรือดึงมันไปไหนก็ได้ในหน้าต่างนี้",

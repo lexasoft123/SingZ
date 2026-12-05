@@ -1,4 +1,7 @@
+import { nativeLaneMeasureFixture } from '../shared/native-lane-measure-fixture'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+beforeEach(() => { vi.stubGlobal('navigator', { platform: 'Linux aarch64' }) })
 import { createHash } from 'node:crypto'
 import { MultitrackEngine } from '../../src/renderer/src/audio/engine'
 import { BoxTransport } from '../../src/renderer/src/box/transport'
@@ -144,6 +147,7 @@ function fixture() {
   }
   const dto = restore('7')
   const api = {
+    ...nativeLaneMeasureFixture(),
     boxAudioPersistent: true,
     box: {
       restoreRetainedPlayback: vi.fn(async () => ({
@@ -169,8 +173,8 @@ function fixture() {
     setCurrent(next: DesktopPlaybackStatus) { current = next }
   } as unknown as SingzApi & { setCurrent(next: DesktopPlaybackStatus): void }
   vi.stubGlobal('window', { singz: api })
-  const engine = new MultitrackEngine({ playback: true, requireNative: true })
-  const transport = new BoxTransport(api, engine, { pollMs: 0, saveDelayMs: 600000, nativePlaybackEnabled: true })
+  const engine = new MultitrackEngine({   })
+  const transport = new BoxTransport(api, engine, { pollMs: 0, saveDelayMs: 600000,  })
   transports.push(transport)
   return { api, engine, transport, lifecycle, dto }
 }
@@ -210,6 +214,17 @@ describe('BoxTransport retained restore', () => {
     await h.transport.controllerPlayPause()
     expect(h.lifecycle.pauseDesktopPlayback).toHaveBeenCalledWith('7')
     expect(h.transport.getSnapshot().playing).toBe(false)
+  })
+
+  it.each(['0', '144000'])('restores a never-played stopped song at frame %s with accepted gain', async frame => {
+    const h = fixture()
+    const stopped = retainedStatus('7', 'stopped', { renderedProjectFrame: frame, audibleProjectFrame: frame, masterGain: 0.23 })
+    h.api.setCurrent(stopped)
+    vi.mocked(h.api.box.restoreRetainedPlayback).mockResolvedValue({ ok: true, value: { ...restore('7'), recovery: retainedRecovery(stopped) } })
+    await expect(h.transport.restoreRetained({ epoch: 'epoch', generation: '7' })).resolves.toBe(true)
+    expect(h.transport.getSnapshot()).toMatchObject({ playing: false, position: Number(frame) / 48000, masterVolume: 0.23 })
+    expect(h.transport.getSnapshot().active?.project.settings).toMatchObject({ masterVolume: 0.23, tempo: 1.25, transpose: 2 })
+    for (const call of Object.values(h.lifecycle)) expect(call).not.toHaveBeenCalled()
   })
 
   it('commits fresh second-read frames, controls, route, project, and item rather than the initial DTO', async () => {
@@ -488,11 +503,12 @@ describe('BoxTransport retained restore', () => {
       }
     })
     Object.assign(h.api, {
+      ...nativeLaneMeasureFixture(),
       readProjectGraph: vi.fn(async () => ({ ok: true, graph: null })),
       getCachedLyrics: vi.fn(async () => ({ ok: true, cached: true, source: 'edited', lines: lyrics }))
     })
-    const ordinary = new MultitrackEngine({ playback: false })
-    const ordinaryTransport = new BoxTransport(h.api, ordinary, { pollMs: 0, nativePlaybackEnabled: false })
+    const ordinary = new MultitrackEngine({  })
+    const ordinaryTransport = new BoxTransport(h.api, ordinary, { pollMs: 0,  })
     transports.push(ordinaryTransport)
     const events: string[] = []
     const identify = ordinary.setRetainedProjectIdentity.bind(ordinary)

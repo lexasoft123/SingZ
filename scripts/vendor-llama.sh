@@ -26,11 +26,7 @@ if [ "$CHECK_CACHE" = 1 ]; then
 fi
 # These scripts have no cross-OS/non-Darwin cross-architecture toolchain.
 node "$ROOT/scripts/engine-artifact.cjs" assert-build-target "$TARGET"
-if [ -z "${SINGZ_NATIVE_BUILD_LOCK_HELD:-}" ]; then
-  exec node "$ROOT/scripts/with-native-build-lock.mjs" \
-    --owner vendor-llama -- bash "$ROOT/scripts/vendor-llama.sh" "$@"
-fi
-node "$ROOT/scripts/assert-native-build-lock.cjs"
+# Publishes into the shared vendor/ artifact: do not run two of this producer at once.
 JOBS=${SINGZ_NATIVE_JOBS:-4}
 case "$JOBS" in 1|2|3|4) ;; *) echo "SINGZ_NATIVE_JOBS must be an integer from 1 through 4" >&2; exit 1 ;; esac
 
@@ -82,6 +78,28 @@ case "$TARGET" in
 esac
 
 BUILD="$SRC/build-$TARGET"
+# No embedded web UI. This app runs llama-server headless for speech
+# recognition (src/main/qwen-asr.ts passes --no-webui) and never serves a page,
+# so the UI is dead weight - and fetching it was the one build step that needs
+# the network, which broke every desktop release and Linux package build:
+# llama.cpp downloads the UI from a Hugging Face bucket under the version
+# "b<LLAMA_BUILD_NUMBER>", that number is the commit count, and the shallow
+# fetch above leaves exactly one commit, so it asked for "b1". There is no such
+# UI, the script fell back to "latest", whose file list does not match what the
+# pinned sources validate, and the build died with "UI: missing required
+# asset(s)". With both options off there is no download and no npm run; the
+# sources compile with an empty asset table. That also makes the pin
+# irrelevant to the UI: SINGZ_LLAMA_REF may be a b<N> tag or a commit SHA and
+# nothing here derives a UI version from it.
+#
+# A build tree that an earlier run provisioned (CI caches .engines-src) can
+# still hold the downloaded dist/: the asset script embeds and validates
+# whatever is there, so a tree left by a failed run would keep failing with the
+# options off. Clear exactly what the UI step writes before configuring.
+UI_BUILD="$BUILD/tools/ui"
+rm -rf "$UI_BUILD/dist" "$UI_BUILD/ui-src" "$UI_BUILD/ui-gzip" \
+  "$UI_BUILD/dist.tar.gz" "$UI_BUILD/dist.tar.gz.sha256" \
+  "$UI_BUILD/.ui-stamp" "$UI_BUILD/.ui-embed.sha256"
 # llama.cpp turns HTTPS on by default (LLAMA_OPENSSL, CMakeLists.txt:144) and
 # links whatever OpenSSL it finds by absolute path — Homebrew's here. Useless
 # for a server this app only ever reaches on 127.0.0.1, and fatal on a machine
@@ -95,7 +113,7 @@ IGNORE="/opt/homebrew;/usr/local;/opt/local"
 # shellcheck disable=SC2086
 cmake -S "$SRC" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
   -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_CURL=OFF \
-  -DLLAMA_OPENSSL=OFF \
+  -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF \
   -DCMAKE_IGNORE_PREFIX_PATH="$IGNORE" -DCMAKE_IGNORE_PATH="$IGNORE" $EXTRA
 cmake --build "$BUILD" --parallel "$JOBS" --config Release --target llama-server
 

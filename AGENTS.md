@@ -71,8 +71,9 @@ reboots, credential access or external publication.
 - Provision a fresh checkout before app builds/runs/tests with
   `scripts/worktree-setup.sh` or `scripts/worktree-setup.sh --desktop-only`.
   Re-run after dependency changes; rebuild/verify the analyzer after native
-  analysis changes. Documentation edits and dependency-free tooling checks do
-  not require application setup. Never assume workspace creation ran bootstrap.
+  analysis changes. Setup also builds this checkout's capture addon.
+  Documentation edits and dependency-free tooling checks do not require
+  application setup. Never assume workspace creation ran bootstrap.
 - Keep dependencies, generated sources, build state, and project binaries local.
   Share npm/CocoaPods/compiler caches. Reuse third-party binaries only as local
   snapshots with matching revision, target, producer, and checksum receipts;
@@ -81,14 +82,12 @@ reboots, credential access or external publication.
   from `scripts/gpui-vendor.py`, which worktree setup runs. Edit a vendored crate in
   `vendor/<crate>`, then run `scripts/gpui-vendor.py --update-patch <crate>` and commit
   the patch and `vendor.lock`; never commit `vendor/` or hand-edit a `.patch`.
-- Serialize native builds/bootstrap across worktrees: use self-locking producers
-  or `node scripts/with-native-build-lock.mjs --owner <task> -- <command> <args>`.
-  Never forge tokens or split lock identity with task temp directories. Stop
-  older locking implementations before upgrading; prove the owner and its
-  descendants stopped before removing a stale lock.
-- Ordinary core/engine builds allow at most four compile edges; stricter producer
-  limits apply. Stop above the eight-clang-process ceiling. Keep compiler-cache
-  settings per build, never in machine config; see the development runbook.
+- Native builds in different worktrees may run in parallel; keep each build
+  within its compile-edge limit. Ordinary core/engine builds allow at most four
+  compile edges; stricter producer limits apply. Stop a build above eight clang
+  processes. Never run two of the same vendor producer (`vendor-llama.sh`,
+  `vendor-crispasr.sh`) at once. Keep compiler-cache settings per build, never
+  in machine config; see the development runbook.
 
 ## Verification and commits
 

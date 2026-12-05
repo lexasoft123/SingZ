@@ -57,6 +57,7 @@ interface Props {
   /** Song still open behind this page (Catalog view) — softens the hero copy. */
   openName?: string
   onBrowse: () => void
+  onTorrent: () => void
   onOpenProject: (songPath: string) => void
   onManageStorage: () => void
   /** Opens the app's one Log dialog — the sync writes into it like everything
@@ -73,6 +74,7 @@ export default function DropScreen({
   songName,
   openName,
   onBrowse,
+  onTorrent,
   onOpenProject,
   onManageStorage,
   onShowLog,
@@ -284,18 +286,28 @@ export default function DropScreen({
           <>
             <h1>{t('library.dropScreen.yourCatalog')}</h1>
             <p>{t('library.dropScreen.catalogHint', { song: openName })}</p>
-            <button type="button" className="pill ghost browse" onClick={onBrowse}>
-              {t('library.common.browseFiles')}
-            </button>
+            <div className="drop-actions">
+              <button type="button" className="pill ghost browse" onClick={onBrowse}>
+                {t('library.common.browseFiles')}
+              </button>
+              <button type="button" className="pill ghost browse" onClick={onTorrent}>
+                {t('library.dropScreen.getSongs')}
+              </button>
+            </div>
             <span className="drop-hint">{t('library.dropScreen.escHint')}</span>
           </>
         ) : (
           <>
             <h1>{t('library.dropScreen.dropASong')}</h1>
             <p>{t('library.dropScreen.dropHintDesc')}</p>
-            <button type="button" className="pill ghost browse" onClick={onBrowse}>
-              {t('library.common.browseFiles')}
-            </button>
+            <div className="drop-actions">
+              <button type="button" className="pill ghost browse" onClick={onBrowse}>
+                {t('library.common.browseFiles')}
+              </button>
+              <button type="button" className="pill ghost browse" onClick={onTorrent}>
+                {t('library.dropScreen.getSongs')}
+              </button>
+            </div>
             <span className="drop-hint">{t('library.dropScreen.dragHint')}</span>
           </>
         )}

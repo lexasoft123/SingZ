@@ -43,6 +43,7 @@ export const library: Translation<typeof en> = {
   "library.dropScreen.yourCatalog": "네 카탈로그",
   "library.dropScreen.catalogHint": "아래에서 프로젝트를 고르거나 이 창에 다른 노래를 놓으세요. 그때까지 “{song}”은 열린 상태로 유지됩니다.",
   "library.dropScreen.escHint": "또는 Esc을 누르면 노래로 돌아가게 됩니다",
+  "library.dropScreen.getSongs": "RuTracker에서 다운로드…",
   "library.dropScreen.dropASong": "노래 좀 들려줘",
   "library.dropScreen.dropHintDesc": "MP3, WAV, FLAC 또는 M4A  SingZ은 보컬, 드럼, 베이스 및 악기로 나뉘어 노래하는 동안 침묵할 수 있습니다.",
   "library.dropScreen.dragHint": "또는 이 창에 어디든 끌고",

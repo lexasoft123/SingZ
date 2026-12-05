@@ -1,3 +1,4 @@
+import { captureTapRequest, type BoxCaptureTapRequest, type BoxCaptureTapResult } from '../../shared/box-audio-diagnostics'
 import { realpath } from 'node:fs/promises'
 import { ipcMain, type IpcMainInvokeEvent, type WebContents } from 'electron'
 import { BoxControllerHub } from './controller'
@@ -7,7 +8,7 @@ import { BoxRoutingService } from './routing'
 import { BoxStateService } from './state'
 import { BoxStorageService } from './storage'
 import type { BoxPreferences, BoxQueueRef, BoxResult, BoxRetainedPlaybackRestore, BoxRetainedPlaybackSnapshot, BoxCecStatus } from '../../shared/box-contract'
-import type { BoxMicrophoneSelectionEdit, BoxMicrophoneSelectionResult, BoxMicrophoneSnapshot } from '../../shared/box-audio'
+import type { BoxMicrophoneLevels, BoxMicrophoneSelectionEdit, BoxMicrophoneSelectionResult, BoxMicrophoneSnapshot } from '../../shared/box-audio'
 import { retainedPlaybackSnapshot } from '../../shared/box-retained-playback'
 
 export type BoxBackend = ReturnType<typeof registerBoxIpc> extends infer T ? Exclude<T, null> : never
@@ -16,9 +17,11 @@ type BoxIpcOptions = {
   appVersion: string
   rendererURL: string
   socketPath?: string
-  microphones?: { snapshot(): Promise<BoxMicrophoneSnapshot>; setSelection(edit: BoxMicrophoneSelectionEdit): Promise<BoxMicrophoneSelectionResult> }
+  microphones?: { subscribeLevels?(listener: (value: BoxMicrophoneLevels) => Promise<void>): Promise<() => void> | (() => void); snapshot(): Promise<BoxMicrophoneSnapshot>; levels(): Promise<BoxMicrophoneLevels>; setSelection(edit: BoxMicrophoneSelectionEdit): Promise<BoxMicrophoneSelectionResult> }
   audioInputs: () => unknown
   audioHost: () => unknown
+  audioDiagnostics?: () => Promise<unknown>
+  captureTap?: (request: BoxCaptureTapRequest) => Promise<BoxCaptureTapResult>
   cecStatus?: () => BoxCecStatus
   retainedPlaybackSnapshot?: () => Promise<BoxRetainedPlaybackSnapshot>
   stopRetainedPlayback?: (expected: { epoch: string; generation: string }) => Promise<BoxRetainedPlaybackSnapshot>
@@ -69,7 +72,14 @@ export function registerBoxIpc(options: BoxIpcOptions) {
     }
   }
   const expectedRendererUrl = normalizeUrl(options.rendererURL)
-  const clearSender = (): void => controller.setCommandSender(null)
+  let meterSubscription = '', meterSequence = 0, meterVersion = 0
+  let stopMeter: (() => void) | undefined
+  let meterAck: { sequence: number; resolve(): void } | undefined
+  const clearMeter = (): void => {
+    ++meterVersion; meterSubscription = ''; stopMeter?.(); stopMeter = undefined
+    meterAck?.resolve(); meterAck = undefined
+  }
+  const clearSender = (): void => { clearMeter(); controller.setCommandSender(null) }
   const enableSender = (sender: WebContents): void => {
     controller.setCommandSender((envelope) => {
       if (attached === sender && !sender.isDestroyed()) sender.send('box:controller-command', envelope)
@@ -123,6 +133,34 @@ export function registerBoxIpc(options: BoxIpcOptions) {
       return retainedResult(() => options.restoreRetainedPlayback!(value))
     },
     'box:microphones': () => options.microphones ? retainedResult(() => options.microphones!.snapshot()) : failure('Microphone analysis unavailable.', 'unavailable'),
+    'box:microphone-levels-subscribe': async (event, [key]) => {
+      if (typeof key !== 'string' || !/^[a-zA-Z0-9-]{1,64}$/.test(key)) return failure('Invalid meter subscription.', 'invalid-command')
+      if (!options.microphones?.subscribeLevels) return failure('Unknown Box audio command', 'unavailable')
+      clearMeter(); meterSubscription = key
+      const version = meterVersion
+      const sender = event.sender
+      try {
+        const stop = await options.microphones.subscribeLevels(value => {
+          if (meterVersion !== version || meterSubscription !== key || attached !== sender || sender.isDestroyed()) return Promise.resolve()
+          return new Promise<void>(resolve => {
+            const sequence = ++meterSequence
+            meterAck = { sequence, resolve }
+            sender.send('box:microphone-levels-push', value, key, sequence)
+          })
+        })
+        if (meterVersion !== version || meterSubscription !== key) stop(); else stopMeter = stop
+        return { ok: true, value: null }
+      } catch (error) { if (meterVersion === version && meterSubscription === key) clearMeter(); return failure(String(error), 'unavailable') }
+    },
+    'box:microphone-levels-unsubscribe': (_event, [key]) => {
+      if (key === meterSubscription) clearMeter()
+      return { ok: true, value: null }
+    },
+    'box:microphone-levels-ack': (_event, [key, sequence]) => {
+      if (meterAck && key === meterSubscription && sequence === meterAck.sequence) { meterAck.resolve(); meterAck = undefined }
+      return { ok: true, value: null }
+    },
+    'box:microphone-levels': () => options.microphones ? retainedResult(() => options.microphones!.levels()) : failure('Microphone analysis unavailable.', 'unavailable'),
     'box:microphone-selection-set': (_event, [edit]) => options.microphones ? retainedResult(() => options.microphones!.setSelection(edit as BoxMicrophoneSelectionEdit)) : failure('Microphone analysis unavailable.', 'unavailable'),
     'box:routing-snapshot': () => routing.snapshot(),
     'box:routing-edit': (_event, [value]) => routing.edit(value),
@@ -133,11 +171,15 @@ export function registerBoxIpc(options: BoxIpcOptions) {
     'box:platform-command': (_event, [value]) => platform.command(value),
     'box:storage-snapshot': () => storage.snapshot(),
     'box:cache-remove': (_event, [value]) => storage.removeCachedProject(value as string),
+    'box:capture-tap': (_event, [request]) => options.captureTap
+      ? retainedResult(() => options.captureTap!(captureTapRequest(request)))
+      : failure('Independent audio diagnostics are unavailable.', 'unavailable'),
     'box:diagnostics': async () => {
       const inventories = await Promise.allSettled([
-        Promise.resolve().then(options.audioInputs), Promise.resolve().then(options.audioHost)
+        Promise.resolve().then(options.audioInputs), Promise.resolve().then(options.audioHost),
+        Promise.resolve().then(() => options.audioDiagnostics?.())
       ])
-      const [inputs, host] = inventories.map(result => result.status === 'fulfilled' ? result.value
+      const [inputs, host, diagnostics] = inventories.map(result => result.status === 'fulfilled' ? result.value
         : { ok: false, error: 'Audio service is unavailable.' })
       return {
         ok: true,
@@ -145,7 +187,7 @@ export function registerBoxIpc(options: BoxIpcOptions) {
           appVersion: options.appVersion,
           platform: process.platform,
           arch: process.arch,
-          audio: { inputs, host },
+          audio: { inputs, host, diagnostics },
           cec: options.cecStatus?.()
         }
       }

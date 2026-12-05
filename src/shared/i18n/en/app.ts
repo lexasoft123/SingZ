@@ -45,6 +45,21 @@ export const app = {
   'app.titlebar.renameSong': 'Rename song',
   'app.titlebar.logTooltip': 'What the app is doing under the hood — copy or save it when reporting a problem',
   'app.titlebar.log': 'Log',
+  // the always-there door to song downloads (RuTracker), beside Catalog. Idle it
+  // says getSongs; while the queue has work it becomes `downloads` plus a badge.
+  'app.titlebar.getSongs': 'Get songs',
+  'app.titlebar.getSongsTitle': 'Find a song and download it from RuTracker',
+  'app.titlebar.downloads': 'Downloads',
+  // the badge beside `downloads` while the whole queue is paused
+  'app.titlebar.downloadsPaused': 'Paused',
+  // {name}: the file being downloaded; {percent}: 0-100 whole number
+  'app.titlebar.downloadingTitle': 'Downloading “{name}” — {percent}%',
+  'app.titlebar.downloadsPausedTitle': 'Downloads are paused',
+  // {n}: how many finished songs are waiting to be opened
+  'app.titlebar.downloadsReadyTitle': 'Downloaded songs ready to open: {n}',
+  'app.titlebar.downloadsAttentionTitle': 'A download needs attention',
+  // {name}: the file that just finished
+  'app.titlebar.downloadFinished': '“{name}” finished downloading — open Downloads to add it to SingZ.',
   // the desktop Settings gear button — title AND aria-label both use this
   'app.titlebar.settings': 'Settings',
 
@@ -96,9 +111,6 @@ export const app = {
   'app.output.missingDefault': 'Saved playback device not connected — using the system default',
   "app.output.switchDenied": "SingZ wasn't allowed to switch playback devices — still on the previous one",
   'app.output.switchFailed': 'Could not switch to that device — still on the previous one',
-
-  // {message} is the monitor's own status text
-  'app.monitor.stopped': 'Headphone monitoring stopped: {message}',
 
   // native engine rejected a live control change and the UI rolled back — {error} is the raw error text
   'app.native.beatNotApplied': 'The native beat-grid update was not applied: {error}',

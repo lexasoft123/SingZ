@@ -43,6 +43,7 @@ export const library: Translation<typeof en> = {
   "library.dropScreen.yourCatalog": "Thư mục của anh.",
   "library.dropScreen.catalogHint": "Chọn một dự án dưới đây, hoặc bỏ một bài hát khác ở bất cứ nơi nào trong cửa sổ này   {song} vẫn được tải cho đến khi bạn làm.",
   "library.dropScreen.escHint": "hoặc nhấn Esc để quay lại bài hát của bạn",
+  "library.dropScreen.getSongs": "Tải từ RuTracker…",
   "library.dropScreen.dropASong": "Thả một bài hát.",
   "library.dropScreen.dropHintDesc": "MP3, WAV, FLAC hoặc M4A  SingZ chia nó thành giọng hát, trống, bass & nhạc cụ bạn có thể câm trong khi bạn hát.",
   "library.dropScreen.dragHint": "hoặc kéo nó vào bất cứ nơi nào trong cửa sổ này",

@@ -48,7 +48,7 @@ function fixture(t) {
   execFileSync('git', ['clone', '--no-checkout', '-q', moduleOrigin, path.join(root, 'third_party/loopz')])
   git(path.join(root, 'third_party/loopz'), 'checkout', '--detach', moduleRevision)
   fs.mkdirSync(path.join(root, 'scripts')); fs.mkdirSync(path.join(root, '.githooks')); fs.mkdirSync(path.join(root, 'mobile/android'), { recursive: true })
-  for (const name of ['native-build-lock.cjs', 'with-native-build-lock.mjs', 'assert-native-build-lock.cjs', 'install-git-hooks.cjs', 'check-staged-review.cjs', 'verify-zcore-submodule.py'])
+  for (const name of ['with-native-build-lock.mjs', 'install-git-hooks.cjs', 'check-staged-review.cjs', 'verify-zcore-submodule.py'])
     fs.copyFileSync(path.join(source, 'scripts', name), path.join(root, 'scripts', name))
   for (const name of fs.readdirSync(path.join(source, '.githooks')))
     fs.copyFileSync(path.join(source, '.githooks', name), path.join(root, '.githooks', name))
@@ -60,7 +60,6 @@ function fixture(t) {
   writeScript(path.join(root, 'scripts/vendor-analyze.sh'), `#!/bin/sh
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
-node "$root/scripts/assert-native-build-lock.cjs"
 mkdir -p "$root/vendor/$1"
 cat > "$root/vendor/$1/singz-analyze" <<'ANALYZER'
 #!/bin/sh
@@ -73,16 +72,20 @@ printf '%s\\n' fixture-current-hash > "$root/vendor/$1/singz-analyze.source-hash
   // isolates bootstrap's decision to share or discard a producer's verdict.
   for (const [engine, binary] of [['llama', 'llama-server'], ['crispasr', 'crispasr']])
     writeScript(path.join(root, `scripts/vendor-${engine}.sh`), `#!/bin/sh\n[ "$1" = --check-cache ] || exit 1\n[ -f "$3/vendor/$2/${binary}" ] && [ "$(cat "$3/vendor/$2/${binary}.receipt.json" 2>/dev/null)" = valid ]\n`)
+  writeScript(path.join(root, 'scripts/check-capture-addon.cjs'), `#!/usr/bin/env node
+if (require('fs').existsSync(process.env.ADDON_MATCH_FILE || '/nonexistent')) console.log('capture addon: matches this checkout')
+`)
   writeScript(path.join(bin, 'npm'), `#!/bin/sh
 set -eu
-node "$PWD/scripts/assert-native-build-lock.cjs"
+echo "$* jobs=\${SINGZ_NATIVE_JOBS:-}" >> "${path.join(dir, 'npm.log')}"
+[ "$1" = run ] && [ -z "\${ADDON_FAIL:-}" ] && exit 0
+[ "$1" = run ] && exit 1
 mkdir -p node_modules/electron
 printf '%s\\n' electron > node_modules/electron/path.txt
 `)
   writeScript(path.join(bin, 'cmake'), '#!/bin/sh\nexit 0\n')
   writeScript(path.join(bin, 'uname'), '#!/bin/sh\necho Darwin\n')
   const env = { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}` }
-  delete env.SINGZ_NATIVE_BUILD_LOCK_HELD
   const run = (args, extra = {}) => spawnSync('/bin/bash', [path.join(root, 'scripts/worktree-setup.sh'), ...args], { cwd: root, env: { ...env, ...extra }, encoding: 'utf8' })
   return { main, root, bin, dir, git, env, run }
 }
@@ -164,4 +167,64 @@ test('desktop setup locks npm, installs hooks, verifies local analyzer, and snap
   result = f.run(['--desktop-only'])
   assert.equal(result.status, 0, result.stderr + result.stdout)
   assert.equal(fs.existsSync(path.join(f.root, 'vendor/obsolete-target')), false)
+})
+
+test('setup builds the capture addon (<=4 jobs), reuses a matching one, and honours the opt-out', shellTests, t => {
+  const f = fixture(t), log = path.join(f.dir, 'npm.log'), calls = () => fs.readFileSync(log, 'utf8').split('\n').filter(l => l.startsWith('run capture:addon'))
+  let result = f.run(['--desktop-only'], { SINGZ_NATIVE_JOBS: '8' })
+  assert.equal(result.status, 0, result.stderr + result.stdout)
+  assert.deepEqual(calls(), ['run capture:addon jobs=4'])
+  assert.match(result.stdout, /capture addon verified/)
+  const match = path.join(f.dir, 'match')
+  fs.writeFileSync(match, '')
+  result = f.run(['--desktop-only'], { ADDON_MATCH_FILE: match })
+  assert.equal(result.status, 0, result.stderr + result.stdout)
+  assert.equal(calls().length, 1)
+  assert.match(result.stdout, /already matches this checkout/)
+  result = f.run(['--desktop-only'], { SINGZ_SETUP_SKIP_ADDON: '1' })
+  assert.equal(result.status, 0, result.stderr + result.stdout)
+  assert.equal(calls().length, 1)
+  assert.match(result.stdout, /capture addon skipped/)
+  result = f.run(['--desktop-only'], { ADDON_FAIL: '1' })
+  assert.equal(result.status, 1)
+  assert.match(result.stderr, /rerun: npm run capture:addon/)
+})
+
+test('macOS bootstrap finds node via the Darwin PATH fallbacks (nvm fixture) when PATH lacks it', shellTests, t => {
+  const f = fixture(t), isolated = path.join(f.dir, 'min-bin'), nvm = path.join(f.dir, 'nvm/versions/node/v20.0.0/bin')
+  fs.mkdirSync(isolated); fs.mkdirSync(nvm, { recursive: true })
+  for (const name of ['bash', 'dirname', 'git', 'head', 'sed', 'python3', 'ls', 'sort', 'tail', 'grep', 'awk', 'find', 'mkdir', 'rm', 'cp', 'mv', 'ln', 'env', 'cat', 'basename', 'diff', 'chmod', 'tr', 'wc', 'cut', 'printf']) {
+    try { fs.symlinkSync(execFileSync('/bin/sh', ['-c', `command -v ${name}`], { encoding: 'utf8' }).trim(), path.join(isolated, name)) } catch {}
+  }
+  for (const name of ['npm', 'cmake', 'uname']) fs.copyFileSync(path.join(f.bin, name), path.join(isolated, name))
+  fs.symlinkSync(execFileSync('/bin/sh', ['-c', 'command -v node'], { encoding: 'utf8' }).trim(), path.join(nvm, 'node'))
+  const env = { PATH: isolated, HOME: f.dir, NVM_DIR: path.join(f.dir, 'nvm') }
+  const result = f.run(['--desktop-only'], env)
+  assert.equal(result.status, 0, result.stderr + result.stdout)
+})
+
+// The setup's iOS mirror check must skip every zCore source the sync leaves out
+// on purpose, or a fresh checkout fails setup on a file that is correctly absent.
+function syncSourceExclusions(text) {
+  const filter = text.match(/copyTree\(join\(src, 'src'\)[\s\S]*?\n\s*!callbackDefinitions/)
+  assert.ok(filter, 'sync-singzcore.js src filter must remain present')
+  return [...filter[0].matchAll(/relative !== '([^']+)'/g)].map(match => `src/${match[1]}`)
+}
+
+function setupSourceExclusions(text) {
+  const filter = text.match(/const sourceFile = [\s\S]*?!callbackDefinitions/)
+  assert.ok(filter, 'worktree-setup.sh sourceFile filter must remain present')
+  return new Set([...filter[0].matchAll(/relative !== "([^"]+)"/g)].map(match => match[1]))
+}
+
+test('setup iOS mirror check skips every zCore source the sync deliberately leaves out', () => {
+  const sync = fs.readFileSync(path.join(source, 'mobile/scripts/sync-singzcore.js'), 'utf8').replace(/\r\n/g, '\n')
+  const setup = fs.readFileSync(setupSource, 'utf8').replace(/\r\n/g, '\n')
+  const excluded = syncSourceExclusions(sync)
+  assert.ok(excluded.includes('src/device/audio_buffer_ledger.cpp'))
+  const checked = setupSourceExclusions(setup)
+  for (const relative of excluded) assert.ok(checked.has(relative), `setup must skip ${relative}`)
+  // Negative control: the setup filter as it was before the ledger exclusion.
+  const old = setupSourceExclusions(setup.replace('relative !== "src/device/audio_buffer_ledger.cpp" &&', ''))
+  assert.ok(excluded.some(relative => !old.has(relative)))
 })

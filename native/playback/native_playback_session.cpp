@@ -1,4 +1,8 @@
 #include "native_playback_session.h"
+#include "shared_audio_service.h"
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 #if defined(SINGZ_BOX_LOOPZ_ROUTING)
 #include "box_routing_owner.h"
 #endif
@@ -359,6 +363,7 @@ struct PlaybackTransportCommand {
 // steady-clock instant, so the reader can say how stale the frame is without
 // a wall clock the two sides might not share.
 struct PlaybackPositionPublication {
+  PlaybackPresentationHistory presentationHistory;
   std::atomic<uint32_t> sequence{0};
   std::atomic<uint64_t> generation{0};
   std::atomic<uint32_t> state{
@@ -455,6 +460,8 @@ struct PreparedPlaybackTransport {
   // before any callback of this generation can run; never changed after, so
   // the callback reads a plain pointer. Shared, not borrowed: see the struct.
   std::shared_ptr<PlaybackPositionPublication> positionSink;
+  PlaybackPresentationEntry presentationCallback{};
+  uint32_t presentationHostOffsetFrames{0};
   uint64_t generation{0};
   int64_t initialProjectFrame{0};
   bool initialPaused{false};
@@ -469,6 +476,7 @@ struct PreparedPlaybackTransport {
   const zdsp::ScheduledCueEvent *cueEvents{nullptr};
   uint32_t cueEventCount{0};
   double playbackRate{1.0};
+  double presentationTransposeSemitones{0.0};
   uint64_t playbackRateQ32{zdsp::kProjectRateOneQ32};
   zdsp::ProcessorHandle timePitchProcessor{};
   SignalsmithTimePitchLoopPlan initialTimePitchLoopPlan{};
@@ -507,6 +515,7 @@ struct PreparedPlaybackTransport {
       NativePlaybackTransportState::Stopped};
   int64_t callbackProjectFrame{0};
   uint32_t callbackProjectFractionQ32{0};
+  uint64_t initialContinuousFrame{0};
   uint64_t callbackContinuousFrame{0};
   bool callbackLoopEnabled{false};
   int64_t callbackLoopStart{0};
@@ -926,7 +935,7 @@ struct PreparedPlaybackTransport {
     callbackState = NativePlaybackTransportState::Stopped;
     callbackProjectFrame = initialProjectFrame;
     callbackProjectFractionQ32 = 0;
-    callbackContinuousFrame = 0;
+    callbackContinuousFrame = initialContinuousFrame;
     landingPending = landingProjectFrame > 0;
     callbackLoopEnabled = false;
     callbackLoopStart = 0;
@@ -947,7 +956,7 @@ struct PreparedPlaybackTransport {
     callbackLoopCount = 0;
     callbackSeekCount = 0;
     callbackDiscontinuities = 0;
-    callbackProjectionAnchorContinuousFrame = 0;
+    callbackProjectionAnchorContinuousFrame = initialContinuousFrame;
     callbackLastBoundary = zdsp::DiscontinuityReason::None;
     callbackTimePitchBoundaryPrepared = false;
     // Both diagnostics describe THIS generation. Left unreset they carry the
@@ -973,10 +982,62 @@ struct PreparedPlaybackTransport {
                commandWrite.load(std::memory_order_acquire);
   }
 
+  // Shared by rendered transport slices and quiet-skipped paused callbacks.
+  // Both journals keep their existing bounded, allocation-free append paths.
+  void recordPresentationSlice(const AudioHostRenderBlock &block,
+                               uint32_t offset, [[maybe_unused]] uint32_t frames,
+                               bool advancesProject, bool discontinuity,
+                               bool finalSlice) noexcept {
+    // Stage ordinary scalars across transport slices; publish exactly ONCE
+    // per hardware callback, even for a one-frame loop. The journal is owned
+    // by the session's shared publication, so tempo graph swaps keep history.
+    // The router's incoming subblock keeps the hardware callback timestamp.
+    // Account for its prefix exactly once, or both halves of an interior seam
+    // publish the same host timestamp and the journal sees a clock restart.
+    if (offset == 0 || presentationCallback.generation != generation) {
+      presentationCallback = {};
+      presentationCallback.hostTimeNs = block.callbackHostTimeNs +
+          static_cast<uint64_t>(double(presentationHostOffsetFrames + offset) * 1.e9 / block.sampleRate);
+      presentationHostOffsetFrames = 0;
+      presentationCallback.frames = block.frames - offset;
+      presentationCallback.sampleRate = block.sampleRate;
+      presentationCallback.projectFrame = static_cast<double>(callbackProjectFrame) +
+          static_cast<double>(callbackProjectFractionQ32) / 4294967296.0;
+      presentationCallback.rate = advancesProject ? playbackRate : 0.0;
+      presentationCallback.transposeSemitones = presentationTransposeSemitones;
+      presentationCallback.generation = generation;
+      presentationCallback.continuousFrame = callbackContinuousFrame;
+      presentationCallback.seekCount = callbackSeekCount;
+      presentationCallback.loopCount = callbackLoopCount;
+      presentationCallback.paused = !advancesProject;
+    } else if (discontinuity ||
+               advancesProject == presentationCallback.paused) {
+      presentationCallback.nonAffine = true;
+    }
+    if (finalSlice && positionSink != nullptr) {
+      presentationCallback.nonAffine = presentationCallback.nonAffine ||
+          callbackSeekCount != presentationCallback.seekCount ||
+          callbackLoopCount != presentationCallback.loopCount;
+      presentationCallback.seekCount = callbackSeekCount;
+      presentationCallback.loopCount = callbackLoopCount;
+      positionSink->presentationHistory.append(presentationCallback);
+    }
+
+#if defined(SINGZ_BOX_LOOPZ_ROUTING)
+    recordBoxSongSlice((block.outputClockMaster && block.outputTimestampValid
+                           ? block.outputHostTimeNs : block.callbackHostTimeNs) +
+                           uint64_t(offset) * 1000000000ull / 48000,
+                       frames, generation, callbackProjectFrame,
+                       callbackProjectFractionQ32, playbackRateQ32,
+                       advancesProject ? 1u : 0u, callbackSeekCount);
+#endif
+  }
+
   /* Render thread. A skipped block still moves the stream clock and the
      published telemetry exactly as a rendered, paused block does. */
-  void skipBlock(uint32_t frames) noexcept {
-    callbackContinuousFrame += frames;
+  void skipBlock(const AudioHostRenderBlock &block) noexcept {
+    recordPresentationSlice(block, 0, block.frames, false, false, true);
+    callbackContinuousFrame += block.frames;
     publishTelemetry();
   }
 
@@ -1445,6 +1506,15 @@ struct PreparedPlaybackTransport {
         deactivateSignalsmithTimePitchLoop(timePitchProcessor);
         break;
       case PlaybackTransportCommandKind::Reanchor:
+        // Priming runs off RT while this source can keep rendering. A plan
+        // for an older position must never rewind a healthy source. A wedged
+        // renderer has not advanced, so its exact prepared recovery still lands.
+        if (command.reanchorPlan.valid() &&
+            (callbackProjectFrame != command.projectFrame ||
+             callbackProjectFractionQ32 != command.projectFractionQ32)) {
+          discardSignalsmithTimePitchReanchor(timePitchProcessor, command.reanchorPlan);
+          break;
+        }
         if (command.reanchorPlan.valid()) {
           callbackProjectFrame = command.projectFrame;
           callbackProjectFractionQ32 = command.projectFractionQ32;
@@ -2042,13 +2112,10 @@ struct PreparedPlaybackTransport {
     if (slice->discontinuity.reason != zdsp::DiscontinuityReason::None)
       callbackTimePitchBoundaryPrepared = false;
 
-#if defined(SINGZ_BOX_LOOPZ_ROUTING)
-    recordBoxSongSlice(block.callbackHostTimeNs +
-                           uint64_t(offset) * 1000000000ull / 48000,
-                       frames, generation, callbackProjectFrame,
-                       callbackProjectFractionQ32, playbackRateQ32,
-                       advancesProject ? 1u : 0u, callbackSeekCount);
-#endif
+    recordPresentationSlice(
+        block, offset, frames, advancesProject,
+        slice->discontinuity.reason != zdsp::DiscontinuityReason::None,
+        frames == remaining);
     callbackContinuousFrame += frames;
     if (advancesProject) {
       if (!advancePosition(frames)) {
@@ -2887,6 +2954,8 @@ struct PreparedPlaybackGraph {
         preparedStartProjectFrame(startProjectFrame),
         initialTransport(std::move(initialTransport)), testHooks(hooks) {
     referenceGainIntent=initialReference.value_or(cuePlan==nullptr?0.F:cuePlan->volume);
+    transport.initialContinuousFrame =
+        hooks == nullptr ? 0 : hooks->initialContinuousFrame;
     (void)rateToQ32(rate, &playbackRateQ32);
     timePitchCorrectionSemitones = static_cast<float>(
         transpose - 12.0 * std::log2(rate));
@@ -2967,8 +3036,7 @@ struct PreparedPlaybackGraph {
   }
   static void quietSkipped(void *context,
                            const AudioHostRenderBlock &block) noexcept {
-    static_cast<PreparedPlaybackGraph *>(context)->transport.skipBlock(
-        block.frames);
+    static_cast<PreparedPlaybackGraph *>(context)->transport.skipBlock(block);
   }
   void armQuietSkip() noexcept {
     callback.quietContext = this;
@@ -2983,6 +3051,25 @@ struct PreparedPlaybackGraph {
   uint32_t outputChannels{0};
   uint32_t maximumFrames{0};
   float masterGain{1.0F};
+  bool serviceOwnsMasterGain{false};
+  NativePlaybackSession::OutputMeter serviceOutputMeter() const noexcept {
+    return {true, transportGeneration,
+            callback.serviceOutputPeak.load(std::memory_order_relaxed),
+            callback.serviceOutputClippedBlocks.load(std::memory_order_relaxed),
+            callback.serviceOutputRms.load(std::memory_order_relaxed)};
+  }
+  float graphMasterGain() const noexcept {
+    return serviceOwnsMasterGain ? 1.0F : masterGain;
+  }
+  bool bypassGraphOutputLimiter() const noexcept {
+    // App attenuation must precede the one final safety ceiling.
+    return serviceOwnsMasterGain;
+  }
+  zdsp::BuiltinNodeKind graphOutputLimiterKind() const noexcept {
+    // Meter-only processing bypasses the ceiling without silencing telemetry.
+    return bypassGraphOutputLimiter() ? zdsp::BuiltinNodeKind::PeakRms
+                                      : zdsp::BuiltinNodeKind::SafetyLimiter;
+  }
   float masterGraphTrim{1.0F};
   uint64_t masterGainNodeId{0};
   float referenceGainIntent{0.F},referenceGraphTrim{1.F};
@@ -3147,7 +3234,7 @@ struct PreparedPlaybackGraph {
                 : lane.gain *
                       lane.graphGainTrim *
                       (lane.trainingSelected ? trainingGain : 1.0F) *
-                      masterGain * masterGraphTrim;
+                      graphMasterGain() * masterGraphTrim;
         if (laneGain == 0.0F)
           continue;
         const uint64_t elapsed = static_cast<uint64_t>(projectFrame);
@@ -3284,7 +3371,7 @@ struct PreparedPlaybackGraph {
     graphContext.hasReference = cuePlan != nullptr;
     graphContext.hasTraining = training.has_value();
     graphContext.needsTimePitch = hasTimePitch;
-    graphContext.masterGain = masterGain;
+    graphContext.masterGain = graphMasterGain();
     graphContext.referenceGain = referenceGainIntent;
     graphContext.lanes.reserve(lanes.size());
     for (const Lane &lane : lanes)
@@ -3629,7 +3716,7 @@ struct PreparedPlaybackGraph {
                      value.binding->kind == "song-master") {
             masterGainNodeId = value.id;
             masterGraphTrim = trim;
-            value0 = masterGain * trim;
+            value0 = graphMasterGain() * trim;
           } else if (value.binding.has_value() &&
                      value.binding->kind == "reference-gain") {
             referenceGainNodeId=value.id;referenceGraphTrim=trim;
@@ -3663,6 +3750,20 @@ struct PreparedPlaybackGraph {
           kind = zdsp::BuiltinNodeKind::SafetyLimiter;
           value0 = static_cast<float>(parameter(value, "ceiling", 1.0));
           flags = zdsp::GraphNodeFlagMayProcessInPlace;
+          // Only the limiter feeding physical output is replaced by the
+          // service ceiling; authored internal limiter effects stay active.
+          if (std::any_of(materialized.graph.connections.begin(),
+                          materialized.graph.connections.end(),
+                          [&](const auto& edge) {
+                            if (edge.sourceNode.value != value.id) return false;
+                            return std::any_of(materialized.graph.nodes.begin(),
+                                               materialized.graph.nodes.end(),
+                                [&](const auto& destination) {
+                                  return destination.document.id == edge.destinationNode.value &&
+                                      destination.kind == NativePlaybackGraphMaterializedKind::PhysicalOutput;
+                                });
+                          }))
+            kind = graphOutputLimiterKind();
           break;
         case NativePlaybackGraphMaterializedKind::PlaceholderBypass:
           kind = zdsp::BuiltinNodeKind::Gain;
@@ -3854,6 +3955,7 @@ struct PreparedPlaybackGraph {
     zdsp::initializeGraphRunner(&runner, &publisher, {}, &parameters, nullptr,
                                 &diagnostics);
     runnerInitialized = true;
+    transport.presentationTransposeSemitones = transposeSemitones;
     transport.initialize(transportGeneration, preparedStartProjectFrame,
                          cuePlan == nullptr ? 0 : cuePlan->landingProjectFrame,
                          initialTransport,
@@ -4103,7 +4205,7 @@ struct PreparedPlaybackGraph {
     addConfig(zdsp::BuiltinNodeKind::Mix, kSongMixNode, outputChannels,
               static_cast<uint32_t>(lanes.size()), 0.0F);
     addConfig(zdsp::BuiltinNodeKind::Gain, kSongGainNode, outputChannels, 1,
-              masterGain);
+              graphMasterGain());
     if (hasReference) {
       addConfig(zdsp::BuiltinNodeKind::ChannelMap, kCueMapNode, 1, 1, 0.0F);
       finalConfigs[2].channelMatrix = cueMatrix.data();
@@ -4114,7 +4216,7 @@ struct PreparedPlaybackGraph {
       addConfig(zdsp::BuiltinNodeKind::Gain, kOutputGainNode, outputChannels, 1,
                 1.0F);
     }
-    addConfig(zdsp::BuiltinNodeKind::SafetyLimiter, kLimiterNode,
+    addConfig(graphOutputLimiterKind(), kLimiterNode,
               outputChannels, 1, kNativePlaybackLimiterCeiling);
 
     std::array<zdsp::ProcessorHandle, 7> finalProcessors{};
@@ -4386,6 +4488,7 @@ struct PreparedPlaybackGraph {
     zdsp::initializeGraphRunner(&runner, &publisher, {}, &parameters, nullptr,
                                 &diagnostics);
     runnerInitialized = true;
+    transport.presentationTransposeSemitones = transposeSemitones;
     transport.initialize(transportGeneration, preparedStartProjectFrame,
                          cuePlan == nullptr ? 0 : cuePlan->landingProjectFrame,
                          initialTransport,
@@ -4461,6 +4564,7 @@ struct PreparedPlaybackGraph {
   }
 
   bool enqueueMaster(float value) noexcept {
+    if (serviceOwnsMasterGain) return true;
     return masterGainNodeId != 0 &&
            enqueueGain({masterGainNodeId}, value * masterGraphTrim);
   }
@@ -5271,6 +5375,7 @@ struct NativePlaybackSession::Impl {
   std::atomic<uint64_t> cancelledThrough{0};
   NativePlaybackState state{NativePlaybackState::Unloaded};
   NativePlaybackPrepareConfig preparedConfig{};
+  bool serviceMasterMeterUsed{false};
   AudioHostStatus lastHost{};
   AudioHostTerminalCause lastTerminal{};
   std::string lastError;
@@ -5469,13 +5574,14 @@ struct NativePlaybackSession::Impl {
                                                context->landingContinuousFrame);
   }
 
-  static void swapLand(void *opaque, uint32_t) noexcept {
+  static void swapLand(void *opaque, uint32_t outgoingFrames) noexcept {
     auto *context = static_cast<PlaybackRenderShared::SwapContext *>(opaque);
     // Exact means the clock is where the anchor was filled for — the
     // prediction proved right — whatever stream frame that happened on.
     const bool exact = context->incoming->adoptClock(
         *context->outgoing, context->exactRequested, context->predictedFrame,
         context->predictedFractionQ32);
+    context->incoming->presentationHostOffsetFrames = outgoingFrames;
     if (context->exactRequested && !exact && context->lateLandings != nullptr)
       context->lateLandings->fetch_add(1u, std::memory_order_relaxed);
   }
@@ -6400,6 +6506,12 @@ NativePlaybackSession::prepare(NativePlaybackPrepareConfig config,
     return failPreparation(NativePlaybackError::InvalidConfiguration,
                            "Native playback configuration is invalid");
   }
+  AudioHostConfig retainedRoute;
+  retainedRoute.outputDeviceUid=config.outputDeviceUid;retainedRoute.outputChannels=config.outputChannels;
+  retainedRoute.requestedSampleRate=config.requestedSampleRate;retainedRoute.exclusive=config.exclusive;
+  // Allocate the replacement graph for the retained host BEFORE materializing
+  // DSP. Merely accepting a larger host at open would leave graph storage short.
+  config.maximumFrames=std::max(config.maximumFrames,sharedAudioService().retainedPlaybackCapacity(retainedRoute));
   const double timePitchCorrection =
       config.transposeSemitones - 12.0 * std::log2(config.playbackRate);
   const bool needsTimePitch =
@@ -6921,6 +7033,14 @@ NativePlaybackSession::prepare(NativePlaybackPrepareConfig config,
       config.masterGain, config.referenceGainOverride, config.playbackRate, config.transposeSemitones,
       preparedStartProjectFrame,
       config.initialTransport, generation, impl_->testHooks);
+  prepared->serviceOwnsMasterGain = config.serviceOwnsMasterGain;
+  if (config.serviceOwnsMasterGain) {
+    auto& meter = sharedAudioService().masterMeterState();
+    prepared->callback.serviceMeterPeakTarget = &meter.songPeak;
+    prepared->callback.serviceMeterRmsTarget = &meter.songRms;
+    prepared->callback.serviceMeterClipTarget = &meter.songClips;
+    prepared->callback.serviceMeterResetEpoch = &meter.resetEpoch;
+  }
   prepared->laneDecodeFallback = laneDecodeFallback;
   // Handed over BEFORE prepare(): the source nodes built there point into this
   // group's windows, so the graph must already own it. Starting the feeder
@@ -7056,6 +7176,7 @@ NativePlaybackSession::prepare(NativePlaybackPrepareConfig config,
       impl_->prepared->router = impl_->router;
       publishPlaybackQuarantineRetainedBytes(impl_->prepared->retainedBytes);
       impl_->preparedConfig = std::move(config);
+      impl_->serviceMasterMeterUsed = impl_->prepared->serviceOwnsMasterGain;
       impl_->state = NativePlaybackState::Prepared;
       // Preparing a new generation has not touched AudioHost. Publish a fresh
       // per-generation baseline rather than the provider's previous stopped
@@ -7319,6 +7440,7 @@ NativePlaybackSession::armSwap(NativePlaybackPrepareConfig config,
       impl_->activeGeneration.store(generation, std::memory_order_release);
       impl_->liveBehindLatest = 0;
       impl_->preparedConfig = std::move(config);
+      impl_->serviceMasterMeterUsed = impl_->prepared->serviceOwnsMasterGain;
       // The stream is this generation's now: every physical-ownership marker
       // names it, so stop and cleanup prove quiescence against the right one.
       impl_->openInvocationGeneration = generation;
@@ -7515,6 +7637,8 @@ NativePlaybackResult NativePlaybackSession::openOutput(
                                  : NativePlaybackError::HostFailure,
                    generation, impl_->state, impl_->lastError);
   }
+  if (impl_->prepared->serviceOwnsMasterGain)
+    sharedAudioService().setMasterGain(impl_->prepared->masterGain);
   impl_->state = NativePlaybackState::OutputOpen;
   impl_->lastHost = impl_->host.status();
   impl_->lastTerminal = {};
@@ -8240,6 +8364,8 @@ NativePlaybackSession::reanchorTransport(uint64_t generation) {
       return failure(NativePlaybackError::GraphFailure, generation, impl_->state,
                      "The playback clock reanchor could not be prepared off RT");
   }
+  if (impl_->testHooks && impl_->testHooks->afterReanchorPrime)
+    impl_->testHooks->afterReanchorPrime(impl_->testHooks->context);
   if (!impl_->prepared->transport.reanchor(
           anchor.projectFrame, anchor.projectFractionQ32, timePitchPlan))
     return failure(NativePlaybackError::QueueFull, generation, impl_->state,
@@ -8609,6 +8735,8 @@ NativePlaybackResult NativePlaybackSession::setMasterGain(uint64_t generation,
                    "The bounded playback parameter queue is full");
   }
   impl_->prepared->masterGain = gain;
+  if (impl_->prepared->serviceOwnsMasterGain)
+    sharedAudioService().setMasterGain(gain);
   return impl_->success(generation);
 }
 
@@ -8892,8 +9020,8 @@ NativePlaybackStatus NativePlaybackSession::status() const {
       // Never leave the legacy graph-latency projection behind an unavailable
       // routed clock; the Box output path supersedes it entirely.
       result.audibleProjectFrame = projected.available ? projected.projectFrame : 0;
-      result.devicePresentationLatencyFrames = projected.routeDelayFrames;
-      result.totalPresentationLatencyFrames = projected.routeDelayFrames + graphLatency;
+      result.devicePresentationLatencyFrames = projected.presentationLatencyFrames;
+      result.totalPresentationLatencyFrames = projected.presentationLatencyFrames + graphLatency;
       result.presentationLatencyFrames = result.totalPresentationLatencyFrames;
       result.audibleFrames = projected.available &&
           result.renderedFrames > result.totalPresentationLatencyFrames
@@ -8928,8 +9056,14 @@ NativePlaybackStatus NativePlaybackSession::status() const {
         impl_->prepared->preparedStartProjectFrame;
     result.retainedBytes += impl_->prepared->retainedBytes;
     result.graphArenaBytes = impl_->prepared->graphArenaBytes;
-    result.outputPeak = rendering->callback.outputPeak.load(std::memory_order_relaxed);
-    result.outputClippedBlocks = rendering->callback.outputClippedBlocks.load(std::memory_order_relaxed);
+    if (rendering->serviceOwnsMasterGain) {
+      const auto meter = rendering->serviceOutputMeter();
+      result.outputPeak = meter.peak;
+      result.outputClippedBlocks = meter.clippedBlocks;
+    } else {
+      result.outputPeak = rendering->callback.outputPeak.load(std::memory_order_relaxed);
+      result.outputClippedBlocks = rendering->callback.outputClippedBlocks.load(std::memory_order_relaxed);
+    }
     result.masterGain = impl_->prepared->masterGain;
     result.referenceGain = impl_->prepared->referenceGain;
     result.trainingEnabled = impl_->prepared->trainingEnabled;
@@ -8997,6 +9131,12 @@ NativePlaybackStatus NativePlaybackSession::status() const {
       }
       result.lanes.push_back(std::move(laneStatus));
     }
+  }
+  if (rendering == nullptr && impl_->serviceMasterMeterUsed) {
+    const auto meter = sharedAudioService().outputMeter();
+    result.outputPeak = meter.peak;
+    // No graph means no per-generation clipping window.
+    result.outputClippedBlocks = 0;
   }
   return result;
 }
@@ -9071,11 +9211,43 @@ NativePlaybackSession::lanePeaks(uint64_t generation) const {
   return result;
 }
 
+PlaybackPresentationQuery
+NativePlaybackSession::presentationQuery(uint64_t hostTimeNs) const {
+  // Ordinary audio-process control thread only. The RT writer never takes
+  // this lock. It protects graph lifetime while latency is read below.
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+  if (impl_->prepared == nullptr) return {};
+  auto result = impl_->position->presentationHistory.query(hostTimeNs);
+  const auto *graph = impl_->renderingGraph();
+  if (graph == nullptr ||
+      (result.latestGeneration != graph->transportGeneration &&
+       result.latestGeneration != impl_->prepared->transportGeneration)) return {};
+  // A landed graph can precede the control thread's retirement poll. Prefer
+  // the queried generation while it is retained, then the latest journal
+  // generation, rather than reporting the outgoing graph's latency forever.
+  if (result.generation == impl_->prepared->transportGeneration ||
+      result.latestGeneration == impl_->prepared->transportGeneration)
+    graph = impl_->prepared.get();
+  if (impl_->retiringSwap != nullptr &&
+      result.generation == impl_->retiringSwap->transportGeneration)
+    graph = impl_->retiringSwap.get();
+  const auto host = impl_->hostMutationActive() ? impl_->host.status() : impl_->lastHost;
+  result.outputLatencyFrames = presentationLatencyFrames(host.latency);
+  result.graphLatencyFrames = graph->graphLatencyFrames;
+  return result;
+}
+
 NativePlaybackSession::OutputMeter NativePlaybackSession::outputMeter() const noexcept {
   try {
     std::unique_lock<std::mutex> lock(impl_->mutex, std::try_to_lock);
     if (!lock.owns_lock()) return {};
     const auto *graph = impl_->renderingGraph();
+    if (graph != nullptr && graph->serviceOwnsMasterGain)
+      return graph->serviceOutputMeter();
+    if (graph == nullptr && impl_->serviceMasterMeterUsed) {
+      const auto meter = sharedAudioService().outputMeter();
+      return {true, 0, meter.peak, 0, meter.rms};
+    }
     if (graph == nullptr || graph->callback.outputLimiter.state == nullptr) return {};
     return {true, graph->transportGeneration,
             graph->callback.outputPeak.load(std::memory_order_relaxed),

@@ -43,6 +43,7 @@ export const library: Translation<typeof en> = {
   "library.dropScreen.yourCatalog": "Katalog awak.",
   "library.dropScreen.catalogHint": "Pilih projek di bawah, atau letakkan lagu lain di mana sahaja di tingkap ini   {song} kekal dimuat sehingga anda melakukannya.",
   "library.dropScreen.escHint": "atau tekan Esc untuk kembali ke lagu anda",
+  "library.dropScreen.getSongs": "Muat turun daripada RuTracker…",
   "library.dropScreen.dropASong": "Tembak lagu.",
   "library.dropScreen.dropHintDesc": "MP3, WAV, FLAC atau M4A  SingZ membahagikan ia menjadi vokal, drum, bass & instrumen yang boleh anda mati semasa anda menyanyi.",
   "library.dropScreen.dragHint": "atau seret ke mana-mana di dalam tingkap ini",

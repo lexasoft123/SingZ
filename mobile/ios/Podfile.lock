@@ -2291,12 +2291,15 @@ PODS:
   - SingzPlaybackSession (0.1.0):
     - SingzCore
     - SingzDspRuntime
+  - SingzTorrent (1.0.0):
+    - React-Core
   - Yoga (0.0.0)
 
 DEPENDENCIES:
   - FBLazyVector (from `../node_modules/react-native/Libraries/FBLazyVector`)
   - FolderAccess (from `./FolderAccess`)
   - hermes-engine (from `../node_modules/react-native/sdks/hermes-engine/hermes-engine.podspec`)
+  - onnxruntime-c (from `./onnxruntime-c.podspec.json`)
   - RCTDeprecation (from `../node_modules/react-native/ReactApple/Libraries/RCTFoundation/RCTDeprecation`)
   - RCTRequired (from `../node_modules/react-native/Libraries/Required`)
   - RCTSwiftUI (from `../node_modules/react-native/ReactApple/RCTSwiftUI`)
@@ -2381,11 +2384,8 @@ DEPENDENCIES:
   - SingzDeviceCallback (from `./SingzDeviceCallback`)
   - SingzDspRuntime (from `./SingzDspRuntime`)
   - SingzPlaybackSession (from `./SingzPlaybackSession`)
+  - SingzTorrent (from `./SingzTorrent`)
   - Yoga (from `../node_modules/react-native/ReactCommon/yoga`)
-
-SPEC REPOS:
-  trunk:
-    - onnxruntime-c
 
 EXTERNAL SOURCES:
   FBLazyVector:
@@ -2395,6 +2395,8 @@ EXTERNAL SOURCES:
   hermes-engine:
     :podspec: "../node_modules/react-native/sdks/hermes-engine/hermes-engine.podspec"
     :tag: hermes-v250829098.0.16
+  onnxruntime-c:
+    :podspec: "./onnxruntime-c.podspec.json"
   RCTDeprecation:
     :path: "../node_modules/react-native/ReactApple/Libraries/RCTFoundation/RCTDeprecation"
   RCTRequired:
@@ -2561,6 +2563,8 @@ EXTERNAL SOURCES:
     :path: "./SingzDspRuntime"
   SingzPlaybackSession:
     :path: "./SingzPlaybackSession"
+  SingzTorrent:
+    :path: "./SingzTorrent"
   Yoga:
     :path: "../node_modules/react-native/ReactCommon/yoga"
 
@@ -2568,7 +2572,7 @@ SPEC CHECKSUMS:
   FBLazyVector: 3c3be9a019176b5699455f7f66c5444b78a411c6
   FolderAccess: 8daef3b6807cad2d8aab7a96c10cb459b6c09800
   hermes-engine: 6a26e94b4a974cbadc751eed9caa12624c38f226
-  onnxruntime-c: 36ca0f2cdbc89c6b330ec5287c3faf5ca6ed394d
+  onnxruntime-c: 4b166036b1011f57c2ee9fc380fef84c634a9da1
   RCTDeprecation: bccb6545c26db881ecddfd83a3f9ea82aba1605f
   RCTRequired: b2f74764d596fc0051f00fee94b49bf41a6f7f5a
   RCTSwiftUI: c6d6a31b849b9dfa64c33b55dc91ac15dd55774c
@@ -2651,9 +2655,10 @@ SPEC CHECKSUMS:
   SingzCore: 866426ab85db8e88dda8b9ce476d096b36a3c30c
   SingzDeviceCallback: 34dbf61665b0e42edc7880f58f18fd01a7c6cc17
   SingzDspRuntime: edd3662e17eea69477fa9ee2dd2b3abcb54e8df8
-  SingzPlaybackSession: 189a7474bb5c402469a6db082d4f855e9c6ae4c6
+  SingzPlaybackSession: 13519bcf87d36889c81aa7ae9c445d54206b1029
+  SingzTorrent: c7438a4fbf2f0016c6a26ae75fb2938f83be82ce
   Yoga: 9891cfb1c680f64de9c41b09e7453dea33454d2b
 
-PODFILE CHECKSUM: 314f029afbb9bc097ce34aab0b3e6f45b1d07d64
+PODFILE CHECKSUM: f38c097f7d82e64bc3ae17f78db30abe294b1362
 
 COCOAPODS: 1.17.0

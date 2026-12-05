@@ -1,5 +1,6 @@
+import type { BoxCaptureTapRequest, BoxCaptureTapResult } from './box-audio-diagnostics'
 import type { DesktopPlaybackStatus, LyricLine, ProjectGraphPayload, ProjectInfo, ProjectListItem } from './types'
-import type { BoxMicrophoneSelectionEdit, BoxMicrophoneSelectionResult, BoxMicrophoneSnapshot } from './box-audio'
+import type { BoxMicrophoneLevels, BoxMicrophoneSelectionEdit, BoxMicrophoneSelectionResult, BoxMicrophoneSnapshot } from './box-audio'
 
 export type BoxRetainedPlaybackRestore = {
   epoch: string
@@ -156,6 +157,7 @@ export type BoxAPI = {
   storageSnapshot(): Promise<BoxResult<BoxStorageSnapshot>>
   removeCachedProject(dir: string): Promise<BoxResult<null>>
   diagnostics(): Promise<BoxResult<BoxDiagnostics>>
+  captureTap(request: BoxCaptureTapRequest): Promise<BoxResult<BoxCaptureTapResult>>
   retainedPlaybackSnapshot(): Promise<BoxResult<BoxRetainedPlaybackSnapshot>>
   stopRetainedPlayback(expected: { epoch: string; generation: string }): Promise<BoxResult<BoxRetainedPlaybackSnapshot>>
   restoreRetainedPlayback(expected: { epoch: string; generation: string }): Promise<BoxResult<BoxRetainedPlaybackRestore>>
@@ -163,6 +165,15 @@ export type BoxAPI = {
   routingEdit(edit: { expected: { epoch: string; generation: string }; commands: unknown[] }): Promise<BoxResult<BoxRoutingState>>
   /** Host-owned microphone analysis: read-only snapshot (levels, pitch, phase, selection). */
   microphones(): Promise<BoxResult<BoxMicrophoneSnapshot>>
+  /** Enables bounded developer tracing; absent in normal operation. */
+  meterTraceEnabled?: true
+  /** Level-only read for visible meters, frame-aligned and capped at 30 Hz. */
+  microphoneLevels(): Promise<BoxResult<BoxMicrophoneLevels>>
+  /** Optional push extension; old preload/host versions retain fast reads. */
+  subscribeMicrophoneLevels?(subscription: string): Promise<BoxResult<null>>
+  unsubscribeMicrophoneLevels?(subscription: string): Promise<BoxResult<null>>
+  ackMicrophoneLevels?(subscription: string, sequence: number): Promise<BoxResult<null>>
+  onMicrophoneLevels?(callback: (value: BoxMicrophoneLevels, subscription: string, sequence: number) => void): () => void
   /** Revision compare-and-set of the persisted input selection; applies immediately. */
   setMicrophoneSelection(edit: BoxMicrophoneSelectionEdit): Promise<BoxResult<BoxMicrophoneSelectionResult>>
   phoneStart(): Promise<BoxResult<BoxPhoneState>>
@@ -184,6 +195,14 @@ export type BoxRoutingMeter = {
   frames: number
   peak: number[]
   rms: number[]
+}
+export type BoxHistoryReadObservation = {
+  valid: boolean; outsideBand: boolean
+  observations: string; bandExits: string; reanchors: string; generationChanges: string
+  windowObservations: string; appendFrames: number
+  headroomFrames: number; minimumFrames: number; maximumFrames: number; meanFrames: number
+  acquisitionFrames: number; lowerBoundFrames: number; upperBoundFrames: number
+  ratio: number; acquisitionErrorFrames: number
 }
 export type BoxRoutingState = {
   version: 1
@@ -209,8 +228,10 @@ export type BoxRoutingState = {
       metersFresh: boolean
       devices?: { id: string; active: boolean; meter: BoxRoutingMeter; sources: {
         id: string; online: boolean; missingFrames: string; meter: BoxRoutingMeter
+        historyRead?: BoxHistoryReadObservation
       }[] }[]
-      monitors: { device: string; monitor: string; sourceOnline: boolean; meter: { valid: boolean; peak?: number[] } }[]
+      monitors: { device: string; monitor: string; sourceOnline: boolean; meter: { valid: boolean; peak?: number[] }
+        clockDomain?: 'device' | 'history'; historyRead?: BoxHistoryReadObservation }[]
     }
   }
 }

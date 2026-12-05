@@ -1,5 +1,6 @@
+import { nativePlaybackFailureCopy, type DesktopNativePlaybackFailure } from '../audio/native-playback-failure'
 import type { BoxMetronomeOverride, BoxRetainedPlaybackRecovery, BoxRetainedPlaybackRestore } from '../../../shared/box-contract'
-import { retainedPlaybackSnapshot } from '../../../shared/box-retained-playback'
+import { commandableRetainedPlayback, retainedPlaybackSnapshot } from '../../../shared/box-retained-playback'
 import type {
   LyricLine,
   ProjectInfo,
@@ -14,6 +15,7 @@ import { desktopLaneMeasureApplies, readLanes } from '../audio/lane-measure'
 import { orderedStems } from '../model'
 import { sanitizeSongVolume } from '../audio/song-volume'
 import { PlaybackOutputArbiter, PlaybackOutputSelectionError } from '../audio/output-routing'
+import { clampTranspose } from './key-change'
 import { t } from './i18n'
 import { tSettings } from './settings-i18n'
 import { inspectBoxProject, projectMetadata, settingsWithTracks, type BoxProjectMetadata } from './project'
@@ -31,6 +33,7 @@ export interface BoxEngine {
   load(tracks: EngineTrackInput[], opts: { position?: number; play?: boolean; graphDocument?: ParsedGraphDocument | null }): void
   decode(data: ArrayBuffer): Promise<AudioBuffer>
   play(): Promise<void>
+  retryPlayback?(): Promise<void>
   playAccepted?(): Promise<void>
   pause(): void
   pauseAccepted?(): Promise<void>
@@ -108,11 +111,15 @@ interface PendingProjectSave {
   error?: string
 }
 
+const SAVE_WAIT_SUPERSEDED = Symbol('save-wait-superseded')
+
 export class BoxTransport {
   private active: BoxActiveSong | null = null
   private loadingName: string | null = null
   private committing = false
   private lastError: string | null = null
+  private failedOpenItem: ProjectListItem | null = null
+  private openPlaybackError: EnginePlaybackError | null = null
   private generation = 0
   private activeGeneration = 0
   /**
@@ -121,6 +128,7 @@ export class BoxTransport {
    * still-active song becomes controllable again.
    */
   private pendingOpen: number | null = null
+  private openSettledDir: string | null = null
   private disposed = false
   private tearingDown = false
   private teardownPromise: Promise<void> | null = null
@@ -135,14 +143,13 @@ export class BoxTransport {
   private outputApplyPromise: Promise<void> | null = null
   private readonly outputArbiter: PlaybackOutputArbiter
   private readonly pendingSaves = new Map<string, PendingProjectSave>()
+  private readonly saveWaiters = new Set<() => void>()
   private readonly listeners = new Set<() => void>()
   private readonly unsubscribeEngine: () => void
   private readonly pollTimer: ReturnType<typeof setInterval> | null
   private snapshot: BoxTransportSnapshot
   private readonly saveDelayMs: number
   private readonly restoreTimeoutMs: number
-  private readonly nativePlaybackEnabled?: boolean
-  private browserOutputReconciled = false
   private metronomeOverride: BoxMetronomeOverride = 'song'
   private metronomeRevision = 0
   private metronomePending = 0
@@ -153,16 +160,15 @@ export class BoxTransport {
   constructor(
     private readonly api: SingzApi,
     private readonly engine: BoxEngine,
-    options: { pollMs?: number; saveDelayMs?: number; restoreTimeoutMs?: number; nativePlaybackEnabled?: boolean } = {}
+    options: { pollMs?: number; saveDelayMs?: number; restoreTimeoutMs?: number } = {}
   ) {
     this.saveDelayMs = options.saveDelayMs ?? 600
     this.restoreTimeoutMs = options.restoreTimeoutMs ?? 8000
-    this.nativePlaybackEnabled = options.nativePlaybackEnabled
     this.outputArbiter = new PlaybackOutputArbiter(undefined, {
-      setOutput: async sinkId => {
+      setOutput: async uid => {
         try {
           if (!this.engine.setOutput) throw new Error(tSettings('box.settings.routeUnavailable'))
-          await this.engine.setOutput(sinkId)
+          await this.engine.setOutput(uid)
         } catch (error) {
           const code = typeof error === 'object' && error !== null && 'code' in error
             ? (error as { code?: unknown }).code
@@ -180,12 +186,10 @@ export class BoxTransport {
         if (!inventory.ok) throw new Error(inventory.error)
         return inventory.devices
           .filter(device => device.outputChannels > 0)
-          .map(device => ({ kind: 'audiooutput' as const, deviceId: `native:${device.uid}` }))
+          .map(device => ({ uid: device.uid }))
       },
       commit: outputId => {
-        this.appliedOutputUid = outputId?.startsWith('native:')
-          ? outputId.slice('native:'.length)
-          : null
+        this.appliedOutputUid = outputId ?? null
       }
     })
     this.engine.setLaneReader(async path => this.api.readAudio(path))
@@ -217,7 +221,7 @@ export class BoxTransport {
       masterVolume: this.active ? this.engine.masterVolume : 1,
       transpose: this.active ? this.engine.transpose : 0,
       tempo: this.active ? this.engine.tempo : 1,
-      playbackError: this.active ? this.engine.playbackError : null,
+      playbackError: this.openPlaybackError ?? (this.active ? this.engine.playbackError : null),
       appliedOutputUid: this.appliedOutputUid,
       applyingOutput: this.applyingOutput,
       outputError: this.outputError,
@@ -269,6 +273,19 @@ export class BoxTransport {
     const run = this.saveTail.then(operation, operation)
     this.saveTail = run.catch(() => undefined)
     return run
+  }
+
+  private waitForSave<T>(operation: Promise<T>): Promise<T | typeof SAVE_WAIT_SUPERSEDED> {
+    let release!: () => void
+    const superseded = new Promise<typeof SAVE_WAIT_SUPERSEDED>(resolve => {
+      release = () => resolve(SAVE_WAIT_SUPERSEDED)
+      this.saveWaiters.add(release)
+    })
+    return Promise.race([operation, superseded]).finally(() => this.saveWaiters.delete(release))
+  }
+
+  private supersedeSaveWaits(): void {
+    for (const release of [...this.saveWaiters]) release()
   }
 
   /** Session policy; callers persist Box preferences only after this receipt.
@@ -373,7 +390,7 @@ export class BoxTransport {
       const selected = inventory.devices.find(device => device.uid === rawUid && device.outputChannels > 0)
       if (!selected) throw new Error(tSettings('box.settings.deviceDisconnected'))
       try {
-        return await this.outputArbiter.select(`native:${rawUid}`)
+        return await this.outputArbiter.select(rawUid)
       } catch (error) {
         if (error instanceof PlaybackOutputSelectionError && error.repairRequired) this.engine.pause()
         throw error
@@ -416,7 +433,7 @@ export class BoxTransport {
     if (this.active) throw new Error('A song already owns this transport.')
     const generation = ++this.generation
     // Restore supersedes any pending open; its controls must not wait for that open to settle.
-    this.pendingOpen = null
+    this.pendingOpen = null; this.openSettledDir = null
     this.loadingName = null
     this.lastError = null
     this.committing = true
@@ -434,11 +451,7 @@ export class BoxTransport {
         throw new Error('Retained playback project identity changed before restore.')
       }
       if (candidate.lyrics.length === 0) throw new Error(t('box.player.lyricsRequired'))
-      const transportCommandable = status.transportState === 'playing' || status.transportState === 'pre-roll' ||
-        status.transportState === 'paused' || status.transportState === 'completed'
-      const terminal = status.terminalReason !== 'none' && status.terminalReason !== ''
-      if (status.state !== 'running' || status.hostState !== 'running' || !transportCommandable ||
-          terminal || status.error !== '') {
+      if (!commandableRetainedPlayback(status)) {
         throw new Error('Retained native playback is not commandable; use explicit Stop.')
       }
       const duration = Number(status.durationFrames) / status.format.sampleRate
@@ -553,7 +566,6 @@ export class BoxTransport {
           this.appliedOutputUid = fresh.descriptor.config.provider === 'alsa'
             ? fresh.descriptor.config.outputDeviceUid
             : this.appliedOutputUid
-          this.browserOutputReconciled = true
           this.routingBlocked = false
           this.restartRequired = false
           this.outputError = null
@@ -566,10 +578,14 @@ export class BoxTransport {
 
   async open(item: ProjectListItem): Promise<boolean> {
     if (this.disposed || this.tearingDown) return false
+    // The first open adopts existing key saves; only a replacement supersedes their waiters.
+    if (this.pendingOpen !== null) this.supersedeSaveWaits()
     const generation = ++this.generation
     this.pendingOpen = generation
     this.loadingName = item.name
     this.lastError = null
+    this.openPlaybackError = null
+    this.failedOpenItem = null
     this.publish()
     try {
       if (this.api.boxAudioPersistent === true && this.active === null) {
@@ -581,6 +597,16 @@ export class BoxTransport {
           throw new Error('Stop the previous song before opening another song.')
         }
       }
+      // A key or mix save for this song must reach disk before its settings are read.
+      // Settle until the song has no timer, in-flight or retryable pending save: a key press
+      // accepted during a flush adds work, and open() must read the project after all of it.
+      for (;;) {
+        const flushed = await this.waitForSave(this.flushProject(item.dir))
+        if (flushed === SAVE_WAIT_SUPERSEDED || !this.current(generation)) return false
+        const entry = this.pendingSaves.get(item.dir)
+        if (!entry || (!entry.saving && entry.timer === null && (!entry.pendingSettings || entry.error))) break
+      }
+      this.openSettledDir = item.dir
       const { registration, inspection, lyrics } = await inspectBoxProject(this.api, item)
       if (!this.current(generation)) return false
       if (inspection.readiness !== 'ready' || !registration.ok || !registration.project?.stems || !lyrics) {
@@ -596,12 +622,8 @@ export class BoxTransport {
       ]
       const applies = await desktopLaneMeasureApplies(lanes, {
         api: this.api,
-        nativePlaybackEnabled: this.nativePlaybackEnabled
       })
       if (!this.current(generation)) return false
-      if (this.nativePlaybackEnabled === true && !applies) {
-        throw new Error(t('box.nativeRequired'))
-      }
       const graphPromise = import('../audio/desktop-project-graph').then(module =>
         module.loadDesktopProjectGraph(
           () => this.api.readProjectGraph(registration.path),
@@ -611,7 +633,7 @@ export class BoxTransport {
       const lanesPromise = readLanes(
         lanes,
         async path => this.engine.decode(await this.api.readAudio(path)),
-        { api: this.api, applies, nativePlaybackEnabled: this.nativePlaybackEnabled }
+        { api: this.api, applies }
       )
       const [graph, read] = await Promise.all([graphPromise, lanesPromise])
       if (!this.current(generation) || !graph.accepted) return false
@@ -635,14 +657,6 @@ export class BoxTransport {
       if (!this.current(generation)) return false
       return await this.enqueueEngine(async () => {
         if (!this.current(generation)) return
-        // Desktop reconciles its output in the app shell. Box previews need
-        // their own first-open route before Web Audio can leave the silent sink.
-        // Mandatory-native Linux must stay detached for exclusive ALSA probing.
-        if (this.nativePlaybackEnabled !== true && !this.browserOutputReconciled && this.engine.setOutput) {
-          await this.engine.setOutput(this.engine.outputDeviceId ?? '')
-          this.browserOutputReconciled = true
-          if (!this.current(generation)) return
-        }
         this.committing = true
         this.publish()
         try {
@@ -693,27 +707,48 @@ export class BoxTransport {
       this.loadingName = null
       this.committing = false
       this.lastError = error instanceof Error ? error.message : String(error)
+      const failure = (error as { failure?: DesktopNativePlaybackFailure })?.failure
+      if (failure) {
+        this.lastError = nativePlaybackFailureCopy(failure)
+        if (!this.active) {
+          this.failedOpenItem = item
+          this.openPlaybackError = { reason: 'toggle', code: 'playback-failure', provider: null,
+            message: failure.detail, cause: error, failure }
+        }
+      }
       this.publish()
       return false
     } finally {
-      if (this.pendingOpen === generation) this.pendingOpen = null
+      if (this.pendingOpen === generation) { this.pendingOpen = null; this.openSettledDir = null }
     }
   }
 
   cancelOpen(): boolean {
     if (this.loadingName === null || this.committing) return false
+    this.supersedeSaveWaits()
     this.generation++
-    this.pendingOpen = null
+    this.pendingOpen = null; this.openSettledDir = null
     this.loadingName = null
     this.publish()
     return true
   }
 
   toggle(): void {
+    if (this.engine.playbackError) return
     if (this.metronomeBlocked) return
     if (this.active?.lyrics.status !== 'ready' || this.active.lyrics.lines.length === 0) return
     if (!this.engine.playing && (this.routingBlocked || this.applyingOutput || this.restartRequired || this.metronomeBlocked)) return
     this.engine.toggle()
+  }
+
+  async retryPlayback(): Promise<void> {
+    if (this.failedOpenItem) { await this.open(this.failedOpenItem); return }
+    if (!this.active || this.routingBlocked || this.applyingOutput || this.restartRequired || this.metronomeBlocked) return
+    await this.enqueueEngine(async () => {
+      if (this.engine.retryPlayback) await this.engine.retryPlayback()
+      else await this.engine.play()
+      this.refresh()
+    })
   }
 
   pause(): void {
@@ -750,6 +785,7 @@ export class BoxTransport {
   }
 
   async controllerPlayPause(): Promise<void> {
+    if (this.engine.playbackError) throw new Error('Retry playback from the audio error panel.')
     const active = this.active
     const owner = this.activeGeneration
     if (!active || active.lyrics.status !== 'ready' || active.lyrics.lines.length === 0) {
@@ -785,6 +821,7 @@ export class BoxTransport {
   }
 
   seek(position: number): void {
+    if (this.engine.playbackError) return
     if (this.routingBlocked || this.applyingOutput || this.restartRequired) return
     if (this.active) this.engine.seek(position)
   }
@@ -808,6 +845,62 @@ export class BoxTransport {
 
   setMasterVolume(volume: number): void {
     void this.recordControl(() => this.engine.setMasterVolumeAccepted(sanitizeSongVolume(volume))).catch(() => undefined)
+  }
+
+  /** Key change for the loaded song: same engine path and project save as the mixer. */
+  setTranspose(semitones: number): Promise<void> {
+    const target = clampTranspose(semitones)
+    return this.recordControl(() => this.engine.setTranspose(target), true)
+  }
+
+  /**
+   * Key change for a song that is not loaded. It joins the same per-project
+   * pending/serialized settings state as mixer edits: the key is merged onto
+   * the latest pending or accepted settings (never a stale inspection row), so
+   * an older scheduled or in-flight save cannot write the old key back and this
+   * save cannot revert newer mix values. open() settles it before reading the project.
+   */
+  async saveSongTranspose(item: ProjectListItem, settings: ProjectSettings, semitones: number): Promise<{ ok: true } | { ok: false; error: string }> {
+    const target = clampTranspose(semitones)
+    const fail = (error: unknown): { ok: false; error: string } => ({ ok: false, error: error instanceof Error ? error.message : String(error) })
+    // Once open() has settled this song's saves it reads settings; a key edit after that cannot be honoured.
+    const opening = (): boolean => this.pendingOpen !== null && this.openSettledDir === item.dir
+    if (this.active?.item.dir === item.dir && !opening()) {
+      try { await this.setTranspose(target); return { ok: true } } catch (error) { return fail(error) }
+    }
+    if (opening()) return fail(new Error(t('box.details.keyOpening')))
+    const dir = item.dir
+    let entry = this.pendingSaves.get(dir)
+    if (!entry) {
+      entry = { item, acceptedSettings: settings, controlTail: Promise.resolve(settings), timer: null }
+      this.pendingSaves.set(dir, entry)
+    }
+    const pending = entry
+    let outcome: { ok: true } | { ok: false; error: string } = { ok: true }
+    pending.controlTail = pending.controlTail.then(async () => {
+      // Re-check after earlier controls settled: the song may have started opening meanwhile.
+      if (this.active?.item.dir === dir || opening()) {
+        outcome = fail(new Error(t('box.details.keyOpening')))
+        return pending.pendingSettings ?? pending.acceptedSettings
+      }
+      // An in-flight save moves its settings out of pending and into accepted only when it lands.
+      while (pending.saving) await pending.saving
+      const previous = pending.pendingSettings
+      pending.pendingSettings = { ...(previous ?? pending.acceptedSettings), transpose: target }
+      pending.error = undefined
+      if (pending.timer !== null) { clearTimeout(pending.timer); pending.timer = null }
+      await this.saveProjectEntry(pending)
+      if (pending.error) {
+        // The caller is told this key did not save: do not leave it queued to be retried on Sing or by a later save.
+        outcome = fail(new Error(pending.error))
+        pending.pendingSettings = previous
+        pending.error = undefined
+        if (previous) this.scheduleProjectSave(pending)
+      }
+      return pending.pendingSettings ?? pending.acceptedSettings
+    })
+    await pending.controlTail
+    return outcome
   }
 
   async controllerMix(command: { type: 'volume'; target: string; value: number } | { type: 'mute' | 'solo'; target: string; value: boolean }): Promise<void> {

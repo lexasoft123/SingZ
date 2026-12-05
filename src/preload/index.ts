@@ -1,6 +1,8 @@
 import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from 'electron'
 import { boxAudioPersistentLifetime } from '../shared/box-audio'
 import type { BoxAPI } from '../shared/box-contract'
+import { VOICE_IPC, type VoiceMonitorAvailabilityRequest, type VoiceMonitorSetRequest, type VoiceMonitorGainRequest, type VoiceMonitorState } from '../shared/voice-take'
+import type { VoiceTakeMoveRequest, VoiceTakeMoveResult, VoiceTakePeaksRequest, VoiceTakePeaksResult, VoiceArmRequest, VoiceArmResult, VoiceRecordSettingsChange, VoiceRecordStartRequest, VoiceTakeSummary, VoiceRecordStartResult, VoiceRecordStopResult, VoiceInputLevel } from '../shared/voice-take'
 import type {
   GlassVerdict,
   LogEntry,
@@ -12,6 +14,7 @@ import type {
 } from '../shared/types'
 
 const box: BoxAPI = {
+  ...(process.env.SINGZ_BOX_METER_TRACE === '1' ? { meterTraceEnabled: true as const } : {}),
   getState: () => ipcRenderer.invoke('box:state-get'),
   setPreferences: (preferences) => ipcRenderer.invoke('box:preferences-set', preferences),
   saveQueue: (queue) => ipcRenderer.invoke('box:queue-save', queue),
@@ -20,10 +23,20 @@ const box: BoxAPI = {
   storageSnapshot: () => ipcRenderer.invoke('box:storage-snapshot'),
   removeCachedProject: (dir) => ipcRenderer.invoke('box:cache-remove', dir),
   diagnostics: () => ipcRenderer.invoke('box:diagnostics'),
+  captureTap: request => ipcRenderer.invoke('box:capture-tap', request),
   retainedPlaybackSnapshot: () => ipcRenderer.invoke('box:retained-playback-snapshot'),
   stopRetainedPlayback: expected => ipcRenderer.invoke('box:retained-playback-stop', expected),
   restoreRetainedPlayback: expected => ipcRenderer.invoke('box:retained-playback-restore', expected),
   microphones: () => ipcRenderer.invoke('box:microphones'),
+  microphoneLevels: () => ipcRenderer.invoke('box:microphone-levels'),
+  subscribeMicrophoneLevels: subscription => ipcRenderer.invoke('box:microphone-levels-subscribe', subscription),
+  unsubscribeMicrophoneLevels: subscription => ipcRenderer.invoke('box:microphone-levels-unsubscribe', subscription),
+  ackMicrophoneLevels: (subscription, sequence) => ipcRenderer.invoke('box:microphone-levels-ack', subscription, sequence),
+  onMicrophoneLevels: callback => {
+    const listener = (_event: IpcRendererEvent, value: import('../shared/box-audio').BoxMicrophoneLevels, subscription: string, sequence: number): void => callback(value, subscription, sequence)
+    ipcRenderer.on('box:microphone-levels-push', listener)
+    return () => ipcRenderer.removeListener('box:microphone-levels-push', listener)
+  },
   setMicrophoneSelection: edit => ipcRenderer.invoke('box:microphone-selection-set', edit),
   routingSnapshot: () => ipcRenderer.invoke('box:routing-snapshot'),
   routingEdit: edit => ipcRenderer.invoke('box:routing-edit', edit),
@@ -43,9 +56,51 @@ const box: BoxAPI = {
   }
 }
 
-const api: SingzApi = {
+export type VoiceTakeApi = {
+  conformTake(songId: string, takeId: string, options: import('../shared/voice-take').VoiceTakeConformOptions, requestId: string): Promise<import('../shared/voice-take').VoiceTakeConformResult>
+  cancelConform(requestId: string): Promise<void>
+  invalidateConformedTake(request: import('../shared/voice-take').VoiceTakeInvalidateRequest): Promise<void>
+  arm(request: VoiceArmRequest): Promise<VoiceArmResult>
+  disarm(): Promise<{ ok: boolean; error?: string }>
+  recordStart(request: VoiceRecordStartRequest): Promise<VoiceRecordStartResult>
+  recordStop(reason?: 'device-lost' | 'error'): Promise<VoiceRecordStopResult>
+  recordSettings(change: VoiceRecordSettingsChange): Promise<{ ok: boolean; error?: string }>
+  list(songId: string): Promise<VoiceTakeSummary[]>
+  remove(songId: string, takeId: string): Promise<{ ok: boolean; error?: string }>
+  peaks(request: VoiceTakePeaksRequest): Promise<VoiceTakePeaksResult>
+  move(request: VoiceTakeMoveRequest): Promise<VoiceTakeMoveResult>
+  level(): Promise<VoiceInputLevel>
+  monitorAvailability(request: VoiceMonitorAvailabilityRequest): Promise<VoiceMonitorState>
+  monitorSet(request: VoiceMonitorSetRequest): Promise<VoiceMonitorState>
+  monitorGain(request: VoiceMonitorGainRequest): Promise<VoiceMonitorState>
+  monitorState(): Promise<VoiceMonitorState>
+}
+
+const voiceTakes: VoiceTakeApi = {
+  conformTake: (songId, takeId, options, requestId) => ipcRenderer.invoke(VOICE_IPC.conform, { ...options, songId, takeId, requestId }),
+  cancelConform: requestId => ipcRenderer.invoke(VOICE_IPC.cancelConform, requestId),
+  invalidateConformedTake: request => ipcRenderer.invoke(VOICE_IPC.invalidateConformed, request),
+  arm: request => ipcRenderer.invoke('voice:arm', request),
+  disarm: () => ipcRenderer.invoke('voice:disarm'),
+  recordStart: request => ipcRenderer.invoke('voice:record-start', request),
+  recordStop: reason => ipcRenderer.invoke('voice:record-stop', reason),
+  recordSettings: change => ipcRenderer.invoke('voice:record-settings', change),
+  list: songId => ipcRenderer.invoke('voice:list', songId),
+  remove: (songId, takeId) => ipcRenderer.invoke('voice:remove', songId, takeId),
+  peaks: request => ipcRenderer.invoke(VOICE_IPC.peaks, request),
+  move: request => ipcRenderer.invoke(VOICE_IPC.move, request),
+  level: () => ipcRenderer.invoke('voice:level'),
+  monitorAvailability: request => ipcRenderer.invoke(VOICE_IPC.monitorAvailability, request),
+  monitorSet: request => ipcRenderer.invoke(VOICE_IPC.monitorSet, request),
+  monitorGain: request => ipcRenderer.invoke(VOICE_IPC.monitorGain, request),
+  monitorState: () => ipcRenderer.invoke(VOICE_IPC.monitorState)
+}
+
+const api: SingzApi & { voiceTakes: VoiceTakeApi } = {
   boxAudioPersistent: boxAudioPersistentLifetime(process.env),
   box,
+  voiceTakes,
+  torrentRequest: request => ipcRenderer.invoke('torrent:request', request),
   pathForFile: (file) => webUtils.getPathForFile(file),
 
   getSplitterMode: () => ipcRenderer.invoke('splitter:mode'),
@@ -210,12 +265,7 @@ const api: SingzApi = {
   },
 
   audioHostDevices: (provider) => ipcRenderer.invoke('audio-host:devices', provider),
-  beginMonitor: (config) => ipcRenderer.invoke('audio-host:monitor-begin', config),
-  setMonitorGain: (ownershipGeneration, gainDb, enabled) =>
-    ipcRenderer.invoke('audio-host:monitor-gain', ownershipGeneration, gainDb, enabled),
-  monitorStatus: () => ipcRenderer.invoke('audio-host:monitor-status'),
-  endMonitor: (ownershipGeneration) =>
-    ipcRenderer.invoke('audio-host:monitor-end', ownershipGeneration),
+  audioBufferSettings: (change) => ipcRenderer.invoke('audio-host:buffer-settings', change),
 
   desktopPlaybackProviders: () => ipcRenderer.invoke('audio-host:playback-providers'),
   desktopPlaybackCapability: () => ipcRenderer.invoke('audio-host:playback-capability'),
@@ -247,6 +297,7 @@ const api: SingzApi = {
   listDesktopAudioInputs: () => ipcRenderer.invoke('audio-input:list'),
   startDesktopAudioInput: (options) => ipcRenderer.invoke('audio-input:start', options),
   configureDesktopTrainingOutput: (uid, provider) => ipcRenderer.invoke('training:output-route', uid, provider),
+  previewDesktopClick: (accent, gain) => ipcRenderer.invoke('audio-host:preview-click', accent, gain),
   desktopTrainingAudioStatus: () => ipcRenderer.invoke('training:audio-status'),
   configureMicrophoneMix: config => ipcRenderer.invoke('audio-host:microphone-mix-configure', config),
   stopMicrophoneMix: () => ipcRenderer.invoke('audio-host:microphone-mix-stop'),

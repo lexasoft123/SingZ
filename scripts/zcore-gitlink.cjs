@@ -59,8 +59,9 @@ function loopzBuildInputs(root) {
     return result.stdout
   }
   const top = git(['rev-parse', '--show-toplevel']).trim()
+  // Native realpath expands Windows 8.3 short names; fold case there too.
   const canonical = path => {
-    const resolved = realpathSync(path)
+    const resolved = realpathSync.native(path)
     return process.platform === 'win32' ? resolved.toLowerCase() : resolved
   }
   if (canonical(top) !== canonical(child)) {

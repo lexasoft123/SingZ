@@ -43,6 +43,7 @@ export const library: Translation<typeof en> = {
   "library.dropScreen.yourCatalog": "Ang iyong katalogo.",
   "library.dropScreen.catalogHint": "Pumili ng isang proyekto sa ibaba, o i-drop ang isa pang kanta sa anumang lugar sa window na ito   {song} mananatiling naka-load hanggang sa gawin mo.",
   "library.dropScreen.escHint": "o pindutin ang Esc upang bumalik sa iyong kanta",
+  "library.dropScreen.getSongs": "I-download mula sa RuTracker…",
   "library.dropScreen.dropASong": "I-drop ang isang kanta.",
   "library.dropScreen.dropHintDesc": "MP3, WAV, FLAC o M4A  SingZ ay naghahati ito sa mga vocal, drums, bass & instrumento na maaari mong i-mute habang nag-awit.",
   "library.dropScreen.dragHint": "o i-drag ito kahit saan sa bintana na ito",

@@ -15,7 +15,6 @@ function fake() {
   const runtime: BoxAudioHostRuntime = {
     owner: { startPlayback: (...args: unknown[]) => { calls.push(['start', ...args]); return { ok: true } },
       playbackStatus: () => ({ state: 'playing', generation: '9007199254740993' }),
-      beginMonitor: (...args: unknown[]) => { calls.push(['monitor', ...args]); return { ok: true } },
       rendererDetached: (id: number) => { calls.push(['detach', id]) } },
     binding: {}, routingRequest: () => '{"version":1}', routingCapabilities: () => ({ supported: true }),
     shutdown: () => { calls.push(['shutdown']) }
@@ -23,6 +22,44 @@ function fake() {
   return { runtime, calls }
 }
 describe.skipIf(process.platform === 'win32')('persistent Box audio control', () => {
+  it('contains a rejection thrown while formatting an out-of-queue level failure', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'box-meter-encode-'))
+    const { runtime } = fake()
+    runtime.microphones = { levels: async () => { throw { toString() { throw new Error('format failed') } } }, snapshot: async () => ({} as any), setSelection: async () => ({} as any) }
+    const host = await startBoxAudioHost(join(dir, 'audio.sock'), runtime)
+    const client = createBoxAudioClient(join(dir, 'audio.sock'), { timeoutMs: 100 })
+    try { await expect(client.call('service', 'microphoneLevels', [])).rejects.toThrow(/connection|closed|lost/i) }
+    finally { await client.shutdown(); await host.close(); await rm(dir, { recursive: true, force: true }) }
+  })
+  it('bounds and coalesces stalled meter reads while transport controls remain available', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'box-meter-stall-'))
+    const { runtime } = fake()
+    let release!: (value: any) => void
+    const levels = vi.fn(() => new Promise<any>(resolve => { release = resolve }))
+    runtime.microphones = { levels, snapshot: async () => ({} as any), setSelection: async () => ({} as any) }
+    const host = await startBoxAudioHost(join(dir, 'audio.sock'), runtime)
+    const client = createBoxAudioClient(join(dir, 'audio.sock'), { timeoutMs: 700 })
+    try {
+      for (let retry = 0; retry < 3; ++retry) {
+        let meterSettled = false
+        const reading = expect(client.call('service', 'microphoneLevels', []).finally(() => { meterSettled = true })).rejects.toThrow('levels timed out')
+        await vi.waitFor(() => expect(levels).toHaveBeenCalledTimes(1))
+        // This must complete while the meter's underlying native promise is unresolved.
+        expect(await client.call('owner', 'startPlayback', [1, '1'])).toEqual({ ok: true })
+        expect(meterSettled).toBe(false)
+        await reading
+      }
+      expect(levels).toHaveBeenCalledTimes(1)
+      release({ generation: '1', levels: null })
+      await new Promise<void>(resolve => setImmediate(resolve))
+      levels.mockResolvedValueOnce({ generation: '1', levels: null })
+      expect(await client.call('service', 'microphoneLevels', [])).toMatchObject({ generation: '1', levels: null })
+      expect(levels).toHaveBeenCalledTimes(2)
+      runtime.owner.takeMicrophoneLevels = vi.fn()
+      await expect(client.call('owner', 'takeMicrophoneLevels', [])).rejects.toThrow('Unknown Box audio command')
+      expect(runtime.owner.takeMicrophoneLevels).not.toHaveBeenCalled()
+    } finally { release?.({ generation: '1', levels: null }); await client.shutdown(); await host.close(); await rm(dir, { recursive: true, force: true }) }
+  })
   it('preserves optional trailing arguments through the real JSON client/server boundary', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'box-audio-optional-'))
     const { runtime } = fake()
@@ -43,7 +80,7 @@ describe.skipIf(process.platform === 'win32')('persistent Box audio control', ()
       expect(await client.call('owner', 'hostDevices', [undefined, 'keep-position', undefined])).toEqual({ ok: false, provider: null, received: [null, 'keep-position'] })
     } finally { await client.shutdown(); await host.close(); await rm(dir, { recursive: true, force: true }) }
   })
-  it('maps public ownership, detaches only private capture, and survives UI reconnect', async () => {
+  it('maps public ownership and survives UI reconnect without detaching the shared owner', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'box-audio-'))
     const path = join(dir, 'audio.sock')
     const { runtime, calls } = fake()
@@ -52,13 +89,12 @@ describe.skipIf(process.platform === 'win32')('persistent Box audio control', ()
       expect((await stat(path)).mode & 0o777).toBe(0o600)
       const first = createBoxAudioClient(path)
       await first.call('owner', 'startPlayback', [45, '1'])
-      await first.call('owner', 'beginMonitor', [45, {}])
       await first.shutdown()
       const second = createBoxAudioClient(path)
       expect(await second.call('owner', 'playbackStatus', [])).toEqual({ state: 'playing', generation: '9007199254740993' })
       await second.reconcile()
       expect(calls[0]).toEqual(['start', 1, '1'])
-      expect(calls.some(row => row[0] === 'detach' && row[1] !== 1)).toBe(true)
+      expect(calls.some(row => row[0] === 'detach')).toBe(false)
       expect(calls.some(row => row[0] === 'shutdown')).toBe(false)
       await second.shutdown()
     } finally { await host.close(); await rm(dir, { recursive: true, force: true }) }
@@ -106,6 +142,7 @@ describe.skipIf(process.platform === 'win32')('persistent Box audio control', ()
       const f = fake()
       f.runtime.microphones = {
         snapshot: async () => ({ generation: '77' } as any),
+        levels: async () => ({ generation: '77', levels: null } as any),
         setSelection: async (edit) => { f.calls.push(['edit', edit.expectedRevision]); return { ok: false, code: 'stale', error: 'stale', snapshot: null } }
       }
       return f
@@ -215,15 +252,17 @@ describe.skipIf(process.platform === 'win32')('persistent Box audio control', ()
     runtime.owner.rendererDetached = (id: number) => { if (id === 2) { generation = '0'; cancelled = true } }
     runtime.microphones = {
       snapshot: async () => ({ generation, revision: '7', levels: { peak: [.2] } } as any),
+      levels: async () => ({ generation, levels: { channelIndices: [0], peak: [.2], rms: [.1] } } as any),
       setSelection: async edit => ({ ok: false, code: 'stale', error: 'stale', snapshot: { revision: '7' } as any })
     }
     const host = await startBoxAudioHost(path, runtime)
     const first = createBoxAudioClient(path), second = createBoxAudioClient(path)
     try {
       expect(await first.call('service', 'microphones', [])).toMatchObject({ generation: '123' })
+      // The 20 Hz level read is a read-only service call stamped with the host epoch.
+      expect(await first.call('service', 'microphoneLevels', [])).toMatchObject({ generation: '123', epoch: host.epoch, levels: { peak: [.2] } })
       await expect(first.call('owner', 'begin', [2, {}, '9', () => {}])).rejects.toThrow('owned by the audio host')
       await expect(first.call('owner', 'cancel', [2, '123'])).rejects.toThrow('owned by the audio host')
-      await first.call('owner', 'beginMonitor', [2, {}])
       await first.call('owner', 'rendererDetached', [2])
       await first.shutdown()
       expect(await second.call('service', 'microphones', [])).toMatchObject({ generation: '123', epoch: host.epoch })
@@ -536,7 +575,7 @@ describe.skipIf(process.platform === 'win32')('persistent Box audio control', ()
       expect(await client.call('owner', 'preparePlayback', [42, nativeConfig, descriptor.lanes])).toMatchObject({ ok: false })
     } finally { await client.shutdown(); await host.close(); await rm(dir, { recursive: true, force: true }) }
   })
-  it('does not clear recovery for private monitor or capture teardown with a coincident generation', async () => {
+  it('does not clear recovery for a client capture teardown with a coincident generation', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'box-retained-private-'))
     const path = join(dir, 'audio.sock')
     const { runtime, calls } = fake()
@@ -544,9 +583,6 @@ describe.skipIf(process.platform === 'win32')('persistent Box audio control', ()
     let current: ReturnType<typeof status> | null = null
     runtime.owner.playbackStatus = () => current
     runtime.owner.preparePlayback = () => { current = status('7'); return { ok: true, generation: '7' } }
-    runtime.owner.endMonitor = (id: number, generation: string) => {
-      calls.push(['endMonitor', id, generation]); return { ok: false }
-    }
     runtime.owner.cancel = (id: number, generation: string) => {
       calls.push(['cancel', id, generation]); return undefined
     }
@@ -558,12 +594,11 @@ describe.skipIf(process.platform === 'win32')('persistent Box audio control', ()
       await client.call('service', 'associateRetainedProject', [{
         expected: { epoch: prepared.epoch, generation: '7' }, descriptor
       }])
-      await client.call('owner', 'endMonitor', [51, '7'])
       await expect(client.call('owner', 'cancel', [51, '7'])).rejects.toThrow('owned by the audio host')
       const snapshot = await client.reconcile() as { recovery?: { generation: string } }
       expect(snapshot.recovery?.generation).toBe('7')
       expect(current).toMatchObject({ generation: '7' })
-      expect(calls).toEqual([['endMonitor', 1001, '7']])
+      expect(calls).toEqual([])
     } finally { await client.shutdown(); await host.close(); await rm(dir, { recursive: true, force: true }) }
   })
   it('rejects oversized incomplete frames, PCM and malformed JSON', () => {

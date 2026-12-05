@@ -206,6 +206,8 @@ class ReviewPipelineTest < Minitest::Test
     Dir.mktmpdir('singz-archive-return-') do |temporary|
       ipa = File.join(temporary, 'SingZ.ipa')
       File.write(ipa, 'fake exported application')
+      repo_root = File.expand_path('../../../..', __dir__)
+      archived_app = SingzIncrementalArchive.app(File.join(repo_root, 'build-ios/SingZ-native.xcarchive'))
       keys = %w[GITHUB_ACTIONS sigh_io.s-dev.singz_appstore_profile-name]
       previous = keys.to_h { |key| [key, ENV[key]] }
       ENV['GITHUB_ACTIONS'] = 'true'
@@ -215,6 +217,7 @@ class ReviewPipelineTest < Minitest::Test
           builds = []
           published = []
           refreshed = []
+          verified = []
           @pipeline.define_singleton_method(:build_app) do |**options|
             builds << options
             raise 'cached export failed' if mode == :cached_export_failure && options[:skip_build_archive]
@@ -230,6 +233,12 @@ class ReviewPipelineTest < Minitest::Test
             [:cache_receipt] # Must never become the lane's IPA return value.
           end
           with_number = ->(*_args, &block) { block.call }
+          # The optional-feature proof (verify-torrent-build.cjs) opens a real
+          # .app / .ipa, which this suite never builds. Its content rules have
+          # their own tests (tests/unit/torrent-build-flag.test.ts); here the
+          # lane's wiring is what matters, so record which artifact each call
+          # is handed instead of running the proof against placeholder files.
+          verify = ->(repo, artifact, type) { verified << [repo, artifact, type] }
           with_stub(SingzIncrementalArchive, :prepare_release_dependencies, prepare) do
             with_stub(SingzIncrementalArchive, :fingerprint, fingerprint) do
               with_stub(SingzIncrementalArchive, :copy_cached, copy_cached) do
@@ -237,9 +246,11 @@ class ReviewPipelineTest < Minitest::Test
                   with_stub(SingzIncrementalArchive, :publish, publish) do
                     with_stub(SingzIncrementalArchive, :receipt, File.join(temporary, 'cache-receipt')) do
                       with_stub(SingzAppBuildNumber, :with_number, with_number) do
-                        result = @pipeline.archive_with_real_build_flow(build_number: 31)
-                        assert_instance_of String, result, mode.to_s
-                        assert_equal ipa, result, mode.to_s
+                        with_stub(SingzTorrentBuild, :verify!, verify) do
+                          result = @pipeline.archive_with_real_build_flow(build_number: 31)
+                          assert_instance_of String, result, mode.to_s
+                          assert_equal ipa, result, mode.to_s
+                        end
                       end
                     end
                   end
@@ -254,6 +265,13 @@ class ReviewPipelineTest < Minitest::Test
           assert_equal([:cached, :cached_export_failure].include?(mode) ? 1 : 0,
                        refreshed.size, mode.to_s)
           refute builds.last[:skip_build_archive] if mode == :cached_export_failure
+          # Every path proves the archived app (the cached copy before it is
+          # re-exported, the fresh one after gym) and, last, the exported IPA
+          # that is about to be uploaded. A failed cached export proves the
+          # app twice: once for the cache it then abandons, once for the rebuild.
+          expected = [archived_app] * (mode == :cached_export_failure ? 2 : 1) + [ipa]
+          assert_equal expected, verified.map { |_, artifact, _| artifact }, mode.to_s
+          assert_equal [[repo_root, 'appstore']], verified.map { |repo, _, type| [repo, type] }.uniq, mode.to_s
         end
       ensure
         previous.each { |key, value| value ? ENV[key] = value : ENV.delete(key) }

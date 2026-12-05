@@ -22,11 +22,12 @@
 #     NOT optional to the lanes that need it: `release` refuses to submit
 #     without a complete contact, and `beta_info` fetches the email or fails.
 #   SINGZ_MAC_P12_PASSWORD — the Developer ID .p12 export password, for a
-#     LOCAL signed macOS build; every iOS lane runs without it. Nothing
-#     consumes it automatically; it is what
+#     LOCAL signed macOS build; every iOS lane runs without it. It is what
 #     `security import` needs to put the certificate into a keychain, after
-#     which CSC_KEYCHAIN/CSC_NAME do the rest. See the note at its export
-#     below for why it is not called CSC_KEY_PASSWORD.
+#     which CSC_KEYCHAIN/CSC_NAME do the rest. `npm run dist:mac:signed`
+#     (scripts/dist-mac-signed.sh) wraps itself in this script and does all
+#     of that. See the note at its export below for why it is not called
+#     CSC_KEY_PASSWORD.
 #   SINGZ_SIGNING_KEYCHAIN_PASSWORD_FILE, SINGZ_SIGNING_KEYCHAIN_PATH — the
 #     dedicated local iOS signing keychain. The password stays in a mode-600
 #     temporary file; Fastlane reads it only while importing signing assets.
@@ -145,10 +146,10 @@ for v in SINGZ_REVIEW_FIRST_NAME SINGZ_REVIEW_LAST_NAME SINGZ_REVIEW_PHONE SINGZ
   [ -n "${!v:-}" ] && export "$v"
 done
 
-# The Developer ID .p12 export password, when the store carries it. Nothing
-# consumes this automatically: it is what `security import` needs to put the
-# certificate into a keychain for a LOCAL signed build, after which
-# CSC_KEYCHAIN/CSC_NAME do the rest.
+# The Developer ID .p12 export password, when the store carries it. It is
+# consumed by scripts/dist-mac-signed.sh (`npm run dist:mac:signed`): it is
+# what `security import` needs to put the certificate into a keychain for a
+# LOCAL signed build, after which CSC_KEYCHAIN/CSC_NAME do the rest.
 #
 # Deliberately NOT exported as CSC_KEY_PASSWORD, the name electron-builder
 # and afterPack.cjs would both read. Two separate things go wrong under that

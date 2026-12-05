@@ -52,6 +52,7 @@ export const library: Translation<typeof en> = {
   // {song}: the name of the song still open behind this screen
   'library.dropScreen.catalogHint': 'Выберите проект ниже или перетащите сюда другую песню — «{song}» останется, пока вы это не сделаете.',
   'library.dropScreen.escHint': 'или Esc — вернуться к своей песне',
+  'library.dropScreen.getSongs': 'Скачать с RuTracker…',
   'library.dropScreen.dropASong': 'Песню сюда.',
   'library.dropScreen.dropHintDesc': 'MP3, WAV, FLAC или M4A — SingZ разделит её на вокал, барабаны, бас и инструменты, приглушаемые при пении.',
   'library.dropScreen.dragHint': 'или перетащите её сюда',

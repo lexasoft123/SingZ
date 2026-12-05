@@ -43,6 +43,15 @@ export const app: Translation<AppStrings> = {
   'app.titlebar.renameSong': '重命名歌曲',
   'app.titlebar.logTooltip': '应用后台正在做什么——报告问题时可以复制或保存它',
   'app.titlebar.log': '日志',
+  'app.titlebar.getSongs': '获取歌曲',
+  'app.titlebar.getSongsTitle': '查找歌曲并从 RuTracker 下载',
+  'app.titlebar.downloads': '下载',
+  'app.titlebar.downloadsPaused': '已暂停',
+  'app.titlebar.downloadingTitle': '正在下载“{name}”——{percent}%',
+  'app.titlebar.downloadsPausedTitle': '下载已暂停',
+  'app.titlebar.downloadsReadyTitle': '可打开的已下载歌曲：{n}',
+  'app.titlebar.downloadsAttentionTitle': '有下载需要处理',
+  'app.titlebar.downloadFinished': '“{name}”已下载完成——打开“下载”即可将其添加到 SingZ。',
   // the desktop Settings gear button — title AND aria-label both use this
   'app.titlebar.settings': '设置',
 
@@ -103,9 +112,6 @@ export const app: Translation<AppStrings> = {
   'app.output.missingDefault': '已保存的播放设备未连接——正在使用系统默认设备',
   'app.output.switchDenied': 'SingZ 未获得切换播放设备的权限——仍在使用之前的设备',
   'app.output.switchFailed': '无法切换到该设备——仍在使用之前的设备',
-
-  // {message} is the monitor's own status text
-  'app.monitor.stopped': '耳机返听已停止：{message}',
 
   // native engine rejected a live control change and the UI rolled back — {error} is the raw error text
   'app.native.beatNotApplied': '原生节拍网格更新未生效：{error}',
