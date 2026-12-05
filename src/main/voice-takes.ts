@@ -188,6 +188,26 @@ export async function computeWavPeaks(path: string, maxPeaks = VOICE_TAKE_PEAKS_
 
 const PEAK_CACHE_MAX = 16
 
+/** Windows scanners can briefly map a newly published sidecar, denying its
+ * replacement even though all of our descriptors permit delete sharing.
+ * Keep atomic replacement and the previous recovery sidecar while retrying.
+ * Each publication waits at most 385 ms; stop() can pay it up to three times
+ * (an in-flight anchor write, the final anchor write, the finished sidecar),
+ * and nothing that awaits stop() carries a shorter deadline. */
+async function renameSidecar(temp: string, target: string): Promise<void> {
+  const backoffMs = [10, 25, 50, 100, 200]
+  for (let attempt = 0; ; attempt++) {
+    try { await rename(temp, target); return }
+    catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code
+      if (!['EPERM', 'EACCES', 'EBUSY'].includes(code ?? '')) throw error
+      if (attempt === backoffMs.length)
+        throw new Error(`The take sidecar could not be published (${code}).`, { cause: error })
+      await new Promise(resolve => setTimeout(resolve, backoffMs[attempt]))
+    }
+  }
+}
+
 export class VoiceTakeStore {
   private readonly takeEdits = new Map<string, Promise<unknown>>()
   private editTake<T>(songId: string, takeId: string, edit: () => Promise<T>): Promise<T> {
@@ -197,7 +217,7 @@ export class VoiceTakeStore {
     return run.finally(() => { if (this.takeEdits.get(key) === run) this.takeEdits.delete(key) })
   }
   private readonly peakCache = new Map<string, { stepSec: number; durationSec: number; peaks: number[] }>()
-  /** Takes whose WAV and sidecar are still being finalized: peaks and moves wait (stop() clears `active` first). */
+  /** Takes whose files are opening, finalizing or canceling while `active` is unset. */
   private readonly finalizing = new Set<string>()
   private active: Active | null = null
   private starting = false
@@ -304,6 +324,7 @@ export class VoiceTakeStore {
     let captureAttempted = false
     let captureGeneration = generation
     this.starting = true
+    this.finalizing.add(takeId)
     this.monitoringDuringStart = this.monitoringOn
     try {
       if (this.disarming) await this.disarming
@@ -430,6 +451,7 @@ export class VoiceTakeStore {
       }
       return { ok: true, takeId }
     } finally {
+      this.finalizing.delete(takeId)
       if (captureAttempted && !this.active && !this.armed && this.options.native.stopCapture) await this.options.native.stopCapture(captureGeneration).catch(() => undefined)
       this.starting = false
     }
@@ -773,6 +795,7 @@ export class VoiceTakeStore {
     if (active.monitor) clearInterval(active.monitor)
     if (active.sampling) await active.sampling.catch(() => undefined)
     if (this.active !== active) return { ok: false, error: 'No recording is active.' }
+    this.finalizing.add(active.takeId)
     this.active = null
     if (active.monitor) clearInterval(active.monitor)
     try {
@@ -780,6 +803,7 @@ export class VoiceTakeStore {
       await Promise.all([rm(active.wavPath, { force: true }), rm(join(active.dir, `${active.takeId}.json`), { force: true })])
       return result
     } finally {
+      this.finalizing.delete(active.takeId)
       if (!this.armed && this.options.native.stopCapture) await this.options.native.stopCapture(active.generation).catch(() => undefined)
     }
   }
@@ -797,6 +821,9 @@ export class VoiceTakeStore {
         // The active take is already represented by the recording model; its
         // crash-recovery placeholder is not another saved zero-second take.
         if (this.active?.request.songId === songId && this.active.takeId === sidecar.takeId) continue
+        // finalize() is still publishing this take: report what was read, but never
+        // refresh (rewrite) its provisional sidecar, which could land after the finished one.
+        if (this.finalizing.has(sidecar.takeId)) { result.push(summary(sidecar)); continue }
         if (sidecar.status === 'recovered') {
           try {
             const wavPath = join(dir, sidecar.audio.fileName)
@@ -815,7 +842,8 @@ export class VoiceTakeStore {
             sidecar.durationSec = durationSec
             sidecar.sampleRate = wav.sampleRate
             sidecar.audio.byteSize = file.size
-            if (changed && !(this.active?.request.songId === songId && this.active.takeId === sidecar.takeId)) await this.writeSidecar(dir, sidecar.takeId, sidecar)
+            if (changed && !this.finalizing.has(sidecar.takeId) &&
+                !(this.active?.request.songId === songId && this.active.takeId === sidecar.takeId)) await this.writeSidecar(dir, sidecar.takeId, sidecar)
           } catch { /* provisional sidecars remain recoverable */ }
         }
         result.push(summary(sidecar))
@@ -823,7 +851,7 @@ export class VoiceTakeStore {
     }
     for (const name of names.filter(n => n.endsWith('.wav'))) {
       const takeId = name.slice(0, -4)
-      if (this.active?.request.songId === songId && this.active.takeId === takeId) continue
+      if (this.active?.request.songId === songId && this.active.takeId === takeId || this.finalizing.has(takeId)) continue
       const sidecarPath = join(dir, `${takeId}.json`)
       try { await stat(sidecarPath); continue } catch { /* recover below */ }
       try {
@@ -929,10 +957,15 @@ export class VoiceTakeStore {
     const temp = `${target}.${randomUUID()}.tmp`
     const bytes = Buffer.from(`${JSON.stringify(sidecar, null, 2)}\n`)
     const { openSync, closeSync, fsyncSync } = await import('node:fs')
-    const fd = openSync(temp, 'wx', 0o600)
-    try { writeAllSync(fd, bytes); fsyncSync(fd) } finally { closeSync(fd) }
-    await rename(temp, target)
-    fsyncDirectorySync(dirname(target))
+    try {
+      const fd = openSync(temp, 'wx', 0o600)
+      try { writeAllSync(fd, bytes); fsyncSync(fd) } finally { closeSync(fd) }
+      await renameSidecar(temp, target)
+      fsyncDirectorySync(dirname(target))
+    } catch (error) {
+      await rm(temp, { force: true }).catch(() => undefined)
+      throw error
+    }
   }
 }
 

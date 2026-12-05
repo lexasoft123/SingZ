@@ -62,7 +62,34 @@ PR, issue, commit or release note.
    `ps-lib` (that song is 122.4 s; the legs need 45 s of runway past the spot). The
    82 s once written here was "Player Session E2E second", which the driver's old
    substring pick opened for the same name. It picks by exact name now.
-6. Report the mac and windows-field results side by side, per rule, with the control's
+6. For a voice-take, recording-finalization or sidecar change also run
+   `node tests/e2e/windows-voice-takes.cjs` — the real Record button on real WASAPI, `TAKES`
+   (default 22) takes of `TAKE_SEC` (2.5 s) at tempo 1 and again at 1.25, on a generated
+   180 s fixture and a scratch profile. PASS requires every attempt to leave exactly one new
+   sidecar that is `complete` with frames, and the next Record never blocked by the generic
+   "Recording didn't work. Check the input, then retry" error; any failed take ends the run
+   non-zero. It is the regression driver for the take-sidecar publication retry: Microsoft
+   Defender transiently maps a just-written sidecar read-only, the atomic rename then fails
+   with EPERM. Before the retry the 44-attempt pattern gave 42 sidecars (40 complete, two left
+   `recovered`, each with the next Record disabled); after it, 44/44 complete with six
+   retried EPERMs.
+   It waits for the main process's `finalized` / `finalize failed` log line, never for a
+   sidecar or the button state: `aria-pressed=false` comes before finalization and a
+   provisional `recovered` sidecar exists during capture, so a count taken at button-up reads
+   an unfinished take as recovered. Run it from the logged-in session through the same
+   `schtasks /create … /it` recipe as item 3 (over plain SSH there is no audio endpoint); on
+   any other OS it prints SKIP and exits 0. It launches from the package root (so the pitch
+   model resolves), muted, with its own profile. Knobs: `TAKES`, `TAKE_SEC`,
+   `E2E_TAKE_GAP_MS` (300 default; 3000 is the slow control), `E2E_INPUT_MATCH` (a substring
+   of the input's label), `E2E_OUTPUT_UID` (default: the default WASAPI output),
+   `E2E_ARM_INPUT=1` (press Arm first, for the explicit-arm path), `E2E_TRACE_TAKE_FS=1`
+   (wrap `fs/promises` and record each failing voice-take call with its errno — raw paths, a
+   diagnostic only) and `E2E_EVIDENCE_DIR` (must be empty; receives per-take receipts, the
+   app log, session logs and the fs trace — private, never microphone PCM, never attached to
+   a PR). Past ~100 takes raise `E2E_WATCHDOG_MINUTES`. One run lock in the temp folder spans
+   worktrees and the driver never removes someone else's: after a crash, confirm no run is
+   alive, then delete it by hand. Do not run it while another worker owns the laptop's audio.
+7. Report the mac and windows-field results side by side, per rule, with the control's
    column when one was needed.
 
 ## Platform: Linux persistent Box audio host
