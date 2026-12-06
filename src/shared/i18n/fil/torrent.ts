@@ -118,5 +118,10 @@ export const torrent: Translation<typeof en> = {
   'torrent.error.noMp3': "Walang MP3 file ang release na ito. Pumili ng ibang release o lumipat sa Lahat ng format.",
   'torrent.error.selectOne': "Pumili muna ng isang kanta.",
   'torrent.error.engineMissing': "Hindi available ang pag-download ng kanta sa build na ito ng SingZ.",
+  'torrent.error.savedDataBroken': 'Hindi mabasa ng SingZ ang naka-save na data ng download na ito. Kanselahin ito at idagdag muli ang kanta.',
+  'torrent.error.fileMissing': 'Nawawala o hindi kumpleto ang na-download na file. Kanselahin ito at i-download muli ang kanta.',
+  'torrent.error.diskSpace': 'Hindi naisulat ng SingZ ang kanta. Magbakante ng espasyo sa disk, pagkatapos ay ituloy.',
+  'torrent.error.transferFailed': 'Huminto ang download. Suriin ang koneksyon at libreng espasyo sa disk, pagkatapos ay ituloy.',
+  'torrent.error.cannotStart': 'Hindi masimulan ng SingZ ang download na ito. Subukan muli mamaya.',
   'torrent.error.generic': "May nangyaring mali: {error}"
 }

@@ -118,5 +118,10 @@ export const torrent: Translation<typeof en> = {
   'torrent.error.noMp3': "Keluaran ini tiada fail MP3. Pilih keluaran lain atau tukar kepada Semua format.",
   'torrent.error.selectOne': "Pilih satu lagu dahulu.",
   'torrent.error.engineMissing': "Muat turun lagu tidak tersedia dalam binaan SingZ ini.",
+  'torrent.error.savedDataBroken': 'SingZ tidak dapat membaca data tersimpan muat turun ini. Batalkan dan tambah lagu itu semula.',
+  'torrent.error.fileMissing': 'Fail yang dimuat turun hilang atau tidak lengkap. Batalkan dan muat turun lagu itu semula.',
+  'torrent.error.diskSpace': 'SingZ tidak dapat menulis lagu. Kosongkan ruang cakera, kemudian sambung semula.',
+  'torrent.error.transferFailed': 'Muat turun berhenti. Semak sambungan dan ruang cakera kosong, kemudian sambung semula.',
+  'torrent.error.cannotStart': 'SingZ tidak dapat memulakan muat turun ini. Cuba lagi nanti.',
   'torrent.error.generic': "Sesuatu tidak kena: {error}"
 }
