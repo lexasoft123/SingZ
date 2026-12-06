@@ -737,14 +737,17 @@
       "durationSeconds",
       "rms",
       "peaks",
-      "envelope"
+      "envelope",
+      "openMs",
+      "readMs"
     ],
     "envelopeBuckets": 96,
     "request": [
       "lanes",
       "peaksPerSecond",
       "minimumPeaks",
-      "maximumPeaks"
+      "maximumPeaks",
+      "statistics"
     ],
     "requestLane": [
       "id",

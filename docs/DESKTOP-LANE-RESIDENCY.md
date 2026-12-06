@@ -398,6 +398,76 @@ anything that fails a check falls back to the per-launch random directory.
 The renderer also warms the addon 800 ms after mount, so even that once is
 off every path a singer waits on.
 
+## The open waits for headers, not drawings (2026-12-06)
+
+The measure above was still one call that answered the header AND the three
+statistics, and the open awaited all of it. That is fine for a lane on a local
+disk; it is not for one that is not there yet. A field open waited **11.8 s**
+on one custom track's measure — a whole-file read of a file still in the
+cloud — before anything could be prepared or played, for a duration that sits
+in the file's header, and a cold #143 disk cache missed every lane besides.
+
+What the open needs from a lane is its length and that the core can stream
+it. So the measure has two steps now (`statistics` on the request;
+`lane_measure.h`):
+
+- **The probe** (`statistics: false`) opens the streaming source, answers
+  `info()` and stops: no block is read, the cancellation callback is never
+  polled, and the result carries `peaks`/`envelope` empty. `readLanes(…,
+  {progressive: true})` awaits only this, and `engine.load` follows at once.
+  A cache hit is still answered whole, so a warm open is as complete and as
+  synchronous as it ever was. **A probe's result is never written to the
+  cache.**
+- **The statistics** (`measureLaneStatistics`, `audio/lane-measure.ts`) start
+  after the graph's prepare (`engine.nativeAheadSettled`, which only observes
+  the prepare-ahead scheduler and gives up after 15 s), one group at a time —
+  the stems, then the added tracks — because the core's "current measure" rule
+  lets a newer scan cancel an older one, and a cancelled scan is asked again
+  (3 attempts, while the song is still the open one). They arrive as a guarded
+  patch: `loadSeq` AND the lane's own path must still match, and only
+  `peaks`, `scale` and `envelope` move (and `measuring` clears) — never a
+  duration or the lane list, which the prepared graph was adopted by. Until
+  then a lane draws a flat line, quieter than a silent lane's, and carries no
+  envelope, so a save in the window cannot write zeros into project.json.
+- **A lane that fails its probe** is dropped on its own with today's notice
+  when it is a custom track; a stem that fails sinks the open, as it always
+  did. **A silent guitar/piano** can only be known from the RMS, so a COLD open
+  keeps it in the graph (the graph's lane list is never edited after it is
+  prepared) and hides it from the screen, with the same notice, when its RMS
+  arrives; a warm open still leaves it out up front.
+- **Known edge:** renaming a project, or importing it with "move", inside the
+  pending window moves its folder (`commitRename`, `handleImport`), but a
+  lane's `sourcePath` is not re-pointed — stems and added tracks alike — so the
+  scan opens a path that is gone, the lane reports an error (a console warning)
+  and its placeholder stays until the next open. A save does not do this
+  (`reanchorCustom` rewrites only a custom lane's `custom.file`).
+
+Per-lane timing is on the log line: `lanes probed · N lanes · X ms ·
+open/read ms: vocals 0/0, …` and `lanes measured · … open/read ms: vocals
+0/103, …`. A lane whose OPEN is slow was waiting for its file; one whose READ
+is slow was reading — opposite fixes that used to be one number.
+
+The cache key (`src/main/lane-measure-cache.ts`) changed with it: size plus
+mtime **within 2 ms** — the tolerance `stemHashes` already uses — in place of
+exact mtimeNs/ctimeNs/inode. iCloud rehydration truncates mtimes by ~300 ns
+and replaces the inode, so the exact key missed every cloud lane on every cold
+open. The tolerance cannot be hashed into the entry's name, so the name is
+(path, size, policy) and the entry's header carries the mtime, compared on
+read; the version moved to 2, so old entries simply miss. The waveform seed's
+`contentKey` still binds the mtime, because native's `sourceKey` is
+content-bound. The honest cost, stated: a rewrite that keeps both size and
+mtime is accepted, as it is for `stemHashes`.
+
+`tests/e2e/mac/open-pending-measure-e2e.cjs` holds the contract against the
+real app: one lane's statistics are held in main (`SINGZ_E2E_HOOKS=1`,
+`src/main/lane-measure-hold.ts`), the song reaches ready and **plays** while
+they are held, and the waveform arrives by itself on release. On this Mac,
+Deutschland: click → ready 1033 ms with vocals' statistics held; native Play
+advancing 0.02 → 1.52 s over the held measure; the waveform on screen 902 ms
+after release. `tests/unit/lane-measure.test.ts` pins the same in-process (the
+open resolves while a lane's statistics promise is pending) and fails on the
+renderer that awaits them.
+
 ## The measurement
 
 Two instruments, and the first one alone is not enough:

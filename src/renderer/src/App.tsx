@@ -93,12 +93,16 @@ import type { MicDevice } from './audio/mic'
 import {
   desktopLaneMeasureApplies,
   laneReadFromBuffer,
+  measureLaneStatistics,
   readLanes,
   readOptionalLanes,
   SILENT_LANE_RMS,
+  type LaneEntry,
+  type LaneHead,
   type LaneMeasureHost,
   type LaneRead
 } from './audio/lane-measure'
+import { OPTIONAL_STEMS, patchLaneStatistics, releaseHiddenSolos } from './audio/lane-statistics-patch'
 import { computePeaks } from './audio/peaks'
 import gdriveIcon from './assets/gdrive.png'
 import DropScreen from './components/DropScreenRoute'
@@ -263,14 +267,35 @@ const FOLLOW_MS = 750
 
 
 
+/** The notice for lanes left off the screen because they are silent. English
+ *  keeps its old wording ("guitar and piano"); other languages get the stems'
+ *  own names, joined their way. */
+function silentStemsNotice(ids: string[]): string {
+  return tn('app.load.silentStems', ids.length, {
+    list: getLocale() === 'en'
+      ? ids.join(' and ')
+      : new Intl.ListFormat(getLocale(), { type: 'conjunction' }).format(
+          ids.map((id) => (stemLabel(id) ?? id).toLocaleLowerCase(getLocale()))
+        )
+  })
+}
+
+/** How long the open's statistics scans wait for the graph's own prepare. */
+const STATISTICS_PREPARE_WAIT_MS = 15_000
+
 /** Guitar/piano lanes only appear when the song actually has them. The RMS
  *  is the lane's read (`LaneRead.rms`): the strided channel-0 sample when
  *  Chromium decoded the lane, every sample of every channel when the core
- *  measured it — either way "is there anything here at all". */
-function audibleStems(order: string[], reads: Map<string, LaneRead>): string[] {
+ *  measured it — either way "is there anything here at all".
+ *
+ *  A lane known by its header alone has no RMS yet, so it stays: graph
+ *  membership never changes mid-session (the prepared graph is adopted by its
+ *  lane list), and the lane is hidden from the screen when its RMS arrives. */
+function audibleStems(order: string[], reads: Map<string, LaneRead | LaneHead>): string[] {
   return order.filter((id) => {
-    if (id !== 'guitar' && id !== 'piano') return true
-    return (reads.get(id)?.rms ?? 0) >= SILENT_LANE_RMS
+    if (!OPTIONAL_STEMS.has(id)) return true
+    const read = reads.get(id)
+    return read === undefined || !('rms' in read) || read.rms >= SILENT_LANE_RMS
   })
 }
 
@@ -355,15 +380,26 @@ function creepUntil(
  *  Chromium, the lane cannot tell which and must not need to. */
 function makeTrack(
   id: string,
-  read: LaneRead,
+  read: LaneRead | LaneHead,
   over?: Partial<Pick<UITrack, 'label' | 'color' | 'custom' | 'sourcePath'>>
 ): UITrack {
   const meta = TRACK_META[id] ?? { label: id, color: '#bfb49d' }
+  // A lane read by its header alone has a length and nothing to draw yet: an
+  // empty envelope is the waveform's flat line, and `measuring` is the late
+  // patch's claim on the lane (see armLaneStatistics).
+  if (!('peaks' in read)) {
+    return {
+      id, ...meta, peaks: NO_PEAKS, duration: read.duration, scale: 1, measuring: true,
+      muted: false, solo: false, volume: 1, ...over
+    }
+  }
   return {
     id, ...meta, peaks: read.peaks, envelope: read.envelope, duration: read.duration, scale: read.scale,
     muted: false, solo: false, volume: 1, ...over
   }
 }
+
+const NO_PEAKS = new Float32Array(0)
 
 function EngineChip({
   status,
@@ -868,6 +904,49 @@ export default function App(): React.JSX.Element {
   trainCfgRef.current = trainCfg
   const tracksRef = useRef(tracks)
   tracksRef.current = tracks
+
+  /**
+   * The drawing of lanes a progressive open left on their headers: measured
+   * once the graph has been prepared (so the two decodes of a cold lane do
+   * not compete), a group at a time, and patched into the lanes that are
+   * still the ones that were asked about.
+   *
+   * Everything about it is guarded, because it lands seconds after the open
+   * returned: by `loadSeq` (the song is still the open one — a superseded song
+   * never receives another's statistics) and, per lane, by the path the lane
+   * was measured at. Only peaks, envelope and scale change, and only on a lane
+   * still `measuring`: never a duration or the lane list, which the prepared
+   * graph was adopted by. When `hideSilent`, a guitar or piano lane whose RMS
+   * says it is silent leaves the screen and the analyses' inventory here —
+   * the graph keeps it, as a warm open would only have left it out.
+   */
+  const armLaneStatistics = useCallback(
+    (seq: number, groups: LaneEntry[][], hideSilent: boolean): void => {
+      const wanted = new Map(groups.flat().map((lane) => [lane.id, lane.path]))
+      if (wanted.size === 0) return
+      const current = (): boolean => seq === loadSeq.current
+      void measureLaneStatistics(groups, { api: window.singz }, {
+        after: engine.nativeAheadSettled(STATISTICS_PREPARE_WAIT_MS),
+        isCurrent: current,
+        onGroup: (reads, errors) => {
+          for (const [id, error] of errors) console.warn(`lane statistics unavailable for ${id}:`, error)
+          if (!current()) return
+          // The notice and the analyses' inventory follow the same rule the
+          // patch applies, from the lanes as they are now.
+          const { silent } = patchLaneStatistics(tracksRef.current, reads, wanted, hideSilent)
+          setTracks((tracks) => patchLaneStatistics(tracks, reads, wanted, hideSilent).tracks)
+          if (silent.length > 0) {
+            // Before the lane leaves the screen: its solo, if the singer set
+            // one in the flat-line window, would silence every other lane.
+            releaseHiddenSolos(engine, tracksRef.current, silent)
+            audibleIdsRef.current = audibleIdsRef.current.filter((id) => !silent.includes(id))
+            setNotice(silentStemsNotice(silent))
+          }
+        }
+      })
+    },
+    [engine]
+  )
 
   // The coach configures the drill once — the setup follows them across songs.
   useEffect(() => {
@@ -1460,39 +1539,44 @@ export default function App(): React.JSX.Element {
       setEditName(null)
       setShowProjects(false)
       setShowCatalog(false)
-      /** The project's added tracks as lanes, read like the stems (measured
-       *  where the core can, decoded where it cannot); a missing one is skipped. */
+      /** The project's added tracks as lanes, read by header like the stems
+       *  (measured where the core can); a missing or unreadable one is dropped
+       *  with a notice, and only that track. Their statistics are owed in
+       *  `pending`, for armLaneStatistics once the lanes are loaded. */
       const decodeCustom = async (
         defs: CustomTrack[] | undefined,
         fresh: Map<string, AudioBuffer>,
         host: LaneMeasureHost,
         requiredLanes: { id: string; path: string }[]
-      ): Promise<UITrack[]> => {
+      ): Promise<{ tracks: UITrack[]; pending: LaneEntry[] }> => {
         const out: UITrack[] = []
-        if (!defs || defs.length === 0) return out
-        const { reads, superseded } = await readOptionalLanes(
+        const pending: LaneEntry[] = []
+        if (!defs || defs.length === 0) return { tracks: out, pending }
+        const { reads, heads, superseded } = await readOptionalLanes(
           defs.map((c) => ({ id: c.id, path: c.file })),
           async (path) => engine.decode(await window.singz.readAudio(path)),
           host,
-          requiredLanes
+          requiredLanes,
+          { progressive: true }
         )
-        if (superseded || seq !== loadSeq.current) return out
-        unavailableCustom.current.retain(seq, defs, defs.filter(c => !reads.has(c.id)).map(c => c.id))
+        if (superseded || seq !== loadSeq.current) return { tracks: out, pending }
+        unavailableCustom.current.retain(seq, defs, defs.filter(c => !reads.has(c.id) && !heads.has(c.id)).map(c => c.id))
         for (const c of defs) {
-          const read = reads.get(c.id)
+          const read = reads.get(c.id) ?? heads.get(c.id)
           if (!read) {
             setNotice(t('app.load.laneMissing', { label: c.label }))
             continue
           }
-          if (read.buffer) fresh.set(c.id, read.buffer)
+          if ('buffer' in read && read.buffer) fresh.set(c.id, read.buffer)
           out.push(makeTrack(c.id, read, {
             label: c.label,
             color: c.color,
             custom: { file: c.file },
             sourcePath: c.file
           }))
+          if (!('peaks' in read)) pending.push({ id: c.id, path: c.file })
         }
-        return out
+        return { tracks: out, pending }
       }
       /** Re-apply a project's saved mute/solo/volume to whichever lanes it has. */
       const applySavedMix = (lanes: UITrack[], saved?: ProjectSettings['tracks']): void => {
@@ -1557,7 +1641,7 @@ export default function App(): React.JSX.Element {
              stem that can be neither measured nor decoded sinks the open,
              exactly as a stem that would not decode always has. */
           const reading = creepUntil(mark, t('app.load.readingStems'), 0.05, 0.58, 1400)
-          let reads: Map<string, LaneRead>
+          let reads: Map<string, LaneRead | LaneHead>
           // Stems are required. Optional custom tracks are admitted separately
           // so one unsupported extra cannot prevent the project from opening.
           const host: LaneMeasureHost = {
@@ -1570,16 +1654,21 @@ export default function App(): React.JSX.Element {
             const read = await readLanes(
               rawOrder.map((st) => ({ id: st, path: stems[st] })),
               async (path) => engine.decode(await window.singz.readAudio(path)),
-              host
+              host,
+              // The open waits for each stem's HEADER (its length, and that
+              // it can be read at all) and for nothing else: the drawing and
+              // the silent-lane test follow (armLaneStatistics below), so a
+              // lane whose bytes are slow to arrive no longer holds the song.
+              { progressive: true }
             )
             if (read.superseded) return
             // Healthy native song: the core measured at least one lane, so native
             // playback and analysis own it and any renderer PCM decode from here
             // on is logged by the decode guard (audio/decode-guard.ts).
-            setNativeSongHealthy([...read.reads.values()].some((r) => r.buffer === null))
-            const missing = rawOrder.find((st) => !read.reads.has(st))
+            setNativeSongHealthy(read.heads.size > 0 || [...read.reads.values()].some((r) => r.buffer === null))
+            const missing = rawOrder.find((st) => !read.reads.has(st) && !read.heads.has(st))
             if (missing) throw read.errors.get(missing) ?? new Error(`${missing} could not be read`)
-            reads = read.reads
+            reads = new Map<string, LaneRead | LaneHead>([...read.reads, ...read.heads])
           } finally {
             reading.stop()
           }
@@ -1587,19 +1676,7 @@ export default function App(): React.JSX.Element {
           mark(t('app.load.drawingWaveforms'), 0.62)
           const order = audibleStems(rawOrder, reads)
       const hidden = rawOrder.filter((st) => !order.includes(st))
-      if (hidden.length > 0) {
-        setNotice(
-          tn('app.load.silentStems', hidden.length, {
-            // English keeps its old wording ("guitar and piano"); other
-            // languages get the stems' own names, joined their way
-            list: getLocale() === 'en'
-              ? hidden.join(' and ')
-              : new Intl.ListFormat(getLocale(), { type: 'conjunction' }).format(
-                  hidden.map((id) => (stemLabel(id) ?? id).toLocaleLowerCase(getLocale()))
-                )
-          })
-        )
-      }
+      if (hidden.length > 0) setNotice(silentStemsNotice(hidden))
           // Tracks the singer added themselves are read after the stems and
           // sit below them; one that can no longer be read must not sink the
           // song. Whatever samples Chromium decoded travel to the engine in
@@ -1607,12 +1684,13 @@ export default function App(): React.JSX.Element {
           // screen needs, and a measured lane has no samples anywhere.
           const fresh = new Map<string, AudioBuffer>()
           for (const s of order) {
-            const buffer = reads.get(s)?.buffer
-            if (buffer) fresh.set(s, buffer)
+            const read = reads.get(s)
+            if (read && 'buffer' in read && read.buffer) fresh.set(s, read.buffer)
           }
+          const custom = await decodeCustom(proj.settings.custom, fresh, host, order.map(id => ({ id, path: stems[id] })))
           const lanes = [
             ...order.map((s) => makeTrack(s, reads.get(s)!, { sourcePath: stems[s] })),
-            ...(await decodeCustom(proj.settings.custom, fresh, host, order.map(id => ({ id, path: stems[id] }))))
+            ...custom.tracks
           ]
           if (seq !== loadSeq.current) return
           mark(t('app.load.startingPlayback'), 0.9)
@@ -1622,6 +1700,12 @@ export default function App(): React.JSX.Element {
           )
           applySavedMix(lanes, proj.settings.tracks)
           setTracks(lanes)
+          // The drawing of every lane the open took by its header, behind the
+          // graph's prepare: the stems first, the added tracks after them.
+          armLaneStatistics(seq, [
+            order.filter((id) => reads.get(id) && !('peaks' in reads.get(id)!)).map((id) => ({ id, path: stems[id] })),
+            custom.pending
+          ], true)
           setSplit(true)
           setStemFiles(stems)
           setIsProject(true)
@@ -1710,9 +1794,10 @@ export default function App(): React.JSX.Element {
           ])
         }
         if (seq !== loadSeq.current) return
+        const custom = await decodeCustom(reg.project?.settings.custom, fresh, rawHost, [{ id: 'original', path: reg.path }])
         const lanes = [
           makeTrack('original', laneReadFromBuffer(audio), { sourcePath: reg.path }),
-          ...(await decodeCustom(reg.project?.settings.custom, fresh, rawHost, [{ id: 'original', path: reg.path }]))
+          ...custom.tracks
         ]
         if (seq !== loadSeq.current) return
         engine.load(
@@ -1721,6 +1806,7 @@ export default function App(): React.JSX.Element {
         )
         applySavedMix(lanes, reg.project?.settings.tracks)
         setTracks(lanes)
+        armLaneStatistics(seq, [custom.pending], false)
         try {
           const mem = JSON.parse(localStorage.getItem(`singz.sel:${reg.path}`) ?? 'null') as {
             s: number
@@ -1763,7 +1849,7 @@ export default function App(): React.JSX.Element {
         )
       }
     },
-    [engine, trainingCleanupCoordinator, trainingCues, trainingMic]
+    [engine, armLaneStatistics, trainingCleanupCoordinator, trainingCues, trainingMic]
   )
 
   const loadFile = useCallback(
@@ -1920,7 +2006,7 @@ export default function App(): React.JSX.Element {
       // decoded otherwise. A stem that can be neither fails the split's
       // loading step, as a stem that would not decode always has.
       const kept = tracksRef.current.filter((t) => t.custom && t.sourcePath)
-      const { reads, errors, superseded } = await checked(readLanes(
+      const stemRead = await checked(readLanes(
         rawOrder.map((s) => ({ id: s, path: stems[s] })),
         async (path) => engine.decode(await window.singz.readAudio(path)),
         {
@@ -1929,9 +2015,13 @@ export default function App(): React.JSX.Element {
           applies: await checked(desktopLaneMeasureApplies([
             ...rawOrder.map((s) => ({ id: s, path: stems[s] }))
           ]))
-        }
+        },
+        // Headers only, as an open: the drawing follows (armLaneStatistics).
+        { progressive: true }
       ))
+      const { errors, superseded } = stemRead
       if (superseded) throw new Error('the split was superseded by another open')
+      const reads = new Map<string, LaneRead | LaneHead>([...stemRead.reads, ...stemRead.heads])
       const missing = rawOrder.find((s) => !reads.has(s))
       if (missing) throw errors.get(missing) ?? new Error(`${missing} could not be read`)
       const order = audibleStems(rawOrder, reads)
@@ -1939,7 +2029,8 @@ export default function App(): React.JSX.Element {
         kept.map(track => ({ id: track.id, path: track.sourcePath! })),
         async path => engine.decode(await window.singz.readAudio(path)),
         { api: window.singz },
-        order.map(id => ({ id, path: stems[id] }))
+        order.map(id => ({ id, path: stems[id] })),
+        { progressive: true }
       ))
       if (optional.superseded) throw new Error('the split was superseded by another open')
       for (const track of kept) {
@@ -1948,8 +2039,8 @@ export default function App(): React.JSX.Element {
       // The stems replace the full-mix lane; admitted custom tracks stay.
       const fresh = new Map<string, AudioBuffer>()
       for (const s of order) {
-        const buffer = reads.get(s)?.buffer
-        if (buffer) fresh.set(s, buffer)
+        const read = reads.get(s)
+        if (read && 'buffer' in read && read.buffer) fresh.set(s, read.buffer)
       }
       // A cached re-split can finish while analysis of the previous vocals
       // is still running. Settle shared children before changing ownership;
@@ -1980,6 +2071,16 @@ export default function App(): React.JSX.Element {
         ],
         fresh
       )
+      // The new stems' drawing, and any kept track's that this swap found
+      // still unmeasured: the open's own scan was cancelled by this one's
+      // probes (and would be discarded by the new load seq anyway), so the
+      // statistics are asked for again under it.
+      armLaneStatistics(run.seq, [
+        order.filter((id) => !('peaks' in reads.get(id)!)).map((id) => ({ id, path: stems[id] })),
+        tracksRef.current
+          .filter((t) => t.custom && t.measuring && t.sourcePath && !optional.errors.has(t.id))
+          .map((t) => ({ id: t.id, path: t.sourcePath! }))
+      ], true)
       setStemFiles(stems)
       setSplit(true)
       // Fresh stems in an open project are unsaved content.
@@ -2025,7 +2126,7 @@ export default function App(): React.JSX.Element {
       if (!current()) return false
       throw error instanceof SplitCancelled ? error : new Error(t('app.split.loadStemsFailed'))
     }
-  }, [song, engine, loadLanes, splitIsCurrent, showSplitProgress])
+  }, [song, engine, loadLanes, armLaneStatistics, splitIsCurrent, showSplitProgress])
 
   const splitBackingVocals = useCallback(async (run: SplitRun) => {
     const path = stemPathsRef.current?.vocals
@@ -2089,8 +2190,15 @@ export default function App(): React.JSX.Element {
             label: BACKING_VOCALS_LABEL, color: CUSTOM_COLORS[0],
             custom: { file: result.backing }, sourcePath: result.backing
           })
-          loadLanes([...tracksRef.current.map(t => t.id === 'vocals' ? guide : t), harmony],
-            new Map([['vocals', lead], [id, backing]]))
+          const lanes = [...tracksRef.current.map(t => t.id === 'vocals' ? guide : t), harmony]
+          loadLanes(lanes, new Map([['vocals', lead], [id, backing]]))
+          // The seq moved just above, so the open's own statistics scan no
+          // longer applies to this song: any lane still on its header (a
+          // singer who splits inside the open's pending window) is asked
+          // about again under the new one.
+          armLaneStatistics(run.seq, [
+            lanes.filter(t => t.measuring && t.sourcePath).map(t => ({ id: t.id, path: t.sourcePath! }))
+          ], true)
           const stems = { ...stemPathsRef.current, vocals: result.lead }
           stemPathsRef.current = stems
           setStemFiles(stems)
@@ -2124,7 +2232,7 @@ export default function App(): React.JSX.Element {
     } finally {
       off()
     }
-  }, [engine, loadLanes, splitIsCurrent, showSplitProgress])
+  }, [engine, loadLanes, armLaneStatistics, splitIsCurrent, showSplitProgress])
 
   const cancelSplit = useCallback(() => {
     const run = splitRunRef.current

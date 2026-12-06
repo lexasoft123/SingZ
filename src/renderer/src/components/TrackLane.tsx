@@ -147,7 +147,7 @@ export default function TrackLane({
         </div>
       </div>
       <div
-        className={`lane-wave${off ? ' is-off' : ''}${ducked ? ' is-ducked' : ''}`}
+        className={`lane-wave${off ? ' is-off' : ''}${ducked ? ' is-ducked' : ''}${track.measuring ? ' is-measuring' : ''}`}
         style={{ gridRow: row, ['--stem' as string]: track.color, ['--i' as string]: index }}
       >
         <Waveform
