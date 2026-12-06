@@ -1702,6 +1702,25 @@ export class MultitrackEngine {
   }
 
   /**
+   * Point lanes at the files a project folder move left them in: a rename or
+   * an import that relocated the folder. Only the path changes — the lane
+   * list, the mix and the position stay, which is what `load` would reset —
+   * and the graph prepared ahead of Play (whose request names the old paths)
+   * is rebuilt at the new ones, where a lane that is read again or streamed
+   * would otherwise open a file that is gone.
+   */
+  relocateLanePaths(paths: ReadonlyMap<string, string>): void {
+    let moved = false
+    for (const t of this.tracks) {
+      const next = paths.get(t.id)
+      if (next === undefined || t.path === undefined || t.path === next) continue
+      t.path = next
+      moved = true
+    }
+    if (moved) this.scheduleNativePrepareAhead()
+  }
+
+  /**
    * Let go of the renderer's copy of every lane.
    *
    * Under native playback the song is decoded TWICE: once in the core, which

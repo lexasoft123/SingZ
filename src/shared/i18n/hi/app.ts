@@ -84,6 +84,7 @@ export const app: Translation<typeof en> = {
   "app.native.loopNotApplied": "मूल लूप अपडेट लागू नहीं किया गया: {error}",
   "app.native.tempoNotApplied": "मूल गति अद्यतन लागू नहीं किया गयाः {error}",
   "app.native.trainingNotApplied": "स्थानीय प्रशिक्षण अद्यतन लागू नहीं किया गयाः {error}",
+  "app.native.soloNotReleased": "{list} का सोलो बंद नहीं किया जा सका, इसलिए उसका ट्रैक स्क्रीन पर बना रहता है: {error}",
   "app.wizard.qwenNotice": "Lyrics transcription और Check & align अब Qwen3-ASR का उपयोग करते हैं, जो गायन पर प्रशिक्षित भाषण मॉडल है  यह पुराने शब्द की तुलना में गाए गए शब्दों को काफी बेहतर सुनता है। जब यह आपके लिए उपयुक्त हो तो इसे नीचे प्राप्त करें; एक बार जब यह अंदर आता है तो पुराना मॉडल हटा दिया जाता है।",
   "app.load.opening": "खोलना ...",
   "app.load.laneMissing": "{label} को नहीं पढ़ा जा सका  यह लेन मिश्रण में गायब है।",

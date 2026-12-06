@@ -84,6 +84,7 @@ export const app: Translation<typeof en> = {
   "app.native.loopNotApplied": "네이티브 루프 업데이트가 적용되지 않았습니다: {error}",
   "app.native.tempoNotApplied": "네이티브 템포 업데이트는 적용되지 않았습니다: {error}",
   "app.native.trainingNotApplied": "네이티브 교육 업데이트는 적용되지 않았습니다: {error}",
+  "app.native.soloNotReleased": "{list}의 솔로를 끌 수 없어 해당 트랙이 화면에 남아 있습니다: {error}",
   "app.wizard.qwenNotice": "시사 번역 및 체크 & 라인 이제 노래에 훈련된 음성 모델 Qwen3-ASR을 사용합니다.  그것은 오래된 것보다 훨씬 더 잘 노래 된 단어를 듣습니다. 당신에게 적합 할 때 아래로 가져와; 오래된 모델은 들어있을 때 제거됩니다.",
   "app.load.opening": "개막...",
   "app.load.laneMissing": "{label}는 읽을 수 없었습니다  그 라인이 혼합물에서 없어졌습니다.",

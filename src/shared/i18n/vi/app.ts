@@ -84,6 +84,7 @@ export const app: Translation<typeof en> = {
   "app.native.loopNotApplied": "Bản cập nhật vòng bản địa không được áp dụng: {error}",
   "app.native.tempoNotApplied": "Tái cập nhật tempo bản địa không được áp dụng: {error}",
   "app.native.trainingNotApplied": "Việc cập nhật đào tạo bản địa không được áp dụng: {error}",
+  "app.native.soloNotReleased": "Không thể tắt solo của {list}, nên rãnh này vẫn hiển thị trên màn hình: {error}",
   "app.wizard.qwenNotice": "Bản sao và Check & align bây giờ sử dụng Qwen3-ASR, một mô hình ngôn ngữ được đào tạo về hát  nghe thấy những từ hát rõ ràng hơn so với cũ.",
   "app.load.opening": "Mở...",
   "app.load.laneMissing": "{label} không thể đọc được  đường ray bị mất tích trong hỗn hợp.",

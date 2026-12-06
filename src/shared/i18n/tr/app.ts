@@ -84,6 +84,7 @@ export const app: Translation<typeof en> = {
   "app.native.loopNotApplied": "Yerel döngü güncellenmedi: {error}",
   "app.native.tempoNotApplied": "Yerel temp güncellemeleri uygulanmadı: {error}",
   "app.native.trainingNotApplied": "Yerel eğitim güncellemesi uygulanamadı: {error}",
+  "app.native.soloNotReleased": "{list} için solo kapatılamadı, bu yüzden kanalı ekranda kalıyor: {error}",
   "app.wizard.qwenNotice": "Şarkı sözü transkripsiyonu ve kontrol & hizalama özelliği, artık Qwen3-ASR adlı bir konuşma modeliyle çalışıyor; bu model, şarkı söyleme konusunda eğitilmiş ve eski modelden çok daha iyi şarkıları algılıyor. İsterseniz aşağıda bulabilirsiniz; eski model, yeni model eklendikten sonra kaldırılacak.",
   "app.load.opening": "Açılıyor…",
   "app.load.laneMissing": "“{label}” okunamadı; bu kanal karışımda yok.",

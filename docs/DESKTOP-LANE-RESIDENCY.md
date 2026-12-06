@@ -435,12 +435,54 @@ it. So the measure has two steps now (`statistics` on the request;
   keeps it in the graph (the graph's lane list is never edited after it is
   prepared) and hides it from the screen, with the same notice, when its RMS
   arrives; a warm open still leaves it out up front.
-- **Known edge:** renaming a project, or importing it with "move", inside the
-  pending window moves its folder (`commitRename`, `handleImport`), but a
-  lane's `sourcePath` is not re-pointed — stems and added tracks alike — so the
-  scan opens a path that is gone, the lane reports an error (a console warning)
-  and its placeholder stays until the next open. A save does not do this
-  (`reanchorCustom` rewrites only a custom lane's `custom.file`).
+- **The inventory the analyses read waits for those RMS values.** A cold open
+  installs a provisional stem inventory (`audibleIdsRef`) that still holds a
+  guitar or piano whose RMS has not arrived. Playback and the ready state never
+  wait for it, but the analyses that vote on the stems do: the key, the beat
+  tracker's inputs, the neural beat mix and the combined pass (when it owes
+  one of them) read the inventory through `settledInventory`, which waits on
+  `StemInventoryGate` (`audio/stem-inventory-gate.ts`) until every pending
+  optional stem has answered — so a quiet guitar the app then classifies as
+  silent is never part of a key that is stamped current and saved. Only the
+  optional stems gate it (a slow added track does not hold the key), the gate
+  belongs to the newest arm of the song's statistics, and a melody-only pass
+  never waits. **Known cost:** a combined pass that owes the key or the beats
+  is ONE child, so on a cold open its pitch strip also waits for the stems'
+  statistics (the prepare-ahead settle, at most 15 s, plus about a second of
+  reading); splitting the melody out of that child was judged not worth a
+  second spawn. The wait has a ceiling (`INVENTORY_CEILING_MS`, 45 s) — the
+  song's, not each call's: once reached, later analyses of the song do not wait
+  it out again until the stems answer — and a failed measure opens the gate too: the analysis then goes on with the best
+  known inventory and is told so (`exact: false`, sampled WITH the inventory,
+  not at apply time, so a later re-measure cannot make an earlier answer
+  look exact). A key derived from such an inventory is shown but not stamped
+  or saved (`applyKeyRef`), like the melody-histogram fallback. The beat grid
+  and the neural mix take the same inventory in that case, and are saved as
+  before: a guitar's share of the beat model's mix has not been shown to move the
+  grid, unlike the key's chroma vote.
+- **Hiding a soloed lane is awaited.** The engine's `anySolo` is over its own
+  lanes, so a silent lane that is hidden while soloed would silence every
+  other lane with no control left (Unsolo All lists only the lanes on screen).
+  `LaneStatisticsSession` therefore keeps such a lane on screen until
+  `engine.setSoloAccepted(id, false)` has been accepted, rechecks the song, the
+  arm and the lane's path after the await, and reads the engine's own solo
+  state before it hides the row. If the engine refuses (native recovery, an IPC
+  failure) the row stays, with its drawing and its solo showing, and a notice
+  names the lane (`app.native.soloNotReleased`); a lane the singer soloed
+  again meanwhile stays too, without one, since the solo is then theirs.
+  The analyses' inventory follows the RMS alone and does not wait for the reply.
+- **A project folder that moves under pending statistics** (a rename, or an
+  import with "move" or "copy": `commitRename`, `handleImport`) is a statistics
+  hand-off, `LaneStatisticsSession.relocate`: every lane whose file was under
+  the old folder (`audio/lane-relocation.ts`) gets its `sourcePath`, and the
+  engine's lane its path (`engine.relocateLanePaths`, which keeps the lane
+  list, the mix and the position and rebuilds the graph prepared ahead), the
+  scans still owed for the old paths are dropped, and the lanes still on their
+  headers are measured again at the new ones — without moving `loadSeq`, which
+  would retire every other analysis in flight. A save re-anchors added tracks
+  (`reanchorCustom`) but does not move the folder, and does not take this
+  path. A lane that reads a file outside the folder (a track still read from
+  where it was added from) is left where it is.
 
 Per-lane timing is on the log line: `lanes probed · N lanes · X ms ·
 open/read ms: vocals 0/0, …` and `lanes measured · … open/read ms: vocals

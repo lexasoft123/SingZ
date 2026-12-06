@@ -170,7 +170,13 @@ for (const chunk of [
 // prepare observer, the pure patch and the vocal re-split's re-arm measured
 // 1,434,592 B on this tree, so the entry gets a small allowance (1.8 kB of
 // headroom, as before) rather than the open path being split from the app.
-const ENTRY_RAW_BUDGET = 1_436_400
+// The review of that open added what keeps it correct, all of it the open's own
+// bookkeeping: the stem-inventory gate (analyses wait for a cold open's
+// provisional guitar/piano RMS), the statistics session that owns the late
+// patch, the awaited unsolo of a hidden lane and the folder-move hand-off, and
+// the engine's path setter. It measured 1,448,658 B, so the cap moves with it
+// and keeps the same 1.8 kB of headroom.
+const ENTRY_RAW_BUDGET = 1_450_500
 // Desktop programs, their seven-day path, and explicit interval-set controls.
 const TRAINING_RAW_BUDGET = 94_000
 const entryBytes = (await stat(resolve(assetsRoot, entryFile))).size

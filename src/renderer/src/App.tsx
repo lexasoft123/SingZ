@@ -93,7 +93,6 @@ import type { MicDevice } from './audio/mic'
 import {
   desktopLaneMeasureApplies,
   laneReadFromBuffer,
-  measureLaneStatistics,
   readLanes,
   readOptionalLanes,
   SILENT_LANE_RMS,
@@ -102,7 +101,9 @@ import {
   type LaneMeasureHost,
   type LaneRead
 } from './audio/lane-measure'
-import { OPTIONAL_STEMS, patchLaneStatistics, releaseHiddenSolos } from './audio/lane-statistics-patch'
+import { relocatedLanePaths } from './audio/lane-relocation'
+import { OPTIONAL_STEMS } from './audio/lane-statistics-patch'
+import { LaneStatisticsSession } from './audio/lane-statistics-session'
 import { computePeaks } from './audio/peaks'
 import gdriveIcon from './assets/gdrive.png'
 import DropScreen from './components/DropScreenRoute'
@@ -267,21 +268,26 @@ const FOLLOW_MS = 750
 
 
 
-/** The notice for lanes left off the screen because they are silent. English
- *  keeps its old wording ("guitar and piano"); other languages get the stems'
- *  own names, joined their way. */
-function silentStemsNotice(ids: string[]): string {
-  return tn('app.load.silentStems', ids.length, {
-    list: getLocale() === 'en'
-      ? ids.join(' and ')
-      : new Intl.ListFormat(getLocale(), { type: 'conjunction' }).format(
-          ids.map((id) => (stemLabel(id) ?? id).toLocaleLowerCase(getLocale()))
-        )
-  })
+/** Stem ids as a sentence's list: English keeps its old wording ("guitar and
+ *  piano"); other languages get the stems' own names, joined their way. */
+function stemList(ids: string[]): string {
+  return getLocale() === 'en'
+    ? ids.join(' and ')
+    : new Intl.ListFormat(getLocale(), { type: 'conjunction' }).format(
+        ids.map((id) => (stemLabel(id) ?? id).toLocaleLowerCase(getLocale()))
+      )
 }
 
-/** How long the open's statistics scans wait for the graph's own prepare. */
-const STATISTICS_PREPARE_WAIT_MS = 15_000
+/** The notice for lanes left off the screen because they are silent. */
+function silentStemsNotice(ids: string[]): string {
+  return tn('app.load.silentStems', ids.length, { list: stemList(ids) })
+}
+
+/** The stem inventory an analysis may read, and whether measurement settled it. */
+interface SettledInventory {
+  ids: string[]
+  exact: boolean
+}
 
 /** Guitar/piano lanes only appear when the song actually has them. The RMS
  *  is the lane's read (`LaneRead.rms`): the strided channel-0 sample when
@@ -861,7 +867,7 @@ export default function App(): React.JSX.Element {
   const storedMelodyRef = useRef<{ info: MelodyInfo; f0: Float32Array } | null>(null)
   /** Adopt a detected key (store + display + autosave) — one implementation
    *  for every path that produces one, core or TS, combined or standalone. */
-  const applyKeyRef = useRef<((pc: number, minor: boolean) => void) | null>(null)
+  const applyKeyRef = useRef<((pc: number, minor: boolean, exact?: boolean) => void) | null>(null)
   /** Does THIS song still owe a key? Read by the combined pass so beats and
    *  key share one child when both are owed. */
   const keyNeededRef = useRef<(() => boolean) | null>(null)
@@ -909,44 +915,48 @@ export default function App(): React.JSX.Element {
    * The drawing of lanes a progressive open left on their headers: measured
    * once the graph has been prepared (so the two decodes of a cold lane do
    * not compete), a group at a time, and patched into the lanes that are
-   * still the ones that were asked about.
-   *
-   * Everything about it is guarded, because it lands seconds after the open
-   * returned: by `loadSeq` (the song is still the open one — a superseded song
-   * never receives another's statistics) and, per lane, by the path the lane
-   * was measured at. Only peaks, envelope and scale change, and only on a lane
-   * still `measuring`: never a duration or the lane list, which the prepared
-   * graph was adopted by. When `hideSilent`, a guitar or piano lane whose RMS
-   * says it is silent leaves the screen and the analyses' inventory here —
-   * the graph keeps it, as a warm open would only have left it out.
+   * still the ones that were asked about. The whole of it — the guards, the
+   * silent-stem inventory, the solo a hidden lane would leave behind, the
+   * hand-off when a folder moves — is `LaneStatisticsSession`
+   * (audio/lane-statistics-session.ts); this is the window's one instance.
    */
-  const armLaneStatistics = useCallback(
-    (seq: number, groups: LaneEntry[][], hideSilent: boolean): void => {
-      const wanted = new Map(groups.flat().map((lane) => [lane.id, lane.path]))
-      if (wanted.size === 0) return
-      const current = (): boolean => seq === loadSeq.current
-      void measureLaneStatistics(groups, { api: window.singz }, {
-        after: engine.nativeAheadSettled(STATISTICS_PREPARE_WAIT_MS),
-        isCurrent: current,
-        onGroup: (reads, errors) => {
-          for (const [id, error] of errors) console.warn(`lane statistics unavailable for ${id}:`, error)
-          if (!current()) return
-          // The notice and the analyses' inventory follow the same rule the
-          // patch applies, from the lanes as they are now.
-          const { silent } = patchLaneStatistics(tracksRef.current, reads, wanted, hideSilent)
-          setTracks((tracks) => patchLaneStatistics(tracks, reads, wanted, hideSilent).tracks)
-          if (silent.length > 0) {
-            // Before the lane leaves the screen: its solo, if the singer set
-            // one in the flat-line window, would silence every other lane.
-            releaseHiddenSolos(engine, tracksRef.current, silent)
-            audibleIdsRef.current = audibleIdsRef.current.filter((id) => !silent.includes(id))
-            setNotice(silentStemsNotice(silent))
-          }
-        }
-      })
-    },
-    [engine]
-  )
+  const statisticsRef = useRef<LaneStatisticsSession | null>(null)
+  if (statisticsRef.current === null) {
+    statisticsRef.current = new LaneStatisticsSession({
+      measure: { api: window.singz },
+      engine,
+      loadSeq: () => loadSeq.current,
+      tracks: () => tracksRef.current,
+      // The ref moves with the update, so what the session reads next (a
+      // folder move re-arms within a tick) is not a render behind what it wrote.
+      setTracks: (update) => {
+        tracksRef.current = update(tracksRef.current)
+        setTracks(update)
+      },
+      dropFromInventory: (ids) => {
+        audibleIdsRef.current = audibleIdsRef.current.filter((id) => !ids.includes(id))
+      },
+      onHidden: (ids) => setNotice(silentStemsNotice(ids)),
+      onSoloStuck: (ids, error) => setNotice(t('app.native.soloNotReleased', { list: stemList(ids), error: String(error) })),
+      warn: (message, error) => console.warn(message, error)
+    })
+  }
+  const armLaneStatistics = useCallback((seq: number, groups: LaneEntry[][], hideSilent: boolean): void => {
+    statisticsRef.current!.arm(seq, groups, hideSilent)
+  }, [])
+  /**
+   * The stem inventory the analyses may read, once it is settled: every
+   * pending guitar or piano has its RMS and the silent ones have left it.
+   * `exact` is whether it was settled by measurement, sampled with the
+   * inventory — false when a stem's statistics failed or the wait reached its
+   * ceiling — and travels with the result an analysis derives from it.
+   * Resolves to null when the song has changed meanwhile — the caller stops.
+   * Playback and the ready state never wait.
+   */
+  const settledInventory = useCallback(async (seq: number): Promise<SettledInventory | null> => {
+    const exact = await statisticsRef.current!.inventory.settled(seq)
+    return seq === loadSeq.current ? { ids: audibleIdsRef.current, exact } : null
+  }, [])
 
   // The coach configures the drill once — the setup follows them across songs.
   useEffect(() => {
@@ -2494,8 +2504,14 @@ export default function App(): React.JSX.Element {
    * `tracked` says pYIN just ran, so the line is new to this project and has
    * to be written down; a line adopted from project.json is already there.
    */
-  applyKeyRef.current = (pc: number, minor: boolean): void => {
+  applyKeyRef.current = (pc: number, minor: boolean, exact = true): void => {
     setSongInfo((s) => ({ ...s, key: { pc, minor } }))
+    // `exact` is the inventory the key was derived from, as the analysis read
+    // it: an optional stem whose RMS never arrived (its statistics failed, or
+    // the wait reached its ceiling) leaves it unsettled, and the key is shown
+    // but not stamped or saved — as the melody-histogram fallback is — because
+    // a warm open would vote differently.
+    if (!exact) return
     const ki = { pc, minor, detVersion: KEY_DETECT_VERSION }
     keyInfoRef.current = ki
     setKeyInfo(ki)
@@ -2523,16 +2539,21 @@ export default function App(): React.JSX.Element {
     // long-running analysis in this file already asks.
     const seq = loadSeq.current
     void (async () => {
+      // The key votes on every audible stem: wait until the inventory is the
+      // settled one, or a quiet guitar the open had not measured yet is voted.
+      const inventory = await settledInventory(seq)
+      if (!inventory) return // song changed
+      const { ids: audibleIds, exact } = inventory
       const core = await runCombinedCore(
         { melody: false, key: true, beats: false },
         stemPathsRef.current,
-        audibleIdsRef.current,
+        audibleIds,
         async () => ({ ml: null, lineStarts: null, words: null })
       )
       if (seq !== loadSeq.current) return // song changed
       if (core.key) {
         ;(window as { __keySrc?: string }).__keySrc = 'core'
-        applyKeyRef.current?.(core.key.pc, core.key.minor)
+        applyKeyRef.current?.(core.key.pc, core.key.minor, exact)
         return
       }
       // Fallback: the TS detector on stems decoded off disk — same input
@@ -2556,7 +2577,7 @@ export default function App(): React.JSX.Element {
         (n) =>
           analysisStems(
             harmonicPaths,
-            audibleIdsRef.current,
+            audibleIds,
             (id) => (id === 'drums' || id === 'vocals' ? Promise.resolve(null) : laneSamples(id)),
             n
           ),
@@ -2571,10 +2592,10 @@ export default function App(): React.JSX.Element {
       ;(window as { __keySrc?: string }).__keySrc = stems ? 'ts' : 'melody-histogram'
       // A melody-histogram fallback is displayed but never stored under
       // the v2 stamp — it is the method the stamp says we left behind.
-      if (stems) applyKeyRef.current?.(stems.pc, stems.minor)
+      if (stems) applyKeyRef.current?.(stems.pc, stems.minor, exact)
       else if (f0) setSongInfo((s) => ({ ...s, key: estimateKey(f0) }))
     })()
-  }, [hasHarmonicStems, laneSamples])
+  }, [hasHarmonicStems, laneSamples, settledInventory])
   const deriveStandaloneKeyRef = useRef(deriveStandaloneKey)
   deriveStandaloneKeyRef.current = deriveStandaloneKey
 
@@ -2600,6 +2621,12 @@ export default function App(): React.JSX.Element {
         void (async () => {
           setBeatProg(0.02)
           try {
+            // The tracker's inputs — the neural mix, the key's stems — are the
+            // SETTLED inventory (see settledInventory); the stored melody that
+            // brought us here is adopted without waiting for it.
+            const inventory = await settledInventory(seq)
+            if (!inventory) return // song changed
+            const { ids: audibleIds, exact } = inventory
             // A combined pass prepMelody armed for this song leaves a
             // PROMISE of its stems, lattice and results — await it rather
             // than decode, render and spawn again (spawning here raced the
@@ -2629,7 +2656,7 @@ export default function App(): React.JSX.Element {
               : await runCombinedCore(
                   { melody: false, key: keyWanted, beats: true },
                   stemPathsRef.current,
-                  audibleIdsRef.current,
+                  audibleIds,
                   async () => ({ ml, lineStarts, words })
                 )
             if (seq !== loadSeq.current) return // song changed mid-flight
@@ -2637,7 +2664,7 @@ export default function App(): React.JSX.Element {
             // child itself (a pass that ran applied its own in prepMelody).
             if (keyWanted && !passRan && core.key) {
               ;(window as { __keySrc?: string }).__keySrc = 'core'
-              applyKeyRef.current?.(core.key.pc, core.key.minor)
+              applyKeyRef.current?.(core.key.pc, core.key.minor, exact)
             }
             // Each part falls back independently, and only a part the core did
             // not answer decodes anything: healthy native analysis reaches
@@ -2660,7 +2687,7 @@ export default function App(): React.JSX.Element {
               // ones the failed part reads, dropped when the fallback ends.
               const stop = await withFallbackStems(
                 need,
-                (n) => analysisStems(stemPathsRef.current, audibleIdsRef.current, laneSamples, n),
+                (n) => analysisStems(stemPathsRef.current, audibleIds, laneSamples, n),
                 async (stems) => {
                   if (!stems || seq !== loadSeq.current) return true // song changed
                   if (core.beats === undefined) {
@@ -2674,7 +2701,7 @@ export default function App(): React.JSX.Element {
                     // failed (prepMelody released the carry in that case)
                     const k = estimateKeyFromStems(stems.inst, stems.bass)
                     ;(window as { __keySrc?: string }).__keySrc = k ? 'ts' : 'melody-histogram'
-                    if (k) applyKeyRef.current?.(k.pc, k.minor)
+                    if (k) applyKeyRef.current?.(k.pc, k.minor, exact)
                     else setSongInfo((s2) => ({ ...s2, key: estimateKey(f0) })) // the last resort, displayed never stored
                   }
                   return false
@@ -2751,7 +2778,7 @@ export default function App(): React.JSX.Element {
         setSongInfo({ key: estimateKey(f0), bpm: info?.bpm ?? null })
       }
     },
-    [touchSettings, hasStem, hasHarmonicStems, laneSamples]
+    [touchSettings, hasStem, hasHarmonicStems, laneSamples, settledInventory]
   )
 
   const prepMelody = useCallback(() => {
@@ -2831,6 +2858,13 @@ export default function App(): React.JSX.Element {
             (!beatInfo || (beatInfo.source === 'auto' && analysisIsStale(beatInfo.detVersion, BEAT_DETECT_VERSION))) &&
             hasStem('drums')
           const wantKey = keyNeededRef.current?.() ?? false
+          // The child reads the stem inventory for the key and the beats only
+          // (the tracker reads the vocals), so only a pass that owes one waits
+          // for the inventory to settle — a melody-only pass never does.
+          const inventory =
+            wantKey || wantBeats ? await settledInventory(seq) : { ids: audibleIdsRef.current, exact: true }
+          if (!inventory) return // song changed
+          const { ids: audibleIds, exact } = inventory
           let stashMl: MlGrid | null | undefined
           let melodyAdopted = false
           if (wantKey) keyCarriedBySeqRef.current = seq
@@ -2867,7 +2901,7 @@ export default function App(): React.JSX.Element {
           const core = await runCombinedCore(
             { melody: true, key: wantKey, beats: wantBeats },
             stemPathsRef.current,
-            audibleIdsRef.current,
+            audibleIds,
             async () => {
               // NO stem decode here: singz-analyze reads the files itself, and
               // the neural mix is rendered by the core from paths too. The
@@ -2890,7 +2924,7 @@ export default function App(): React.JSX.Element {
           if (wantKey) {
             if (core.key) {
               ;(window as { __keySrc?: string }).__keySrc = 'core'
-              applyKeyRef.current?.(core.key.pc, core.key.minor)
+              applyKeyRef.current?.(core.key.pc, core.key.minor, exact)
             } else {
               // the pass could not answer the key — release the carry so the
               // fallback machinery (the beat block's arm, or the standalone
@@ -2969,7 +3003,7 @@ export default function App(): React.JSX.Element {
       melodyRef.current = { status: 'none' }
       setMelody({ status: 'none' })
     })
-  }, [applyMelody, hasStem, laneSamples])
+  }, [applyMelody, hasStem, laneSamples, settledInventory])
   const prepMelodyRef = useRef<(() => void) | null>(null)
   prepMelodyRef.current = prepMelody
 
@@ -3122,6 +3156,27 @@ export default function App(): React.JSX.Element {
     if (song && isProject) void handleSaveProject()
   }, [analysisAutoSave, saveState, song, isProject, handleSaveProject, pendingLeadVocal, sep])
 
+  /**
+   * The project's folder moved under the open song (a rename, an import that
+   * relocated or copied it): every lane that read a file in it, the engine's
+   * lanes and the statistics still owed follow the files — see
+   * `LaneStatisticsSession.relocate`. Called BEFORE `reanchorCustom`, which
+   * rewrites the added tracks' own file and would hide which lane read it.
+   */
+  const followFolderMove = useCallback(
+    (res: { dir: string; songPath: string; custom?: CustomTrack[] }, oldSongPath: string, oldDir: string | null): void => {
+      const moved = relocatedLanePaths(tracksRef.current, {
+        from: [oldDir, oldSongPath.replace(/[\\/][^\\/]*$/, '')].filter((dir): dir is string => !!dir),
+        to: res.dir,
+        songFrom: oldSongPath,
+        songTo: res.songPath,
+        custom: res.custom
+      })
+      statisticsRef.current!.relocate(moved)
+    },
+    []
+  )
+
   /** Bring a project opened from outside the library in, and follow it there. */
   const handleImport = useCallback(
     async (mode: 'copy' | 'move') => {
@@ -3137,6 +3192,7 @@ export default function App(): React.JSX.Element {
         return
       }
       // the copy in the library is the one we keep working on from here
+      followFolderMove(res, song.path, projectDir)
       setSong((s) => (s ? reanchorLoadedSongIdentity(s,{path:res.songPath}) : s))
       if (res.stems) {
         setStemFiles(res.stems)
@@ -3152,7 +3208,7 @@ export default function App(): React.JSX.Element {
           : t('app.project.copied', { dir: res.dir })
       )
     },
-    [song, importing, reanchorCustom]
+    [song, importing, reanchorCustom, followFolderMove, projectDir]
   )
 
   const commitRename = useCallback(
@@ -3168,6 +3224,7 @@ export default function App(): React.JSX.Element {
           setError(res.error)
           return
         }
+        followFolderMove(res, song.path, projectDir)
         setSong(reanchorLoadedSongIdentity(song,{path:res.songPath,name:res.name}))
         if (res.stems) {
           setStemFiles(res.stems)
@@ -3181,7 +3238,7 @@ export default function App(): React.JSX.Element {
         setSaveState('idle')
       }
     },
-    [song, isProject, reanchorCustom]
+    [song, isProject, reanchorCustom, followFolderMove, projectDir]
   )
 
   const handleTranspose = useCallback(
@@ -3370,8 +3427,11 @@ export default function App(): React.JSX.Element {
       // render moved with every Electron upgrade and whose input rode the
       // playback buffers (the device-rate bug class, twice fixed).
       const paths = stemPathsRef.current
-      const ids = audibleIdsRef.current
-      const stemPaths = ids
+      // The model hears the mix of the SETTLED inventory (a quiet guitar the
+      // open had not measured yet is not part of what the singer hears).
+      const inventory = await settledInventory(loadSeq.current)
+      if (!inventory) return null // song changed
+      const stemPaths = inventory.ids
         .map((id) => paths?.[id])
         .filter((p): p is string => typeof p === 'string')
       if (stemPaths.length === 0) return null
@@ -3396,7 +3456,7 @@ export default function App(): React.JSX.Element {
       ;(window as { __mlGrid?: unknown }).__mlGrid = { ok: false, error: String(e) }
       return null
     }
-  }, [])
+  }, [settledInventory])
   const fetchMlGridRef = useRef<typeof fetchMlGrid | null>(null)
   fetchMlGridRef.current = fetchMlGrid
 
@@ -3407,6 +3467,9 @@ export default function App(): React.JSX.Element {
     void (async () => {
       setBeatProg(0.02)
       try {
+        const inventory = await settledInventory(seq)
+        if (!inventory) return // song changed
+        const audibleIds = inventory.ids
         // Same as the auto pass: the core reads the files; stems are decoded
         // (lazily, and released) only if it cannot answer the beats.
         const ml = await fetchMlGrid()
@@ -3419,7 +3482,7 @@ export default function App(): React.JSX.Element {
         const core = await runCombinedCore(
           { melody: false, key: false, beats: true },
           stemPathsRef.current,
-          audibleIdsRef.current,
+          audibleIds,
           async () => ({ ml: ml ?? null, lineStarts, words })
         )
         if (seq !== loadSeq.current) return // song changed mid-flight
@@ -3432,7 +3495,7 @@ export default function App(): React.JSX.Element {
         } else {
           const stop = await withFallbackStems(
             BEATS_STEM_NEED,
-            (n) => analysisStems(stemPathsRef.current, audibleIdsRef.current, laneSamples, n),
+            (n) => analysisStems(stemPathsRef.current, audibleIds, laneSamples, n),
             (stems) => {
               if (!stems?.drums || seq !== loadSeq.current) return true // nothing to track
               const aux = { bass: stems.bass, vocals: stems.vocals, inst: stems.inst, lineStarts, words, ml }
@@ -3461,7 +3524,7 @@ export default function App(): React.JSX.Element {
         setBeatProg(null)
       }
     })()
-  }, [touchSettings, fetchMlGrid, hasStem, laneSamples])
+  }, [touchSettings, fetchMlGrid, hasStem, laneSamples, settledInventory])
 
   const handleTempo = useCallback(
     (rate: number) => {

@@ -1,7 +1,6 @@
-import { readFileSync } from 'node:fs'
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import { SILENT_LANE_RMS, type LaneRead } from '../../src/renderer/src/audio/lane-measure'
-import { patchLaneStatistics, releaseHiddenSolos } from '../../src/renderer/src/audio/lane-statistics-patch'
+import { patchLaneStatistics } from '../../src/renderer/src/audio/lane-statistics-patch'
 import type { UITrack } from '../../src/renderer/src/model'
 
 /** A lane as a progressive open leaves it: its length, a flat line, no envelope. */
@@ -101,38 +100,23 @@ describe('the late statistics patch of a progressive open', () => {
       expect(result.tracks.every((t) => t.measuring === undefined)).toBe(true)
     })
 
+    it('leaves a deferred lane exactly as it is — a soloed silent lane lands only after the engine lets go of its solo', () => {
+      const guitar = head('guitar', { solo: true })
+      const tracks = [head('vocals'), guitar]
+      const reads = new Map([['vocals', read()], ['guitar', quiet]])
+      const result = patchLaneStatistics(tracks, reads, wanted('vocals', 'guitar'), true, new Set(['guitar']))
+      expect(result.silent).toEqual([]) // nothing hidden yet…
+      expect(result.tracks[1]).toBe(guitar) // …and the row, with its solo, is untouched
+      expect(result.tracks[0].measuring).toBeUndefined() // the rest lands
+      // Later, once the unsolo is accepted, the same read hides it.
+      expect(patchLaneStatistics(result.tracks, reads, wanted('guitar'), true).silent).toEqual(['guitar'])
+    })
+
     it('hides nothing when the caller does not ask (a custom-track scan, an unsplit song)', () => {
       const result = patchLaneStatistics([head('guitar')], new Map([['guitar', quiet]]), wanted('guitar'), false)
       expect(result.silent).toEqual([])
       expect(result.tracks.map((t) => t.id)).toEqual(['guitar'])
       expect(result.tracks[0].measuring).toBeUndefined()
     })
-  })
-})
-
-describe('a lane hidden with a solo on it', () => {
-  // The engine's anySolo is over its own lanes, and the hidden lane is still
-  // one of them: left soloed it would silence every lane that stays.
-  it('has its solo released in the engine, and only its solo', () => {
-    const engine = { setSolo: vi.fn() }
-    const tracks = [head('vocals'), head('guitar', { solo: true }), head('piano', { solo: true }), head('drums', { solo: true })]
-    const released = releaseHiddenSolos(engine, tracks, ['guitar', 'piano'])
-    expect(released).toEqual(['guitar', 'piano'])
-    expect(engine.setSolo.mock.calls).toEqual([['guitar', false], ['piano', false]])
-  })
-
-  it('leaves lanes nobody soloed alone — setSolo re-arms the prepare-ahead', () => {
-    const engine = { setSolo: vi.fn() }
-    const tracks = [head('guitar'), head('drums', { solo: true })]
-    expect(releaseHiddenSolos(engine, tracks, ['guitar', 'ghost'])).toEqual([])
-    expect(engine.setSolo).not.toHaveBeenCalled()
-  })
-
-  it('is what the late patch does before it retires a silent lane', () => {
-    const app = readFileSync('src/renderer/src/App.tsx', 'utf8')
-    const release = app.indexOf('releaseHiddenSolos(engine, tracksRef.current, silent)')
-    const forget = app.indexOf('audibleIdsRef.current = audibleIdsRef.current.filter((id) => !silent.includes(id))')
-    expect(release).toBeGreaterThan(0)
-    expect(forget).toBeGreaterThan(release)
   })
 })

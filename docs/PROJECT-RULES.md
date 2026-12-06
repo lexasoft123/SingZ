@@ -861,6 +861,12 @@ was driven; the gotchas that follow from it are below.
   guard. A probe's result is never cached, and the lane-measure cache keys on
   size plus mtime within 2 ms (iCloud rehydration moves mtime by ~300 ns and
   replaces the inode); do not tighten it back to ino/ctime/exact-mtime.
+  Playback and ready never wait for the drawings, but an analysis that votes
+  on the stems reads the inventory through `settledInventory` (a cold open's
+  guitar/piano is provisional until its RMS arrives), a soloed lane is hidden
+  only after `setSoloAccepted(id, false)` is accepted, and a folder move
+  re-arms the pending statistics at the new paths without moving `loadSeq`
+  (`LaneStatisticsSession`; `tests/unit/lane-statistics-session.test.ts`).
   `docs/DESKTOP-LANE-RESIDENCY.md` has the design.
 - **zsh**: `status` is a read-only variable in scripts.
 - **npm majors**: `@vitejs/plugin-react` must match electron-vite's supported
