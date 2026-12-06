@@ -458,10 +458,29 @@ it. So the measure has two steps now (`statistics` on the request;
   known inventory and is told so (`exact: false`, sampled WITH the inventory,
   not at apply time, so a later re-measure cannot make an earlier answer
   look exact). A key derived from such an inventory is shown but not stamped
-  or saved (`applyKeyRef`), like the melody-histogram fallback. The beat grid
-  and the neural mix take the same inventory in that case, and are saved as
-  before: a guitar's share of the beat model's mix has not been shown to move the
-  grid, unlike the key's chroma vote.
+  or saved (`applyKeyRef`), like the melody-histogram fallback.
+  **So is the beat grid.** Every input a grid is derived from carries its own
+  exactness — the inventory each analysis read, the neural lattice rendered
+  from one (`fetchMlGrid` returns `{ grid, exact }`), the combined pass's stash
+  (`exact` covers both) — and a grid is exact only if every input it USED was:
+  the lattice, and this block's own inventory whenever it ran the child or the
+  in-app tracker itself. `gridFromDetection(det, prev, exact)` has no default
+  for that argument. An inexact grid (1) carries no `detVersion`, so every
+  gate and the metronome panel see a grid still to be detected — the next pass
+  over the song, or Re-detect, replaces it from a settled inventory — and (2)
+  is remembered as provisional, so `storableGrid` keeps it out of the project
+  file: melody, key and manual saves serialise the one grid the screen holds,
+  so declining only its own autosave would not do, and main keeps the stored
+  grid when a save carries none (`mergeStoredSettings`). A grid that carries
+  the singer's bar lines is not remembered as provisional, so a Re-detect over
+  an edited grid still takes them to the file. A singer's hand edit of a
+  provisional grid makes a NEW grid, which is saved: a bar-line edit
+  (`setUserBar`/`clearUserBar`) keeps `source: 'auto'` and stays unstamped, so
+  the next open re-derives the beats from a settled inventory and re-folds the
+  bar lines; a tempo or shift edit (`handleBeat`: tap, halve, double, shift) is
+  `source: 'manual'`, which is hand-tuned and kept as the singer made it.
+  Re-detect on an unsettled inventory shows its grid the same way and a Save
+  does not write it (unless it carries bar lines).
 - **Hiding a soloed lane is awaited.** The engine's `anySolo` is over its own
   lanes, so a silent lane that is hidden while soloed would silence every
   other lane with no control left (Unsolo All lists only the lanes on screen).

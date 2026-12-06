@@ -563,6 +563,48 @@ describe('a silent guitar the singer soloed before its RMS arrived', () => {
     expect(h.hidden).toEqual([['guitar']])
   })
 
+  it('forgets the singer\'s solos of a song once another song is armed, and keeps them across a re-arm of the same one', async () => {
+    const h = harness()
+    const revisions = (): number => (h.session as unknown as { soloRevisions: Map<string, number> }).soloRevisions.size
+    h.session.arm(1, [h.entries()], true)
+    await settle()
+    h.session.noteUserSolo('custom-1')
+    h.session.noteUserSolo('guitar')
+    expect(revisions()).toBe(2)
+    // a folder move re-arms the SAME song
+    h.session.relocate(new Map(STEMS.map((id) => [id, `/lib/Renamed/stems/${id}.flac`] as const)))
+    expect(revisions()).toBe(2)
+    // another song takes the window
+    h.changeSong()
+    h.session.arm(2, [h.entries()], true)
+    expect(revisions()).toBe(0)
+  })
+
+  it('retires with the song: solo revisions, owed statistics and the waiters of its inventory all go, and a scan in flight lands nowhere', async () => {
+    const h = harness()
+    const revisions = (): number => (h.session as unknown as { soloRevisions: Map<string, number> }).soloRevisions.size
+    h.session.arm(1, [h.entries()], true)
+    await settle()
+    h.session.noteUserSolo('guitar')
+    let released = false
+    void h.session.inventory.settled(1).then(() => { released = true })
+    await settle()
+    expect(released).toBe(false)
+    h.session.retire()
+    await settle()
+    expect(released).toBe(true)
+    expect(revisions()).toBe(0)
+    h.scans[0].answer(quiet)
+    await settle()
+    expect(h.tracks().map((track) => track.id)).toContain('guitar') // nothing of the gone song's was hidden
+    expect(h.hidden).toEqual([])
+    // and nothing is left owed for a later hand-off to measure again
+    const scans = h.scans.length
+    h.session.relocate(new Map(STEMS.map((id) => [id, `/lib/Renamed/stems/${id}.flac`] as const)))
+    await settle()
+    expect(h.scans).toHaveLength(scans)
+  })
+
   it('does not hide a lane of a song that has gone while the unsolo was in flight', async () => {
     const h = harness()
     h.session.arm(1, [h.entries()], true)

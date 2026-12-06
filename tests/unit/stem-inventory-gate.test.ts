@@ -130,6 +130,22 @@ describe('StemInventoryGate', () => {
     expect(failed.exact).toBe(false)
   })
 
+  it('lets every waiter go and starts clean when no song owns it any more', async () => {
+    const gate = new StemInventoryGate()
+    gate.expect(5, ['guitar', 'piano'])
+    gate.answer(5, [], ['piano']) // a failed measure: the song's inventory is not exact
+    expect(gate.exact(5)).toBe(false)
+    const waiter = watch(gate.settled(5))
+    await tick()
+    expect(waiter.done).toBe(false)
+    gate.reset()
+    await tick()
+    expect(waiter.done).toBe(true)
+    // nothing of the old song is carried into the next, even one that reuses the number
+    gate.expect(5, [])
+    expect(gate.exact(5)).toBe(true)
+  })
+
   describe('its ceiling', () => {
     afterEach(() => { vi.useRealTimers() })
 

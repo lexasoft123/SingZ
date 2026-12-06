@@ -60,6 +60,48 @@ describe('App reads the stem inventory through the gate', () => {
     for (const args of calls) expect(args).toMatch(/,\s*exact$/)
   })
 
+  it('says, for every beat grid it builds, whether the inputs were settled — and keeps the ones that were not out of the project', () => {
+    // exactness is a required argument: both producers (the automatic pass and Re-detect) pass one
+    const builds = [...app.matchAll(/gridFromDetection\(found, prev, ([A-Za-z.]+)\)/g)].map((m) => m[1])
+    expect(builds.sort()).toEqual(['beatsExact', 'exact'])
+    expect(app).not.toMatch(/gridFromDetection\(found, prev\)/)
+    // the automatic pass combines everything it used, and does not ask for a save of a grid it will not store
+    const beatBlock = app.slice(app.indexOf('const applyMelody = useCallback'), app.indexOf('const prepMelody = useCallback'))
+    expect(beatBlock).toContain('let beatsExact = lattice.exact && (passRan || exact)')
+    expect(beatBlock).toContain('beatsExact &&= exact') // the in-app tracker read this block's inventory
+    expect(beatBlock).toContain('if (tracked || (det && beatsExact)) setAnalysisAutoSave(true)')
+    expect(beatBlock).toContain('if (stale && beatsExact) touchSettings()') // nothing to save, so nothing to mark unsaved
+    expect(beatBlock).toContain('{ grid: stashed.ml, exact: stashed.exact }')
+    // the combined pass hands its exactness to the beats that adopt its stash
+    const pass = app.slice(app.indexOf('const prepMelody = useCallback'), app.indexOf('const fetchMlGrid = useCallback'))
+    expect(pass).toContain('exact: exact && latticeExact')
+    expect(pass).toContain('latticeExact = lattice.exact')
+    // the lattice brings the exactness of the inventory it was rendered from
+    const mix = app.slice(app.indexOf('const fetchMlGrid = useCallback'), app.indexOf('const fetchMlGridRef'))
+    expect(mix).toContain('exact: inventory.exact')
+    expect(mix).not.toContain('return null')
+    // Re-detect combines the inventory and the lattice
+    const redetect = app.slice(app.indexOf('const redetectBeat = useCallback'), app.indexOf('const handleTempo = useCallback'))
+    expect(redetect).toContain('const exact = inventory.exact && lattice.exact')
+    // the project serialises the grid through the one rule, never the raw state
+    const save = app.slice(app.indexOf('const handleSaveProject = useCallback'), app.indexOf('A silently tracked pitch line'))
+    expect(save).toContain('const storedBeat = storableGrid(beatInfo)')
+    expect(save).not.toMatch(/beat:\s*beatInfo\b/)
+    expect(save).toContain('storedBeat.beats.map')
+  })
+
+  it('retires the session wherever the open song goes with nothing opened in its place', () => {
+    // the deleted song, and an open that failed (its catch leaves no song)
+    const gone = app.slice(app.indexOf('const handleDeleted = useCallback'), app.indexOf('const handleDeleted = useCallback') + 900)
+    expect(gone).toContain('statisticsRef.current?.retire()')
+    const at = app.indexOf("console.error('song load failed:'")
+    expect(at).toBeGreaterThan(0)
+    const failed = app.slice(at, at + 700)
+    expect(failed).toContain('statisticsRef.current?.retire()')
+    expect(failed.indexOf('retire()')).toBeLessThan(failed.indexOf('setSong(null)'))
+    expect(app.match(/statisticsRef\.current\?\.retire\(\)/g)).toHaveLength(2)
+  })
+
   it('lets the session own the hiding of soloed lanes: no fire-and-forget unsolo is left in App', () => {
     expect(app).not.toContain('releaseHiddenSolos')
     expect(app).not.toMatch(/engine\.setSolo\([^)]*false\)[^\n]*silent/)

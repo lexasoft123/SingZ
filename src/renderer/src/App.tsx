@@ -39,6 +39,7 @@ import {
   KEY_DETECT_VERSION,
   estimateKey,
   gridFromDetection,
+  storableGrid,
   sanitizeKeyInfo,
   type DetectedBeats,
   type KeyGuess
@@ -287,6 +288,14 @@ interface SettledInventory {
   ids: string[]
   exact: boolean
 }
+
+/** The neural lattice and whether the stems it was rendered from were a settled
+ *  inventory. No lattice (no pack, a failed run) read nothing: it is exact. */
+interface MlLattice {
+  grid: MlGrid | null
+  exact: boolean
+}
+const NO_LATTICE: MlLattice = { grid: null, exact: true }
 
 /** Guitar/piano lanes only appear when the song actually has them. The RMS
  *  is the lane's read (`LaneRead.rms`): the strided channel-0 sample when
@@ -894,6 +903,9 @@ export default function App(): React.JSX.Element {
       ml: MlGrid | null | undefined
       beats: DetectedBeats | null | undefined
       key: { pc: number; minor: boolean } | undefined
+      /** Whether every input the pass read (the stem inventory, the lattice) was
+       *  settled by measurement: the beats it answered are only as exact as that. */
+      exact: boolean
     }>
   } | null>(null)
   /** pYIN's worker while it runs — held so leaving the song can stop it. */
@@ -1841,6 +1853,7 @@ export default function App(): React.JSX.Element {
         if (seq !== loadSeq.current) return
         setLoadProgress(null)
         setPhase('empty')
+        statisticsRef.current?.retire() // no song is open: nothing of the last one stays owed
         setSong(null)
         setTracks([])
         const failure = (err as { failure?: import('./audio/native-playback-failure').DesktopNativePlaybackFailure })?.failure
@@ -2639,7 +2652,11 @@ export default function App(): React.JSX.Element {
             if (seq !== loadSeq.current) return // song changed while awaiting the pass
             // The lattice: the pass's own when it got that far, else fetched
             // here (the core renders the model's mix from the stem FILES).
-            const ml = stashed && stashed.ml !== undefined ? stashed.ml : ((await fetchMlGridRef.current?.()) ?? null)
+            const lattice: MlLattice =
+              stashed && stashed.ml !== undefined
+                ? { grid: stashed.ml, exact: stashed.exact }
+                : ((await fetchMlGridRef.current?.()) ?? NO_LATTICE)
+            const ml = lattice.grid
             if (seq !== loadSeq.current) return // song changed mid-flight
             // let the bar paint before the synchronous tracker blocks
             setBeatProg((cur) => (cur === null ? cur : Math.max(cur, 0.97)))
@@ -2651,6 +2668,10 @@ export default function App(): React.JSX.Element {
             // (melody is already in hand on this path — stored or worker).
             const keyWanted = keyNeededRef.current?.() ?? false
             const passRan = stashed !== null && stashed.ml !== undefined
+            // The grid is exact only if every input it was derived from was: the
+            // lattice (which, from a pass, carries that pass's own inventory), and
+            // this block's inventory whenever IT ran the child or the TS fallback.
+            let beatsExact = lattice.exact && (passRan || exact)
             const core = passRan
               ? { beats: stashed.beats, key: stashed.key }
               : await runCombinedCore(
@@ -2694,6 +2715,7 @@ export default function App(): React.JSX.Element {
                     if (!stems.drums) return true // neither the file nor a re-decode: nothing to track
                     const aux = { bass: stems.bass, vocals: stems.vocals, inst: stems.inst, lineStarts, words, ml }
                     det = detectBeats(stems.drums, aux, dbg)
+                    beatsExact &&= exact
                     publishBeatDbg('auto', 'ts', stems.drums, aux, det, dbg)
                   }
                   if (keyOwed && (keyNeededRef.current?.() ?? false) && core.key === undefined) {
@@ -2737,8 +2759,8 @@ export default function App(): React.JSX.Element {
               if (!live || live.source === 'auto') {
                 beatMutationSeq.current++
                 const found: DetectedBeats = det
-                setBeatInfo((prev) => (prev && prev.source !== 'auto' ? prev : gridFromDetection(found, prev)))
-                if (stale) touchSettings()
+                setBeatInfo((prev) => (prev && prev.source !== 'auto' ? prev : gridFromDetection(found, prev, beatsExact)))
+                if (stale && beatsExact) touchSettings()
                 setSongInfo((s) => ({ ...s, bpm: found.bpm }))
               }
             }
@@ -2747,7 +2769,8 @@ export default function App(): React.JSX.Element {
             // own — without waiting for a manual save. One save for the whole
             // pass, deferred via state so the save handler's closure sees both
             // the new grid and the new line.
-            if (tracked || det) setAnalysisAutoSave(true)
+            // A grid that is not exact is for the screen: there is nothing of it to save.
+            if (tracked || (det && beatsExact)) setAnalysisAutoSave(true)
           } finally {
             setBeatProg(null)
           }
@@ -2866,6 +2889,7 @@ export default function App(): React.JSX.Element {
           if (!inventory) return // song changed
           const { ids: audibleIds, exact } = inventory
           let stashMl: MlGrid | null | undefined
+          let latticeExact = true
           let melodyAdopted = false
           if (wantKey) keyCarriedBySeqRef.current = seq
           let resolveStash!: (v: Awaited<NonNullable<typeof pendingCoreAnalysisRef.current>['promise']> extends infer T ? T : never) => void
@@ -2907,7 +2931,9 @@ export default function App(): React.JSX.Element {
               // the neural mix is rendered by the core from paths too. The
               // in-app detectors decode lazily, per part, if the core fails one.
               if (seq !== loadSeq.current) return { ml: null, lineStarts: null, words: null }
-              stashMl = (await fetchMlGridRef.current?.()) ?? null
+              const lattice = (await fetchMlGridRef.current?.()) ?? NO_LATTICE
+              stashMl = lattice.grid
+              latticeExact = lattice.exact
               // gathered NOW, after the model render — the lyrics have loaded
               // by this point where at spawn they had not (measured: 0 words)
               return {
@@ -2919,7 +2945,7 @@ export default function App(): React.JSX.Element {
           )
           unsub()
           unsubPart()
-          if (wantBeats) resolveStash({ ml: stashMl, beats: core.beats, key: core.key })
+          if (wantBeats) resolveStash({ ml: stashMl, beats: core.beats, key: core.key, exact: exact && latticeExact })
           if (seq !== loadSeq.current) return
           if (wantKey) {
             if (core.key) {
@@ -3046,6 +3072,9 @@ export default function App(): React.JSX.Element {
     const seq = loadSeq.current
     const gainState = masterVolRef.current
     setSaveState('saving')
+    // A grid derived from stems nobody settled stays on the screen only: the
+    // project keeps whatever it had (main: a save with no beat keeps the stored one).
+    const storedBeat = storableGrid(beatInfo)
     const settings = {
       pendingLeadVocal: pendingLeadVocal ?? undefined,
       leadVocalSeparated: leadVocalSeparated || undefined,
@@ -3057,8 +3086,8 @@ export default function App(): React.JSX.Element {
       loop: loopOn || undefined,
       training: { on: training || undefined, ...trainCfg },
       // Beat times rounded to the millisecond keep project.json readable.
-      beat: beatInfo
-        ? { ...beatInfo, beats: beatInfo.beats.map((b) => Math.round(b * 1000) / 1000) }
+      beat: storedBeat
+        ? { ...storedBeat, beats: storedBeat.beats.map((b) => Math.round(b * 1000) / 1000) }
         : undefined,
       melody: melodyInfo ?? undefined,
       key: keyInfo ?? undefined,
@@ -3336,6 +3365,7 @@ export default function App(): React.JSX.Element {
     (dir: string) => {
       if (dir !== projectDir) return
       loadSeq.current++ // anything still in flight for that song lands nowhere
+      statisticsRef.current?.retire() // and nothing of it is kept: its solos, its owed statistics
       engine.pause()
       engine.load([], { graphDocument: null })
       setSong(null)
@@ -3417,10 +3447,10 @@ export default function App(): React.JSX.Element {
    *  the detector then takes its homegrown path unchanged). The mix is
    *  rendered offline at the model's 22.05 kHz from whatever stems are
    *  loaded: the model wants what the singer hears, not one stem. */
-  const fetchMlGrid = useCallback(async (): Promise<MlGrid | null> => {
+  const fetchMlGrid = useCallback(async (): Promise<MlLattice> => {
     try {
       const avail = await window.singz.beatsMlAvailable()
-      if (!avail.ok || !avail.available) return null
+      if (!avail.ok || !avail.available) return NO_LATTICE
       // The mix is rendered by the CORE from the stem FILES (main spawns
       // singz-analyze mlmix) — never by an OfflineAudioContext here, whose
       // render moved with every Electron upgrade and whose input rode the
@@ -3429,31 +3459,34 @@ export default function App(): React.JSX.Element {
       // The model hears the mix of the SETTLED inventory (a quiet guitar the
       // open had not measured yet is not part of what the singer hears).
       const inventory = await settledInventory(loadSeq.current)
-      if (!inventory) return null // song changed
+      if (!inventory) return NO_LATTICE // song changed
       const stemPaths = inventory.ids
         .map((id) => paths?.[id])
         .filter((p): p is string => typeof p === 'string')
-      if (stemPaths.length === 0) return null
+      if (stemPaths.length === 0) return NO_LATTICE
       const res = await window.singz.beatsMlDetectStems(stemPaths)
       if (!res.ok) {
         // A failed model run is a silent quality downgrade (the detector
         // falls back to drums-only) — it must at least be diagnosable.
         console.warn('beat model failed:', res.error)
         ;(window as { __mlGrid?: unknown }).__mlGrid = { ok: false, error: res.error }
-        return null
+        return NO_LATTICE
       }
       ;(window as { __mlGrid?: unknown }).__mlGrid = { ok: true, beats: res.beats.length }
       return {
-        beats: res.beats,
-        downbeats: res.downbeats,
-        beatProb: res.beatProb,
-        downbeatProb: res.downbeatProb,
-        fps: res.fps
+        grid: {
+          beats: res.beats,
+          downbeats: res.downbeats,
+          beatProb: res.beatProb,
+          downbeatProb: res.downbeatProb,
+          fps: res.fps
+        },
+        exact: inventory.exact
       }
     } catch (e) {
       console.warn('beat model unavailable:', e)
       ;(window as { __mlGrid?: unknown }).__mlGrid = { ok: false, error: String(e) }
-      return null
+      return NO_LATTICE
     }
   }, [settledInventory])
   const fetchMlGridRef = useRef<typeof fetchMlGrid | null>(null)
@@ -3471,7 +3504,10 @@ export default function App(): React.JSX.Element {
         const audibleIds = inventory.ids
         // Same as the auto pass: the core reads the files; stems are decoded
         // (lazily, and released) only if it cannot answer the beats.
-        const ml = await fetchMlGrid()
+        const lattice = await fetchMlGrid()
+        const ml = lattice.grid
+        // Exact only if the inventory AND the lattice rendered from it were.
+        const exact = inventory.exact && lattice.exact
         if (seq !== loadSeq.current) return // song changed mid-flight
         setBeatProg((cur) => (cur === null ? cur : Math.max(cur, 0.97)))
         await new Promise((r) => setTimeout(r, 30))
@@ -3514,7 +3550,7 @@ export default function App(): React.JSX.Element {
           // drums; the singer's corrections are evidence about the song, not
           // about the grid they were made on.
           const found: DetectedBeats = det
-          setBeatInfo((prev) => gridFromDetection(found, prev))
+          setBeatInfo((prev) => gridFromDetection(found, prev, exact))
           setSongInfo((s) => ({ ...s, bpm: found.bpm }))
         } else {
           setNotice(t('app.beat.notFound'))

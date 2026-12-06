@@ -88,10 +88,33 @@ export interface DetectedBeats {
   suspectAt?: number[]
 }
 
-/** One conversion path for automatic and explicit re-detection. */
-export function gridFromDetection(det: DetectedBeats, prev?: BeatInfo | null): BeatInfo {
+/** Grids built from an inventory nobody settled by measurement: for the screen, not the file. */
+const provisionalGrids = new WeakSet<BeatInfo>()
+
+/**
+ * One conversion path for automatic and explicit re-detection.
+ *
+ * `exact` says whether EVERY input the detection read was settled by
+ * measurement: the stem inventory the tracker and the key heard, and the
+ * neural lattice rendered from one (a cold open's quiet guitar or piano whose
+ * RMS never arrived — its statistics failed or the wait reached its ceiling —
+ * is not a settled input). It has no default on purpose: a caller that
+ * forgets it would stamp a provisional answer as current, which is how this
+ * went wrong once. An inexact grid
+ *
+ *  - carries NO `detVersion`, so everything that asks "is this current?" (the
+ *    auto-heal gates, the metronome panel) sees a grid still to be detected.
+ *    A singer's hand edit of it makes a NEW object, which is saved — unstamped,
+ *    so the next open re-derives the grid and re-folds their bar lines;
+ *  - is remembered as provisional, so `storableGrid` keeps the unedited grid
+ *    out of the project file altogether: melody, key and manual saves
+ *    serialise the same state, so declining only its own autosave would not.
+ *    (One that carries the singer's bar lines is not remembered so: it is
+ *    stored, unstamped, so those corrections are never lost.)
+ */
+export function gridFromDetection(det: DetectedBeats, prev: BeatInfo | null | undefined, exact: boolean): BeatInfo {
   const auto = det.downbeats ?? undefined
-  return applyUserBars({
+  const grid = applyUserBars({
     beats: det.beats,
     bpm: det.bpm,
     beatsPerBar: det.beatsPerBar,
@@ -100,6 +123,27 @@ export function gridFromDetection(det: DetectedBeats, prev?: BeatInfo | null): B
     ...(det.suspectAt ? { suspectAt: det.suspectAt } : {}),
     ...(prev?.userBars?.length ? { userBars: prev.userBars } : {}),
     source: 'auto',
-    detVersion: BEAT_DETECT_VERSION
+    ...(exact ? { detVersion: BEAT_DETECT_VERSION } : {})
   })
+  // A grid that carries the singer's bar lines (folded from `prev`) is not
+  // withheld: they are corrections made by hand, possibly not saved yet, and
+  // the file must be able to take them. It stays unstamped, so the next open
+  // re-derives the beats from a settled inventory and folds the bars back.
+  if (!exact && !grid.userBars?.length) provisionalGrids.add(grid)
+  return grid
+}
+
+/** True for a grid `storableGrid` withholds from the project file: built from unsettled inputs, carrying none of the singer's corrections. */
+export function isProvisionalGrid(grid: BeatInfo | null): boolean {
+  return grid !== null && provisionalGrids.has(grid)
+}
+
+/**
+ * The grid as a project file may take it: none at all for a provisional one
+ * (a save then carries no beat and main keeps whatever the file had — see
+ * `mergeStoredSettings`), so it can only ever reach the file by being a new
+ * grid the singer made from it.
+ */
+export function storableGrid(grid: BeatInfo | null): BeatInfo | undefined {
+  return grid === null || provisionalGrids.has(grid) ? undefined : grid
 }

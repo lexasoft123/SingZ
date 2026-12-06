@@ -84,6 +84,9 @@ export class LaneStatisticsSession {
   arm(seq: number, groups: LaneEntry[][], hideSilent: boolean): void {
     const generation = ++this.generation
     this.hideSilent = hideSilent
+    // A different song's solos are not this song's (the ids of its added tracks
+    // never repeat); a re-arm of the same song — a folder move — keeps them.
+    if (seq !== this.owesSeq) this.soloRevisions.clear()
     this.owesSeq = seq
     this.owes = new Map(groups.flatMap((group, index) => group.map((lane) => [lane.id, { path: lane.path, group: index }] as const)))
     const wanted = new Map([...this.owes].map(([id, owed]) => [id, owed.path]))
@@ -126,6 +129,20 @@ export class LaneStatisticsSession {
       .filter(([id]) => !shown.has(id))
       .map(([id, sourcePath]) => ({ id, sourcePath }))
     this.relocate(relocatedLanePaths([...onScreen, ...hidden], move))
+  }
+
+  /**
+   * The open song is gone — deleted, or closed with nothing opened in its
+   * place — and nothing will arm again to replace what it left here: the scans
+   * and unsolos in flight land nowhere, the owed statistics and the singer's
+   * solo revisions are dropped, and whoever waits on its inventory is let go.
+   */
+  retire(): void {
+    this.generation++
+    this.owes.clear()
+    this.owesSeq = -1
+    this.soloRevisions.clear()
+    this.inventory.reset()
   }
 
   /**

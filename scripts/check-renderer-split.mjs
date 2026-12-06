@@ -178,8 +178,13 @@ for (const chunk of [
 // same bookkeeping: the hand-off over every lane the engine holds (hidden ones
 // included), the singer's solo noted before the engine hears it, and the gate's
 // song-wide ceiling. With main's own growth it measured 1,452,428 B, so the cap
-// moves with it and keeps the same 1.8 kB of headroom.
-const ENTRY_RAW_BUDGET = 1_454_300
+// moved with it and kept the same 1.8 kB of headroom. The third review added
+// beat-grid provenance and the statistics session's retirement, the same
+// bookkeeping: every beat grid says whether its inputs were settled (the
+// stash, the lattice, Re-detect), a provisional one stays out of the project
+// file, and a deleted or failed open retires the session. It measures
+// 1,454,230 B, and the cap keeps the same 1.8 kB of headroom.
+const ENTRY_RAW_BUDGET = 1_456_000
 // Desktop programs, their seven-day path, and explicit interval-set controls.
 const TRAINING_RAW_BUDGET = 94_000
 const entryBytes = (await stat(resolve(assetsRoot, entryFile))).size

@@ -82,6 +82,14 @@ export class StemInventoryGate {
     this.flush()
   }
 
+  /** No song owns the gate any more: whoever waits on it is let go, and the next song starts clean. */
+  reset(): void {
+    this.owed.clear()
+    this.unmeasured = new Set()
+    this.seq = -1
+    this.flush()
+  }
+
   /**
    * Resolves once `seq`'s inventory is settled — at once when no optional
    * stem owes its RMS, or when `seq` is no longer the gate's song — with
