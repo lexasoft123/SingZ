@@ -31,6 +31,8 @@ constexpr uint32_t kStageArmed = 1;
 constexpr uint32_t kStageSwapping = 2;  // render thread mid-swap
 constexpr uint32_t kStageSwapped = 3;
 constexpr uint32_t kStagePhaseMask = 3;
+// Loop heads use zero; request tokens are even and at least two.
+constexpr uint64_t kRestartStage = 1;
 uint32_t stagePhase(uint32_t state) noexcept { return state & kStagePhaseMask; }
 uint32_t nextStage(uint32_t state, uint32_t phase) noexcept {
   return (state & ~kStagePhaseMask) + (kStagePhaseMask + 1u) + phase;
@@ -51,6 +53,21 @@ constexpr auto kStageStale = std::chrono::milliseconds(1000);
 StreamingLaneGroup::StreamingLaneGroup() = default;
 
 StreamingLaneGroup::~StreamingLaneGroup() { stop(); }
+
+void StreamingLaneGroup::setLiveTailComplete(Lane& lane, bool complete) noexcept {
+  lane.liveTailComplete = complete;
+  lane.liveTailEnded.store(complete, std::memory_order_relaxed);
+}
+
+// A lane that fits its ring is always staged whole from frame zero (see
+// stageLane), so its armed stage is what staging any target would produce.
+// Judged by the lane's size, not the stage's end: a decoder that stops short
+// of the declared length leaves a whole-lane stage ending early, and treating
+// that as a miss re-decoded the same stage every round.
+bool StreamingLaneGroup::holdsWholeLaneStage(const Lane& lane) noexcept {
+  return lane.window.totalFrames <= lane.window.capacityFrames &&
+         lane.stageStart.load(std::memory_order_relaxed) == 0;
+}
 
 DecodedAudioStatus StreamingLaneGroup::addLane(OwnedFileDescriptor descriptor,
                                                OwnedFileDescriptor analysis,
@@ -170,6 +187,9 @@ DecodedAudioStatus StreamingLaneGroup::prime(uint64_t requestedStart) {
     lane.stats.stages.store(0, std::memory_order_relaxed);
     lane.stats.swaps.store(0, std::memory_order_relaxed);
     lane.stats.stagesAbandoned.store(0, std::memory_order_relaxed);
+    lane.stats.restartStages.store(0, std::memory_order_relaxed);
+    setLiveTailComplete(lane, false);
+    lane.restartStageFailed = false;
     // A prime happens before any block of this window runs (or after the
     // last one), so the standby handshake is simply reset: whatever was
     // staged is dropped and the window goes back to ring 0.
@@ -179,9 +199,9 @@ DecodedAudioStatus StreamingLaneGroup::prime(uint64_t requestedStart) {
     lane.live = 0;
     lane.window.channels = lane.rings[0].data();
     lane.windowChannels.store(lane.rings[0].data(), std::memory_order_release);
-    // starvedBlocks and ended are deliberately absent: stats() reads those
-    // from the window's own atomic and from lane.ended, so resetting a copy
-    // of them here only ever wrote a value nothing went on to read.
+    // starvedBlocks belongs to the window's atomic. The public ended
+    // diagnostic is the live-tail mirror reset above; lane.ended below is
+    // separately reset by repositionDecoder for the decoder's refill state.
     if (!repositionDecoder(lane, startFrame))
       return DecodedAudioStatus::IoError;
     lane.residentStart = startFrame;
@@ -261,6 +281,8 @@ bool StreamingLaneGroup::serviceLane(Lane& lane) {
     // the meantime: adopt it and look again next round.
     if (armed && !reclaimStage(lane))
       return true;
+    setLiveTailComplete(lane, false);
+    lane.restartStageFailed = false;
     if (!repositionDecoder(lane, demand)) {
       lane.ended.store(true, std::memory_order_relaxed);
       return false;
@@ -279,6 +301,8 @@ bool StreamingLaneGroup::serviceLane(Lane& lane) {
   // the live ring holds everything up to the wrap, which is also the moment
   // the decoder has nothing else to do.
   const uint64_t total = lane.window.totalFrames;
+  if (lane.residentEnd >= total)
+    setLiveTailComplete(lane, true);
   bool looping = false;
   uint64_t loopFill = total;
   bool loopEnabled;
@@ -322,6 +346,12 @@ bool StreamingLaneGroup::serviceLane(Lane& lane) {
     lane.stageRequest.store(0, std::memory_order_relaxed);
     return stageLane(lane, head);
   }
+
+  // Keep a completed tail's standby undisturbed, even after kStageStale.
+  // Ordinary loop-head staging above must still run: another, longer lane
+  // can be looping before its own tail while this lane is already at its end.
+  if (lane.liveTailComplete)
+    return false;
 
   // The decoder belongs to an armed stage. A seek's stage is swapped in
   // within a callback or two, and the live ring has seconds in hand, so wait
@@ -388,6 +418,9 @@ bool StreamingLaneGroup::serviceLane(Lane& lane) {
   }
 
   lane.decoderAt += written;
+  if (written < chunk || lane.residentEnd + written >= total)
+    setLiveTailComplete(lane, true);
+  lane.restartStageFailed = false;
   if (written == 0)
     return false;
   lane.residentEnd += written;
@@ -532,6 +565,8 @@ bool StreamingLaneGroup::reclaimStage(Lane& lane) {
 // seek at all. The ring that was live becomes the standby: the render thread
 // stopped reading it the slice it swapped.
 void StreamingLaneGroup::adoptSwap(Lane& lane, uint32_t state) {
+  setLiveTailComplete(lane, false);
+  lane.restartStageFailed = false;
   lane.live = 1 - lane.live;
   lane.residentStart = lane.stageStart.load(std::memory_order_relaxed);
   lane.residentEnd = lane.stageEnd.load(std::memory_order_relaxed);
@@ -669,6 +704,17 @@ bool StreamingLaneGroup::serviceJumpRequest() {
     if (stagePhase(state) == kStageArmed &&
         lane.stageRequest.load(std::memory_order_relaxed) == token)
       continue;
+    if (stagePhase(state) == kStageArmed &&
+        (lane.stageStart.load(std::memory_order_relaxed) == frame ||
+         holdsWholeLaneStage(lane))) {
+      // Contents and bounds remain immutable while Armed. The render claim
+      // may miss the old tag this callback; its existing rollback is enough.
+      lane.stageRequest.store(token, std::memory_order_relaxed);
+      lane.stagedAt = std::chrono::steady_clock::now();
+      if (options_.observeStage != nullptr)
+        options_.observeStage(options_.stageDecodeContext, 3, frame);
+      continue;
+    }
     if (!reclaimStage(lane)) return true;
     // Only one lane per round: visit/refill the live lanes between decodes,
     // and observe a superseding drag request before starting another decoder.
@@ -676,6 +722,64 @@ bool StreamingLaneGroup::serviceJumpRequest() {
     return stageLane(lane, frame);
   }
   return false;
+}
+
+bool StreamingLaneGroup::serviceRestartStage() {
+  if (options_.disableRestartStaging || lanes_.empty()) return false;
+  const uint64_t token = jumpSequence_.load(std::memory_order_seq_cst);
+  if ((token & 1u) || completedJump_.load(std::memory_order_acquire) != token)
+    return false;
+  for (const auto& holder : lanes_) {
+    const Lane& lane = *holder;
+    uint64_t demand = 0;
+    if (!lane.liveTailComplete &&
+        (!zdsp::streamingWindowDemand(&lane.window, &demand) ||
+         demand < lane.window.totalFrames))
+      return false;
+  }
+  uint64_t target;
+  {
+    std::lock_guard<std::mutex> lock(loopMutex_);
+    target = loopEnabled_ ? loopStart_ : restartBase_.load(std::memory_order_relaxed);
+  }
+  for (auto& holder : lanes_) {
+    Lane& lane = *holder;
+    if (target >= lane.window.totalFrames) continue;
+    const uint32_t state = lane.stage.load(std::memory_order_acquire);
+    if (stagePhase(state) == kStageArmed) {
+      if (lane.stageRequest.load(std::memory_order_relaxed) == 0 ||
+          lane.stageStart.load(std::memory_order_relaxed) == target ||
+          holdsWholeLaneStage(lane))
+        continue;
+      if (!reclaimStage(lane)) return true;
+    } else if (stagePhase(state) != kStageIdle) {
+      continue;
+    }
+    if (lane.restartStageFailed && lane.failedRestartTarget == target) continue;
+    lane.stageRequest.store(kRestartStage, std::memory_order_relaxed);
+    if (stageLane(lane, target)) {
+      lane.stats.restartStages.fetch_add(1, std::memory_order_relaxed);
+      return true;
+    }
+    // A speculative failure must not spin the feeder. A new target or live
+    // ring change makes it eligible again; ordinary jump requests still retry.
+    lane.restartStageFailed = true;
+    lane.failedRestartTarget = target;
+    return false;
+  }
+  return false;
+}
+
+void StreamingLaneGroup::observeLiveExtent() {
+  if (options_.observeStage == nullptr || lanes_.empty()) return;
+  uint64_t end = std::numeric_limits<uint64_t>::max();
+  for (const auto& lane : lanes_) end = std::min(end, lane->residentEnd);
+  options_.observeStage(options_.stageDecodeContext, 4, end);
+}
+
+void StreamingLaneGroup::setRestartBase(uint64_t sourceFrame) {
+  restartBase_.store(sourceFrame, std::memory_order_relaxed);
+  wake_.notify_all();
 }
 
 bool StreamingLaneGroup::commitJump(uint64_t token, uint64_t frame) noexcept {
@@ -858,9 +962,12 @@ uint64_t StreamingLaneGroup::fillLane(Lane& lane, float* const* ring,
 
 bool StreamingLaneGroup::serviceOnceForTesting() {
   std::lock_guard<std::mutex> lock(mutex_);
-  bool progressed = serviceJumpRequest();
+  const bool jumped = serviceJumpRequest();
+  bool progressed = jumped;
   for (std::unique_ptr<Lane>& lane : lanes_)
     progressed = serviceLane(*lane) || progressed;
+  if (progressed) observeLiveExtent();
+  if (!jumped) progressed = serviceRestartStage() || progressed;
   return progressed;
 }
 
@@ -1059,9 +1166,12 @@ void StreamingLaneGroup::loop() {
     bool progressed = false;
     {
       std::lock_guard<std::mutex> lock(mutex_);
-      progressed = serviceJumpRequest();
+      const bool jumped = serviceJumpRequest();
+      progressed = jumped;
       for (std::unique_ptr<Lane>& lane : lanes_)
         progressed = serviceLane(*lane) || progressed;
+      if (progressed) observeLiveExtent();
+      if (!jumped) progressed = serviceRestartStage() || progressed;
     }
     if (progressed)
       continue;
@@ -1130,6 +1240,7 @@ StreamingLaneStats StreamingLaneGroup::stats(size_t lane) const noexcept {
   copy.stages = live.stats.stages.load(R);
   copy.swaps = live.stats.swaps.load(R);
   copy.stagesAbandoned = live.stats.stagesAbandoned.load(R);
+  copy.restartStages = live.stats.restartStages.load(R);
   copy.waveformSource = live.stats.waveformSource.load(R);
   copy.waveformStarted = live.stats.waveformStarted.load(R);
   copy.waveformDone = live.stats.waveformDone.load(R);
@@ -1145,7 +1256,7 @@ StreamingLaneStats StreamingLaneGroup::stats(size_t lane) const noexcept {
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - waveformStartedAt_)
             .count());
-  copy.ended = live.ended.load(R);
+  copy.ended = live.liveTailEnded.load(R);
   copy.starvedBlocks =
       lanes_[lane]->window.starvedBlocks.load(std::memory_order_relaxed);
   return copy;

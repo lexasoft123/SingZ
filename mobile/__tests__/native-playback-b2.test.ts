@@ -24,6 +24,7 @@ import {
 } from '../src/playback/native';
 import type { IosNativePlaybackPreferenceStore } from '../src/playback/preferences';
 import { playbackCountInDisplay } from '../src/playback/count-in-display';
+import { IosNativePlaybackBackend } from '../src/playback/backend';
 import { md5Text, utf8TextByteLength } from '../src/md5';
 import { WaveformStore } from '../src/waveform-store';
 
@@ -5349,6 +5350,198 @@ describe('iOS Phase 4B parking instead of tearing down', () => {
     expect(
       h.native.transport.mock.calls.at(-2)?.[1],
     ).toMatchObject({ kind: 'seek', projectFrame: 0 });
+  });
+
+  it.each([false, true])('seek then Play at the end issues one seek (receipt before dispatch: %s)', async earlyReceipt => {
+    const h = harness({ swapCapable: true, syncClock: true });
+    const project = await h.load();
+    const handle = project.nativePlayback!;
+    open.push(handle);
+    await handle.start();
+    const generation = handle.snapshot().generation;
+    const core = reportCompleted(h, generation);
+    const clock = {
+      generation,
+      transportState: 'completed',
+      renderedProjectFrame: 96_000,
+      continuousFrame: 96_000,
+      remainingPreRollFrames: 0,
+      seekCount: 0,
+      ageMs: 0,
+    };
+    h.setPositionNow(clock);
+    await h.coordinator.pollHandle(handle as never);
+    let release!: () => void;
+    const dispatch = new Promise<void>(resolve => { release = resolve; });
+    let entered!: () => void;
+    const issued = new Promise<void>(resolve => { entered = resolve; });
+    h.native.transport.mockImplementation(async (next: number, command: { kind: string }) => {
+      h.calls.push(`native.transport:${next}:${command.kind}`);
+      if (command.kind === 'seek') {
+        entered();
+        await dispatch;
+        if (!earlyReceipt) {
+          core.seek();
+          h.setPositionNow({ ...clock, transportState: 'paused', renderedProjectFrame: 0, seekCount: 1 });
+        }
+      }
+      return result(next, 'running');
+    });
+    const backend = new IosNativePlaybackBackend(handle, project);
+    backend.attach(project);
+    h.calls.length = 0;
+    backend.seek(0);
+    await issued;
+    if (earlyReceipt) {
+      core.seek();
+      h.setPositionNow({ ...clock, transportState: 'paused', renderedProjectFrame: 0, seekCount: 1 });
+      handle.clock(); // retire seekIntent before the dispatch promise settles
+    }
+    // Observe the actual Play path reaching its pending lookup, so releasing
+    // dispatch below depends on program state, not a timer or microtask count.
+    const concrete = handle as unknown as { pendingSeekTo(seconds: number): unknown };
+    const lookup = concrete.pendingSeekTo.bind(concrete);
+    let lookedUp!: () => void;
+    const lookupReached = new Promise<void>(resolve => { lookedUp = resolve; });
+    const spy = jest.spyOn(concrete, 'pendingSeekTo').mockImplementation(seconds => {
+      const pending = lookup(seconds);
+      lookedUp();
+      return pending;
+    });
+    const playing = backend.play();
+    await lookupReached;
+    // Captured before the release, asserted after it: a failure must not
+    // leave the seek held and the test process waiting on it.
+    const callsAtLookup = [...h.calls];
+    release();
+    expect(callsAtLookup).toEqual([`native.transport:${generation}:seek`]);
+    await expect(playing).resolves.toEqual({ kind: 'completed' });
+    expect(h.calls).toEqual([
+      `native.transport:${generation}:seek`,
+      `native.transport:${generation}:resume`,
+    ]);
+    expect(h.native.transport.mock.calls.filter(call => call[1].kind === 'seek')).toHaveLength(1);
+    spy.mockRestore();
+    await backend.unload('dedupe test complete');
+  });
+
+  /** A parked song, a held first seek, and the Play path observed at its
+   *  pending-seek lookup: releasing the hold depends on program state, never
+   *  on a timer or a microtask count. */
+  const parkedWithHeldSeek = async (refuseFirst: boolean) => {
+    const h = harness({ swapCapable: true, syncClock: true });
+    const project = await h.load();
+    const handle = project.nativePlayback!;
+    open.push(handle);
+    await handle.start();
+    const generation = handle.snapshot().generation;
+    const core = reportCompleted(h, generation);
+    const clock = {
+      generation,
+      transportState: 'completed',
+      renderedProjectFrame: 96_000,
+      continuousFrame: 96_000,
+      remainingPreRollFrames: 0,
+      seekCount: 0,
+      ageMs: 0,
+    };
+    h.setPositionNow(clock);
+    await h.coordinator.pollHandle(handle as never);
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let entered!: () => void;
+    const issued = new Promise<void>(resolve => { entered = resolve; });
+    let seeks = 0;
+    let applied = 0;
+    h.native.transport.mockImplementation(
+      async (next: number, command: { kind: string; projectFrame?: number }) => {
+        h.calls.push(`native.transport:${next}:${command.kind}`);
+        if (command.kind !== 'seek') return result(next, 'running');
+        seeks++;
+        if (seeks === 1) {
+          entered();
+          await held;
+          if (refuseFirst)
+            return { ...result(next, 'running', false), error: 'queue-full' } as never;
+        }
+        applied++;
+        core.seek();
+        h.setPositionNow({
+          ...clock,
+          transportState: 'paused',
+          renderedProjectFrame: command.projectFrame,
+          seekCount: applied,
+        });
+        return result(next, 'running');
+      },
+    );
+    h.calls.length = 0;
+    const observeLookup = () => {
+      const concrete = handle as unknown as { pendingSeekTo(seconds: number): unknown };
+      const lookup = concrete.pendingSeekTo.bind(concrete);
+      let reachedWith!: (pending: unknown) => void;
+      const reached = new Promise<unknown>(resolve => { reachedWith = resolve; });
+      const spy = jest.spyOn(concrete, 'pendingSeekTo').mockImplementation(seconds => {
+        const pending = lookup(seconds);
+        reachedWith(pending);
+        return pending;
+      });
+      return { reached, restore: () => spy.mockRestore() };
+    };
+    return { h, handle, generation, issued, release, observeLookup };
+  };
+
+  it('Play at the end never waits on a seek elsewhere: it seeks to the top itself', async () => {
+    const { h, handle, generation, issued, release, observeLookup } =
+      await parkedWithHeldSeek(false);
+    const away = handle.seek(1);
+    await issued;
+    const lookup = observeLookup();
+    const playing = handle.start();
+    const found = await lookup.reached;
+    release();
+    expect(found).toBeNull();
+    await away;
+    await expect(playing).resolves.toEqual({ kind: 'started' });
+    expect(h.calls).toEqual([
+      `native.transport:${generation}:seek`,
+      `native.transport:${generation}:seek`,
+      `native.transport:${generation}:resume`,
+    ]);
+    expect(
+      h.native.transport.mock.calls
+        .filter(call => call[1].kind === 'seek')
+        .map(call => (call[1] as { projectFrame?: number }).projectFrame),
+    ).toEqual([48_000, 0]);
+    lookup.restore();
+  });
+
+  it('a refused seek to the top does not fail Play: Play issues its own', async () => {
+    const { h, handle, generation, issued, release, observeLookup } =
+      await parkedWithHeldSeek(true);
+    const refused = handle.seek(0).then(
+      () => null,
+      (error: unknown) => error,
+    );
+    await issued;
+    const lookup = observeLookup();
+    const playing = handle.start();
+    const found = await lookup.reached;
+    release();
+    expect(found).toMatchObject({ projectFrame: 0 });
+    expect(await refused).toMatchObject({ nativeCode: 'queue-full' });
+    await expect(playing).resolves.toEqual({ kind: 'started' });
+    expect(h.calls).toEqual([
+      `native.transport:${generation}:seek`,
+      `native.transport:${generation}:seek`,
+      `native.transport:${generation}:resume`,
+    ]);
+    expect(
+      h.native.transport.mock.calls
+        .filter(call => call[1].kind === 'seek')
+        .map(call => (call[1] as { projectFrame?: number }).projectFrame),
+    ).toEqual([0, 0]);
+    lookup.restore();
   });
 
   it('an ordinary pause after a restart resumes in place, not from the top', async () => {
