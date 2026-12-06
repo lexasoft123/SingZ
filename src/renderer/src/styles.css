@@ -240,10 +240,45 @@ body::after {
   white-space: nowrap;
 }
 
+/* The logo never wraps: when the row is full it used to give up width and drop
+   its "dev"/version tag under "SingZ", which hid that the bar was overflowing. */
+.titlebar .logo {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+/* With a song open the bar is at its fullest (Catalog, the song name, Save,
+   Add to library, Open, Log and the chips). Between 1100 and 1320 px the
+   two label+icon buttons were still showing their words, which left the song
+   name no width at all in English and pushed the Settings button out of the
+   window in Russian. They go icon-only (tooltips say the rest) from 1320 px
+   while a song is open; with no song there is room, so the words stay. */
+@media (max-width: 1320px) {
+  .titlebar:has(.song-title) .catalog-btn .catalog-label,
+  .titlebar:has(.song-title) .torrent-btn .torrent-btn-label {
+    display: none;
+  }
+}
+
 /* Below 1100 px the chips no longer fit at full size — on Windows the bar
    also gives 150 px to the window buttons, and a Russian row is the longest.
    Tighter gaps, and Catalog keeps its icon (its tooltip says the rest). */
 @media (max-width: 1100px) {
+  /* With a song open the entry's badge text (45%, Paused, 2, !) would take the
+     last of the song name's room in Russian and in English with a download
+     running. The state stays readable without it: the accent fill and the
+     progress line for a download, the accent fill for finished songs, a red
+     border for a failure and a dashed, brighter border for paused. The button's
+     tooltip and aria-label carry the words. */
+  .titlebar:has(.song-title) .torrent-btn .torrent-btn-badge {
+    display: none;
+  }
+
+  .titlebar:has(.song-title) .torrent-btn[data-state='paused'] {
+    border-style: dashed;
+    border-color: color-mix(in srgb, var(--text) 50%, transparent);
+  }
+
   .titlebar {
     gap: 8px;
   }
@@ -5260,7 +5295,6 @@ body.win:not(.glass) .modal-card.lyed-card {
 
 /* Loading/status labels must leave room for the language and Settings buttons. */
 @media (max-width: 1100px) {
-  .titlebar .logo { flex-shrink: 0; white-space: nowrap; }
   .header-right { min-width: 0; flex-shrink: 1; }
   .header-right > .pill:not(.gear) {
     min-width: 0;

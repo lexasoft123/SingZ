@@ -118,5 +118,10 @@ export const torrent: Translation<typeof en> = {
   'torrent.error.noMp3': "Bu yayında MP3 dosyası yok. Başka bir yayın seçin veya Tüm biçimler seçeneğine geçin.",
   'torrent.error.selectOne': "Önce bir şarkı seçin.",
   'torrent.error.engineMissing': "Bu SingZ sürümünde şarkı indirme kullanılamıyor.",
+  'torrent.error.savedDataBroken': 'SingZ bu indirmenin kayıtlı verilerini okuyamadı. İndirmeyi iptal edip şarkıyı yeniden ekleyin.',
+  'torrent.error.fileMissing': 'İndirilen dosya eksik veya tamamlanmamış. İndirmeyi iptal edip şarkıyı yeniden indirin.',
+  'torrent.error.diskSpace': 'SingZ şarkıyı yazamadı. Diskte yer açın, ardından devam edin.',
+  'torrent.error.transferFailed': 'İndirme durdu. Bağlantınızı ve boş disk alanını kontrol edin, ardından devam edin.',
+  'torrent.error.cannotStart': 'SingZ bu indirmeyi başlatamadı. Daha sonra yeniden deneyin.',
   'torrent.error.generic': "Bir şeyler ters gitti: {error}"
 }

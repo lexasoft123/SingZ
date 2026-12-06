@@ -118,5 +118,10 @@ export const torrent: Translation<typeof en> = {
   'torrent.error.noMp3': "इस रिलीज़ में कोई MP3 फ़ाइल नहीं है। कोई दूसरी रिलीज़ चुनें या सभी फ़ॉर्मैट पर स्विच करें।",
   'torrent.error.selectOne': "पहले एक गीत चुनें।",
   'torrent.error.engineMissing': "SingZ के इस संस्करण में गीत डाउनलोड करना उपलब्ध नहीं है।",
+  'torrent.error.savedDataBroken': 'SingZ इस डाउनलोड का सहेजा गया डेटा नहीं पढ़ सका। इसे रद्द करें और गीत दोबारा जोड़ें।',
+  'torrent.error.fileMissing': 'डाउनलोड की गई फ़ाइल गायब या अधूरी है। इसे रद्द करें और गीत फिर से डाउनलोड करें।',
+  'torrent.error.diskSpace': 'SingZ गाना नहीं लिख सका। डिस्क पर जगह खाली करें, फिर जारी रखें।',
+  'torrent.error.transferFailed': 'डाउनलोड रुक गया। अपना कनेक्शन और डिस्क की खाली जगह जाँचें, फिर जारी रखें।',
+  'torrent.error.cannotStart': 'SingZ यह डाउनलोड शुरू नहीं कर सका। कुछ देर बाद फिर कोशिश करें।',
   'torrent.error.generic': "कुछ गड़बड़ हो गई: {error}"
 }
