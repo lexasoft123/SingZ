@@ -114,6 +114,15 @@ struct StageGate {
       if (event.kind == 1) return true;
     return false;
   }
+  void waitLiveExtent(uint64_t through, uint64_t after) {
+    std::unique_lock<std::mutex> lock(mutex);
+    changed.wait(lock, [&] {
+      for (const auto& event : events)
+        if (event.kind == 4 && event.frame >= through && event.serial > after)
+          return true;
+      return false;
+    });
+  }
   // Waveform completion has no notification seam. This state wait parks on a
   // condvar between probes; elapsed time never determines its result, and no
   // callbacks consume the transport's frame budget while it waits.
