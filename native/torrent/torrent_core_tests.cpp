@@ -180,6 +180,23 @@ int main() {
     require(call(queued, "queue").find("second.flac") != std::string::npos,
             "second song was not queued");
     singz_torrent_shutdown(queued.string().c_str());
+    {
+      // A resume that cannot start anything (here the saved torrent metadata
+      // is gone) must leave the queue paused. Marking it running with a paused
+      // job and a waiting one makes every screen show a download that never
+      // moves, and offers "Pause" where "Resume" belongs.
+      auto broken = root / "queue-broken-resume";
+      fs::copy(queued, broken, fs::copy_options::recursive);
+      fs::remove_all(broken / "metadata");
+      require(call(broken, "resume").find("\"ok\":false") != std::string::npos,
+              "resume without saved metadata reported success");
+      auto after = call(broken, "queue");
+      require(after.find("\"paused\":true") != std::string::npos,
+              "a failed resume left the queue marked as running");
+      require(after.find("\"state\":\"downloading\"") == std::string::npos,
+              "a failed resume reported a download in progress");
+      singz_torrent_shutdown(broken.string().c_str());
+    }
     require(call(queued, "queue").find("second.flac") != std::string::npos,
             "restart lost pending song");
     call(queued, "resume");

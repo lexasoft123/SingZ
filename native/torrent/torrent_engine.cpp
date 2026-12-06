@@ -284,21 +284,31 @@ public:
       }
     } else if (op == "resume") {
       queuePaused_ = false;
-      if (!job_ && !pending_.empty())
-        activateNext();
-      if (!job_) {
-        persist();
-        return status();
-      }
-      if (job_->state != "complete" && job_->state != "verifying") {
-        if (handle_.is_valid()) {
-          job_->state = "downloading";
-          job_->error.clear();
-          handle_.clear_error();
-          handle_.resume();
+      try {
+        if (!job_ && !pending_.empty())
+          activateNext();
+        if (!job_) {
           persist();
-        } else
-          activate(metadata(read(metaPath(job_->release))));
+          return status();
+        }
+        if (job_->state != "complete" && job_->state != "verifying") {
+          if (handle_.is_valid()) {
+            job_->state = "downloading";
+            job_->error.clear();
+            handle_.clear_error();
+            handle_.resume();
+            persist();
+          } else
+            activate(metadata(read(metaPath(job_->release))));
+        }
+      } catch (...) {
+        // A resume that could not start anything must leave the queue paused:
+        // the flag is what every screen reads, and "not paused" with nothing
+        // transferring looks like a live download that never moves. A job that
+        // did start (only its persist failed) keeps running unpaused.
+        if (!job_ || job_->state != "downloading")
+          queuePaused_ = true;
+        throw;
       }
     } else if (op == "cancel" || op == "remove") {
       std::string targetRelease = release;
