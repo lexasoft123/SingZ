@@ -61,6 +61,18 @@ describe('MultitrackEngine.relocateLanePaths', () => {
     } finally { engine.setNativeAheadAllowed(false) }
   })
 
+  it('lists the file of EVERY lane in its graph, one nothing else shows included', async () => {
+    const { engine } = await loadedEngine()
+    try {
+      expect([...engine.lanePaths()]).toEqual([
+        ['vocals', '/lib/Old/stems/vocals.flac'],
+        ['drums', '/lib/Old/stems/drums.flac']
+      ]) // a lane with no file ('inline') has none to list
+      engine.relocateLanePaths(new Map([['drums', '/lib/New/stems/drums.flac']]))
+      expect(engine.lanePaths().get('drums')).toBe('/lib/New/stems/drums.flac')
+    } finally { engine.setNativeAheadAllowed(false) }
+  })
+
   it('changes only paths: not the lanes, their mix, or a lane that has none', async () => {
     const { engine, ahead } = await loadedEngine()
     try {

@@ -11,6 +11,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { estimateKeyFromStems } from '../../src/renderer/src/audio/analysis'
 import { SILENT_LANE_RMS, type LaneEntry, type LaneMeasureHost } from '../../src/renderer/src/audio/lane-measure'
 import { LANE_ENVELOPE_BUCKETS } from '../../src/renderer/src/audio/lane-envelope'
+import { relocatedLanePaths } from '../../src/renderer/src/audio/lane-relocation'
 import { patchLaneStatistics } from '../../src/renderer/src/audio/lane-statistics-patch'
 import { LaneStatisticsSession, type LaneStatisticsHost } from '../../src/renderer/src/audio/lane-statistics-session'
 import type { UITrack } from '../../src/renderer/src/model'
@@ -69,6 +70,10 @@ function harness(ids: readonly string[] = STEMS, makeTracks?: (ids: readonly str
   let audible = ids.filter((id) => id !== 'original')
   const files = new Set(tracks.map((track) => track.sourcePath!))
   const engineSolo = new Map<string, boolean>()
+  // Every lane in the engine's graph, by the file it reads — the screen's rows are only some of them.
+  const enginePaths = new Map(tracks.map((track) => [track.id, track.sourcePath!] as const))
+  // The singer's solo requests, queued behind the engine's own and not yet applied.
+  const userQueue: { id: string; solo: boolean }[] = []
   const scans: Scan[] = []
   const hidden: string[][] = []
   const stuck: { ids: string[]; error: unknown }[] = []
@@ -101,7 +106,10 @@ function harness(ids: readonly string[] = STEMS, makeTracks?: (ids: readonly str
       if (unsoloMode === 'accept') engineSolo.set(id, solo)
     }),
     getTrackStates: () => tracks.map((track) => ({ id: track.id, solo: engineSolo.get(track.id) ?? false })),
-    relocateLanePaths: vi.fn()
+    lanePaths: () => new Map(enginePaths),
+    relocateLanePaths: vi.fn((paths: ReadonlyMap<string, string>) => {
+      for (const [id, path] of paths) if (enginePaths.has(id)) enginePaths.set(id, path)
+    })
   }
   const host: LaneStatisticsHost = {
     measure: { platform: 'darwin', api: api as unknown as LaneMeasureHost['api'] },
@@ -132,7 +140,17 @@ function harness(ids: readonly string[] = STEMS, makeTracks?: (ids: readonly str
       unsoloGate = new Promise<void>((resolve) => { release = resolve })
       return release
     },
-    unsoloMode: (mode: 'accept' | 'reject' | 'ignore') => { unsoloMode = mode }
+    unsoloMode: (mode: 'accept' | 'reject' | 'ignore') => { unsoloMode = mode },
+    enginePaths: () => new Map(enginePaths),
+    engineSolo: (id: string) => engineSolo.get(id) ?? false,
+    /** What App's handleSolo does on a click: note it, show it, queue the engine's request. */
+    userSolo: (id: string, solo: boolean, note = true) => {
+      if (note) session.noteUserSolo(id)
+      tracks = tracks.map((track) => (track.id === id ? { ...track, solo } : track))
+      userQueue.push({ id, solo })
+    },
+    /** The engine gets to the singer's queued requests. */
+    applyUserQueue: () => { for (const { id, solo } of userQueue.splice(0)) engineSolo.set(id, solo) }
   }
 }
 
@@ -315,6 +333,32 @@ describe('a project folder that moves while its statistics are pending', () => {
     expect(h.tracks().map((track) => track.sourcePath)).toEqual(STEMS.map((id) => `/lib/Renamed/stems/${id}.flac`))
   })
 
+  it('moves every lane the engine holds, including a silent guitar the screen no longer lists', async () => {
+    const h = harness()
+    h.session.arm(1, [h.entries()], true)
+    await settle()
+    h.scans[0].answer({ guitar: SILENT_LANE_RMS / 2 })
+    await settle()
+    // The guitar left the rows and the inventory, but not the engine's graph.
+    expect(h.tracks().map((track) => track.id)).not.toContain('guitar')
+    expect([...h.enginePaths().keys()]).toContain('guitar')
+
+    h.session.follow({ from: ['/lib/Song'], to: '/lib/Renamed' })
+    expect([...h.enginePaths()]).toEqual(STEMS.map((id) => [id, `/lib/Renamed/stems/${id}.flac`]))
+    // The rows on screen follow too, and nothing is invented for the one that left.
+    expect(h.tracks().map((track) => track.sourcePath)).toEqual(['vocals', 'drums', 'bass', 'other'].map((id) => `/lib/Renamed/stems/${id}.flac`))
+  })
+
+  it('negative control: handing the engine only the rows on screen leaves the hidden guitar at the path that is gone', async () => {
+    const h = harness()
+    h.session.arm(1, [h.entries()], true)
+    await settle()
+    h.scans[0].answer({ guitar: SILENT_LANE_RMS / 2 })
+    await settle()
+    h.session.relocate(relocatedLanePaths(h.tracks(), { from: ['/lib/Song'], to: '/lib/Renamed' }))
+    expect(h.enginePaths().get('guitar')).toBe('/lib/Song/stems/guitar.flac')
+  })
+
   it('negative control: with no hand-off the scan fails at the path that is gone and the lanes stay flat for good', async () => {
     const h = harness()
     h.session.arm(1, [h.entries()], true)
@@ -460,6 +504,63 @@ describe('a silent guitar the singer soloed before its RMS arrived', () => {
     expect(h.tracks().find((track) => track.id === 'guitar')!.measuring).toBeUndefined()
     expect(h.hidden).toEqual([])
     expect(h.stuck).toEqual([]) // nothing was rejected: the lane is simply the singer's to clear
+  })
+
+  it('keeps the row when the singer changed the solo after the release began, though their request is still queued', async () => {
+    const h = harness()
+    h.session.arm(1, [h.entries()], true)
+    await settle()
+    h.solo('guitar')
+    const accept = h.holdUnsolo()
+    h.scans[0].answer(quiet)
+    await settle()
+    // The singer toggles the still-visible row off and on: both requests queue behind the automatic one.
+    h.userSolo('guitar', false)
+    h.userSolo('guitar', true)
+    accept()
+    await settle()
+    // The engine accepted the automatic unsolo and has not seen the singer's yet: it says "not soloed".
+    expect(h.engineSolo('guitar')).toBe(false)
+    expect(h.tracks().map((track) => track.id)).toContain('guitar')
+    expect(h.tracks().find((track) => track.id === 'guitar')!.solo).toBe(true) // the singer's last word
+    expect(h.hidden).toEqual([])
+    expect(h.stuck).toEqual([]) // nothing was refused
+    // Their solo then lands on a lane that is still on screen, where it can be cleared.
+    h.applyUserQueue()
+    expect(h.engineSolo('guitar')).toBe(true)
+    expect(h.tracks().map((track) => track.id)).toContain('guitar')
+  })
+
+  it('negative control: an unsolo that goes by the engine alone hides the lane the queued solo then takes', async () => {
+    const h = harness()
+    h.session.arm(1, [h.entries()], true)
+    await settle()
+    h.solo('guitar')
+    const accept = h.holdUnsolo()
+    h.scans[0].answer(quiet)
+    await settle()
+    h.userSolo('guitar', false, false) // a click path that forgot to tell the session
+    h.userSolo('guitar', true, false)
+    accept()
+    await settle()
+    h.applyUserQueue()
+    expect(h.tracks().map((track) => track.id)).not.toContain('guitar') // hidden...
+    expect(h.engineSolo('guitar')).toBe(true) // ...and soloed: everything else is silent, with no row to clear it
+  })
+
+  it('hides the lane as before when the singer left the solo alone, whatever else they touched', async () => {
+    const h = harness()
+    h.session.arm(1, [h.entries()], true)
+    await settle()
+    h.solo('guitar')
+    const accept = h.holdUnsolo()
+    h.scans[0].answer(quiet)
+    await settle()
+    h.userSolo('vocals', true) // another lane: not this one's business
+    accept()
+    await settle()
+    expect(h.tracks().map((track) => track.id)).not.toContain('guitar')
+    expect(h.hidden).toEqual([['guitar']])
   })
 
   it('does not hide a lane of a song that has gone while the unsolo was in flight', async () => {

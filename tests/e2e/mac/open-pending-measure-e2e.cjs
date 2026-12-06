@@ -226,6 +226,14 @@ async function until(what, ms, probe) {
     for (const x of dsp.filter((l) => /^lanes (probed|measured)/.test(l.line))) {
       console.log(`  +${String(x.t - t0).padStart(6)} ms  ${x.line.slice(0, 150)}`)
     }
+    // One open, one graph (#184). A second `preparing graph`, or the open's own
+    // generation unloaded after it, is the standing graph thrown away and built
+    // again — what a no-op setting arriving after the open used to cost.
+    const graphs = dsp.filter((x) => /^preparing graph/.test(x.line))
+    console.log(`  graph builds since the click: ${graphs.length}`)
+    if (graphs.length !== 1) fail.push(`the open built ${graphs.length} graphs — one expected (a prepared graph was discarded and rebuilt)`)
+    const unloaded = dsp.find((x) => /^unload · generation 1\b/.test(x.line))
+    if (unloaded) fail.push(`the open's graph was unloaded ${unloaded.t - t0} ms after the click: ${unloaded.line}`)
     if (!probed) fail.push('no "lanes probed" line — the open did not probe the headers')
     else if (probed.t - t0 > ready) fail.push('the probe landed after the song was ready')
     if (!measured) fail.push('no "lanes measured" line after the release — the statistics never ran')

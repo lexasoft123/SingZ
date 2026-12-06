@@ -174,9 +174,12 @@ for (const chunk of [
 // bookkeeping: the stem-inventory gate (analyses wait for a cold open's
 // provisional guitar/piano RMS), the statistics session that owns the late
 // patch, the awaited unsolo of a hidden lane and the folder-move hand-off, and
-// the engine's path setter. It measured 1,448,658 B, so the cap moves with it
-// and keeps the same 1.8 kB of headroom.
-const ENTRY_RAW_BUDGET = 1_450_500
+// the engine's path setter. The review of that follow-up added the rest of the
+// same bookkeeping: the hand-off over every lane the engine holds (hidden ones
+// included), the singer's solo noted before the engine hears it, and the gate's
+// song-wide ceiling. With main's own growth it measured 1,452,428 B, so the cap
+// moves with it and keeps the same 1.8 kB of headroom.
+const ENTRY_RAW_BUDGET = 1_454_300
 // Desktop programs, their seven-day path, and explicit interval-set controls.
 const TRAINING_RAW_BUDGET = 94_000
 const entryBytes = (await stat(resolve(assetsRoot, entryFile))).size

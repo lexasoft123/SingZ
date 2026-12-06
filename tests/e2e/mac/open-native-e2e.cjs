@@ -168,6 +168,14 @@ const dspComplaints = (lines) =>
     const probedLine = opened.find((x) => x.source === 'dsp' && /^lanes probed · \d+ lanes · \d+ ms(?: · open\/read ms: .*)?$/.test(x.line))
     const refusedLine = opened.find((x) => x.source === 'dsp' && /^lanes (?:measured|probed) · .*(refused|decoding instead|failed)/.test(x.line))
     if (refusedLine) fail.push(`the measure refused something: ${refusedLine.line}`)
+    // One open, one graph (#184). A second `preparing graph`, or the open's own
+    // generation unloaded after it, is the standing graph thrown away and built
+    // again — what a no-op setting arriving after the open used to cost.
+    const graphs = opened.filter((x) => x.source === 'dsp' && /^preparing graph/.test(x.line))
+    console.log(`  graph builds since the click: ${graphs.length}`)
+    if (graphs.length !== 1) fail.push(`the open built ${graphs.length} graphs — one expected (a prepared graph was discarded and rebuilt)`)
+    const unloaded = opened.find((x) => x.source === 'dsp' && /^unload · generation 1\b/.test(x.line))
+    if (unloaded) fail.push(`the open's graph was unloaded ${unloaded.t - t0} ms after the click: ${unloaded.line}`)
     if (!probedLine) fail.push('no "lanes probed" line in the log — the open did not read the headers first')
     else if (probedLine.t - t0 > ready) fail.push('the headers were probed after the song was ready')
     if (!measuredLine) {

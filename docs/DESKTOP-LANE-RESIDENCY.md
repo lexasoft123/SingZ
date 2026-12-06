@@ -451,8 +451,10 @@ it. So the measure has two steps now (`statistics` on the request;
   statistics (the prepare-ahead settle, at most 15 s, plus about a second of
   reading); splitting the melody out of that child was judged not worth a
   second spawn. The wait has a ceiling (`INVENTORY_CEILING_MS`, 45 s) — the
-  song's, not each call's: once reached, later analyses of the song do not wait
-  it out again until the stems answer — and a failed measure opens the gate too: the analysis then goes on with the best
+  song's, not each call's: when it is reached every analysis already waiting
+  is let go together, and later ones do not wait it out again until the stems
+  answer; a folder move re-arms the scan, so the waiters' ceilings start over —
+  and a failed measure opens the gate too: the analysis then goes on with the best
   known inventory and is told so (`exact: false`, sampled WITH the inventory,
   not at apply time, so a later re-measure cannot make an earlier answer
   look exact). A key derived from such an inventory is shown but not stamped
@@ -468,14 +470,22 @@ it. So the measure has two steps now (`statistics` on the request;
   arm and the lane's path after the await, and reads the engine's own solo
   state before it hides the row. If the engine refuses (native recovery, an IPC
   failure) the row stays, with its drawing and its solo showing, and a notice
-  names the lane (`app.native.soloNotReleased`); a lane the singer soloed
-  again meanwhile stays too, without one, since the solo is then theirs.
+  names the lane (`app.native.soloNotReleased`). A lane whose solo the singer
+  changed after the release began stays too, without a notice: their request
+  can still be queued behind the automatic one, so the engine's accepted state
+  is not the lane's last word, and a hidden lane that then took the solo would
+  silence every other lane with no row to clear it. `App.handleSolo` therefore
+  tells the session (`noteUserSolo`, a synchronous per-lane revision) before it
+  asks the engine; Unsolo All goes through the same handler.
   The analyses' inventory follows the RMS alone and does not wait for the reply.
 - **A project folder that moves under pending statistics** (a rename, or an
   import with "move" or "copy": `commitRename`, `handleImport`) is a statistics
-  hand-off, `LaneStatisticsSession.relocate`: every lane whose file was under
+  hand-off, `LaneStatisticsSession.follow`: every lane whose file was under
   the old folder (`audio/lane-relocation.ts`) gets its `sourcePath`, and the
-  engine's lane its path (`engine.relocateLanePaths`, which keeps the lane
+  engine's lane its path — ALL the engine's lanes, not only the rows on screen:
+  a silent guitar or piano leaves the rows but stays in the graph, and
+  `engine.lanePaths()` is where the session finds it
+  (`engine.relocateLanePaths`, which keeps the lane
   list, the mix and the position and rebuilds the graph prepared ahead), the
   scans still owed for the old paths are dropped, and the lanes still on their
   headers are measured again at the new ones — without moving `loadSeq`, which

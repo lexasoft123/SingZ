@@ -101,7 +101,6 @@ import {
   type LaneMeasureHost,
   type LaneRead
 } from './audio/lane-measure'
-import { relocatedLanePaths } from './audio/lane-relocation'
 import { OPTIONAL_STEMS } from './audio/lane-statistics-patch'
 import { LaneStatisticsSession } from './audio/lane-statistics-session'
 import { computePeaks } from './audio/peaks'
@@ -2309,6 +2308,7 @@ export default function App(): React.JSX.Element {
   const handleSolo = useCallback(
     (id: string, solo: boolean) => {
       touchSettings()
+      statisticsRef.current?.noteUserSolo(id)
       engine.setSolo(id, solo)
       setTracks((ts) => ts.map((t) => (t.id === id ? { ...t, solo } : t)))
     },
@@ -3165,14 +3165,13 @@ export default function App(): React.JSX.Element {
    */
   const followFolderMove = useCallback(
     (res: { dir: string; songPath: string; custom?: CustomTrack[] }, oldSongPath: string, oldDir: string | null): void => {
-      const moved = relocatedLanePaths(tracksRef.current, {
+      statisticsRef.current!.follow({
         from: [oldDir, oldSongPath.replace(/[\\/][^\\/]*$/, '')].filter((dir): dir is string => !!dir),
         to: res.dir,
         songFrom: oldSongPath,
         songTo: res.songPath,
         custom: res.custom
       })
-      statisticsRef.current!.relocate(moved)
     },
     []
   )

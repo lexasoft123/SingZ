@@ -23,11 +23,18 @@ export const INVENTORY_CEILING_MS = 45_000
  * ever, only the key's right to be saved (`settled` resolves `false`).
  */
 
+interface Waiter {
+  seq: number
+  maxMs: number
+  resolve: (exact: boolean) => void
+  timer: ReturnType<typeof setTimeout> | null
+}
+
 export class StemInventoryGate {
   private seq = -1
   private owed = new Set<string>()
   private unmeasured = new Set<string>()
-  private waiters: { seq: number; resolve: (exact: boolean) => void; timer: ReturnType<typeof setTimeout> | null }[] = []
+  private waiters: Waiter[] = []
 
   /**
    * The newest arm of `seq`'s statistics owes these stems' RMS. A re-arm of the
@@ -41,6 +48,9 @@ export class StemInventoryGate {
     // Asked about again (a folder move re-measures what failed): worth waiting for again.
     for (const id of this.owed) this.unmeasured.delete(id)
     this.flush()
+    // The scan these waiters are waiting on is the NEW one: its ceiling starts
+    // now, not where the one it replaced was.
+    for (const waiter of this.waiters) if (waiter.seq === seq) this.startTimer(waiter)
   }
 
   /** These stems' RMS arrived (`measured`) or their statistics failed (`failed`). */
@@ -80,7 +90,8 @@ export class StemInventoryGate {
    * can change it for the NEXT analysis but not for this one. It is the
    * caller's business to recheck its song afterwards. After `maxMs` it
    * resolves anyway, `false`: the stems still owed are given up on — for the
-   * song, not for this one call — until a scan answers them.
+   * song and every analysis waiting on it, not for this one call — until a
+   * scan answers them. A re-arm of the song starts the waiters' ceilings over.
    */
   settled(seq: number, maxMs = INVENTORY_CEILING_MS): Promise<boolean> {
     if (seq !== this.seq || this.owed.size === 0) return Promise.resolve(this.exact(seq))
@@ -90,15 +101,31 @@ export class StemInventoryGate {
     // stems answer, everything still owed has been given up on.
     if ([...this.owed].every((id) => this.unmeasured.has(id))) return Promise.resolve(false)
     return new Promise<boolean>((resolve) => {
-      const waiter: (typeof this.waiters)[number] = { seq, resolve, timer: null }
-      waiter.timer = setTimeout(() => {
-        waiter.timer = null
-        this.waiters = this.waiters.filter((w) => w !== waiter)
-        if (seq === this.seq) for (const id of this.owed) this.unmeasured.add(id)
-        resolve(false)
-      }, maxMs)
+      const waiter: Waiter = { seq, maxMs, resolve, timer: null }
       this.waiters.push(waiter)
+      this.startTimer(waiter)
     })
+  }
+
+  private startTimer(waiter: Waiter): void {
+    if (waiter.timer !== null) clearTimeout(waiter.timer)
+    waiter.timer = setTimeout(() => this.giveUp(waiter.seq), waiter.maxMs)
+  }
+
+  /**
+   * A wait reached its ceiling: the song's stems still owed are given up on for
+   * EVERY analysis waiting on them — one that started waiting later would
+   * otherwise run on to a ceiling of its own — and for the next ones to ask.
+   */
+  private giveUp(seq: number): void {
+    if (seq === this.seq) for (const id of this.owed) this.unmeasured.add(id)
+    const going = this.waiters.filter((waiter) => waiter.seq === seq)
+    this.waiters = this.waiters.filter((waiter) => waiter.seq !== seq)
+    for (const waiter of going) {
+      if (waiter.timer !== null) clearTimeout(waiter.timer)
+      waiter.timer = null
+      waiter.resolve(false)
+    }
   }
 
   /**

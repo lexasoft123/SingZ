@@ -187,6 +187,55 @@ describe('StemInventoryGate', () => {
       expect(flag).toEqual({ done: true, exact: true })
     })
 
+    it('gives up on the song for every analysis waiting, whenever each began to wait', async () => {
+      vi.useFakeTimers()
+      const gate = new StemInventoryGate()
+      gate.expect(1, ['guitar'])
+      const first = watch(gate.settled(1)) // t = 0
+      await vi.advanceTimersByTimeAsync(INVENTORY_CEILING_MS - 1000)
+      const second = watch(gate.settled(1)) // t = 44 s: a Re-detect, say
+      await vi.advanceTimersByTimeAsync(1000) // t = 45 s: the first reaches the ceiling
+      expect(first).toEqual({ done: true, exact: false })
+      expect(second).toEqual({ done: true, exact: false }) // not 44 s later, at its own
+      expect(vi.getTimerCount()).toBe(0)
+    })
+
+    it('does not mix songs: the ceiling of one song leaves the waiters of another alone', async () => {
+      vi.useFakeTimers()
+      const gate = new StemInventoryGate()
+      gate.expect(1, ['guitar'])
+      const old = watch(gate.settled(1))
+      gate.expect(2, ['guitar'])
+      const fresh = watch(gate.settled(2))
+      expect(old.done).toBe(false) // flushed by the song change on the next tick
+      await vi.advanceTimersByTimeAsync(0)
+      expect(old.done).toBe(true)
+      await vi.advanceTimersByTimeAsync(INVENTORY_CEILING_MS - 1)
+      expect(fresh.done).toBe(false)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(fresh).toEqual({ done: true, exact: false })
+    })
+
+    it('starts a waiter\'s ceiling over when a re-arm of the song replaces the scan it waits on', async () => {
+      vi.useFakeTimers()
+      const gate = new StemInventoryGate()
+      gate.expect(1, ['guitar'])
+      const waiter = watch(gate.settled(1)) // t = 0
+      await vi.advanceTimersByTimeAsync(40_000)
+      gate.expect(1, ['guitar']) // a folder move re-arms the song at t = 40 s
+      await vi.advanceTimersByTimeAsync(5000) // t = 45 s: the OLD ceiling
+      expect(waiter.done).toBe(false)
+      // ...and the re-measure is not given up on behind its back:
+      const later = watch(gate.settled(1))
+      await vi.advanceTimersByTimeAsync(0)
+      expect(later.done).toBe(false)
+      gate.answer(1, ['guitar'])
+      await vi.advanceTimersByTimeAsync(0)
+      expect(waiter).toEqual({ done: true, exact: true })
+      expect(later).toEqual({ done: true, exact: true })
+      expect(vi.getTimerCount()).toBe(0)
+    })
+
     it('takes the ceiling it is given', async () => {
       vi.useFakeTimers()
       const gate = new StemInventoryGate()

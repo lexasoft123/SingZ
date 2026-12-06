@@ -113,6 +113,25 @@ describe('the folder-move hand-off in App', () => {
     expect(app).toContain('tracksRef.current = update(tracksRef.current)')
   })
 
+  it('hands the session the move itself, so the engine\'s hidden lanes follow too — not a map built from the rows on screen', () => {
+    const follow = app.slice(app.indexOf('const followFolderMove = useCallback('), app.indexOf('Bring a project opened from outside the library in'))
+    expect(follow).toContain('statisticsRef.current!.follow(')
+    expect(follow).not.toContain('tracksRef.current')
+    expect(follow).not.toContain('relocatedLanePaths')
+    const session = readFileSync('src/renderer/src/audio/lane-statistics-session.ts', 'utf8')
+    const body = session.slice(session.indexOf('  follow(move'), session.indexOf('  noteUserSolo('))
+    expect(body).toContain('this.host.engine.lanePaths()')
+    expect(body).toContain('this.relocate(relocatedLanePaths([...onScreen, ...hidden], move))')
+  })
+
+  it('tells the session about every solo the singer sets, before the engine is asked', () => {
+    const solo = app.slice(app.indexOf('const handleSolo = useCallback('), app.indexOf('const handleVolume = useCallback('))
+    expect(solo).toContain('statisticsRef.current?.noteUserSolo(id)')
+    expect(solo.indexOf('noteUserSolo(id)')).toBeLessThan(solo.indexOf('engine.setSolo(id, solo)'))
+    // Unsolo All goes through the same handler, one lane at a time.
+    expect(readFileSync('src/renderer/src/components/TrackStack.tsx', 'utf8')).toContain('.forEach(t => onSolo(t.id, false))')
+  })
+
   it('moves the lanes, the engine and the owed statistics together, without moving the song\'s sequence', () => {
     const session = readFileSync('src/renderer/src/audio/lane-statistics-session.ts', 'utf8')
     const relocate = session.slice(session.indexOf('relocate(moved'), session.indexOf('private isCurrent'))

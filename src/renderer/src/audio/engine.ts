@@ -1722,6 +1722,17 @@ export class MultitrackEngine {
   }
 
   /**
+   * The file each of the engine's lanes reads, by id — EVERY lane in its
+   * graph, including one the screen no longer lists (a silent guitar or piano
+   * the progressive open dropped from the rows but not from the graph).
+   */
+  lanePaths(): Map<string, string> {
+    const paths = new Map<string, string>()
+    for (const t of this.tracks) if (t.path !== undefined) paths.set(t.id, t.path)
+    return paths
+  }
+
+  /**
    * Point lanes at the files a project folder move left them in: a rename or
    * an import that relocated the folder. Only the path changes — the lane
    * list, the mix and the position stay, which is what `load` would reset —

@@ -1,6 +1,6 @@
 import type { UITrack } from '../model'
 import { measureLaneStatistics, type LaneEntry, type LaneMeasureHost, type LaneRead } from './lane-measure'
-import { relocateTracks } from './lane-relocation'
+import { relocatedLanePaths, relocateTracks, type FolderMove } from './lane-relocation'
 import { OPTIONAL_STEMS, patchLaneStatistics } from './lane-statistics-patch'
 import { StemInventoryGate } from './stem-inventory-gate'
 
@@ -13,6 +13,8 @@ export interface LaneStatisticsEngine {
   /** Resolves once the engine has ACCEPTED the solo; rejects when it could not. */
   setSoloAccepted(id: string, solo: boolean): Promise<void>
   getTrackStates(): readonly { id: string; solo: boolean }[]
+  /** The file each of the engine's lanes reads — hidden ones included. */
+  lanePaths(): ReadonlyMap<string, string>
   relocateLanePaths(paths: ReadonlyMap<string, string>): void
 }
 
@@ -65,6 +67,8 @@ export class LaneStatisticsSession {
   private owes = new Map<string, { path: string; group: number }>()
   /** The song `owes` belongs to: another song's ledger is not this one's to re-arm. */
   private owesSeq = -1
+  /** How often the singer changed each lane's solo: see `noteUserSolo`. */
+  private soloRevisions = new Map<string, number>()
 
   constructor(
     private readonly host: LaneStatisticsHost,
@@ -110,8 +114,35 @@ export class LaneStatisticsSession {
   }
 
   /**
+   * The project's folder moved under the open song: where each lane's file is
+   * now, for EVERY lane the engine reads — the rows on screen and the ones it
+   * no longer shows. A silent guitar or piano leaves the screen but not the
+   * graph, and Play and the next prepare still read it from where it was.
+   */
+  follow(move: FolderMove): void {
+    const onScreen = this.host.tracks()
+    const shown = new Set(onScreen.map((track) => track.id))
+    const hidden = [...this.host.engine.lanePaths()]
+      .filter(([id]) => !shown.has(id))
+      .map(([id, sourcePath]) => ({ id, sourcePath }))
+    this.relocate(relocatedLanePaths([...onScreen, ...hidden], move))
+  }
+
+  /**
+   * The singer changed a lane's solo. Called synchronously by whoever takes the
+   * click, before the engine has been asked: the engine's answer arrives
+   * later, so `unsolo` cannot tell from the engine alone that the singer's
+   * request is still queued behind its own.
+   */
+  noteUserSolo(id: string): void {
+    this.soloRevisions.set(id, (this.soloRevisions.get(id) ?? 0) + 1)
+  }
+
+  /**
    * The project's folder moved under the open song (a rename, an import that
-   * relocated it): `moved` is each lane's new path, by id. The lanes and the
+   * relocated it): `moved` is each lane's new path, by id — all of the engine's
+   * lanes (see `follow`), of which the rows on screen and the ones still owed
+   * their statistics are the parts this acts on. The lanes and the
    * engine are pointed at the new files in one step, the scans still owed are
    * dropped (they were asked about files that are gone), and what is still
    * unmeasured is asked about again at the new paths. `loadSeq` stays: the song
@@ -193,6 +224,8 @@ export class LaneStatisticsSession {
     reads: Map<string, LaneRead>,
     wanted: ReadonlyMap<string, string>
   ): Promise<void> {
+    // Taken before the engine is asked, in the tick that decided to ask.
+    const revisions = new Map(ids.map((id) => [id, this.soloRevisions.get(id) ?? 0]))
     const results = await Promise.all(
       ids.map((id) => this.host.engine.setSoloAccepted(id, false).then(() => null, (error: unknown) => ({ error })))
     )
@@ -202,10 +235,15 @@ export class LaneStatisticsSession {
     const released: string[] = []
     const kept: string[] = []
     const rejected: string[] = []
+    // The singer changed the solo after this release began: their request may
+    // still be queued behind it, so what the engine reports now is not the
+    // lane's last word. Hidden, the lane could take that solo later with no
+    // control left to clear it — the singer's choice stays on screen.
+    const touched = new Set(ids.filter((id) => (this.soloRevisions.get(id) ?? 0) !== revisions.get(id)))
     let failure: unknown
     ids.forEach((id, index) => {
       const result = results[index]
-      if (result === null && states.get(id) !== true) released.push(id)
+      if (result === null && states.get(id) !== true && !touched.has(id)) released.push(id)
       else kept.push(id)
       if (result !== null) {
         rejected.push(id)
@@ -219,7 +257,7 @@ export class LaneStatisticsSession {
       this.host.onHidden(released)
     }
     if (kept.length > 0) {
-      const stillSoloed = new Set(kept.filter((id) => states.get(id) === true))
+      const stillSoloed = new Set(kept.filter((id) => states.get(id) === true && !touched.has(id)))
       this.host.setTracks((tracks) =>
         patchLaneStatistics(tracks, only(kept), wanted, false).tracks.map((track) =>
           stillSoloed.has(track.id) && !track.solo ? { ...track, solo: true } : track
