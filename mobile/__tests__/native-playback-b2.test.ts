@@ -5351,6 +5351,272 @@ describe('iOS Phase 4B parking instead of tearing down', () => {
     ).toMatchObject({ kind: 'seek', projectFrame: 0 });
   });
 
+  describe('Play at the end of a song does not wait behind a paused-screen render for its seek', () => {
+    /* A lone seek's receipt was read ~66 ms after it was dispatched on every
+       build, where one iOS callback is 10 ms. The seek forces a notify on a
+       paused screen (a full player re-render) and the receipt wait's timer is
+       queued behind it, so Play at the end now holds notifications from before
+       its seek until after its resume, and the synchronous-clock path asks
+       for the receipt every 4 ms. These tests drive the whole press on fake
+       timers: the core "applies" each seek RECEIPT_MS after it is dispatched,
+       and every dispatch is stamped with the fake time and the number of
+       notifications the screen has been sent so far. */
+    const RECEIPT_MS = 5;
+    // The clock is read at 0, 4 and 8 ms after the seek returns; the 5 ms
+    // receipt is found on the third read. A 15 ms grid would resume at 15.
+    const RESUME_WITHIN_MS = 8;
+
+    type Stamp = { kind: string; at: number; notified: number };
+
+    const parkedAtEnd = async (
+      options: { syncClock: boolean; platform?: 'ios' | 'android' },
+    ) => {
+      const h = harness(options);
+      const handle = await started(h);
+      // The handle's own telemetry poll is a real interval; nothing in these
+      // tests may wake it.
+      (handle as unknown as { stopPolling(): void }).stopPolling();
+      const generation = handle.snapshot().generation;
+      const core = reportCompleted(h, generation);
+      const clockAtEnd = {
+        generation,
+        transportState: 'paused',
+        renderedProjectFrame: 96_000,
+        continuousFrame: 96_000,
+        remainingPreRollFrames: 0,
+        seekCount: 0,
+        ageMs: 0,
+      };
+      h.setPositionNow(clockAtEnd);
+      await h.coordinator.pollHandle(handle as never);
+      expect(handle.snapshot().phase).toBe('paused');
+
+      const stamps: Stamp[] = [];
+      let notified = 0;
+      const unsubscribe = handle.subscribe(() => {
+        notified++;
+      });
+      let applied = 0;
+      const dispatch = async (next: number, command: { kind: string }) => {
+        h.calls.push(`native.transport:${next}:${command.kind}`);
+        stamps.push({ kind: command.kind, at: Date.now(), notified });
+        if (command.kind === 'seek')
+          setTimeout(() => {
+            applied++;
+            core.seek();
+            h.setPositionNow({
+              ...clockAtEnd,
+              renderedProjectFrame: 0,
+              continuousFrame: 0,
+              seekCount: applied,
+            });
+          }, RECEIPT_MS);
+        return result(next, 'running');
+      };
+      h.native.transport.mockImplementation(dispatch);
+      return {
+        h,
+        handle,
+        stamps,
+        notifiedNow: () => notified,
+        /** Put the transport back to answering, for the checks after a
+         *  failure. */
+        answer: () => h.native.transport.mockImplementation(dispatch),
+        done: unsubscribe,
+      };
+    };
+    type ParkedSong = Awaited<ReturnType<typeof parkedAtEnd>>;
+
+    /** Run one press on fake time, `ms` of it, and say when it settled. */
+    const press = async (
+      song: ParkedSong,
+      singer: (handle: ParkedSong['handle']) => Promise<unknown>,
+      ms = 40,
+    ) => {
+      jest.useFakeTimers();
+      try {
+        const settled = singer(song.handle);
+        await jest.advanceTimersByTimeAsync(ms);
+        const outcome = await settled;
+        return { outcome, notifiedAtSettle: song.notifiedNow() };
+      } finally {
+        jest.useRealTimers();
+      }
+    };
+    const play = (handle: ParkedSong['handle']) => handle.start();
+    /** The driver's restart row: `b.seek(0); b.play();`, neither awaited — the
+     *  park mark clears only after the seek's dispatch returns, so Play still
+     *  finds the song parked and holds before the first seek's forced notify. */
+    const seekThenPlay = (handle: ParkedSong['handle']) => {
+      const seek = handle.seek(0);
+      return Promise.all([seek, handle.start()]).then(([, outcome]) => outcome);
+    };
+
+    const stampsOf = (song: ParkedSong, kind: string) =>
+      song.stamps.filter(stamp => stamp.kind === kind);
+
+    describe.each([
+      ['iOS', 'ios'],
+      ['Android', 'android'],
+    ] as const)('%s, on the synchronous clock', (_label, platform) => {
+      it('Play alone: no notification between the seek and the resume, exactly one after', async () => {
+        const song = await parkedAtEnd({ syncClock: true, platform });
+        const { outcome, notifiedAtSettle } = await press(song, play);
+
+        expect(outcome).toEqual({ kind: 'started' });
+        expect(song.stamps.map(stamp => stamp.kind)).toEqual(['seek', 'resume']);
+        const [seek, resume] = song.stamps;
+        expect(resume.notified - seek.notified).toBe(0);
+        expect(notifiedAtSettle - resume.notified).toBe(1);
+        expect(song.handle.snapshot().phase).toBe('playing');
+        song.done();
+      });
+
+      it('Play alone: the resume goes out within 8 ms of the seek, and not before its receipt', async () => {
+        const song = await parkedAtEnd({ syncClock: true, platform });
+        await press(song, play);
+
+        const [seek, resume] = song.stamps;
+        // The wait itself is kept: a resume ahead of the receipt would queue
+        // behind a seek the callback has not taken.
+        expect(resume.at - seek.at).toBeGreaterThanOrEqual(RECEIPT_MS);
+        expect(resume.at - seek.at).toBeLessThanOrEqual(RESUME_WITHIN_MS);
+        song.done();
+      });
+
+      it('seek then Play: no notification between the first seek and the resume, exactly one after', async () => {
+        const song = await parkedAtEnd({ syncClock: true, platform });
+        const { outcome, notifiedAtSettle } = await press(song, seekThenPlay);
+
+        expect(outcome).toMatchObject({ kind: 'started' });
+        const [firstSeek] = stampsOf(song, 'seek');
+        const [resume] = stampsOf(song, 'resume');
+        expect(stampsOf(song, 'resume')).toHaveLength(1);
+        expect(resume.notified - firstSeek.notified).toBe(0);
+        expect(notifiedAtSettle - resume.notified).toBe(1);
+        song.done();
+      });
+
+      it('seek then Play: the resume goes out within 8 ms of the first seek', async () => {
+        const song = await parkedAtEnd({ syncClock: true, platform });
+        await press(song, seekThenPlay);
+
+        const [firstSeek] = stampsOf(song, 'seek');
+        const [resume] = stampsOf(song, 'resume');
+        expect(resume.at - firstSeek.at).toBeGreaterThanOrEqual(RECEIPT_MS);
+        expect(resume.at - firstSeek.at).toBeLessThanOrEqual(RESUME_WITHIN_MS);
+        song.done();
+      });
+    });
+
+    it('keeps the bridge path on its 15 ms grid: no synchronous clock, no faster poll', async () => {
+      const song = await parkedAtEnd({ syncClock: false });
+      const { outcome, notifiedAtSettle } = await press(song, play);
+
+      expect(outcome).toEqual({ kind: 'started' });
+      const [seek, resume] = song.stamps;
+      // Reads at 0 and 15 ms: the 5 ms receipt is found on the second.
+      expect(resume.at - seek.at).toBe(15);
+      // The hold is the same on either path.
+      expect(resume.notified - seek.notified).toBe(0);
+      expect(notifiedAtSettle - resume.notified).toBe(1);
+      song.done();
+    });
+
+    it('releases the hold when the seek itself restarted the transport and no resume is sent', async () => {
+      // Scrubbed to the very end: the core parks as Completed, so the seek
+      // moves it straight back to Playing and the resume is refused as
+      // invalid-state — Play returns on the telemetry the receipt wait read.
+      const h = harness();
+      const handle = await started(h);
+      (handle as unknown as { stopPolling(): void }).stopPolling();
+      const generation = handle.snapshot().generation;
+      const core = reportCompleted(h, generation);
+      let advancing = false;
+      h.native.transport.mockImplementation(async (next: number, command: { kind: string }) => {
+        h.calls.push(`native.transport:${next}:${command.kind}`);
+        if (command.kind === 'pause')
+          return { ...result(next, 'running', false), error: 'invalid-state' as const };
+        if (command.kind === 'seek') {
+          core.seek();
+          advancing = true;
+        }
+        return result(next, 'running');
+      });
+      await h.coordinator.pollHandle(handle as never);
+      h.native.status.mockImplementation(async () => {
+        const base = capability(generation, 'running', advancing ? 0 : 96_000, 'ios');
+        return {
+          ...base,
+          session: {
+            ...base.session,
+            transportState: advancing ? 'playing' : 'completed',
+            seekCount: advancing ? 1 : 0,
+          },
+        } as never;
+      });
+      let notified = 0;
+      const unsubscribe = handle.subscribe(() => {
+        notified++;
+      });
+      h.calls.length = 0;
+
+      await expect(handle.start()).resolves.toMatchObject({ kind: 'started' });
+      expect(h.calls).toEqual([`native.transport:${generation}:seek`]);
+      expect(notified).toBeGreaterThan(0);
+
+      const before = notified;
+      await handle.seek(1);
+      expect(notified).toBeGreaterThan(before);
+      unsubscribe();
+    });
+
+    describe('the hold is released when the press fails', () => {
+      /** Whatever the screen is told after a failed press, the next change
+       *  must reach it at once: a hold left behind swallows every later
+       *  notification of the handle. */
+      const screenStillHearsTheHandle = async (song: ParkedSong) => {
+        song.answer();
+        const before = song.notifiedNow();
+        await song.handle.seek(1);
+        expect(song.notifiedNow()).toBeGreaterThan(before);
+      };
+
+      it('when the seek throws', async () => {
+        const song = await parkedAtEnd({ syncClock: true });
+        song.h.native.transport.mockImplementation(async (next: number, command: { kind: string }) => {
+          song.stamps.push({ kind: command.kind, at: Date.now(), notified: song.notifiedNow() });
+          if (command.kind === 'seek') throw new Error('injected seek failure');
+          return result(next, 'running');
+        });
+        const { outcome } = await press(song, play);
+
+        expect(outcome).toMatchObject({ kind: 'failed' });
+        expect(song.stamps.map(stamp => stamp.kind)).toEqual(['seek']);
+        await screenStillHearsTheHandle(song);
+        song.done();
+      });
+
+      it('when the resume throws', async () => {
+        const song = await parkedAtEnd({ syncClock: true });
+        const answering = song.h.native.transport.getMockImplementation()!;
+        song.h.native.transport.mockImplementation(async (next: number, command: { kind: string }) => {
+          if (command.kind === 'resume') {
+            song.stamps.push({ kind: 'resume', at: Date.now(), notified: song.notifiedNow() });
+            throw new Error('injected resume failure');
+          }
+          return answering(next, command);
+        });
+        const { outcome } = await press(song, play);
+
+        expect(outcome).toMatchObject({ kind: 'failed' });
+        expect(song.stamps.map(stamp => stamp.kind)).toEqual(['seek', 'resume']);
+        await screenStillHearsTheHandle(song);
+        song.done();
+      });
+    });
+  });
+
   it('an ordinary pause after a restart resumes in place, not from the top', async () => {
     const h = harness();
     const handle = await started(h);
