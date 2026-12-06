@@ -8,9 +8,14 @@
  * native graph read the same files itself and the renderer let its copy go a
  * few seconds after Play. This driver holds the open to the new contract:
  *
- *   1. main's own log says the lanes were MEASURED (`lanes measured · N
- *      lanes · X ms`), with none refused — a refusal is the decode path
- *      wearing the new log line, and the run must say so rather than pass;
+ *   1. main's own log says the lanes were PROBED for their headers before the
+ *      song was ready (`lanes probed · N lanes · X ms`) and MEASURED behind it
+ *      (`lanes measured · N lanes · X ms`), with none refused — a refusal is
+ *      the decode path wearing the new log line, and the run must say so
+ *      rather than pass. The open waits for the first only; the pictures
+ *      (step 3) arrive with the second, so this driver waits for them before
+ *      it judges them. (open-pending-measure-e2e.cjs is the one that holds a
+ *      measure back and plays over it.);
  *   2. right after the open no stem lane has samples in the renderer
  *      (`engine.getTrackBuffer(id) === null`, `lanesResident === false`) —
  *      the measure is the only way that state is reached before Play;
@@ -140,6 +145,18 @@ const dspComplaints = (lines) =>
     const drawing = steps.find((s) => /Drawing the waveforms/.test(s.msg))
     if (reading && drawing) console.log(`  reading the stems ran ${drawing.ms - reading.ms} ms`)
 
+    // The song is open on its headers; the lanes' pictures land behind the
+    // graph's prepare. Wait for them as a singer would — and say how long,
+    // because that is the time the open no longer spends.
+    const pending = await val(win, '__test.tracks.filter((t) => t.measuring === true).length')
+    const statisticsAt = Date.now()
+    for (;;) {
+      if ((await val(win, '__test.tracks.every((t) => t.measuring !== true)')) === true) break
+      if (Date.now() - statisticsAt > 180000) throw new Error('the lanes never got their waveforms')
+      await sleep(50)
+    }
+    console.log(`  waveforms: ${pending} lane(s) still drawing at ready · all in ${Date.now() - t0} ms after the click`)
+
     // 1. main measured the lanes, and refused none.
     const opened = await logSince(win, t0)
     // The dsp timeline of the open, relative to the click: what main did and
@@ -147,9 +164,12 @@ const dspComplaints = (lines) =>
     for (const x of opened.filter((l) => l.source === 'dsp' && l.t <= t0 + ready + 500)) {
       console.log(`  +${String(x.t - t0).padStart(5)} ms  ${x.line.slice(0, 110)}`)
     }
-    const measuredLine = opened.find((x) => x.source === 'dsp' && /^lanes measured · \d+ lanes · \d+ ms$/.test(x.line))
-    const refusedLine = opened.find((x) => x.source === 'dsp' && /^lanes measured · .*(refused|decoding instead|failed)/.test(x.line))
+    const measuredLine = opened.find((x) => x.source === 'dsp' && /^lanes measured · \d+ lanes · \d+ ms(?: · open\/read ms: .*)?$/.test(x.line))
+    const probedLine = opened.find((x) => x.source === 'dsp' && /^lanes probed · \d+ lanes · \d+ ms(?: · open\/read ms: .*)?$/.test(x.line))
+    const refusedLine = opened.find((x) => x.source === 'dsp' && /^lanes (?:measured|probed) · .*(refused|decoding instead|failed)/.test(x.line))
     if (refusedLine) fail.push(`the measure refused something: ${refusedLine.line}`)
+    if (!probedLine) fail.push('no "lanes probed" line in the log — the open did not read the headers first')
+    else if (probedLine.t - t0 > ready) fail.push('the headers were probed after the song was ready')
     if (!measuredLine) {
       fail.push('no "lanes measured" line in the log — the open decoded, or native is off, or the addon is missing')
     } else {

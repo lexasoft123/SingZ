@@ -1680,6 +1680,28 @@ export class MultitrackEngine {
   }
 
   /**
+   * Resolves once the graph prepared ahead of Play has been built — or at once
+   * when none is armed or running — for work that should not decode the same
+   * files beside it (the progressive open's statistics scans). It only
+   * observes the prepare-ahead scheduler: it never arms, cancels or awaits
+   * anything on its behalf. Gives up after `maxMs`, when the song changes or
+   * the engine goes, and never rejects: a prepare that never runs (another
+   * section is up, Play was pressed, it failed) must not hold a lane's
+   * waveform back for good.
+   */
+  async nativeAheadSettled(maxMs: number): Promise<void> {
+    const song = this._songEpoch
+    const deadline = performance.now() + maxMs
+    // A timer, never the pending promise itself: awaiting a promise that is
+    // already settled but not yet cleared would spin the microtask queue and
+    // freeze the renderer, and what clears it is the prepare-ahead's business.
+    while (song === this._songEpoch && !this.teardownStarted && performance.now() < deadline &&
+           (this.aheadTimer !== null || this.nativeAheadPending !== null)) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 50))
+    }
+  }
+
+  /**
    * Let go of the renderer's copy of every lane.
    *
    * Under native playback the song is decoded TWICE: once in the core, which

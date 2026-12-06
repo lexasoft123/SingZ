@@ -850,6 +850,18 @@ was driven; the gotchas that follow from it are below.
   before the map; the random directory stays as the fallback). When a
   first-use cost appears on a native path, measure the `require` before the
   verification around it.
+- **A desktop open waits for lanes' HEADERS, never for their drawings.** A
+  song's duration and "can the core stream this lane" are in the file's
+  header (`statistics: false` probe); peaks, envelope and RMS are a drawing and
+  arrive behind the graph's prepare as a guarded patch (`loadSeq` + the lane's
+  path; only `peaks`/`scale`/`envelope`, never a duration or the lane list).
+  A change that makes the open await a statistics promise again reintroduces
+  the 11.8 s open that one cloud-only custom track caused — the unit test
+  "opens on the headers while a lane's statistics are still being read" is the
+  guard. A probe's result is never cached, and the lane-measure cache keys on
+  size plus mtime within 2 ms (iCloud rehydration moves mtime by ~300 ns and
+  replaces the inode); do not tighten it back to ino/ctime/exact-mtime.
+  `docs/DESKTOP-LANE-RESIDENCY.md` has the design.
 - **zsh**: `status` is a read-only variable in scripts.
 - **npm majors**: `@vitejs/plugin-react` must match electron-vite's supported
   Vite major (currently plugin ^5 with electron-vite 5 / Vite 7).

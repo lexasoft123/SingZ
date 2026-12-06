@@ -27,7 +27,10 @@ import type {
   DesktopPlaybackTrustedLaneConfig
 } from '../shared/types'
 
-export const LANE_MEASURE_CACHE_VERSION = 1
+// 2: the entry is named by the source's path, size and policy, and carries the
+// mtime it was measured at (compared within MTIME_TOLERANCE_NS on read). The
+// first version named it by the exact mtime, ctime and inode as well.
+export const LANE_MEASURE_CACHE_VERSION = 2
 
 const ALGORITHM = 'singz.native.lane-measure.float32le'
 const MAGIC = Buffer.from('SZLMC001', 'ascii')
@@ -43,6 +46,24 @@ const MAX_CACHE_BYTES = 256 * 1024 * 1024
 const MAX_CACHE_ENTRIES = 512
 const STALE_TEMP_MS = 60 * 60 * 1000
 const CACHE_NAME = /^[0-9a-f]{64}$/
+/**
+ * How far a file's mtime may differ from the one a measurement was taken at
+ * and still be the same file: 2 ms, the tolerance the project's own
+ * `stemHashes` comparison already uses (docs/PROJECT-RULES.md: iCloud
+ * rehydration truncates mtimes by about 300 ns). The first key spelled out
+ * the exact mtimeNs, ctimeNs and inode, and those are precisely what a cloud
+ * folder rewrites when it evicts and re-downloads a file — so a library in
+ * iCloud missed every lane on every open. Size plus mtime is what survives
+ * that round trip, and the realpath still keeps two files with the same size
+ * apart. Not part of the identity: a tolerance cannot be hashed (a bucket
+ * misses at its edges), so it is compared on read.
+ *
+ * What this accepts that the exact key did not: a rewrite that keeps both the
+ * size and the mtime (to the millisecond) of the file it replaced — the same
+ * trade `stemHashes` makes. Stem files are written once by the splitter and
+ * never edited in place.
+ */
+const MTIME_TOLERANCE_NS = 2_000_000n
 const TEMP_NAME = /^[0-9a-f]{80}$/
 const HOST_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1
 
@@ -56,9 +77,6 @@ interface SourceSnapshot {
   canonicalPath: string
   size: bigint
   mtimeNs: bigint
-  ctimeNs: bigint
-  dev: bigint
-  ino: bigint
 }
 
 interface PendingLane {
@@ -80,12 +98,14 @@ export interface LaneMeasureCacheBatch {
   hits: number
   misses: number
   elapsedMs: number
+  /** A header probe: its misses were opened, not measured, and none was stored. */
+  probe?: boolean
 }
 
 /** This is the whole request, including native misses and cache maintenance.
  * A disk hit reuses prior statistics; it does not measure the audio again. */
-export function describeLaneMeasureBatch({ hits, misses, elapsedMs }: LaneMeasureCacheBatch): string {
-  return `waveform request · disk cache ${hits} hits · ${misses} misses · ${elapsedMs} ms total`
+export function describeLaneMeasureBatch({ hits, misses, elapsedMs, probe }: LaneMeasureCacheBatch): string {
+  return `waveform ${probe ? 'probe' : 'request'} · disk cache ${hits} hits · ${misses} misses · ${elapsedMs} ms total`
 }
 
 interface LaneMeasureCacheOptions {
@@ -119,6 +139,7 @@ export function parseDesktopPlaybackLaneConfigs(value: unknown): DesktopPlayback
 
 function requestRefusal(request: DesktopPlaybackLaneMeasureRequest): string | null {
   if (!request || typeof request !== 'object' || !Array.isArray(request.lanes) ||
+      (request.statistics !== undefined && typeof request.statistics !== 'boolean') ||
       request.lanes.length < 1 || request.lanes.length > 16 ||
       !wholeNumber(request.peaksPerSecond, 1, 10000) ||
       !wholeNumber(request.minimumPeaks, 1, MAX_PEAKS) ||
@@ -179,25 +200,23 @@ async function sourceSnapshot(path: string): Promise<SourceSnapshot | null> {
   try {
     const canonicalPath = canonicalFilePath(await realpath(nativeFilePath(path)))
     const info = await stat(nativeFilePath(canonicalPath), { bigint: true })
-    return {
-      canonicalPath,
-      size: info.size,
-      mtimeNs: info.mtimeNs,
-      ctimeNs: info.ctimeNs,
-      dev: info.dev,
-      ino: info.ino
-    }
+    return { canonicalPath, size: info.size, mtimeNs: info.mtimeNs }
   } catch {
     return null
   }
 }
 
-function sameSource(a: SourceSnapshot | null, b: SourceSnapshot | null): boolean {
-  return a !== null && b !== null && a.canonicalPath === b.canonicalPath &&
-    a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs &&
-    a.dev === b.dev && a.ino === b.ino
+function mtimeWithinTolerance(a: bigint, b: bigint): boolean {
+  return (a > b ? a - b : b - a) <= MTIME_TOLERANCE_NS
 }
 
+function sameSource(a: SourceSnapshot | null, b: SourceSnapshot | null): boolean {
+  return a !== null && b !== null && a.canonicalPath === b.canonicalPath &&
+    a.size === b.size && mtimeWithinTolerance(a.mtimeNs, b.mtimeNs)
+}
+
+/** The entry's name: where the file is, how big it is, and how it was
+ *  measured — never its mtime (see MTIME_TOLERANCE_NS). */
 function cacheKey(source: SourceSnapshot, policy: PeakPolicy): string {
   const identity = JSON.stringify({
     version: LANE_MEASURE_CACHE_VERSION,
@@ -207,14 +226,20 @@ function cacheKey(source: SourceSnapshot, policy: PeakPolicy): string {
     maximumPeaks: policy.maximumPeaks,
     source: {
       canonicalPath: source.canonicalPath,
-      size: source.size.toString(),
-      mtimeNs: source.mtimeNs.toString(),
-      ctimeNs: source.ctimeNs.toString(),
-      dev: source.dev.toString(),
-      ino: source.ino.toString()
+      size: source.size.toString()
     }
   })
   return createHash('sha256').update(identity).digest('hex')
+}
+
+/**
+ * The identity native keeps a measured lane's waveform under (`sourceKey`).
+ * It must change when the file's content may have, and the entry's name does
+ * not — a same-size rewrite lands on the same entry — so the mtime the lane
+ * was measured at goes into it. Stable for as long as the measurement is.
+ */
+function contentKey(key: string, source: SourceSnapshot): string {
+  return `measure:${createHash('sha256').update(`${key}:${source.mtimeNs.toString()}`).digest('hex')}`
 }
 
 function writeFloats(target: Buffer, offset: number, values: Float32Array): void {
@@ -242,7 +267,8 @@ function readFloats(source: Buffer, offset: number, count: number): Float32Array
 function encodeMeasurement(
   lane: DesktopPlaybackLaneMeasure,
   key: string,
-  policy: PeakPolicy
+  policy: PeakPolicy,
+  source: SourceSnapshot
 ): Buffer | null {
   if (!cacheableMeasurement(lane, policy)) return null
   const payloadBytes = SCALAR_BYTES + (lane.peaks.length + lane.envelope.length) * 4
@@ -258,6 +284,7 @@ function encodeMeasurement(
     version: LANE_MEASURE_CACHE_VERSION,
     algorithm: ALGORITHM,
     key,
+    mtimeNs: source.mtimeNs.toString(),
     peaksPerSecond: policy.peaksPerSecond,
     minimumPeaks: policy.minimumPeaks,
     maximumPeaks: policy.maximumPeaks,
@@ -275,11 +302,18 @@ function encodeMeasurement(
   return bytes
 }
 
+/** The mtime an entry was measured at, against the file's now. */
+function storedMtimeMatches(stored: unknown, current: bigint): boolean {
+  if (typeof stored !== 'string' || !/^[0-9]{1,24}$/.test(stored)) return false
+  return mtimeWithinTolerance(BigInt(stored), current)
+}
+
 function decodeMeasurement(
   bytes: Buffer,
   key: string,
   policy: PeakPolicy,
-  id: string
+  id: string,
+  source: SourceSnapshot
 ): DesktopPlaybackLaneMeasure | null {
   try {
     if (bytes.length < PREFIX_BYTES + SCALAR_BYTES || bytes.length > MAX_FILE_BYTES ||
@@ -290,7 +324,8 @@ function decodeMeasurement(
     const header = JSON.parse(bytes.subarray(PREFIX_BYTES, PREFIX_BYTES + headerBytes).toString('utf8')) as Record<string, unknown>
     if (!header || typeof header !== 'object' || Array.isArray(header) ||
         header.version !== LANE_MEASURE_CACHE_VERSION || header.algorithm !== ALGORITHM ||
-        header.key !== key || header.peaksPerSecond !== policy.peaksPerSecond ||
+        header.key !== key || !storedMtimeMatches(header.mtimeNs, source.mtimeNs) ||
+        header.peaksPerSecond !== policy.peaksPerSecond ||
         header.minimumPeaks !== policy.minimumPeaks || header.maximumPeaks !== policy.maximumPeaks ||
         !wholeNumber(header.peakCount, 1, MAX_PEAKS) || header.envelopeCount !== ENVELOPE_BUCKETS ||
         !wholeNumber(header.payloadBytes, SCALAR_BYTES, MAX_PAYLOAD_BYTES) ||
@@ -370,7 +405,17 @@ function invalidNativeResult(): DesktopPlaybackLaneMeasureResult {
 }
 
 export class LaneMeasureCache {
+  /**
+   * Which measure is current, kept per kind. A later call supersedes an
+   * earlier one — the singer opened another song, and the earlier answer
+   * would be dropped by the renderer's load guard anyway — but only in one
+   * direction: a header probe cancels a statistics scan (a new open, or a
+   * re-split, makes the old song's drawing moot), while a statistics scan
+   * never cancels a probe. The open waits on its probes, so a background scan
+   * that could silently cancel one would turn a healthy open into a refusal.
+   */
   private epoch = 0
+  private probeEpoch = 0
   private pruneChain: Promise<void> = Promise.resolve()
   private readonly waveformSeeds = new Map<string, WaveformSeedRecord>()
 
@@ -387,7 +432,7 @@ export class LaneMeasureCache {
     return {
       version: WAVEFORM_VERSION,
       policy: WAVEFORM_POLICY,
-      contentKey: `measure:${record.key}`,
+      contentKey: contentKey(record.key, record.source),
       peaks: Array.from(record.peaks)
     }
   }
@@ -423,7 +468,18 @@ export class LaneMeasureCache {
       minimumPeaks: request.minimumPeaks,
       maximumPeaks: request.maximumPeaks
     }
-    const epoch = ++this.epoch
+    // A header probe asks the core for the header alone; nothing it returns
+    // is a measurement, so none of it is stored and none seeds a waveform.
+    const probe = request.statistics === false
+    let superseded: () => boolean
+    if (probe) {
+      const mine = ++this.probeEpoch
+      superseded = () => mine !== this.probeEpoch
+    } else {
+      const mine = ++this.epoch
+      const probes = this.probeEpoch
+      superseded = () => mine !== this.epoch || probes !== this.probeEpoch
+    }
     let hits = 0
     let misses = 0
     try {
@@ -432,7 +488,7 @@ export class LaneMeasureCache {
         if (source) {
           const key = cacheKey(source, policy)
           const bytes = await readBounded(join(this.options.cacheDir, key))
-          const cached = bytes ? decodeMeasurement(bytes, key, policy, lane.id) : null
+          const cached = bytes ? decodeMeasurement(bytes, key, policy, lane.id, source) : null
           if (cached && sameSource(source, await sourceSnapshot(lane.path))) {
             return { cached, hit: { lane, source, key } }
           }
@@ -458,20 +514,21 @@ export class LaneMeasureCache {
           ++misses
         }
       }
-      if (epoch !== this.epoch) return cancelledResult(request)
+      if (superseded()) return cancelledResult(request)
       let nativeError = ''
       if (pending.length > 0) {
         let native: DesktopPlaybackLaneMeasureResult
         try {
           native = await this.options.measure({
             lanes: pending.map(({ lane }) => ({ id: lane.id, path: nativeFilePath(lane.path) })),
-            ...policy
+            ...policy,
+            ...(probe ? { statistics: false } : {})
           })
         } catch (error) {
-          if (epoch !== this.epoch) return cancelledResult(request)
+          if (superseded()) return cancelledResult(request)
           return { ok: false, error: error instanceof FilePathError ? error.code : String(error), lanes: [] }
         }
-        if (epoch !== this.epoch) return cancelledResult(request)
+        if (superseded()) return cancelledResult(request)
         if (!native || typeof native !== 'object' || typeof native.ok !== 'boolean' ||
             typeof native.error !== 'string' || !Array.isArray(native.lanes)) return invalidNativeResult()
         if (!native.ok) return { ok: false, error: native.error, lanes: [] }
@@ -485,14 +542,16 @@ export class LaneMeasureCache {
           }
           byId.set(measured.id, measured)
         }
-        const persisted = await Promise.all(pending.map((item, index) =>
-          this.persist(item, native.lanes[index], policy, epoch)
-        ))
-        if (persisted.some(Boolean)) await this.enqueuePrune()
+        if (!probe) {
+          const persisted = await Promise.all(pending.map((item, index) =>
+            this.persist(item, native.lanes[index], policy, superseded)
+          ))
+          if (persisted.some(Boolean)) await this.enqueuePrune()
+        }
       }
       const published = [...cachedHits, ...pending]
       const current = await Promise.all(published.map(item => this.lookupSource(item)))
-      if (epoch !== this.epoch) return cancelledResult(request)
+      if (superseded()) return cancelledResult(request)
       for (let index = 0; index < published.length; ++index) {
         const measured = byId.get(published[index].lane.id)!
         if (!measured.ok || current[index]) continue
@@ -509,10 +568,12 @@ export class LaneMeasureCache {
           envelope: new Float32Array(0)
         })
       }
-      if (epoch !== this.epoch) return cancelledResult(request)
+      if (superseded()) return cancelledResult(request)
       for (let index = 0; index < published.length; ++index) {
         const item = published[index]
         if (!current[index] || !item.source || !item.key) continue
+        // A probed lane has no envelope to seed anything with.
+        if (probe && !cachedHits.includes(item)) continue
         const measured = byId.get(item.lane.id)!
         if (!cacheableMeasurement(measured, policy)) continue
         this.rememberWaveformSeed(item.source, item.key, policy, measured)
@@ -523,14 +584,15 @@ export class LaneMeasureCache {
         lanes: request.lanes.map(lane => byId.get(lane.id)!)
       }
     } catch (error) {
-      if (epoch !== this.epoch) return cancelledResult(request)
+      if (superseded()) return cancelledResult(request)
       return { ok: false, error: error instanceof FilePathError ? error.code : String(error), lanes: [] }
     } finally {
       try {
         this.options.onBatch?.({
           hits,
           misses,
-          elapsedMs: Math.max(0, Math.round(performance.now() - startedAt))
+          elapsedMs: Math.max(0, Math.round(performance.now() - startedAt)),
+          ...(probe ? { probe: true } : {})
         })
       } catch {
         // Observability must not decide whether a song opens.
@@ -569,10 +631,10 @@ export class LaneMeasureCache {
     item: PendingLane,
     lane: DesktopPlaybackLaneMeasure,
     policy: PeakPolicy,
-    epoch: number
+    superseded: () => boolean
   ): Promise<boolean> {
-    if (!item.source || !item.key || epoch !== this.epoch || !cacheableMeasurement(lane, policy)) return false
-    const bytes = encodeMeasurement(lane, item.key, policy)
+    if (!item.source || !item.key || superseded() || !cacheableMeasurement(lane, policy)) return false
+    const bytes = encodeMeasurement(lane, item.key, policy, item.source)
     if (!bytes) return false
     const tempName = `${item.key}${randomBytes(8).toString('hex')}`
     const tempPath = join(this.options.cacheDir, tempName)
@@ -584,7 +646,7 @@ export class LaneMeasureCache {
       await handle.sync()
       await handle.close()
       handle = null
-      if (epoch !== this.epoch || !await this.lookupSource(item)) return false
+      if (superseded() || !await this.lookupSource(item)) return false
       await rename(tempPath, join(this.options.cacheDir, item.key))
       return true
     } catch {

@@ -164,7 +164,13 @@ for (const chunk of [
 // The Voice strip (ADR 0014) is one lazy chunk (controller, strip, Record button,
 // R shortcut, English strings); only its mount (lazy + Suspense + chunk map) is
 // eager, ~530 B. main measured 1,429,687 B, so the feature needs a small allowance.
-const ENTRY_RAW_BUDGET = 1_431_500
+// The progressive open (a song opens on its lanes' headers, their waveforms
+// land behind the graph's prepare) is eager by construction: it is the open
+// path itself. Probe/statistics reads, the guarded late patch and the engine's
+// prepare observer, the pure patch and the vocal re-split's re-arm measured
+// 1,434,592 B on this tree, so the entry gets a small allowance (1.8 kB of
+// headroom, as before) rather than the open path being split from the app.
+const ENTRY_RAW_BUDGET = 1_436_400
 // Desktop programs, their seven-day path, and explicit interval-set controls.
 const TRAINING_RAW_BUDGET = 94_000
 const entryBytes = (await stat(resolve(assetsRoot, entryFile))).size
