@@ -579,7 +579,8 @@ An app-local workspace setup command can invoke this same script; there is no
 second bootstrap implementation and no assumption that creating a worktree
 provisions it automatically.
 
-Re-runs restore Electron's binary if npm skipped its installer; macOS mobile
+Setup downloads Electron's binary, which `npm ci` leaves out since Electron 42
+(`npm run dev` and `preview` fetch it too, via `install-electron`); macOS mobile
 setup restores **all three** audio-api prebuilt directories before pod install,
 compares `mobile/ios/SingzCore/core` against top-level `zcore`, and checks the
 Pods manifest against `Podfile.lock`. It builds the host analyzer and verifies
@@ -934,7 +935,7 @@ Rules learned the hard way:
 - A hidden document deliberately suspends the Settings microphone preview.
   Live meter checks use a visible, non-activating window (see
   `tests/e2e/mac/capture-visibility.cjs`) and wait for `document.hidden === false`.
-- `npm run build` and `npm run dev` never install, so after a pull that moved
+- `npm run build` and `npm run dev` never install dependencies, so after a pull that moved
   `package-lock.json` (a new `@singz/ui` pin, most often) run `npm ci` first.
   Both refuse to start on a `node_modules` that is not the lockfile's
   (`scripts/check-installed-deps.cjs`: every installed `package.json` must

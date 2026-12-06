@@ -118,5 +118,10 @@ export const torrent: Translation<typeof en> = {
   'torrent.error.noMp3': 'В этом релизе нет файлов MP3. Выберите другой релиз или переключитесь на «Все форматы».',
   'torrent.error.selectOne': 'Сначала выберите одну песню.',
   'torrent.error.engineMissing': 'В этой сборке SingZ скачивание песен недоступно.',
+  'torrent.error.savedDataBroken': 'SingZ не смог прочитать сохранённые данные этой загрузки. Отмените её и добавьте песню снова.',
+  'torrent.error.fileMissing': 'Скачанный файл отсутствует или неполный. Отмените загрузку и скачайте песню снова.',
+  'torrent.error.diskSpace': 'SingZ не смог записать песню. Освободите место на диске и возобновите загрузку.',
+  'torrent.error.transferFailed': 'Загрузка остановилась. Проверьте подключение и свободное место на диске, затем возобновите её.',
+  'torrent.error.cannotStart': 'SingZ не смог начать эту загрузку. Повторите попытку позже.',
   'torrent.error.generic': 'Что-то пошло не так: {error}'
 }

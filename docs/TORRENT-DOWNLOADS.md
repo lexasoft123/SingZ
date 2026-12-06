@@ -133,7 +133,11 @@ work; downloads need the app in the foreground. Android uses a dataSync
 foreground service with a progress notification and Pause action. Notification
 permission is requested at the initiating tap; denying it does not deny the
 download. OS process termination can interrupt either platform; reopen and
-resume the durable job.
+resume the durable job. A Resume that cannot start anything (for example the
+saved torrent data is unreadable) reports the error and leaves the queue
+paused, so every screen keeps offering Resume and none claims a live download.
+The desktop titlebar entry applies the same rule to whatever state it is given:
+a paused song with nothing moving behind it reads as Paused and is not polled.
 
 Mobile jobs live outside `singz-projects`, under durable private
 `torrent-downloads`. On import, a completed file is copied to the existing

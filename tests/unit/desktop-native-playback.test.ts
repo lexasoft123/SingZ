@@ -1646,6 +1646,121 @@ describe('desktop native playback facade', () => {
     await h.client.unload()
   })
 
+  describe('aheadMatches: is the generation prepared ahead the one this request would build', () => {
+    const vocals = { id: 'vocals', path: '/allowed/vocals.mp3', gain: 1, muted: false, solo: false }
+    const preparedFor = async (h: ReturnType<typeof seamHarness>) => {
+      const request: DesktopNativePlaybackPrepare = {
+        provider: 'coreaudio', lanes: [vocals],
+        beat: { beats: [0, 0.5, 1, 1.5], bpm: 120, beatsPerBar: 4, downbeat: 0, downbeats: [0], source: 'auto' },
+        metronome: h.metronome, countIn: false, positionSeconds: 3, durationSeconds: 10,
+        sampleRate: 48_000, masterGain: 0, playbackRate: 1, transpose: 0, training: null, loop: null
+      }
+      expect(await h.client.prepareAhead(request)).toBe(true)
+      h.calls.length = 0
+      return request
+    }
+
+    it('an identical request keeps the prepared generation: nothing unloaded or prepared, and Play adopts it', async () => {
+      const h = seamHarness(generation => playing(generation))
+      const request = await preparedFor(h)
+      // Equal in value, not in identity: the engine builds a new request every time.
+      const again = { ...request, lanes: request.lanes.map(lane => ({ ...lane })), beat: structuredClone(request.beat),
+        metronome: { ...request.metronome } }
+      expect(await h.client.aheadMatches(again)).toBe(true)
+      expect(h.calls).toEqual([])
+      expect(h.client.preparedAhead).toBe(true)
+      // What aheadMatches keeps is what Play opens: the same generation, no rebuild.
+      expect(await h.client.prepareAndStart(again)).toBe(true)
+      expect(h.calls).toEqual(['open:1', 'start:1'])
+      await h.client.unload()
+    })
+
+    it.each<[string, (request: DesktopNativePlaybackPrepare) => Partial<DesktopNativePlaybackPrepare>]>([
+      ['a lane level', request => ({ lanes: [{ ...request.lanes[0], gain: 0.5 }] })],
+      ['a lane mute', request => ({ lanes: [{ ...request.lanes[0], muted: true }] })],
+      ['a lane solo', request => ({ lanes: [{ ...request.lanes[0], solo: true }] })],
+      ['an extra lane', request => ({ lanes: [...request.lanes, { ...vocals, id: 'drums', path: '/allowed/drums.mp3' }] })],
+      ['the start position', () => ({ positionSeconds: 4 })],
+      // The same audio frame, but not the position Play adopts on: kept here it would be unloaded at Play.
+      ['the start position by less than a frame', request => ({ positionSeconds: request.positionSeconds + 1e-9 })],
+      ['the beat grid', request => ({ beat: { ...request.beat!, beats: [0, 0.4, 0.8, 1.2], bpm: 150 } })],
+      ['the click volume', request => ({ metronome: { ...request.metronome, volume: 0.4 } })],
+      ['the count-in', request => ({ countIn: true, metronome: { ...request.metronome, countInBars: 1 } })],
+      ['the transpose', () => ({ transpose: 2 })],
+      ['the tempo', () => ({ playbackRate: 0.8 })],
+      ['the master gain', () => ({ masterGain: 0.2 })],
+      ['the loop', () => ({ loop: { start: 1, end: 4 } })],
+      ['the song length', () => ({ durationSeconds: 12 })]
+    ])('a request that differs in %s is not the prepared generation, and asking never unloads it', async (_name, patch) => {
+      const h = seamHarness(generation => playing(generation))
+      const request = await preparedFor(h)
+      expect(await h.client.aheadMatches({ ...request, ...patch(request) })).toBe(false)
+      expect(h.calls).toEqual([])
+      expect(h.client.preparedAhead).toBe(true)
+      await h.client.unload()
+    })
+
+    it('a view-only metronome flag the graph does not carry is not a difference', async () => {
+      const h = seamHarness(generation => playing(generation))
+      const request = await preparedFor(h)
+      expect(await h.client.aheadMatches({ ...request, metronome: { ...request.metronome, grid: !request.metronome.grid } })).toBe(true)
+      await h.client.unload()
+    })
+
+    it('nothing prepared means nothing to match', async () => {
+      const h = seamHarness(generation => playing(generation))
+      const request = await preparedFor(h)
+      await h.client.discardAhead()
+      h.calls.length = 0
+      expect(await h.client.aheadMatches(request)).toBe(false)
+      expect(h.calls).toEqual([])
+    })
+
+    it('the system output moved: the same request is a different graph', async () => {
+      const h = seamHarness(generation => playing(generation))
+      const request = await preparedFor(h)
+      const inventory = await h.api.audioHostDevices('coreaudio')
+      if (!inventory.ok) throw new Error(inventory.error)
+      vi.mocked(h.api.audioHostDevices).mockResolvedValue({ ...inventory, defaultOutputUid: 'headphones',
+        devices: inventory.devices.map(device => ({ ...device, uid: 'headphones', nominalSampleRate: 44_100 })) })
+      expect(await h.client.aheadMatches(request)).toBe(false)
+      expect(h.calls).toEqual([])
+      await h.client.unload()
+    })
+
+    it('a route that cannot be resolved answers false, so the caller rebuilds and reports it as before', async () => {
+      const h = seamHarness(generation => playing(generation))
+      const request = await preparedFor(h)
+      vi.mocked(h.api.audioHostDevices).mockRejectedValueOnce(new Error('inventory failed'))
+      await expect(h.client.aheadMatches(request)).resolves.toBe(false)
+      expect(h.calls).toEqual([])
+      expect(h.client.preparedAhead).toBe(true)
+      // And the next ask, with the route back, matches again: nothing was left half-decided.
+      await expect(h.client.aheadMatches(request)).resolves.toBe(true)
+      await h.client.unload()
+    })
+
+    it('the retained re-prepare and aheadMatches agree on what the same graph is', async () => {
+      vi.stubGlobal('navigator', { platform: 'MacIntel' })
+      const h = seamHarness(generation => playing(generation))
+      const request = await preparedFor(h)
+      const engineRequest = (patch: Record<string, unknown> = {}) => ({
+        ...request, nativeAudioProvider: 'wasapi', graphDocument: null,
+        lanes: request.lanes.map(lane => ({ id: lane.id, path: lane.path, volume: lane.gain, muted: lane.muted, solo: lane.solo })),
+        ...patch
+      })
+      // Same request: both keep the generation (the shared comparison, not two copies of it).
+      expect(await h.client.aheadMatches(request)).toBe(true)
+      await expect(h.client.reprepareRetainedAhead(engineRequest() as never)).resolves.toBe(true)
+      expect(h.calls).toEqual([])
+      // A real difference: both refuse to keep it; the retained path then rebuilds as before.
+      expect(await h.client.aheadMatches({ ...request, transpose: 2 })).toBe(false)
+      await expect(h.client.reprepareRetainedAhead(engineRequest({ transpose: 2 }) as never)).resolves.toBe(true)
+      expect(h.calls).toEqual(['unload:1', 'prepare:2'])
+      await h.client.unload()
+    })
+  })
+
   it('opens and starts a prepared-ahead generation at a paused scrub target', async () => {
     const h = seamHarness((generation) => playing(generation))
     const request = {

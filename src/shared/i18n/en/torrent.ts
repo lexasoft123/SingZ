@@ -141,6 +141,11 @@ export const torrent = {
   'torrent.error.noMp3': 'This release has no MP3 files. Choose another release or switch to All formats.',
   'torrent.error.selectOne': 'Select one song first.',
   'torrent.error.engineMissing': 'Song downloads are not available in this build of SingZ.',
+  'torrent.error.savedDataBroken': "SingZ could not read this download's saved data. Cancel it and add the song again.",
+  'torrent.error.fileMissing': 'The downloaded file is missing or incomplete. Cancel it and download the song again.',
+  'torrent.error.diskSpace': 'SingZ could not write the song. Free up some disk space, then resume.',
+  'torrent.error.transferFailed': 'The download stopped. Check your connection and free disk space, then resume.',
+  'torrent.error.cannotStart': 'SingZ could not start this download. Try again later.',
   // {error}: the engine's or site's own message, kept in English so it can be quoted in a report
   'torrent.error.generic': 'Something went wrong: {error}'
 }
