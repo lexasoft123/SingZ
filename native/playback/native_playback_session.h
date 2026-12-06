@@ -874,6 +874,11 @@ struct NativePlaybackTestHooks {
   uint64_t initialContinuousFrame{0};
   // Deterministic callback progress during off-RT recovery priming.
   void (*afterReanchorPrime)(void*) noexcept {nullptr};
+  // Streaming stage observer. Production leaves this null. Runs on the staging
+  // thread with the decoder mutex held. Must not call into the session.
+  // Events: 1 = Armed, 2 = Adopted; frame is in source frames.
+  void (*observeStreamingStage)(void*, uint32_t event,
+                                uint64_t sourceFrame) noexcept {nullptr};
 };
 
 // Reusable ordinary-thread composition owner. It accepts only already-opened

@@ -6462,6 +6462,7 @@ NativePlaybackSession::prepare(NativePlaybackPrepareConfig config,
       auto options = streamingGroup->options();
       options.beforeStageDecode = impl_->testHooks->beforeStreamingStageDecode;
       options.stageDecodeContext = impl_->testHooks->context;
+      options.observeStage = impl_->testHooks->observeStreamingStage;
       streamingGroup->setOptions(options);
     }
     for (size_t sourceIndex = 0; sourceIndex < sources.size(); ++sourceIndex) {

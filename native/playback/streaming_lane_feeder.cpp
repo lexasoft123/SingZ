@@ -281,9 +281,17 @@ bool StreamingLaneGroup::serviceLane(Lane& lane) {
   const uint64_t total = lane.window.totalFrames;
   bool looping = false;
   uint64_t loopFill = total;
-  if (loopEnabled_ && loopStart_ < total) {
-    const uint64_t loopEnd = std::min(loopEnd_, total);
-    if (demand >= loopStart_ && demand < loopEnd) {
+  bool loopEnabled;
+  uint64_t loopStart, loopStop;
+  {
+    std::lock_guard<std::mutex> lock(loopMutex_);
+    loopEnabled = loopEnabled_;
+    loopStart = loopStart_;
+    loopStop = loopEnd_;
+  }
+  if (loopEnabled && loopStart < total) {
+    const uint64_t loopEnd = std::min(loopStop, total);
+    if (demand >= loopStart && demand < loopEnd) {
       looping = true;
       loopFill = std::min(loopEnd + kLoopTailFrames, total);
     }
@@ -294,7 +302,7 @@ bool StreamingLaneGroup::serviceLane(Lane& lane) {
   if (lane.residentEnd >= want) {
     if (!looping || lane.residentEnd < loopFill)
       return false;
-    const uint64_t head = loopStart_;
+    const uint64_t head = loopStart;
     const bool headResident =
         head >= lane.residentStart &&
         (head + 1u < lane.residentEnd ||
@@ -487,6 +495,8 @@ bool StreamingLaneGroup::stageLane(Lane& lane, uint64_t frame) {
                    std::memory_order_release);
   lane.stats.stages.fetch_add(1, std::memory_order_relaxed);
   lane.stats.framesDecoded.fetch_add(written, std::memory_order_relaxed);
+  if (options_.observeStage != nullptr)
+    options_.observeStage(options_.stageDecodeContext, 1, frame);
   return true;
 }
 
@@ -532,6 +542,8 @@ void StreamingLaneGroup::adoptSwap(Lane& lane, uint32_t state) {
   lane.staleDemand = demand;
   lane.stats.swaps.fetch_add(1, std::memory_order_relaxed);
   lane.stage.store(nextStage(state, kStageIdle), std::memory_order_release);
+  if (options_.observeStage != nullptr)
+    options_.observeStage(options_.stageDecodeContext, 2, lane.residentStart);
 }
 
 void StreamingLaneGroup::transportJumped(uint64_t sourceFrame) noexcept {
@@ -710,7 +722,7 @@ bool StreamingLaneGroup::commitJump(uint64_t token, uint64_t frame) noexcept {
 
 void StreamingLaneGroup::setLoop(uint64_t startFrame, uint64_t endFrame) {
   {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::mutex> lock(loopMutex_);
     loopEnabled_ = endFrame > startFrame;
     loopStart_ = startFrame;
     loopEnd_ = endFrame;
@@ -719,10 +731,13 @@ void StreamingLaneGroup::setLoop(uint64_t startFrame, uint64_t endFrame) {
 }
 
 void StreamingLaneGroup::clearLoop() {
-  std::lock_guard<std::mutex> lock(mutex_);
-  loopEnabled_ = false;
-  loopStart_ = 0;
-  loopEnd_ = 0;
+  {
+    std::lock_guard<std::mutex> lock(loopMutex_);
+    loopEnabled_ = false;
+    loopStart_ = 0;
+    loopEnd_ = 0;
+  }
+  wake_.notify_all();
 }
 
 bool StreamingLaneGroup::sampleAt(size_t index, uint32_t channel,
@@ -979,7 +994,7 @@ void StreamingLaneGroup::waveformLoop() {
               : static_cast<float>(std::min(1.0, std::sqrt(
                     energy[bucket] / static_cast<double>(counted[bucket]))));
     {
-      std::lock_guard<std::mutex> lock(mutex_);
+      std::lock_guard<std::mutex> lock(waveformMutex_);
       lane.waveformBuckets = std::move(buckets);
     }
     lane.waveformReady.store(true, std::memory_order_release);
@@ -993,7 +1008,7 @@ void StreamingLaneGroup::seedWaveform(size_t lane, const float* buckets,
       bucketCount != kStreamingWaveformBuckets)
     return;
   {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::mutex> lock(waveformMutex_);
     lanes_[lane]->waveformBuckets.assign(buckets, buckets + bucketCount);
   }
   lanes_[lane]->waveformReady.store(true, std::memory_order_release);
@@ -1023,7 +1038,7 @@ bool StreamingLaneGroup::waveform(size_t lane, float* buckets,
       bucketCount != kStreamingWaveformBuckets ||
       !lanes_[lane]->waveformReady.load(std::memory_order_acquire))
     return false;
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> lock(waveformMutex_);
   if (lanes_[lane]->waveformBuckets.size() != bucketCount)
     return false;
   for (size_t index = 0; index < bucketCount; ++index)
