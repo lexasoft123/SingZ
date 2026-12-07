@@ -870,8 +870,8 @@ was driven; the gotchas that follow from it are below.
   A key or beat grid derived from an inventory nobody settled by measurement
   (a failed statistic, the wait's ceiling) is display-only: the key is never
   stamped, the grid is built unstamped and `storableGrid` keeps it out of the
-  project file unless it carries the singer's bar lines
-  (`tests/unit/beat-provenance.test.ts`).
+  project file unless it carries the singer's bar lines or the removal of the
+  last one (`tests/unit/beat-provenance.test.ts`).
   `docs/DESKTOP-LANE-RESIDENCY.md` has the design.
 - **zsh**: `status` is a read-only variable in scripts.
 - **npm majors**: `@vitejs/plugin-react` must match electron-vite's supported

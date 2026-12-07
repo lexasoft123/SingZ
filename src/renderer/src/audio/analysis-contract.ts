@@ -109,11 +109,19 @@ const provisionalGrids = new WeakSet<BeatInfo>()
  *  - is remembered as provisional, so `storableGrid` keeps the unedited grid
  *    out of the project file altogether: melody, key and manual saves
  *    serialise the same state, so declining only its own autosave would not.
- *    (One that carries the singer's bar lines is not remembered so: it is
- *    stored, unstamped, so those corrections are never lost.)
+ *    (One that carries the singer's corrections is not remembered so: it is
+ *    stored, unstamped, so they are never lost. A correction is a bar line
+ *    placed by hand, or the removal of the last one, which `clearUserBar`
+ *    leaves as an explicit empty `userBars`: without that marker a removal
+ *    still waiting for its autosave would be re-derived into an "untouched"
+ *    grid, withheld, and the file would keep the bar the singer removed.)
  */
 export function gridFromDetection(det: DetectedBeats, prev: BeatInfo | null | undefined, exact: boolean): BeatInfo {
   const auto = det.downbeats ?? undefined
+  // The singer's bar lines always ride along. On an inexact grid so does the
+  // explicit removal of the last one (an empty array); an exact grid is the
+  // detector's plain grid again, stamped and stored whatever it carries.
+  const bars = prev?.userBars && (prev.userBars.length > 0 || !exact) ? prev.userBars : undefined
   const grid = applyUserBars({
     beats: det.beats,
     bpm: det.bpm,
@@ -121,19 +129,20 @@ export function gridFromDetection(det: DetectedBeats, prev: BeatInfo | null | un
     downbeat: det.downbeat,
     ...(auto ? { downbeats: auto, autoDownbeats: auto } : {}),
     ...(det.suspectAt ? { suspectAt: det.suspectAt } : {}),
-    ...(prev?.userBars?.length ? { userBars: prev.userBars } : {}),
+    ...(bars ? { userBars: bars } : {}),
     source: 'auto',
     ...(exact ? { detVersion: BEAT_DETECT_VERSION } : {})
   })
-  // A grid that carries the singer's bar lines (folded from `prev`) is not
-  // withheld: they are corrections made by hand, possibly not saved yet, and
-  // the file must be able to take them. It stays unstamped, so the next open
+  // A grid that carries the singer's corrections (folded from `prev`) is not
+  // withheld: they were made by hand, possibly not saved yet, and the file
+  // must be able to take them — including "no bar lines any more", which is
+  // `userBars: []` and not an absent key. It stays unstamped, so the next open
   // re-derives the beats from a settled inventory and folds the bars back.
-  if (!exact && !grid.userBars?.length) provisionalGrids.add(grid)
+  if (!exact && !grid.userBars) provisionalGrids.add(grid)
   return grid
 }
 
-/** True for a grid `storableGrid` withholds from the project file: built from unsettled inputs, carrying none of the singer's corrections. */
+/** True for a grid `storableGrid` withholds from the project file: built from unsettled inputs, carrying none of the singer's corrections (bar lines, or the removal of them). */
 export function isProvisionalGrid(grid: BeatInfo | null): boolean {
   return grid !== null && provisionalGrids.has(grid)
 }

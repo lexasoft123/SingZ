@@ -472,15 +472,23 @@ it. So the measure has two steps now (`statistics` on the request;
   file: melody, key and manual saves serialise the one grid the screen holds,
   so declining only its own autosave would not do, and main keeps the stored
   grid when a save carries none (`mergeStoredSettings`). A grid that carries
-  the singer's bar lines is not remembered as provisional, so a Re-detect over
-  an edited grid still takes them to the file. A singer's hand edit of a
+  the singer's corrections is not remembered as provisional, so a Re-detect
+  over an edited grid still takes them to the file: their bar lines, and the
+  removal of the last one, which `clearUserBar` leaves as an explicit empty
+  `userBars` and an inexact grid carries on (without it a removal waiting for
+  a deferred autosave would be re-derived into an untouched grid, withheld,
+  and the file would keep the bar). The marker rides on inexact grids only,
+  so the next exact detection drops it. Cost, accepted: for the rest of the
+  session a later inexact Re-detect after that removal is still storable and
+  can replace a stored current grid by an unstamped one, which the next open
+  re-derives; nothing is lost. A singer's hand edit of a
   provisional grid makes a NEW grid, which is saved: a bar-line edit
   (`setUserBar`/`clearUserBar`) keeps `source: 'auto'` and stays unstamped, so
   the next open re-derives the beats from a settled inventory and re-folds the
   bar lines; a tempo or shift edit (`handleBeat`: tap, halve, double, shift) is
   `source: 'manual'`, which is hand-tuned and kept as the singer made it.
   Re-detect on an unsettled inventory shows its grid the same way and a Save
-  does not write it (unless it carries bar lines).
+  does not write it (unless it carries bar lines or their removal).
 - **Hiding a soloed lane is awaited.** The engine's `anySolo` is over its own
   lanes, so a silent lane that is hidden while soloed would silence every
   other lane with no control left (Unsolo All lists only the lanes on screen).

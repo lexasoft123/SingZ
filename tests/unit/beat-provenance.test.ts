@@ -37,9 +37,11 @@ const detected: DetectedBeats = { beats, bpm: 120, beatsPerBar: 4, downbeat: 0, 
 
 const STEMS_6 = ['vocals', 'drums', 'bass', 'guitar', 'piano', 'other']
 const OLD_GRID = { beats: [0, 0.5, 1, 1.5, 2, 2.5, 3, 3.5], bpm: 120, beatsPerBar: 4, downbeat: 0, downbeats: [0, 4], source: 'auto' as const, detVersion: 18 }
+/** The same stale grid with one correction by hand: the downbeat at 2 s. */
+const BARRED_GRID = { ...OLD_GRID, userBars: [2] }
 const MELODY = { hopSec: 0.01, f0: 'x40' }
 
-async function project(storedBeat?: typeof OLD_GRID): Promise<string> {
+async function project(storedBeat?: typeof OLD_GRID | typeof BARRED_GRID): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), 'singz-provenance-'))
   writeSettings({ projectsRoot: root })
   const dir = join(root, 'Song')
@@ -129,6 +131,74 @@ describe('gridFromDetection says whether its inputs were settled', () => {
     const exact = gridFromDetection(detected, shown, true)
     expect(exact.detVersion).toBe(BEAT_DETECT_VERSION)
     expect(isProvisionalGrid(exact)).toBe(false)
+  })
+})
+
+describe('the removal of the last hand-placed bar line is a correction too', () => {
+  it('stays removed when an inexact detection lands before the deferred autosave, through the file and a reopen', async () => {
+    const dir = await project(BARRED_GRID) // a stale automatic grid, one bar line placed by hand
+    const stored = sanitizeBeatInfo(await storedBeat(dir))
+    expect(stored?.userBars).toEqual([2])
+
+    // The singer takes the last correction away; the save in flight swallows the autosave, which waits.
+    const cleared = clearUserBar(stored!, 2.0)
+    expect(cleared.userBars).toEqual([]) // explicit: not an absent key
+    // An inexact detection lands in that window and rebuilds the grid from the cleared one.
+    const landed = gridFromDetection(detected, cleared, false)
+
+    // The deferred autosave fires. Main takes the grid whole, so the old bar line cannot come back.
+    await saveWith(dir, landed)
+    const after = await storedBeat(dir)
+    expect(after?.userBars ?? []).toEqual([]) // by value: the stored beat no longer has the bar
+    expect(after?.detVersion).toBeUndefined()
+    expect(after?.source).toBe('auto')
+
+    // How: the removal travelled with the conversion, on a grid that is unstamped, automatic and storable.
+    expect(landed.detVersion).toBeUndefined() // still a grid to be detected
+    expect(landed.source).toBe('auto') // the next open re-derives it
+    expect(landed.userBars).toEqual([])
+    expect(isProvisionalGrid(landed)).toBe(false)
+    expect(storableGrid(landed)).toBe(landed)
+
+    // Reopen: stale (unstamped), so it is re-derived — now exactly — and the bar stays gone.
+    const reopened = sanitizeBeatInfo(after ?? null)
+    expect(reopened?.userBars).toBeUndefined()
+    expect(analysisIsStale(reopened?.detVersion, BEAT_DETECT_VERSION)).toBe(true)
+    const exact = gridFromDetection(detected, reopened, true)
+    expect(exact.detVersion).toBe(BEAT_DETECT_VERSION)
+    expect(exact.userBars).toBeUndefined() // the marker does not outlive an exact detection
+    expect(exact.downbeats).toEqual(detected.downbeats) // no bar folded back in
+
+    // A second inexact pass over that grid, before the save, carries the removal on as well.
+    const again = gridFromDetection(detected, landed, false)
+    expect(storableGrid(again)).toBe(again)
+  })
+
+  it('does not make a plain provisional grid storable: with nothing touched it is still withheld, and the file keeps its grid', async () => {
+    const dir = await project(BARRED_GRID)
+    // a stored grid that never had a correction (no userBars key), or a prev with none
+    for (const prev of [sanitizeBeatInfo(OLD_GRID), { ...sanitizeBeatInfo(OLD_GRID)!, userBars: undefined }, null, undefined]) {
+      const untouched = gridFromDetection(detected, prev, false)
+      expect(untouched.userBars).toBeUndefined()
+      expect(isProvisionalGrid(untouched)).toBe(true)
+      expect(storableGrid(untouched)).toBeUndefined()
+    }
+    // and a Save with such a grid on screen leaves the stored grid, bar line included, exactly as it was
+    await saveWith(dir, gridFromDetection(detected, sanitizeBeatInfo(OLD_GRID), false))
+    const kept = await storedBeat(dir)
+    expect(kept?.detVersion).toBe(18)
+    expect(kept?.userBars).toEqual([2])
+    // an inexact pass over an inexact one stays withheld too (no marker appears from nowhere)
+    const first = gridFromDetection(detected, null, false)
+    expect(storableGrid(gridFromDetection(detected, first, false))).toBeUndefined()
+  })
+
+  it('leaves exact output as it was: an empty correction set is dropped from a stamped grid', () => {
+    const cleared = clearUserBar(sanitizeBeatInfo(BARRED_GRID)!, 2.0)
+    expect(cleared.userBars).toEqual([])
+    const exact = gridFromDetection(detected, cleared, true)
+    expect(exact.userBars).toBeUndefined()
+    expect(exact.detVersion).toBe(BEAT_DETECT_VERSION)
   })
 })
 

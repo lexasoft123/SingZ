@@ -182,8 +182,9 @@ for (const chunk of [
 // beat-grid provenance and the statistics session's retirement, the same
 // bookkeeping: every beat grid says whether its inputs were settled (the
 // stash, the lattice, Re-detect), a provisional one stays out of the project
-// file, and a deleted or failed open retires the session. It measures
-// 1,454,230 B, and the cap keeps the same 1.8 kB of headroom.
+// file (with the singer's corrections, removals included, always storable),
+// and a deleted or failed open retires the session. It measures 1,454,291 B,
+// and the cap keeps 1.7 kB of headroom.
 const ENTRY_RAW_BUDGET = 1_456_000
 // Desktop programs, their seven-day path, and explicit interval-set controls.
 const TRAINING_RAW_BUDGET = 94_000
