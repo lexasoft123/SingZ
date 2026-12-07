@@ -84,6 +84,7 @@ export const app: Translation<typeof en> = {
   "app.native.loopNotApplied": "原生迴圈更新未生效：{error}",
   "app.native.tempoNotApplied": "原生速度更新未生效：{error}",
   "app.native.trainingNotApplied": "原生訓練更新未生效：{error}",
+  "app.native.soloNotReleased": "無法關閉 {list} 的獨奏，因此其音軌保留在畫面上：{error}",
   "app.wizard.qwenNotice": "歌詞識別和“檢查並對齊”現在使用 Qwen3-ASR——一個專門針對演唱訓練的語音模型，它聽清唱出的歌詞明顯比舊模型更準。方便的時候在下方獲取它；一旦它安裝完成，舊模型就會被移除。",
   "app.load.opening": "正在開啟…",
   "app.load.laneMissing": "“{label}”未能讀取——該音軌已從混音中缺失。",

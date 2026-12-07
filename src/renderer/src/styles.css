@@ -3099,6 +3099,13 @@ body.modal-open .persistent-monitor.active .persistent-monitor-dot {
   display: inline;
 }
 
+/* A lane opened on its header: the flat line is a placeholder until its
+   statistics land (lane-measure.ts), so it is drawn quieter than a lane that
+   is genuinely silent. */
+.lane-wave.is-measuring {
+  opacity: 0.45;
+}
+
 /* Ducked lane: the band plays on, this part is yours. */
 .lane-wave.is-ducked {
   opacity: 0.35;

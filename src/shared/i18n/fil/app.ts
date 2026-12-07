@@ -84,6 +84,7 @@ export const app: Translation<typeof en> = {
   "app.native.loopNotApplied": "Hindi na inilapat ang update ng native loop: {error}",
   "app.native.tempoNotApplied": "Hindi na inilapat ang update ng native tempo: {error}",
   "app.native.trainingNotApplied": "Hindi na ginamit ang update sa training sa bansa: {error}",
+  "app.native.soloNotReleased": "Hindi napatay ang solo ng {list}, kaya nananatili sa screen ang track nito: {error}",
   "app.wizard.qwenNotice": "Ang mga lyrics transcription at Check & align ngayon ay gumagamit ng Qwen3-ASR, isang modelo ng pagsasalita na sanay sa pagkanta  narinig nito ang mga sinasalita na salita mas mahusay kaysa sa dating. Kunin ito sa ibaba kapag ito ay tumutugma sa iyo; ang lumang modelo ay tinanggal sa sandaling ito ay sa loob.",
   "app.load.opening": "Pagbubukas...",
   "app.load.laneMissing": "{label} hindi mabasa  na lane ay nawawala sa mix.",

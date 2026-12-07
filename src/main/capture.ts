@@ -28,6 +28,7 @@ import type {
   DesktopAudioHostInventoryResult,
   AudioHostLatency,
   DesktopPlaybackTrustedLaneConfig,
+  DesktopPlaybackLaneMeasure,
   DesktopPlaybackLaneMeasureRequest,
   DesktopPlaybackLaneMeasureResult,
   DesktopPlaybackPrepareConfig,
@@ -138,6 +139,21 @@ export interface NativeCaptureBinding {
   ): Promise<DesktopPlaybackLaneMeasureResult>
   /** Compiled-in identity — which Electron and which source tree built this binary. */
   buildInfo: { electronVersion: string; sourceStamp: string }
+}
+
+/**
+ * Where each measured lane's time went, for the `lanes measured` line: the
+ * source's open against the read of its audio, in whole milliseconds. A lane
+ * whose open is slow was waiting on its file (a download, a cold disk); one
+ * whose read is slow was decoding — the two look identical in the total and
+ * need opposite fixes.
+ */
+export function describeLaneTimings(
+  lanes: readonly Pick<DesktopPlaybackLaneMeasure, 'id' | 'openMs' | 'readMs'>[]
+): string {
+  const ms = (value: number | undefined): number =>
+    typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.round(value)) : 0
+  return `open/read ms: ${lanes.map((lane) => `${lane.id} ${ms(lane.openMs)}/${ms(lane.readMs)}`).join(', ')}`
 }
 
 const require = createRequire(import.meta.url)
@@ -2025,17 +2041,21 @@ export class CaptureOwner {
       return { ok: false, error: this.loadError ?? t('main.error.nativePlaybackUnavailable'), lanes: [] }
     }
     const startedAt = Date.now()
+    // A header probe and a full measure are different events in the log: the
+    // open waits for the first, the second lands behind it.
+    const kind = request.statistics === false ? 'lanes probed' : 'lanes measured'
     let result: DesktopPlaybackLaneMeasureResult
     try {
       result = await binding.measurePlaybackLanes(request)
     } catch (error) {
-      log('dsp', `lanes measured · failed · ${String(error)}`, 'warn')
+      log('dsp', `${kind} · failed · ${String(error)}`, 'warn')
       return { ok: false, error: String(error), lanes: [] }
     }
     const refused = result.lanes.filter((lane) => !lane.ok)
     const elapsed = Date.now() - startedAt
+    const timings = describeLaneTimings(result.lanes)
     if (!result.ok) {
-      log('dsp', `lanes measured · refused · ${result.error} · ${elapsed} ms`, 'warn')
+      log('dsp', `${kind} · refused · ${result.error} · ${elapsed} ms`, 'warn')
     } else if (refused.length > 0) {
       // A format the streaming source does not read (a v1 project's WAVs, a
       // custom track in mp3) is refused by design on every open of that
@@ -2045,12 +2065,18 @@ export class CaptureOwner {
       const expected = refused.every((lane) => lane.error === 'unsupported-format' || lane.error === 'cancelled')
       log(
         'dsp',
-        `lanes measured · ${result.lanes.length - refused.length}/${result.lanes.length} lanes · ${elapsed} ms · ` +
-          `decoding instead: ${refused.map((lane) => `${lane.id} (${lane.error})`).join(', ')}`,
+        `${kind} · ${result.lanes.length - refused.length}/${result.lanes.length} lanes · ${elapsed} ms · ` +
+          `${timings} · decoding instead: ${refused.map((lane) => `${lane.id} (${lane.error})`).join(', ')}`,
         expected ? 'info' : 'warn'
       )
     } else {
-      log('dsp', `lanes measured · ${result.lanes.length} lanes · ${elapsed} ms`)
+      log('dsp', `${kind} · ${result.lanes.length} lanes · ${elapsed} ms · ${timings}`)
+    }
+    // Diagnostics for this line only: the lane object that leaves the owner
+    // keeps the shape every reader (the cache, the Box wire) validates.
+    for (const lane of result.lanes) {
+      delete lane.openMs
+      delete lane.readMs
     }
     return result
   }

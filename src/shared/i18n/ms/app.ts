@@ -84,6 +84,7 @@ export const app: Translation<typeof en> = {
   "app.native.loopNotApplied": "Pembaruan gelung asli tidak digunakan: {error}",
   "app.native.tempoNotApplied": "Pembaruan tempo asli tidak digunakan: {error}",
   "app.native.trainingNotApplied": "Pembaruan latihan asli tidak digunakan: {error}",
+  "app.native.soloNotReleased": "Solo pada {list} tidak dapat dimatikan, jadi trek itu kekal dipaparkan: {error}",
   "app.wizard.qwenNotice": "Transkripsi lirik dan Cek & selaras kini menggunakan Qwen3-ASR, model ucapan yang dilatih untuk menyanyi  ia mendengar perkataan yang dinyanyikan lebih baik daripada yang lama. Dapatkan di bawah apabila sesuai dengan anda; model lama dikeluarkan sebaik sahaja ia masuk.",
   "app.load.opening": "Membuka...",
   "app.load.laneMissing": "{label} tidak dapat dibaca  bahawa jalur hilang dari campuran.",

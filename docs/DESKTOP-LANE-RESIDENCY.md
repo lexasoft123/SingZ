@@ -398,6 +398,155 @@ anything that fails a check falls back to the per-launch random directory.
 The renderer also warms the addon 800 ms after mount, so even that once is
 off every path a singer waits on.
 
+## The open waits for headers, not drawings (2026-12-06)
+
+The measure above was still one call that answered the header AND the three
+statistics, and the open awaited all of it. That is fine for a lane on a local
+disk; it is not for one that is not there yet. A field open waited **11.8 s**
+on one custom track's measure — a whole-file read of a file still in the
+cloud — before anything could be prepared or played, for a duration that sits
+in the file's header, and a cold #143 disk cache missed every lane besides.
+
+What the open needs from a lane is its length and that the core can stream
+it. So the measure has two steps now (`statistics` on the request;
+`lane_measure.h`):
+
+- **The probe** (`statistics: false`) opens the streaming source, answers
+  `info()` and stops: no block is read, the cancellation callback is never
+  polled, and the result carries `peaks`/`envelope` empty. `readLanes(…,
+  {progressive: true})` awaits only this, and `engine.load` follows at once.
+  A cache hit is still answered whole, so a warm open is as complete and as
+  synchronous as it ever was. **A probe's result is never written to the
+  cache.**
+- **The statistics** (`measureLaneStatistics`, `audio/lane-measure.ts`) start
+  after the graph's prepare (`engine.nativeAheadSettled`, which only observes
+  the prepare-ahead scheduler and gives up after 15 s), one group at a time —
+  the stems, then the added tracks — because the core's "current measure" rule
+  lets a newer scan cancel an older one, and a cancelled scan is asked again
+  (3 attempts, while the song is still the open one). They arrive as a guarded
+  patch: `loadSeq` AND the lane's own path must still match, and only
+  `peaks`, `scale` and `envelope` move (and `measuring` clears) — never a
+  duration or the lane list, which the prepared graph was adopted by. Until
+  then a lane draws a flat line, quieter than a silent lane's, and carries no
+  envelope, so a save in the window cannot write zeros into project.json.
+- **A lane that fails its probe** is dropped on its own with today's notice
+  when it is a custom track; a stem that fails sinks the open, as it always
+  did. **A silent guitar/piano** can only be known from the RMS, so a COLD open
+  keeps it in the graph (the graph's lane list is never edited after it is
+  prepared) and hides it from the screen, with the same notice, when its RMS
+  arrives; a warm open still leaves it out up front.
+- **The inventory the analyses read waits for those RMS values.** A cold open
+  installs a provisional stem inventory (`audibleIdsRef`) that still holds a
+  guitar or piano whose RMS has not arrived. Playback and the ready state never
+  wait for it, but the analyses that vote on the stems do: the key, the beat
+  tracker's inputs, the neural beat mix and the combined pass (when it owes
+  one of them) read the inventory through `settledInventory`, which waits on
+  `StemInventoryGate` (`audio/stem-inventory-gate.ts`) until every pending
+  optional stem has answered — so a quiet guitar the app then classifies as
+  silent is never part of a key that is stamped current and saved. Only the
+  optional stems gate it (a slow added track does not hold the key), the gate
+  belongs to the newest arm of the song's statistics, and a melody-only pass
+  never waits. **Known cost:** a combined pass that owes the key or the beats
+  is ONE child, so on a cold open its pitch strip also waits for the stems'
+  statistics (the prepare-ahead settle, at most 15 s, plus about a second of
+  reading); splitting the melody out of that child was judged not worth a
+  second spawn. The wait has a ceiling (`INVENTORY_CEILING_MS`, 45 s) — the
+  song's, not each call's: when it is reached every analysis already waiting
+  is let go together, and later ones do not wait it out again until the stems
+  answer; a folder move re-arms the scan, so the waiters' ceilings start over —
+  and a failed measure opens the gate too: the analysis then goes on with the best
+  known inventory and is told so (`exact: false`, sampled WITH the inventory,
+  not at apply time, so a later re-measure cannot make an earlier answer
+  look exact). A key derived from such an inventory is shown but not stamped
+  or saved (`applyKeyRef`), like the melody-histogram fallback.
+  **So is the beat grid.** Every input a grid is derived from carries its own
+  exactness — the inventory each analysis read, the neural lattice rendered
+  from one (`fetchMlGrid` returns `{ grid, exact }`), the combined pass's stash
+  (`exact` covers both) — and a grid is exact only if every input it USED was:
+  the lattice, and this block's own inventory whenever it ran the child or the
+  in-app tracker itself. `gridFromDetection(det, prev, exact)` has no default
+  for that argument. An inexact grid (1) carries no `detVersion`, so every
+  gate and the metronome panel see a grid still to be detected — the next pass
+  over the song, or Re-detect, replaces it from a settled inventory — and (2)
+  is remembered as provisional, so `storableGrid` keeps it out of the project
+  file: melody, key and manual saves serialise the one grid the screen holds,
+  so declining only its own autosave would not do, and main keeps the stored
+  grid when a save carries none (`mergeStoredSettings`). A grid that carries
+  the singer's corrections is not remembered as provisional, so a Re-detect
+  over an edited grid still takes them to the file: their bar lines, and the
+  removal of the last one, which `clearUserBar` leaves as an explicit empty
+  `userBars` and an inexact grid carries on (without it a removal waiting for
+  a deferred autosave would be re-derived into an untouched grid, withheld,
+  and the file would keep the bar). The marker rides on inexact grids only,
+  so the next exact detection drops it. Cost, accepted: for the rest of the
+  session a later inexact Re-detect after that removal is still storable and
+  can replace a stored current grid by an unstamped one, which the next open
+  re-derives; nothing is lost. A singer's hand edit of a
+  provisional grid makes a NEW grid, which is saved: a bar-line edit
+  (`setUserBar`/`clearUserBar`) keeps `source: 'auto'` and stays unstamped, so
+  the next open re-derives the beats from a settled inventory and re-folds the
+  bar lines; a tempo or shift edit (`handleBeat`: tap, halve, double, shift) is
+  `source: 'manual'`, which is hand-tuned and kept as the singer made it.
+  Re-detect on an unsettled inventory shows its grid the same way and a Save
+  does not write it (unless it carries bar lines or their removal).
+- **Hiding a soloed lane is awaited.** The engine's `anySolo` is over its own
+  lanes, so a silent lane that is hidden while soloed would silence every
+  other lane with no control left (Unsolo All lists only the lanes on screen).
+  `LaneStatisticsSession` therefore keeps such a lane on screen until
+  `engine.setSoloAccepted(id, false)` has been accepted, rechecks the song, the
+  arm and the lane's path after the await, and reads the engine's own solo
+  state before it hides the row. If the engine refuses (native recovery, an IPC
+  failure) the row stays, with its drawing and its solo showing, and a notice
+  names the lane (`app.native.soloNotReleased`). A lane whose solo the singer
+  changed after the release began stays too, without a notice: their request
+  can still be queued behind the automatic one, so the engine's accepted state
+  is not the lane's last word, and a hidden lane that then took the solo would
+  silence every other lane with no row to clear it. `App.handleSolo` therefore
+  tells the session (`noteUserSolo`, a synchronous per-lane revision) before it
+  asks the engine; Unsolo All goes through the same handler.
+  The analyses' inventory follows the RMS alone and does not wait for the reply.
+- **A project folder that moves under pending statistics** (a rename, or an
+  import with "move" or "copy": `commitRename`, `handleImport`) is a statistics
+  hand-off, `LaneStatisticsSession.follow`: every lane whose file was under
+  the old folder (`audio/lane-relocation.ts`) gets its `sourcePath`, and the
+  engine's lane its path — ALL the engine's lanes, not only the rows on screen:
+  a silent guitar or piano leaves the rows but stays in the graph, and
+  `engine.lanePaths()` is where the session finds it
+  (`engine.relocateLanePaths`, which keeps the lane
+  list, the mix and the position and rebuilds the graph prepared ahead), the
+  scans still owed for the old paths are dropped, and the lanes still on their
+  headers are measured again at the new ones — without moving `loadSeq`, which
+  would retire every other analysis in flight. A save re-anchors added tracks
+  (`reanchorCustom`) but does not move the folder, and does not take this
+  path. A lane that reads a file outside the folder (a track still read from
+  where it was added from) is left where it is.
+
+Per-lane timing is on the log line: `lanes probed · N lanes · X ms ·
+open/read ms: vocals 0/0, …` and `lanes measured · … open/read ms: vocals
+0/103, …`. A lane whose OPEN is slow was waiting for its file; one whose READ
+is slow was reading — opposite fixes that used to be one number.
+
+The cache key (`src/main/lane-measure-cache.ts`) changed with it: size plus
+mtime **within 2 ms** — the tolerance `stemHashes` already uses — in place of
+exact mtimeNs/ctimeNs/inode. iCloud rehydration truncates mtimes by ~300 ns
+and replaces the inode, so the exact key missed every cloud lane on every cold
+open. The tolerance cannot be hashed into the entry's name, so the name is
+(path, size, policy) and the entry's header carries the mtime, compared on
+read; the version moved to 2, so old entries simply miss. The waveform seed's
+`contentKey` still binds the mtime, because native's `sourceKey` is
+content-bound. The honest cost, stated: a rewrite that keeps both size and
+mtime is accepted, as it is for `stemHashes`.
+
+`tests/e2e/mac/open-pending-measure-e2e.cjs` holds the contract against the
+real app: one lane's statistics are held in main (`SINGZ_E2E_HOOKS=1`,
+`src/main/lane-measure-hold.ts`), the song reaches ready and **plays** while
+they are held, and the waveform arrives by itself on release. On this Mac,
+Deutschland: click → ready 1033 ms with vocals' statistics held; native Play
+advancing 0.02 → 1.52 s over the held measure; the waveform on screen 902 ms
+after release. `tests/unit/lane-measure.test.ts` pins the same in-process (the
+open resolves while a lane's statistics promise is pending) and fails on the
+renderer that awaits them.
+
 ## The measurement
 
 Two instruments, and the first one alone is not enough:

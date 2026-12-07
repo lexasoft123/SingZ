@@ -16,6 +16,7 @@ import {
   CaptureAddonLoadError,
   CaptureOwner,
   captureAddonManifestPath,
+  describeLaneTimings,
   captureIntegrityMode,
   validateCaptureBindingIdentity,
   judgeLaneStarvation,
@@ -1017,6 +1018,76 @@ describe('CaptureOwner', () => {
     const lines = logEntries().slice(before)
     expect(lines.some(entry => entry.line === 'graph refused after caller left · generation 1 · unloading')).toBe(true)
     expect(lines.some(entry => /graph ready.*caller.*left/.test(entry.line))).toBe(false)
+  })
+
+  describe('the lane measure log', () => {
+    const lane = (id: string, over: Record<string, unknown> = {}) => ({
+      id, ok: true, error: 'ok', sampleRate: 44100, channels: 2, frameCount: 44100,
+      durationSeconds: 1, rms: 0.1, peaks: new Float32Array(2400), envelope: new Float32Array(96), ...over
+    })
+    const request = (ids: string[], statistics?: false) => ({
+      lanes: ids.map(id => ({ id, path: `/song/${id}.flac` })),
+      peaksPerSecond: 1000, minimumPeaks: 2400, maximumPeaks: 400000,
+      ...(statistics === false ? { statistics } : {})
+    })
+
+    it('says where each lane\'s time went, rounded to whole milliseconds', () => {
+      expect(describeLaneTimings([
+        { id: 'vocals', openMs: 3.4, readMs: 412.6 },
+        { id: 'riff', openMs: 11800.2, readMs: 0 },
+        { id: 'odd', openMs: Number.NaN, readMs: undefined }
+      ])).toBe('open/read ms: vocals 3/413, riff 11800/0, odd 0/0')
+    })
+
+    it('logs a probe and a full measure as different events, and keeps the timings off the result', async () => {
+      const binding = fakeBinding()
+      const native = vi.spyOn(binding, 'measurePlaybackLanes').mockImplementation(async value => ({
+        ok: true,
+        error: '',
+        lanes: value.lanes.map((entry, index) => lane(entry.id, {
+          openMs: 5 + index, readMs: value.statistics === false ? 0 : 200 + index
+        })) as never
+      }))
+      const owner = new CaptureOwner(binding)
+      const before = logEntries().length
+
+      const probed = await owner.measurePlaybackLanes(request(['vocals', 'riff'], false))
+      const measured = await owner.measurePlaybackLanes(request(['vocals', 'riff']))
+
+      const lines = logEntries().slice(before).map(entry => entry.line)
+      expect(lines[0]).toMatch(/^lanes probed · 2 lanes · \d+ ms · open\/read ms: vocals 5\/0, riff 6\/0$/)
+      expect(lines[1]).toMatch(/^lanes measured · 2 lanes · \d+ ms · open\/read ms: vocals 5\/200, riff 6\/201$/)
+      // The core was asked for exactly what the renderer asked.
+      expect(native.mock.calls[0][0]).toMatchObject({ statistics: false })
+      expect(native.mock.calls[1][0]).not.toHaveProperty('statistics')
+      // Diagnostics only: the lane the cache and the Box wire see is unchanged.
+      for (const result of [probed, measured]) {
+        for (const entry of result.lanes) {
+          expect(entry).not.toHaveProperty('openMs')
+          expect(entry).not.toHaveProperty('readMs')
+        }
+      }
+    })
+
+    it('keeps the refusal wordings, under the right name', async () => {
+      const binding = fakeBinding()
+      binding.measurePlaybackLanes = async value => ({
+        ok: true,
+        error: '',
+        lanes: value.lanes.map(entry => entry.id === 'riff'
+          ? lane(entry.id, { ok: false, error: 'unsupported-format', openMs: 1, readMs: 0 })
+          : lane(entry.id, { openMs: 2, readMs: 0 })) as never
+      })
+      const owner = new CaptureOwner(binding)
+      const before = logEntries().length
+      await owner.measurePlaybackLanes(request(['vocals', 'riff'], false))
+      const line = logEntries().slice(before).map(entry => entry.line)[0]
+      expect(line).toMatch(/^lanes probed · 1\/2 lanes · \d+ ms · open\/read ms: vocals 2\/0, riff 1\/0 · decoding instead: riff \(unsupported-format\)$/)
+
+      binding.measurePlaybackLanes = async () => { throw new Error('addon exploded') }
+      await owner.measurePlaybackLanes(request(['vocals']))
+      expect(logEntries().at(-1)).toMatchObject({ level: 'warn', line: 'lanes measured · failed · Error: addon exploded' })
+    })
   })
 
   it('binds renderer destruction cleanup only once across restarts', () => {

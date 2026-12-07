@@ -164,7 +164,28 @@ for (const chunk of [
 // The Voice strip (ADR 0014) is one lazy chunk (controller, strip, Record button,
 // R shortcut, English strings); only its mount (lazy + Suspense + chunk map) is
 // eager, ~530 B. main measured 1,429,687 B, so the feature needs a small allowance.
-const ENTRY_RAW_BUDGET = 1_431_500
+// The progressive open (a song opens on its lanes' headers, their waveforms
+// land behind the graph's prepare) is eager by construction: it is the open
+// path itself. Probe/statistics reads, the guarded late patch and the engine's
+// prepare observer, the pure patch and the vocal re-split's re-arm measured
+// 1,434,592 B on this tree, so the entry gets a small allowance (1.8 kB of
+// headroom, as before) rather than the open path being split from the app.
+// The review of that open added what keeps it correct, all of it the open's own
+// bookkeeping: the stem-inventory gate (analyses wait for a cold open's
+// provisional guitar/piano RMS), the statistics session that owns the late
+// patch, the awaited unsolo of a hidden lane and the folder-move hand-off, and
+// the engine's path setter. The review of that follow-up added the rest of the
+// same bookkeeping: the hand-off over every lane the engine holds (hidden ones
+// included), the singer's solo noted before the engine hears it, and the gate's
+// song-wide ceiling. With main's own growth it measured 1,452,428 B, so the cap
+// moved with it and kept the same 1.8 kB of headroom. The third review added
+// beat-grid provenance and the statistics session's retirement, the same
+// bookkeeping: every beat grid says whether its inputs were settled (the
+// stash, the lattice, Re-detect), a provisional one stays out of the project
+// file (with the singer's corrections, removals included, always storable),
+// and a deleted or failed open retires the session. It measures 1,454,291 B,
+// and the cap keeps 1.7 kB of headroom.
+const ENTRY_RAW_BUDGET = 1_456_000
 // Desktop programs, their seven-day path, and explicit interval-set controls.
 const TRAINING_RAW_BUDGET = 94_000
 const entryBytes = (await stat(resolve(assetsRoot, entryFile))).size
