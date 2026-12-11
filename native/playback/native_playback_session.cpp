@@ -6463,6 +6463,7 @@ NativePlaybackSession::prepare(NativePlaybackPrepareConfig config,
       options.beforeStageDecode = impl_->testHooks->beforeStreamingStageDecode;
       options.stageDecodeContext = impl_->testHooks->context;
       options.observeStage = impl_->testHooks->observeStreamingStage;
+      options.disableRestartStaging = impl_->testHooks->disableStreamingRestartStaging;
       streamingGroup->setOptions(options);
     }
     for (size_t sourceIndex = 0; sourceIndex < sources.size(); ++sourceIndex) {
@@ -6818,6 +6819,7 @@ NativePlaybackSession::prepare(NativePlaybackPrepareConfig config,
     // Start/count-in landing is prepared along with the graph, before a host
     // can invoke its first callback. It never pays decoder work in start().
     (void)streamingGroup->stagePreparedStart(primeAt);
+    streamingGroup->setRestartBase(entrySource);
     prepared->transport.streamingJumpTimeoutFrames =
         static_cast<uint64_t>(prepared->sampleRate);
     prepared->transport.streamingJumps = streamingGroup.get();

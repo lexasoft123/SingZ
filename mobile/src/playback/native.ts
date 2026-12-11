@@ -3019,8 +3019,26 @@ export class IosNativePlaybackCoordinator {
         // loop start when a region is armed, else the top) and let the
         // callback take it before resuming.
         if (handle.parkedAtEndOfSong()) {
-          const before = handle.seekCountNow();
-          await handle.seek(handle.snapshot().regionState?.start ?? 0);
+          const target = handle.snapshot().regionState?.start ?? 0;
+          // A seek to this very target still in flight (seek to the top,
+          // then Play) IS the restart: wait on it and its receipt rather than
+          // queue a second seek, which would decode every streamed lane again
+          // after the first had used up the core's pre-staged restart.
+          let before: number | null = null;
+          const pending = handle.pendingSeekTo(target);
+          if (pending !== null) {
+            try {
+              await pending.dispatch;
+              before = pending.seekCountBefore;
+            } catch {
+              // That seek never reached the core; Play issues its own below,
+              // as it did before seeks were shared.
+            }
+          }
+          if (before === null) {
+            before = handle.seekCountNow();
+            await handle.seek(target);
+          }
           await this.awaitSeekApplied(handle, before);
           // The song is no longer at its end. Leaving the mark set would make
           // the NEXT ordinary pause resume from the top of the song.
@@ -4885,6 +4903,14 @@ class IosNativePlaybackHandle implements NativePlaybackHandle {
     projectFrame: number;
     seekCountBefore: number;
   } | null = null;
+  // Unlike the clock overlay, this survives an early receipt until dispatch
+  // returns and clears the end-of-song mark. Play can reuse that exact seek.
+  private pendingSeek: {
+    generation: number;
+    projectFrame: number;
+    seekCountBefore: number;
+    dispatch: Promise<void>;
+  } | null = null;
   private pauseHold: { generation: number; projectFrame: number } | null =
     null;
   /** The generation whose output stream the background park is holding, or
@@ -5440,6 +5466,14 @@ class IosNativePlaybackHandle implements NativePlaybackHandle {
       this.lastTelemetry?.seekCount ??
       0
     );
+  }
+
+  pendingSeekTo(seconds: number) {
+    const pending = this.pendingSeek;
+    return pending?.generation === this.generation &&
+      pending.projectFrame === this.projectFrame(seconds, 'seek')
+      ? pending
+      : null;
   }
 
   /**
@@ -6511,9 +6545,17 @@ class IosNativePlaybackHandle implements NativePlaybackHandle {
         projectFrame,
         seekCountBefore: before.seekCount,
       };
+    const pending = {
+      generation: this.generation,
+      projectFrame,
+      seekCountBefore: this.seekCountNow(),
+      dispatch: this.dispatchTransport({ kind: 'seek', projectFrame }),
+    };
+    this.pendingSeek = pending;
     try {
-      await this.dispatchTransport({ kind: 'seek', projectFrame });
+      await pending.dispatch;
     } catch (error) {
+      if (this.pendingSeek === pending) this.pendingSeek = null;
       this.seekIntent = null;
       // The transport never moved, so neither does the floor: rolled back
       // with the intent it was issued beside.
@@ -6524,6 +6566,7 @@ class IosNativePlaybackHandle implements NativePlaybackHandle {
     // Leaving the mark set would make the next Play throw their scrub away
     // and start from the top — the very thing this contract exists to stop.
     this.clearEndOfSongPark();
+    if (this.pendingSeek === pending) this.pendingSeek = null;
     // The polled view adopts the target too, for a build without the
     // synchronous clock and for everything that reads the snapshot rather
     // than the clock; telemetry corrects it within one period.
