@@ -29,14 +29,22 @@ export function TorrentFilePicker({
       const hay = (f.path + ' ' + f.name).toLocaleLowerCase()
       return words.every(w => hay.includes(w))
     })
+  const chosen = listing.files.some(f => f.index === state.selected)
+  // The sticky footer holds only the action, as on Train's setup pages: a note
+  // in it sat over the scrolled rows. 68 + the page's 32 clears the button.
   return (
-    <View style={{ gap: 12, paddingBottom: 132 }}>
-      <Text style={text.hint}>
-        {tt('torrent.phone.picker.meta', {
-          size: formatTorrentSize(listing.total),
-          n: state.release?.seeders ?? 0
-        })}
-      </Text>
+    <View style={{ gap: 12, paddingBottom: 68 }}>
+      <View style={{ gap: 4 }}>
+        <Text style={text.hint}>
+          {tt('torrent.phone.picker.meta', {
+            size: formatTorrentSize(listing.total),
+            n: state.release?.seeders ?? 0
+          })}
+        </Text>
+        <Text style={text.hint}>
+          {chosen ? tt('torrent.phone.picker.onlyThis') : tt('torrent.release.selectPrompt')}
+        </Text>
+      </View>
       {listing.files.length > 8 && (
         <KitFieldGroup>
           <KitField
@@ -84,14 +92,10 @@ export function TorrentFilePickerFooter({
   state: TorrentViewState
   onAdd: () => void
 }): React.JSX.Element {
-  const text = useKitText(),
-    file = state.listing?.files.find(f => f.index === state.selected) ?? null
+  const file = state.listing?.files.find(f => f.index === state.selected) ?? null
   return (
     <StickyActionFooter>
-      <View style={{ maxWidth: 780, width: '100%', alignSelf: 'center', gap: 9 }}>
-        <Text style={[text.hint, { textAlign: 'center' }]}>
-          {file ? tt('torrent.phone.picker.onlyThis') : tt('torrent.release.selectPrompt')}
-        </Text>
+      <View style={{ maxWidth: 780, width: '100%', alignSelf: 'center' }}>
         <PrimaryAction
           label={
             file

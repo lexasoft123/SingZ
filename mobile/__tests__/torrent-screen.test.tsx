@@ -546,6 +546,23 @@ describe('torrent screen: regressions (red on the old screen)', () => {
     await settle()
   })
 
+  it('S17 the picker footer holds only the action; its note stands in the page', async () => {
+    await mountAs('picker')
+    await searchReleases()
+    await press(exact(firstReleaseTitle))
+    await act(async () => {
+      radios()[3].props.onPress()
+    })
+    await settle()
+    const footer = tree!.root.findAll(
+      n => typeof n.type === 'function' && (n.type as { name?: string }).name === 'StickyActionFooter'
+    )
+    expect(footer).toHaveLength(1)
+    // a note inside the translucent footer sat over the scrolled rows
+    expect(textOf(footer[0])).toMatch(/^Add to queue · [\d.,]+ \S+$/)
+    expectText(/Only this file downloads/)
+  })
+
   it('S12 back inside the picker closes the picker, not the screen', async () => {
     await mountAs('picker')
     await searchReleases()
