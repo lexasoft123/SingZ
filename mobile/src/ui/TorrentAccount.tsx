@@ -1,6 +1,6 @@
 import React from 'react'
 import { ActivityIndicator, Text, View } from 'react-native'
-import { Hairline, PrimaryAction, SettingsCard, useNativeTheme } from '@singz/ui/native'
+import { GlassSurface, Hairline, PrimaryAction, useNativeTheme } from '@singz/ui/native'
 import { KIT } from './tokens'
 import { KitPill, useKitText } from './TorrentKit'
 import { tt } from './TorrentStrings'
@@ -20,50 +20,46 @@ export default function TorrentAccount({
     text = useKitText()
   if (!connected) {
     return (
-      <SettingsCard>
-        <View style={{ padding: 16, gap: 12 }}>
-          <Text accessibilityRole="header" style={text.title}>
-            {tt('torrent.account.signInTitle')}
-          </Text>
-          <Text style={text.hint}>{tt('torrent.phone.account.signInBody')}</Text>
-          <PrimaryAction label={tt('torrent.account.signIn')} onPress={onSignIn} disabled={busy} />
-          {busy && (
-            <ActivityIndicator
-              color={theme.accent}
-              accessibilityLabel={tt('torrent.dialog.working')}
-            />
-          )}
-        </View>
-      </SettingsCard>
+      <GlassSurface radius={26} style={{ padding: 20, gap: 12 }}>
+        <Text accessibilityRole="header" style={text.heading}>
+          {tt('torrent.account.signInTitle')}
+        </Text>
+        <Text style={text.hint}>{tt('torrent.phone.account.signInBody')}</Text>
+        <PrimaryAction label={tt('torrent.account.signIn')} onPress={onSignIn} disabled={busy} />
+        {busy && (
+          <ActivityIndicator
+            color={theme.accent}
+            accessibilityLabel={tt('torrent.dialog.working')}
+          />
+        )}
+      </GlassSurface>
     )
   }
   return (
-    <SettingsCard>
-      <View style={{ padding: 16, gap: 12 }}>
-        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 9 }}>
-          <View
-            style={{ width: 9, height: 9, borderRadius: 5, backgroundColor: KIT.success }}
-          />
-          <Text accessibilityRole="header" style={[text.title, { flexShrink: 1 }]}>
-            {tt('torrent.account.connectedTitle')}
-          </Text>
-        </View>
-        <Text style={text.hint}>{tt('torrent.account.connectedBody')}</Text>
-        <Hairline />
-        <View style={{ flexDirection: 'row', gap: 10, flexWrap: 'wrap' }}>
-          <KitPill
-            label={tt('torrent.account.signInAgain')}
-            onPress={onSignIn}
-            disabled={busy}
-          />
-          <KitPill
-            label={tt('torrent.account.signOut')}
-            tone="danger"
-            onPress={onSignOut}
-            disabled={busy}
-          />
-        </View>
+    <GlassSurface radius={26} style={{ padding: 20, gap: 12 }}>
+      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 9 }}>
+        <View
+          style={{ width: 9, height: 9, borderRadius: 5, backgroundColor: KIT.success }}
+        />
+        <Text accessibilityRole="header" style={[text.heading, { flexShrink: 1 }]}>
+          {tt('torrent.account.connectedTitle')}
+        </Text>
       </View>
-    </SettingsCard>
+      <Text style={text.hint}>{tt('torrent.account.connectedBody')}</Text>
+      <Hairline />
+      <View style={{ flexDirection: 'row', gap: 10, flexWrap: 'wrap' }}>
+        <KitPill
+          label={tt('torrent.account.signInAgain')}
+          onPress={onSignIn}
+          disabled={busy}
+        />
+        <KitPill
+          label={tt('torrent.account.signOut')}
+          tone="danger"
+          onPress={onSignOut}
+          disabled={busy}
+        />
+      </View>
+    </GlassSurface>
   )
 }

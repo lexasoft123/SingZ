@@ -31,7 +31,7 @@ export function TorrentFilePicker({
     })
   return (
     <View style={{ gap: 12, paddingBottom: 132 }}>
-      <Text style={text.caption}>
+      <Text style={text.hint}>
         {tt('torrent.phone.picker.meta', {
           size: formatTorrentSize(listing.total),
           n: state.release?.seeders ?? 0
@@ -89,7 +89,7 @@ export function TorrentFilePickerFooter({
   return (
     <StickyActionFooter>
       <View style={{ maxWidth: 780, width: '100%', alignSelf: 'center', gap: 9 }}>
-        <Text style={[text.caption, { textAlign: 'center' }]}>
+        <Text style={[text.hint, { textAlign: 'center' }]}>
           {file ? tt('torrent.phone.picker.onlyThis') : tt('torrent.release.selectPrompt')}
         </Text>
         <PrimaryAction

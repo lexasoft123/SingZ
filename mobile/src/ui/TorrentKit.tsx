@@ -16,17 +16,44 @@ import { useLocale } from '../i18n'
 const PRESSED = 0.65
 const DISABLED = 0.35
 
-/** Kit candidate: native field group (grouped glass surface with hairlines). */
-export function KitFieldGroup(p: { children: React.ReactNode }): React.JSX.Element {
+/**
+ * Kit candidate: the kit's reference panel, one glass card grouping a screen's
+ * controls (the kit's referencePanel: 26 radius, 16 padding, 12 gap, default
+ * elevation).
+ */
+export function KitPanel(p: { children: React.ReactNode }): React.JSX.Element {
+  return <GlassSurface radius={26} style={k.panel}>{p.children}</GlassSurface>
+}
+
+/**
+ * Kit candidate: native field group (grouped glass surface with hairlines).
+ * `inset` is the in-card well (control fill and lines, as the app's selector
+ * wells) for a group that already sits on a glass card: glass inside glass
+ * would stack two translucent fills.
+ */
+export function KitFieldGroup(p: { children: React.ReactNode; inset?: boolean }): React.JSX.Element {
+  const theme = useNativeTheme()
   const items = Children.toArray(p.children)
+  const rows = items.map((child, i) => (
+    <Fragment key={i}>
+      {i > 0 && <Hairline />}
+      {child}
+    </Fragment>
+  ))
+  if (p.inset)
+    return (
+      <View
+        style={[
+          k.well,
+          { backgroundColor: theme.controlFill, borderColor: theme.controlLine, borderTopColor: theme.controlRim }
+        ]}
+      >
+        {rows}
+      </View>
+    )
   return (
     <GlassSurface radius={18} elevation="none" style={{ overflow: 'hidden' }}>
-      {items.map((child, i) => (
-        <Fragment key={i}>
-          {i > 0 && <Hairline />}
-          {child}
-        </Fragment>
-      ))}
+      {rows}
     </GlassSurface>
   )
 }
@@ -121,9 +148,15 @@ export function KitPill(p: {
   const disabled = !!p.disabled
   const busy = !!p.busy
   const textColor = tone === 'accent' ? theme.accentInk : tone === 'link' ? theme.accent : tone === 'danger' ? theme.danger : theme.text
-  const surface = tone === 'accent'
-    ? { backgroundColor: theme.accent, borderColor: theme.accent }
-    : { backgroundColor: theme.controlFill, borderColor: theme.controlLine, borderTopColor: theme.controlRim }
+  // accent is the capsule (Quick start's "Take a tour"); link is a bare text
+  // link (Train's "See all"); plain and danger keep the compact control
+  const surface =
+    tone === 'accent'
+      ? { backgroundColor: theme.accent, borderColor: theme.accent, borderRadius: 22 }
+      : tone === 'link'
+        ? { backgroundColor: 'transparent', borderColor: 'transparent' }
+        : { backgroundColor: theme.controlFill, borderColor: theme.controlLine, borderTopColor: theme.controlRim }
+  const label = tone === 'accent' ? k.pillTextAccent : tone === 'link' ? k.pillTextLink : k.pillText
   return (
     <Pressable
       accessibilityRole="button"
@@ -134,7 +167,7 @@ export function KitPill(p: {
       style={({ pressed }) => [k.pill, surface, p.stretch && k.stretch, disabled && { opacity: DISABLED }, pressed && { opacity: PRESSED }]}
     >
       {busy && <ActivityIndicator size="small" color={textColor} />}
-      <Text numberOfLines={1} style={[k.pillText, { color: textColor }]}>{p.label}</Text>
+      <Text numberOfLines={1} style={[label, { color: textColor }]}>{p.label}</Text>
     </Pressable>
   )
 }
@@ -228,6 +261,14 @@ export function KitCard(p: {
   )
 }
 
+/** Kit candidate: the kit's list chevron (ListEntry's trailing glyph), decorative. */
+export function KitChevron(): React.JSX.Element {
+  const theme = useNativeTheme()
+  return (
+    <Text accessible={false} importantForAccessibility="no" maxFontSizeMultiplier={1.3} style={[k.chevron, { color: theme.accent }]}>›</Text>
+  )
+}
+
 /** Kit candidate: radio row / radio group member. */
 export function KitRadioRow(p: {
   title: string
@@ -253,7 +294,7 @@ export function KitRadioRow(p: {
       </View>
       <View style={k.cardBody}>
         <Text numberOfLines={1} style={[text.title, p.selected && { color: theme.accent }]}>{p.title}</Text>
-        {p.detail != null && <Text numberOfLines={1} style={text.caption}>{p.detail}</Text>}
+        {p.detail != null && <Text numberOfLines={1} style={text.meta}>{p.detail}</Text>}
       </View>
       {p.meta != null && <Text style={text.meta}>{p.meta}</Text>}
     </Pressable>
@@ -267,7 +308,7 @@ export function KitSection(p: { label: string; trailing?: React.ReactNode }): Re
   // phone still writes "İNDİR", not "INDIR"
   const locale = useLocale()
   return (
-    <View style={k.section}>
+    <View style={[k.section, !!p.trailing && k.sectionTall]}>
       <Text accessibilityRole="header" style={[k.sectionLabel, { color: theme.dim }]}>{p.label.toLocaleUpperCase(locale)}</Text>
       {p.trailing}
     </View>
@@ -275,14 +316,14 @@ export function KitSection(p: { label: string; trailing?: React.ReactNode }): Re
 }
 
 /** Kit candidate: shared text styles for the torrent screens. */
-export function useKitText(): { title: TextStyle; meta: TextStyle; caption: TextStyle; hint: TextStyle; ok: TextStyle; danger: TextStyle } {
+export function useKitText(): { heading: TextStyle; title: TextStyle; meta: TextStyle; hint: TextStyle; ok: TextStyle; danger: TextStyle } {
   const theme = useNativeTheme()
   return useMemo(() => {
     const meta: TextStyle = { fontSize: 12.5, lineHeight: 17, color: theme.dim, fontVariant: ['tabular-nums'] }
     return {
-      title: { fontSize: 15, lineHeight: 20, fontWeight: '800', color: theme.text },
+      heading: { fontSize: 18, lineHeight: 24, fontWeight: '800', color: theme.text },
+      title: { fontSize: 16.5, lineHeight: 22, fontWeight: '800', letterSpacing: -0.2, color: theme.text },
       meta,
-      caption: { fontSize: 12, lineHeight: 17, color: theme.dim },
       hint: { fontSize: 13, lineHeight: 19, color: theme.dim },
       ok: { ...meta, color: KIT.success, fontWeight: '700' },
       danger: { ...meta, color: theme.danger }
@@ -321,11 +362,15 @@ export function CheckGlyph(p: { color?: string }): React.JSX.Element {
 }
 
 const k = StyleSheet.create({
+  panel: { padding: 16, gap: 12 },
+  well: { borderWidth: 1, borderRadius: 16, borderCurve: 'continuous', overflow: 'hidden' },
   fieldRow: { minHeight: 52, paddingHorizontal: 16, flexDirection: 'row', alignItems: 'center', gap: 10 },
   fieldInput: { flex: 1, minHeight: 52, fontSize: 16, paddingVertical: 0 },
   pill: { minHeight: 44, paddingHorizontal: 15, borderRadius: 15, borderCurve: 'continuous', borderWidth: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8 },
   stretch: { alignSelf: 'stretch' },
   pillText: { fontSize: 13, fontWeight: '800' },
+  pillTextAccent: { fontSize: 14, fontWeight: '800' },
+  pillTextLink: { fontSize: 14, fontWeight: '700' },
   // ChoiceChip's own geometry and type, minus its textTransform
   chip: { minHeight: 42, minWidth: 42, paddingHorizontal: 13, borderRadius: 15, borderCurve: 'continuous', borderWidth: 1, alignItems: 'center', justifyContent: 'center' },
   chipText: { fontSize: 13, fontWeight: '700' },
@@ -336,10 +381,13 @@ const k = StyleSheet.create({
   railFill: { height: '100%', borderRadius: 3 },
   card: { paddingTop: 14, paddingRight: 12, paddingBottom: 14, paddingLeft: 16, flexDirection: 'row', alignItems: 'center', gap: 12 },
   cardBody: { flex: 1, minWidth: 0 },
+  // the kit's listChevron
+  chevron: { fontSize: 32 },
   radioRow: { minHeight: 58, paddingHorizontal: 16, flexDirection: 'row', alignItems: 'center', gap: 12 },
   ring: { width: 22, height: 22, borderRadius: 11, borderWidth: 2, alignItems: 'center', justifyContent: 'center' },
   dot: { width: 10, height: 10, borderRadius: 5 },
-  section: { minHeight: 44, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  section: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  sectionTall: { minHeight: 44 },
   sectionLabel: { fontSize: 12, lineHeight: 16, fontWeight: '900', letterSpacing: 1.2 },
   person: { width: 22, height: 22, alignItems: 'center' },
   personHead: { width: 9, height: 9, borderRadius: 5, borderWidth: 1.8, marginTop: 1 },

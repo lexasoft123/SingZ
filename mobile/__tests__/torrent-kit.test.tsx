@@ -2,8 +2,20 @@ import fs from 'fs'
 import path from 'path'
 import React from 'react'
 import TestRenderer, { act } from 'react-test-renderer'
-import { StyleSheet, Text } from 'react-native'
-import { KitChip, KitField, KitNotice, KitPill, KitProgress, KitRadioRow } from '../src/ui/TorrentKit'
+import { StyleSheet, Text, View } from 'react-native'
+import { useNativeTheme } from '@singz/ui/native'
+import {
+  KitChip,
+  KitField,
+  KitFieldGroup,
+  KitNotice,
+  KitPanel,
+  KitPill,
+  KitProgress,
+  KitRadioRow,
+  KitSection,
+  useKitText
+} from '../src/ui/TorrentKit'
 
 function render(el: React.ReactElement): TestRenderer.ReactTestRenderer {
   let r!: TestRenderer.ReactTestRenderer
@@ -76,6 +88,81 @@ describe('TorrentKit', () => {
     act(() => { input.props.onChangeText('x'); input.props.onSubmitEditing() })
     expect(change).toHaveBeenCalledWith('x')
     expect(submit).toHaveBeenCalledTimes(1)
+  })
+
+  it('KitPill geometry is per tone: capsule accent, bare link, compact plain and danger', () => {
+    const geo = (tone: 'plain' | 'accent' | 'link' | 'danger'): { box: any; text: any } => {
+      const r = render(<KitPill label="Go" tone={tone} onPress={() => undefined} />)
+      const btn = r.root.findByProps({ accessibilityRole: 'button' })
+      const style = btn.props.style
+      return {
+        box: StyleSheet.flatten(typeof style === 'function' ? style({ pressed: false }) : style),
+        text: StyleSheet.flatten(r.root.findByType(Text).props.style)
+      }
+    }
+    const accent = geo('accent')
+    expect(accent.box.borderRadius).toBe(22)
+    expect(accent.text).toMatchObject({ fontSize: 14, fontWeight: '800' })
+    const link = geo('link')
+    expect(link.box).toMatchObject({ backgroundColor: 'transparent', borderColor: 'transparent', minHeight: 44 })
+    expect(link.box.borderTopColor).toBeUndefined() // no glass rim on a bare link
+    expect(link.text).toMatchObject({ fontSize: 14, fontWeight: '700' })
+    for (const tone of ['plain', 'danger'] as const) {
+      expect(geo(tone).box.borderRadius).toBe(15)
+      expect(geo(tone).text).toMatchObject({ fontSize: 13, fontWeight: '800' })
+    }
+  })
+
+  it('KitFieldGroup inset is a control-fill well, not a second glass surface', () => {
+    const rootStyle = (inset: boolean): any => {
+      const r = render(<KitFieldGroup inset={inset}><View /><View /></KitFieldGroup>)
+      return StyleSheet.flatten((r.toJSON() as any).props.style)
+    }
+    const Probe = (p: { out: { current: any } }): null => {
+      p.out.current = useNativeTheme()
+      return null
+    }
+    const theme: { current: any } = { current: null }
+    render(<Probe out={theme} />)
+    const well = rootStyle(true)
+    expect(well).toMatchObject({
+      backgroundColor: theme.current.controlFill,
+      borderColor: theme.current.controlLine,
+      borderTopColor: theme.current.controlRim,
+      borderWidth: 1,
+      borderRadius: 16
+    })
+    const glass = rootStyle(false)
+    expect(glass.backgroundColor).toBe(theme.current.glassFill)
+    expect(glass.borderRadius).toBe(18)
+  })
+
+  it('KitPanel is the kit panel: 26 radius, 16 padding, 12 gap', () => {
+    const r = render(<KitPanel><Text>x</Text></KitPanel>)
+    expect(StyleSheet.flatten((r.toJSON() as any).props.style)).toMatchObject({ borderRadius: 26, padding: 16, gap: 12 })
+  })
+
+  it('KitSection only reserves a 44 pt row when it carries a trailing action', () => {
+    const minHeight = (trailing?: React.ReactNode): unknown => {
+      const r = render(<KitSection label="Queue" trailing={trailing} />)
+      return StyleSheet.flatten((r.toJSON() as any).props.style).minHeight
+    }
+    expect(minHeight()).toBeUndefined()
+    expect(minHeight(<View />)).toBe(44)
+  })
+
+  it('useKitText is the one-step-up scale: heading 18, title 16.5, no 12 pt caption', () => {
+    let t: any
+    const Probe = (): null => {
+      t = useKitText()
+      return null
+    }
+    render(<Probe />)
+    expect(t.heading).toMatchObject({ fontSize: 18, lineHeight: 24, fontWeight: '800' })
+    expect(t.title).toMatchObject({ fontSize: 16.5, lineHeight: 22, fontWeight: '800', letterSpacing: -0.2 })
+    expect(t.meta).toMatchObject({ fontSize: 12.5, lineHeight: 17 })
+    expect(t.hint).toMatchObject({ fontSize: 13, lineHeight: 19 })
+    expect(t.caption).toBeUndefined()
   })
 
   it('source uses the kit theme and has no colour literal', () => {

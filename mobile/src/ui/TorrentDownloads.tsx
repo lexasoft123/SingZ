@@ -41,19 +41,21 @@ export default function TorrentDownloads({
       {queue.downloads.length === 0 && <Text style={text.hint}>{tt('torrent.downloads.empty')}</Text>}
       {waiting.length > 0 && (
         <>
-          <KitSection
-            label={tt('torrent.downloads.queueTitle', { n: waiting.length })}
-            trailing={
-              <RoundAction
-                size={40}
-                icon={<Icon name={queue.paused ? 'play' : 'pause'} size={18} color={theme.text} />}
-                label={tt(queue.paused ? 'torrent.downloads.resume' : 'torrent.downloads.pause')}
-                onPress={queue.paused ? onResume : onPause}
-                disabled={locked}
-              />
-            }
-          />
-          <Text style={text.caption}>{tt(torrentBackgroundKey('queue'))}</Text>
+          <View style={{ gap: 4 }}>
+            <KitSection
+              label={tt('torrent.downloads.queueTitle', { n: waiting.length })}
+              trailing={
+                <RoundAction
+                  size={40}
+                  icon={<Icon name={queue.paused ? 'play' : 'pause'} size={18} color={theme.text} />}
+                  label={tt(queue.paused ? 'torrent.downloads.resume' : 'torrent.downloads.pause')}
+                  onPress={queue.paused ? onResume : onPause}
+                  disabled={locked}
+                />
+              }
+            />
+            <Text style={text.hint}>{tt(torrentBackgroundKey('queue'))}</Text>
+          </View>
           {waiting.map(j => (
             <KitCard
               key={jobKey(j.release, j.index)}
@@ -91,8 +93,10 @@ export default function TorrentDownloads({
       )}
       {ready.length > 0 && (
         <>
-          <KitSection label={tt('torrent.phone.ready.title', { n: ready.length })} />
-          <Text style={text.caption}>{tt('torrent.phone.ready.hint')}</Text>
+          <View style={{ gap: 4 }}>
+            <KitSection label={tt('torrent.phone.ready.title', { n: ready.length })} />
+            <Text style={text.hint}>{tt('torrent.phone.ready.hint')}</Text>
+          </View>
           {ready.map(j => {
             const copying = importingKey === jobKey(j.release, j.index)
             return (

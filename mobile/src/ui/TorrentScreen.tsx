@@ -25,10 +25,10 @@ import { KIT } from './tokens'
 import TorrentAccount from './TorrentAccount'
 import { TorrentFilePicker, TorrentFilePickerFooter } from './TorrentFilePicker'
 import TorrentDownloads from './TorrentDownloads'
-import { KitChip, KitNotice, PersonGlyph } from './TorrentKit'
+import { KitChip, KitNotice, KitPanel, PersonGlyph } from './TorrentKit'
 import { jobKey, queuedKeys } from './TorrentModel'
-import TorrentReleaseSearch from './TorrentReleaseSearch'
-import TorrentSongSearch from './TorrentSongSearch'
+import { TorrentReleaseForm, TorrentReleaseResults } from './TorrentReleaseSearch'
+import { TorrentSongForm, TorrentSongResults } from './TorrentSongSearch'
 import { describeTorrentError, tt } from './TorrentStrings'
 import type { TorrentFixtureScenario } from './TorrentFixture'
 
@@ -349,57 +349,68 @@ export default function TorrentScreen({
           onSelect={selectFile}
         />
       )
+    const chips = (
+      <View
+        accessibilityRole="toolbar"
+        accessibilityLabel={tt('torrent.search.kindLabel')}
+        style={s.chips}
+      >
+        <KitChip
+          label={tt('torrent.search.kindSongs')}
+          selected={kind === 'song'}
+          onPress={() => setKind('song')}
+        />
+        <KitChip
+          label={tt('torrent.search.kindReleases')}
+          selected={kind === 'release'}
+          onPress={() => setKind('release')}
+        />
+        <View style={s.grow} />
+        <KitChip
+          label={tt('torrent.phone.format.mp3Only')}
+          selected={state.format === 'mp3'}
+          disabled={state.busy}
+          onPress={toggleFormat}
+        />
+      </View>
+    )
+    // One card for both modes: only the form inside it swaps, so the chip row
+    // keeps its identity (and screen-reader focus) when the mode changes.
     return (
-      <>
-        <View
-          accessibilityRole="toolbar"
-          accessibilityLabel={tt('torrent.search.kindLabel')}
-          style={s.chips}
-        >
-          <KitChip
-            label={tt('torrent.search.kindSongs')}
-            selected={kind === 'song'}
-            onPress={() => setKind('song')}
-          />
-          <KitChip
-            label={tt('torrent.search.kindReleases')}
-            selected={kind === 'release'}
-            onPress={() => setKind('release')}
-          />
-          <View style={s.grow} />
-          <KitChip
-            label={tt('torrent.phone.format.mp3Only')}
-            selected={state.format === 'mp3'}
-            disabled={state.busy}
-            onPress={toggleFormat}
-          />
-        </View>
+      <View style={s.search}>
+        <KitPanel>
+          {chips}
+          {kind === 'song' ? (
+            <TorrentSongForm
+              songs={songState}
+              artist={artist}
+              title={title}
+              onArtist={setArtist}
+              onTitle={setTitle}
+              onSearch={searchSongs}
+              onStop={() => songs?.stop()}
+            />
+          ) : (
+            <TorrentReleaseForm state={state} query={query} onQuery={setQuery} onSearch={searchReleases} />
+          )}
+        </KitPanel>
         {kind === 'song' ? (
-          <TorrentSongSearch
+          <TorrentSongResults
             songs={songState}
-            artist={artist}
-            title={title}
-            onArtist={setArtist}
-            onTitle={setTitle}
-            onSearch={searchSongs}
             onMore={() => void songs?.more()}
-            onStop={() => songs?.stop()}
             queued={queued}
             adding={adding}
             addDisabled={state.busy}
             onAdd={match => void addMatch(match)}
           />
         ) : (
-          <TorrentReleaseSearch
+          <TorrentReleaseResults
             state={state}
-            query={query}
-            onQuery={setQuery}
-            onSearch={searchReleases}
             onMore={() => void flow?.search(state.query, true)}
             onChoose={chooseRelease}
           />
         )}
-      </>
+      </View>
     )
   }
 
@@ -455,7 +466,7 @@ export default function TorrentScreen({
   return (
     <View
       accessibilityState={{ busy: importLocked }}
-      style={[s.root, { backgroundColor: theme.bg, paddingTop: insets.top + 8 }]}
+      style={[s.root, { paddingTop: insets.top + 8 }]}
     >
       <View style={s.column}>
         <GlassHeader
@@ -480,18 +491,22 @@ export default function TorrentScreen({
 }
 
 const s = StyleSheet.create({
-  root: { flex: 1 },
+  // Transparent: the scene gradient behind every route shows through, as on
+  // Catalog and Train. An opaque fill here made this the one flat-black page.
+  root: { flex: 1, backgroundColor: 'transparent' },
   column: { width: '100%', maxWidth: 780, alignSelf: 'center', paddingHorizontal: 20 },
   content: {
     width: '100%',
     maxWidth: 780,
     alignSelf: 'center',
     paddingHorizontal: 20,
-    paddingTop: 10,
+    paddingTop: 12,
     paddingBottom: 32,
-    gap: 12
+    gap: 16
   },
-  chips: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  // Wraps: in es-419, pt-BR or fil the three chips outgrow a small phone's card.
+  chips: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 8 },
+  search: { gap: 12 },
   grow: { flex: 1 },
   center: { paddingVertical: 48, alignItems: 'center' },
   locked: { opacity: 0.35 },

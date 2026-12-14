@@ -23,8 +23,10 @@ stays under Ready to open until removed).
 
 The phone screen (`mobile/src/ui/TorrentScreen.tsx`) has Search and Downloads
 tabs under a glass header whose account button carries the session state
-(green: signed in, red: signed out or expired) and opens the account page. Chips
-choose Songs or Releases and MP3 only. A request that needs the site session
+(green: signed in, red: signed out or expired) and opens the account page. Like
+Player and Train's pages, it paints no fill of its own: the app's scene gradient
+shows through, and the search form (chips for Songs or Releases and MP3 only,
+the fields and the search action) sits in one glass card as on Train. A request that needs the site session
 reports an expired session as a banner with **Sign in again**, not a dead end;
 the account page always offers sign-in. A Songs search runs beside the rest of
 the screen: Downloads, Pause and adding a found song stay live while it checks

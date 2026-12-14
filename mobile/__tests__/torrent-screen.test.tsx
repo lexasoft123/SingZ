@@ -8,7 +8,7 @@
  */
 import React from 'react'
 import TestRenderer, { act, type ReactTestInstance } from 'react-test-renderer'
-import { Alert, Keyboard, ScrollView } from 'react-native'
+import { Alert, Keyboard, ScrollView, StyleSheet } from 'react-native'
 import type { TorrentRequest, TorrentResult, TorrentTransport } from '../../src/shared/torrent'
 import { serializeSiteRequests } from '../../src/shared/torrent-song-session'
 import { i18nSetLocale } from '../src/gen/training-lib'
@@ -462,6 +462,88 @@ describe('torrent screen: regressions (red on the old screen)', () => {
     await press('Search', { tab: false })
     expect(askedOps('search')).toHaveLength(2)
     expect(alerts().map(textOf).join(' ')).toMatch(/Could not reach RuTracker/)
+  })
+
+  it('S14 the page paints no fill of its own, so the app scene gradient shows through', async () => {
+    await mountAs('idle')
+    // Every other route (Catalog, Train) is transparent over SceneBackgroundRoot;
+    // an opaque fill here made this the one flat-black page in the app.
+    const root = tree!.toJSON() as TestRenderer.ReactTestRendererJSON
+    expect(Array.isArray(root)).toBe(false)
+    const fill = StyleSheet.flatten(root.props.style)?.backgroundColor
+    expect(fill === undefined || fill === 'transparent').toBe(true)
+  })
+
+  it('S15 the search controls sit in one card and a release row ends in a chevron, not a seeders stat', async () => {
+    await mountAs('idle')
+    const flat = (n: ReactTestInstance): Record<string, unknown> =>
+      (StyleSheet.flatten(n.props.style) ?? {}) as Record<string, unknown>
+    const ancestors = (n: ReactTestInstance): ReactTestInstance[] => {
+      const out: ReactTestInstance[] = []
+      for (let p = n.parent; p; p = p.parent) out.push(p)
+      return out
+    }
+    // the card is the glass panel (26 radius, 16 padding) holding chips, fields and the action
+    const panelOf = (n: ReactTestInstance): ReactTestInstance | undefined =>
+      ancestors(n).find(a => flat(a).borderRadius === 26 && flat(a).padding === 16)
+    const inPanel = (): void => {
+      const toolbar = tree!.root.findAll(n => n.props.accessibilityRole === 'toolbar')[0]
+      const input = tree!.root.findAll(n => typeof n.props.onChangeText === 'function')[0]
+      const action = find(/^Find song$|^Search$/, { tab: false }).node
+      expect(panelOf(toolbar)).toBeDefined()
+      expect(panelOf(input)).toBe(panelOf(toolbar))
+      expect(panelOf(action)).toBe(panelOf(toolbar))
+    }
+    inPanel()
+    await press('Releases')
+    inPanel()
+    await type('Artist or song title', 'creedence clearwater revival')
+    await press('Search', { tab: false })
+    const release = find(exact(firstReleaseTitle)).node
+    const rowText = textOf(release)
+    // seeders move into the meta line, like the song rows
+    expect(rowText).toMatch(/ · Seeders: \d+/)
+    // the old trailing stat read "480" over "seeders" (text "480seeders")
+    expect(rowText).not.toMatch(/\d\s*seeders/)
+    // the trailing control is the decorative chevron
+    const chevron = release.findAll(n => (n.type as unknown) === 'Text' && textOf(n) === '\u203A')[0]
+    expect(chevron).toBeDefined()
+    expect(chevron.props.accessible).toBe(false)
+    expect(chevron.props.importantForAccessibility).toBe('no')
+  })
+
+  it('S16 the chip row survives a mode switch, wraps, and the running search stays in the card', async () => {
+    await mountAs('songs-results', { holdFilesAfter: 3 })
+    const toolbar = (): ReactTestInstance =>
+      tree!.root.findAll(n => typeof n.type === 'string' && n.props.accessibilityRole === 'toolbar')[0]
+    const flat = (n: ReactTestInstance): Record<string, unknown> =>
+      (StyleSheet.flatten(n.props.style) ?? {}) as Record<string, unknown>
+    // long labels (es-419, pt-BR, fil) must wrap inside the card, not overhang it
+    expect(flat(toolbar()).flexWrap).toBe('wrap')
+    // switching mode swaps only the form: the toolbar updates in place. A fiber
+    // that is neither the old one nor its alternate means React remounted it
+    // (and a screen reader lost its focus on the chip just pressed).
+    type Fiber = { alternate: Fiber | null }
+    const fiber = (): Fiber => (toolbar() as unknown as { _fiber: Fiber })._fiber
+    const same = (a: Fiber, b: Fiber): boolean => a === b || a.alternate === b
+    const before = fiber()
+    expect(before).toBeTruthy()
+    await press('Releases')
+    expect(same(fiber(), before)).toBe(true)
+    await press('Songs')
+    expect(same(fiber(), before)).toBe(true)
+    // while a search runs, its progress takes the action's place in the same card
+    await findSong()
+    const stop = find(/Stop search/).node
+    const panelOf = (n: ReactTestInstance): ReactTestInstance | undefined => {
+      for (let p = n.parent; p; p = p.parent)
+        if (flat(p).borderRadius === 26 && flat(p).padding === 16) return p
+      return undefined
+    }
+    expect(panelOf(stop)).toBeDefined()
+    expect(panelOf(stop)).toBe(panelOf(toolbar()))
+    engine.open()
+    await settle()
   })
 
   it('S12 back inside the picker closes the picker, not the screen', async () => {
