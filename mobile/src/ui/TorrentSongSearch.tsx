@@ -1,138 +1,175 @@
-import React, { useState } from 'react'
-import { Keyboard, Pressable, StyleSheet, Text, TextInput, View } from 'react-native'
-import type { TorrentFlow, TorrentViewState } from '../../../src/shared/torrent'
-import { C } from './bits'
-const size = (bytes: number): string =>
-  bytes >= 1e6 ? (bytes / 1e6).toFixed(1) + ' MB' : Math.ceil(bytes / 1000) + ' KB'
+import React, { useRef } from 'react'
+import { ActivityIndicator, Text, View } from 'react-native'
+import type { TextInput } from 'react-native'
+import { PrimaryAction, RoundAction, useNativeTheme } from '@singz/ui/native'
+import type { TorrentSongSessionState } from '../../../src/shared/torrent-song-session'
+import type { TorrentSongMatch } from '../../../src/shared/torrent-song-search'
+import { SearchGlyph } from './bits'
+import { KIT } from './tokens'
+import {
+  CheckGlyph,
+  KitCard,
+  KitField,
+  KitFieldGroup,
+  KitPill,
+  KitProgress,
+  PlusGlyph,
+  useKitText
+} from './TorrentKit'
+import { formatTorrentSize, jobKey } from './TorrentModel'
+import { tt } from './TorrentStrings'
+
 export default function TorrentSongSearch({
-  flow,
-  state
+  songs,
+  artist,
+  title,
+  onArtist,
+  onTitle,
+  onSearch,
+  onMore,
+  onStop,
+  queued,
+  adding,
+  addDisabled,
+  onAdd
 }: {
-  flow: TorrentFlow | null
-  state: TorrentViewState
+  songs: TorrentSongSessionState
+  artist: string
+  title: string
+  onArtist: (v: string) => void
+  onTitle: (v: string) => void
+  onSearch: () => void
+  onMore: () => void
+  onStop: () => void
+  queued: Set<string>
+  adding: string | null
+  addDisabled: boolean
+  onAdd: (match: TorrentSongMatch) => void
 }): React.JSX.Element {
-  const [artist, setArtist] = useState(state.songArtist),
-    [title, setTitle] = useState(state.songTitle)
-  const search = (): void => {
-    if (!artist.trim() || !title.trim() || state.busy) return
-    Keyboard.dismiss()
-    void flow?.searchSong(artist, title)
-  }
-  const progress = state.songProgress
-  const button = (label: string, action: () => void, disabled = state.busy) => (
-    <Pressable
-      accessibilityRole="button"
-      disabled={disabled}
-      onPress={action}
-      style={[s.button, disabled && { opacity: 0.4 }]}
-    >
-      <Text style={s.buttonText}>{label}</Text>
-    </Pressable>
-  )
+  const theme = useNativeTheme(),
+    text = useKitText(),
+    titleRef = useRef<TextInput>(null),
+    { progress, matches, searching } = songs,
+    checked = progress?.checked ?? 0,
+    known = progress?.known ?? 0,
+    stageTitle =
+      !progress || progress.stage === 'releases'
+        ? tt('torrent.song.findingReleases')
+        : tt('torrent.phone.song.checked', { checked, known }),
+    caption = progress
+      ? tt(progress.stopped ? 'torrent.song.progressStopped' : 'torrent.song.progress', {
+          checked,
+          known,
+          matches: matches.length
+        })
+      : ''
   return (
-    <View style={s.body}>
-      <Text style={s.hint}>
-        Enter the artist and song. Matching tracks appear here, including songs inside albums and
-        discographies.
-      </Text>
-      <TextInput
-        accessibilityLabel="Artist"
-        placeholder="Artist, for example Joe Cocker"
-        placeholderTextColor={C.dim}
-        value={artist}
-        onChangeText={setArtist}
-        editable={!state.busy}
-        autoCorrect={false}
-        autoCapitalize="none"
-        maxLength={195}
-        style={s.input}
-        returnKeyType="next"
-      />
-      <TextInput
-        accessibilityLabel="Song title"
-        placeholder="Song title, for example First We Take Manhattan"
-        placeholderTextColor={C.dim}
-        value={title}
-        onChangeText={setTitle}
-        editable={!state.busy}
-        autoCorrect={false}
-        autoCapitalize="none"
-        maxLength={200}
-        style={s.input}
-        returnKeyType="search"
-        onSubmitEditing={search}
-      />
-      {button('Find song', search, state.busy || !artist.trim() || !title.trim())}
-      <Text style={s.hint}>
-        Search checks torrent file lists. Audio downloads when you add a track to the queue.
-      </Text>
-      {progress && (
-        <Text accessibilityRole="text" style={s.hint}>
-          {state.busy && progress.stage === 'releases'
-            ? 'Finding artist releases…'
-            : (progress.stopped ? 'Search stopped. ' : '') +
-              'Checked ' +
-              progress.checked +
-              ' of ' +
-              progress.known +
-              ' loaded releases.'}{' '}
-          {state.songMatches.length} matching tracks · Most seeders first
-        </Text>
+    <View style={{ gap: 12 }}>
+      <KitFieldGroup>
+        <KitField
+          value={artist}
+          onChangeText={onArtist}
+          label={tt('torrent.song.artistLabel')}
+          placeholder={tt('torrent.song.artistLabel')}
+          maxLength={195}
+          returnKeyType="next"
+          blurOnSubmit={false}
+          onSubmit={() => titleRef.current?.focus()}
+        />
+        <KitField
+          inputRef={titleRef}
+          value={title}
+          onChangeText={onTitle}
+          label={tt('torrent.song.titleLabel')}
+          placeholder={tt('torrent.song.titleLabel')}
+          maxLength={200}
+          returnKeyType="search"
+          onSubmit={onSearch}
+        />
+      </KitFieldGroup>
+      {searching ? (
+        <KitCard>
+          <View style={{ flex: 1, gap: 10 }}>
+            <Text style={text.title}>{stageTitle}</Text>
+            <KitProgress value={known ? checked / known : 0} label={stageTitle} />
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+              <ActivityIndicator size="small" color={theme.accent} />
+              <Text style={[text.meta, { flex: 1 }]}>
+                {tt('torrent.phone.song.matches', { n: matches.length })}
+              </Text>
+              <KitPill
+                label={progress?.stopped ? tt('torrent.song.stopping') : tt('torrent.song.stop')}
+                onPress={onStop}
+                disabled={!!progress?.stopped}
+              />
+            </View>
+          </View>
+        </KitCard>
+      ) : (
+        <PrimaryAction
+          label={tt('torrent.song.find')}
+          icon={<SearchGlyph color={theme.accentInk} />}
+          onPress={onSearch}
+          disabled={!artist.trim() || !title.trim()}
+        />
       )}
-      {state.busy &&
-        progress &&
-        button(
-          progress.stopped ? 'Stopping search…' : 'Stop search',
-          () => flow?.cancelSongSearch(),
-          progress.stopped
-        )}
-      {state.songMatches.slice(0, 100).map(match => (
-        <View key={match.release.id + '-' + match.file.index} style={s.card}>
-          <Text style={s.name}>{match.file.name}</Text>
-          <Text style={s.hint}>
-            {size(match.file.size)} · {match.release.seeders} seeders
+      {progress === null && !searching && (
+        <Text style={text.hint}>{tt('torrent.phone.song.hint')}</Text>
+      )}
+      {!searching && progress && <Text style={text.caption}>{caption}</Text>}
+      {matches.slice(0, 100).map(match => {
+        const key = jobKey(match.release.id, match.file.index),
+          inQueue = queued.has(key),
+          name = match.file.name
+        return (
+          <KitCard
+            key={key}
+            trailing={
+              inQueue ? (
+                <CheckGlyph color={KIT.success} />
+              ) : adding === key ? (
+                <ActivityIndicator color={theme.accent} />
+              ) : (
+                <RoundAction
+                  size={44}
+                  backgroundColor={theme.accent}
+                  icon={<PlusGlyph color={theme.accentInk} />}
+                  label={tt('torrent.song.addAria', { name })}
+                  onPress={() => onAdd(match)}
+                  disabled={addDisabled}
+                />
+              )
+            }
+          >
+            <View style={{ flex: 1, gap: 3 }}>
+              <Text numberOfLines={2} style={text.title}>
+                {name}
+              </Text>
+              <Text style={text.meta}>
+                {tt('torrent.song.sizeSeeders', {
+                  size: formatTorrentSize(match.file.size),
+                  n: match.release.seeders
+                })}
+              </Text>
+              <Text numberOfLines={1} style={text.caption}>
+                {match.release.title}
+              </Text>
+              {inQueue && <Text style={text.ok}>{tt('torrent.song.inDownloads')}</Text>}
+            </View>
+          </KitCard>
+        )
+      })}
+      {matches.length > 100 && <Text style={text.caption}>{tt('torrent.song.capped', { n: 100 })}</Text>}
+      {!searching && progress && matches.length === 0 && (
+        <KitCard>
+          <Text style={[text.hint, { flex: 1 }]}>
+            {tt(progress.hasMore ? 'torrent.song.noMatchesMore' : 'torrent.song.noMatchesDone')}
           </Text>
-          <Text style={s.path}>{match.file.path}</Text>
-          <Text style={s.hint}>{match.release.title}</Text>
-          {button('Add to queue: ' + match.file.name, () => void flow?.queueSong(match))}
-        </View>
-      ))}
-      {state.songMatches.length > 100 && (
-        <Text style={s.hint}>
-          Showing the first 100 matches. Use a more specific song title to narrow the results.
-        </Text>
+        </KitCard>
       )}
-      {!state.busy && progress && !state.songMatches.length && (
-        <Text style={s.hint}>
-          No matching tracks in the checked releases.
-          {progress.hasMore
-            ? ' Continue searching more releases.'
-            : ' Try another artist spelling or All formats.'}
-        </Text>
+      {!searching && progress?.hasMore && (
+        <KitPill stretch tone="link" label={tt('torrent.song.searchMore')} onPress={onMore} />
       )}
-      {!state.busy &&
-        progress?.hasMore &&
-        button(
-          'Search more releases',
-          () => void flow?.searchSong(state.songArtist, state.songTitle, true)
-        )}
     </View>
   )
 }
-const s = StyleSheet.create({
-  body: { gap: 12 },
-  hint: { color: C.dim, fontSize: 13, lineHeight: 19 },
-  name: { color: C.text, fontSize: 16, fontWeight: '600' },
-  path: { color: C.dim, fontSize: 12, lineHeight: 18 },
-  input: {
-    borderWidth: 1,
-    borderColor: C.hairline,
-    borderRadius: 12,
-    padding: 14,
-    color: C.text,
-    fontSize: 16
-  },
-  card: { borderWidth: 1, borderColor: C.hairline, borderRadius: 12, padding: 14, gap: 10 },
-  button: { borderRadius: 10, padding: 14, alignItems: 'center', backgroundColor: C.amber },
-  buttonText: { color: C.bg, fontSize: 14, fontWeight: '600' }
-})

@@ -1,34 +1,41 @@
-import React, { useEffect, useRef, useState } from 'react'
-import {
-  ActivityIndicator,
-  Keyboard,
-  Platform,
-  Pressable,
-  ScrollView,
-  StyleSheet,
-  Text,
-  TextInput,
-  View
-} from 'react-native'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
+import { ActivityIndicator, Keyboard, Platform, ScrollView, StyleSheet, View } from 'react-native'
 import { useNavigation, usePreventRemove } from '@react-navigation/native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
+import { GlassHeader, HeaderAction, useNativeTheme } from '@singz/ui/native'
 import {
-  TORRENT_FILENAME_SEARCH_ENABLED,
   TorrentFlow,
   type TorrentImport,
+  type TorrentJob,
+  type TorrentRelease,
+  type TorrentTransport,
   type TorrentViewState
 } from '../../../src/shared/torrent'
-import { torrentRequest } from '../torrent'
-import { C } from './bits'
+import type { TorrentSongMatch } from '../../../src/shared/torrent-song-search'
+import {
+  TorrentSongSession,
+  serializeSiteRequests,
+  type TorrentSongSessionState
+} from '../../../src/shared/torrent-song-session'
+import { useLocale } from '../i18n'
+import { torrentBackgroundKey, torrentTransport } from '../torrent'
+import { Seg } from './bits'
+import { TEST } from './testhooks'
+import { KIT } from './tokens'
+import TorrentAccount from './TorrentAccount'
+import { TorrentFilePicker, TorrentFilePickerFooter } from './TorrentFilePicker'
 import TorrentDownloads from './TorrentDownloads'
+import { KitChip, KitNotice, PersonGlyph } from './TorrentKit'
+import { jobKey, queuedKeys } from './TorrentModel'
+import TorrentReleaseSearch from './TorrentReleaseSearch'
 import TorrentSongSearch from './TorrentSongSearch'
-import type { TorrentJob } from '../../../src/shared/torrent'
-const fmt = (n: number): string =>
-  n >= 1e9
-    ? (n / 1e9).toFixed(1) + ' GB'
-    : n >= 1e6
-      ? (n / 1e6).toFixed(1) + ' MB'
-      : Math.max(0, Math.round(n / 1e3)) + ' KB'
+import { describeTorrentError, tt } from './TorrentStrings'
+import type { TorrentFixtureScenario } from './TorrentFixture'
+
+type Tab = 'search' | 'downloads'
+type Page = 'main' | 'account'
+type Kind = 'song' | 'release'
+
 export default function TorrentScreen({
   onClose,
   onImport
@@ -36,15 +43,44 @@ export default function TorrentScreen({
   onClose: () => void
   onImport: (file: TorrentImport) => void
 }): React.JSX.Element {
+  useLocale()
+  const theme = useNativeTheme()
   const insets = useSafeAreaInsets()
   const navigation = useNavigation()
   const consuming = useRef(false)
   const [importing, setImporting] = useState(false)
   const [imported, setImported] = useState<TorrentImport | null>(null)
+  const [importingKey, setImportingKey] = useState<string | null>(null)
   const onImportRef = useRef(onImport)
   onImportRef.current = onImport
   const importLocked = importing && imported === null
-  usePreventRemove(importLocked, () => {})
+
+  const flowRef = useRef<TorrentFlow | null>(null),
+    songsRef = useRef<TorrentSongSession | null>(null),
+    mounted = useRef(false)
+  const [state, setState] = useState<TorrentViewState | null>(null)
+  const [songState, setSongState] = useState<TorrentSongSessionState | null>(null)
+  const [ready, setReady] = useState(false)
+  const [tab, setTab] = useState<Tab>('search')
+  const [page, setPage] = useState<Page>('main')
+  const [kind, setKind] = useState<Kind>('song')
+  const [artist, setArtist] = useState(''),
+    [title, setTitle] = useState(''),
+    [query, setQuery] = useState(''),
+    [filter, setFilter] = useState('')
+  const [adding, setAdding] = useState<string | null>(null)
+  const [notice, setNotice] = useState<'added' | null>(null)
+  const [dismissedError, setDismissedError] = useState<string | null>(null)
+  const [signInUnfinished, setSignInUnfinished] = useState(false)
+  const importRef = useRef<(job?: TorrentJob) => Promise<void>>(async () => {})
+
+  const pickerOpen =
+    state?.view === 'files' && !!state.listing && tab === 'search' && page === 'main'
+  usePreventRemove(importLocked || page === 'account' || pickerOpen, () => {
+    if (importLocked) return
+    if (page === 'account') setPage('main')
+    else if (pickerOpen) flowRef.current?.back()
+  })
   useEffect(() => {
     navigation.setOptions({ gestureEnabled: !importLocked })
   }, [navigation, importLocked])
@@ -52,443 +88,412 @@ export default function TorrentScreen({
   useEffect(() => {
     if (imported) onImportRef.current(imported)
   }, [imported])
-  const ref = useRef<TorrentFlow | null>(null),
-    mounted = useRef(false)
-  const [state, setState] = useState<TorrentViewState | null>(null)
-  const [query, setQuery] = useState(''),
-    [filter, setFilter] = useState('')
+
+  const transport = useMemo<TorrentTransport>(() => {
+    if (__DEV__ && TEST?.torrentFixture) {
+      const fixture = require('./TorrentFixture') as typeof import('./TorrentFixture')
+      // Wrapped like the real transport, so tests and screenshots exercise the same FIFO.
+      return serializeSiteRequests(
+        fixture.createFixtureTransport(TEST.torrentFixture as TorrentFixtureScenario)
+      )
+    }
+    return torrentTransport
+  }, [])
+
   useEffect(() => {
     mounted.current = true
-    const flow = new TorrentFlow(torrentRequest, 'mp3')
-    ref.current = flow
-    const off = flow.subscribe(() => setState(flow.state))
+    const flow = new TorrentFlow(transport, 'mp3')
+    const songs = new TorrentSongSession(transport)
+    flowRef.current = flow
+    songsRef.current = songs
+    const offFlow = flow.subscribe(() => setState(flow.state))
+    const offSongs = songs.subscribe(() => setSongState(songs.state))
     setState(flow.state)
-    void flow.initialize()
+    setSongState(songs.state)
+    void flow.initialize().then(() => {
+      if (!mounted.current) return
+      setReady(true)
+      if (__DEV__ && TEST?.torrentFixture && TEST.torrentFixtureScript !== false) {
+        const fixture = require('./TorrentFixture') as typeof import('./TorrentFixture')
+        void fixture.fixtureScript(TEST.torrentFixture as TorrentFixtureScenario)({
+          flow,
+          songs,
+          setTab,
+          setKind,
+          setArtist,
+          setTitle,
+          setQuery,
+          importSong: job => void importRef.current(job)
+        })
+      }
+    })
     return () => {
       mounted.current = false
-      off()
+      offFlow()
+      offSongs()
       flow.dispose()
-      ref.current = null
+      songs.dispose()
+      flowRef.current = null
+      songsRef.current = null
     }
-  }, [])
-  const flow = ref.current,
-    selected = state?.listing?.files.find(f => f.index === state.selected)
-  const button = (
-    label: string,
-    action: () => void,
-    primary = false,
-    disabled = false
-  ): React.JSX.Element => (
-    <Pressable
-      accessibilityRole="button"
-      disabled={disabled}
-      onPress={action}
-      style={[s.button, primary && s.primary, disabled && s.disabled]}
-    >
-      <Text style={[s.buttonText, primary && s.primaryText]}>{label}</Text>
-    </Pressable>
-  )
-  const search = (): void => {
-    if (!query.trim() || state?.busy) return
-    Keyboard.dismiss()
-    void flow?.search(query)
-  }
+  }, [transport])
+
+  const flow = flowRef.current,
+    songs = songsRef.current
+  const queued = useMemo(() => (state ? queuedKeys(state.queue) : new Set<string>()), [state])
+
   const importSong = async (job?: TorrentJob): Promise<void> => {
     if (consuming.current) return
     consuming.current = true
     setImporting(true)
-    const file = await ref.current?.consume(job)
+    setImportingKey(job ? jobKey(job.release, job.index) : null)
+    const file = await flowRef.current?.consume(job)
     consuming.current = false
     if (!mounted.current) return
     if (file) setImported(file)
-    else setImporting(false)
+    else {
+      setImporting(false)
+      setImportingKey(null)
+    }
   }
-  return (
-    <View style={[s.root, { paddingTop: insets.top, paddingBottom: insets.bottom }]}>
-      <View style={s.nav}>
-        {button(
-          state?.view === 'files' ? '‹ Releases' : '‹ Library',
-          () => {
-            if (!consuming.current) state?.view === 'files' ? flow?.back() : onClose()
-          },
-          false,
-          importLocked
-        )}
-        <Text style={s.navTitle}>Add song</Text>
-        {button('Account', () => flow?.account(), false, !!state?.busy)}
-      </View>
-      <View style={s.tabs}>
-        {button('Find songs', () => flow?.browse(), false, !!state?.busy)}
-        {button(
-          'Downloads (' + (state?.queue.downloads.length ?? 0) + ')',
-          () => flow?.downloads(),
-          false,
-          !!state?.busy
-        )}
-      </View>
-      <ScrollView
-        contentContainerStyle={s.body}
-        automaticallyAdjustKeyboardInsets
-        keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
-        keyboardShouldPersistTaps="handled"
+  importRef.current = importSong
+
+  const signIn = async (): Promise<void> => {
+    const f = flowRef.current
+    if (!f) return
+    setSignInUnfinished(false)
+    songsRef.current?.stop() // free the single site slot
+    await f.connect()
+    const after = flowRef.current?.state
+    if (!mounted.current || !after) return
+    if (after.connected && !after.error) {
+      setDismissedError(null)
+      songsRef.current?.clearError()
+    } else if (!after.connected && !after.error) setSignInUnfinished(true)
+  }
+  const signOut = (): void => {
+    songsRef.current?.reset()
+    void flowRef.current?.logout()
+  }
+  const selectTab = (next: Tab): void => {
+    setTab(next)
+    setNotice(null)
+  }
+  // The keyboard's Search key reaches these too, past the buttons' own
+  // disabled states: an empty field must not become a site request (MP3 mode
+  // would send ' mp3'), and a running batch is not restarted by Enter.
+  const searchSongs = (): void => {
+    Keyboard.dismiss()
+    if (!artist.trim() || !title.trim() || songState?.searching) return
+    if (songs && state) void songs.search(artist, title, state.format)
+  }
+  const searchReleases = (): void => {
+    Keyboard.dismiss()
+    if (!query.trim() || state?.busy) return
+    void flow?.search(query)
+  }
+  const chooseRelease = (release: TorrentRelease): void => {
+    Keyboard.dismiss()
+    setFilter('')
+    void flow?.choose(release)
+  }
+  const selectFile = (index: number): void => {
+    Keyboard.dismiss()
+    flow?.select(index)
+  }
+  const addMatch = async (match: TorrentSongMatch): Promise<void> => {
+    const f = flowRef.current
+    if (!f || f.state.busy) return
+    Keyboard.dismiss()
+    setAdding(jobKey(match.release.id, match.file.index))
+    await f.queueSong(match) // waits its turn behind the search's in-flight site request
+    if (!mounted.current) return
+    setAdding(null)
+    if (!f.state.error) setNotice('added')
+  }
+  const addFromPicker = async (): Promise<void> => {
+    const f = flowRef.current
+    if (!f) return
+    Keyboard.dismiss()
+    await f.download()
+    if (mounted.current && !f.state.error) setNotice('added')
+  }
+  const toggleFormat = (): void => {
+    if (!state) return
+    songs?.reset()
+    flow?.setFormat(state.format === 'mp3' ? 'all' : 'mp3')
+  }
+
+  const connected = !!state?.connected
+  const signInJobError = state?.queue.downloads.find(
+    j => j.error && describeTorrentError(j.error).signIn
+  )?.error
+  const rawError = state?.error ?? songState?.error ?? signInJobError ?? null
+  const described = rawError ? describeTorrentError(rawError) : null
+  // A dismissal covers one occurrence: every request clears the error first,
+  // so the same failure coming back after a retry is shown again.
+  useEffect(() => {
+    if (!rawError) setDismissedError(null)
+  }, [rawError])
+
+  const back = (): void => {
+    if (consuming.current || importLocked) return
+    if (page === 'account') setPage('main')
+    else if (pickerOpen) flow?.back()
+    else onClose()
+  }
+  const header =
+    page === 'account'
+      ? { title: tt('torrent.dialog.account'), back: tt('torrent.account.back') }
+      : pickerOpen
+        ? {
+            title: tt('torrent.release.filesLabel'),
+            subtitle: state?.listing?.name,
+            back: tt('torrent.phone.back.releases')
+          }
+        : { title: tt('torrent.phone.title'), back: tt('torrent.phone.back.library') }
+  const accountAction =
+    page === 'main' && !pickerOpen ? (
+      <HeaderAction
+        label={tt('torrent.dialog.account')}
+        onPress={() => setPage('account')}
+        disabled={importLocked}
       >
-        {state?.error && (
-          <Text accessibilityRole="alert" style={s.error}>
-            {state.error}
-          </Text>
+        <PersonGlyph color={theme.accent} />
+        <View
+          style={[
+            s.dot,
+            {
+              backgroundColor:
+                connected && !described?.signIn ? KIT.success : theme.danger
+            }
+          ]}
+        />
+      </HeaderAction>
+    ) : undefined
+
+  const downloadsLabel =
+    state && state.queue.downloads.length > 0
+      ? tt('torrent.phone.tab.downloadsCount', { n: state.queue.downloads.length })
+      : tt('torrent.dialog.downloads')
+  const tabs = (
+    <View
+      pointerEvents={importLocked ? 'none' : 'auto'}
+      style={importLocked ? s.locked : undefined}
+    >
+      <Seg
+        segments={[
+          { key: 'search', label: tt('torrent.phone.tab.search') },
+          { key: 'downloads', label: downloadsLabel }
+        ]}
+        active={tab}
+        onSelect={key => selectTab(key as Tab)}
+      />
+    </View>
+  )
+
+  const notices = (): React.ReactNode => {
+    if (described && rawError !== dismissedError)
+      return (
+        <KitNotice
+          tone="danger"
+          text={described.text}
+          {...(described.signIn
+            ? {
+                action: {
+                  label: tt('torrent.account.signInAgain'),
+                  onPress: () => void signIn(),
+                  disabled: !!state?.busy
+                }
+              }
+            : {
+                onDismiss: () => setDismissedError(rawError),
+                dismissLabel: tt('torrent.phone.dismiss')
+              })}
+        />
+      )
+    if (signInUnfinished && !connected)
+      return <KitNotice tone="info" text={tt('torrent.account.notFinished')} />
+    if (notice === 'added' && tab === 'search')
+      return (
+        <KitNotice
+          tone="info"
+          text={tt(torrentBackgroundKey('added'))}
+          action={{
+            label: tt('torrent.dialog.viewDownloads'),
+            onPress: () => selectTab('downloads')
+          }}
+        />
+      )
+    return null
+  }
+
+  const searchBody = (): React.ReactNode => {
+    if (!state || !songState) return null
+    if (!connected)
+      return (
+        <TorrentAccount
+          connected={false}
+          busy={state.busy}
+          onSignIn={() => void signIn()}
+          onSignOut={signOut}
+        />
+      )
+    if (pickerOpen)
+      return (
+        <TorrentFilePicker
+          state={state}
+          filter={filter}
+          onFilter={setFilter}
+          queued={queued}
+          onSelect={selectFile}
+        />
+      )
+    return (
+      <>
+        <View
+          accessibilityRole="toolbar"
+          accessibilityLabel={tt('torrent.search.kindLabel')}
+          style={s.chips}
+        >
+          <KitChip
+            label={tt('torrent.search.kindSongs')}
+            selected={kind === 'song'}
+            onPress={() => setKind('song')}
+          />
+          <KitChip
+            label={tt('torrent.search.kindReleases')}
+            selected={kind === 'release'}
+            onPress={() => setKind('release')}
+          />
+          <View style={s.grow} />
+          <KitChip
+            label={tt('torrent.phone.format.mp3Only')}
+            selected={state.format === 'mp3'}
+            disabled={state.busy}
+            onPress={toggleFormat}
+          />
+        </View>
+        {kind === 'song' ? (
+          <TorrentSongSearch
+            songs={songState}
+            artist={artist}
+            title={title}
+            onArtist={setArtist}
+            onTitle={setTitle}
+            onSearch={searchSongs}
+            onMore={() => void songs?.more()}
+            onStop={() => songs?.stop()}
+            queued={queued}
+            adding={adding}
+            addDisabled={state.busy}
+            onAdd={match => void addMatch(match)}
+          />
+        ) : (
+          <TorrentReleaseSearch
+            state={state}
+            query={query}
+            onQuery={setQuery}
+            onSearch={searchReleases}
+            onMore={() => void flow?.search(state.query, true)}
+            onChoose={chooseRelease}
+          />
         )}
-        {(!state || state.busy) && (
-          <ActivityIndicator color={C.amber} accessibilityLabel="Working" />
-        )}
-        {state?.view === 'account' ? (
-          <View style={s.section}>
-            <Text style={s.eyebrow}>RuTracker account</Text>
-            <Text style={s.title}>
-              {state.connected ? 'Connected to RuTracker' : 'Bring your account'}
-            </Text>
-            <Text style={s.hint}>
-              {state.connected
-                ? 'Return to search, or sign out to switch accounts.'
-                : 'Sign in on the RuTracker website inside SingZ. Your password stays with the site.'}
-            </Text>
-            {!state.connected &&
-              button('Sign in to RuTracker', () => void flow?.connect(), true, state.busy)}
-            {state.connected && (
-              <>
-                {button('Back to search', () => flow?.back(), false, state.busy)}
-                {button('Sign out', () => void flow?.logout(), false, state.busy)}
-              </>
-            )}
-          </View>
-        ) : state?.view === 'download' ? (
+      </>
+    )
+  }
+
+  const body = (): React.ReactNode => {
+    if (!state || !songState || !ready)
+      return (
+        <View style={s.center}>
+          <ActivityIndicator color={theme.accent} accessibilityLabel={tt('torrent.dialog.working')} />
+        </View>
+      )
+    if (page === 'account')
+      return (
+        <>
+          {/* a failed sign-in or sign-out started here; the page's own
+              button is the sign-in, so the notice only reports */}
+          {described && rawError !== dismissedError && (
+            <KitNotice
+              tone="danger"
+              text={described.text}
+              onDismiss={() => setDismissedError(rawError)}
+              dismissLabel={tt('torrent.phone.dismiss')}
+            />
+          )}
+          <TorrentAccount
+            connected={connected}
+            busy={state.busy}
+            onSignIn={() => void signIn()}
+            onSignOut={signOut}
+          />
+        </>
+      )
+    return (
+      <>
+        {pickerOpen ? null : tabs}
+        {notices()}
+        {tab === 'downloads' ? (
           <TorrentDownloads
             queue={state.queue}
             busy={state.busy}
+            importingKey={importingKey}
             onPause={() => void flow?.control('pause')}
             onResume={() => void flow?.control('resume')}
             onRemove={job => void flow?.remove(job)}
             onAdd={job => void importSong(job)}
-            onBrowse={() => flow?.browse()}
           />
-        ) : state?.view === 'files' && state.listing ? (
-          <View style={s.section}>
-            <Text style={s.eyebrow}>Choose one song</Text>
-            <Text style={s.title}>{state.listing.name}</Text>
-            <Text style={s.hint}>
-              {fmt(state.listing.total)} release · {state.release?.seeders ?? 0} seeders
-            </Text>
-            <TextInput
-              accessibilityLabel="Find a song in this release"
-              placeholder="Find a song in this release"
-              placeholderTextColor={C.dim}
-              value={filter}
-              onChangeText={setFilter}
-              autoCorrect={false}
-              autoCapitalize="none"
-              returnKeyType="done"
-              onSubmitEditing={Keyboard.dismiss}
-              style={s.input}
-            />
-            {state.listing.files
-              .filter(file =>
-                filter
-                  .trim()
-                  .toLocaleLowerCase()
-                  .split(/\s+/)
-                  .every(word => (file.path + ' ' + file.name).toLocaleLowerCase().includes(word))
-              )
-              .map(file => (
-                <Pressable
-                  key={file.index}
-                  accessibilityRole="radio"
-                  accessibilityState={{
-                    checked: state.selected === file.index,
-                    disabled: state.busy
-                  }}
-                  disabled={state.busy}
-                  onPress={() => {
-                    Keyboard.dismiss()
-                    flow?.select(file.index)
-                  }}
-                  style={s.file}
-                >
-                  <Text style={[s.radio, state.selected === file.index && s.selected]}>
-                    {state.selected === file.index ? '◉' : '○'}
-                  </Text>
-                  <View style={s.grow}>
-                    <Text style={[s.fileName, state.selected === file.index && s.selected]}>
-                      {file.name}
-                    </Text>
-                    <Text style={s.path}>{file.path}</Text>
-                  </View>
-                  <Text style={s.size}>{fmt(file.size)}</Text>
-                </Pressable>
-              ))}
-            <View style={s.stats}>
-              <Text style={s.hint}>{selected ? '1 song selected' : 'Select one audio file'}</Text>
-              <Text style={s.fileName}>{selected ? fmt(selected.size) : '—'}</Text>
-            </View>
-            <Text style={s.hint}>The rest of the release stays unselected.</Text>
-            {button(
-              'Add to queue' + (selected ? ' · ' + fmt(selected.size) : ''),
-              () => void flow?.download(),
-              true,
-              state.busy || !selected
-            )}
-          </View>
-        ) : state ? (
-          <View style={s.section}>
-            <Text style={s.eyebrow}>Add song / RuTracker</Text>
-            <Text style={s.title}>Find your next song</Text>
-            <View style={s.tabs}>
-              {button(
-                'Songs',
-                () => flow?.setSearchKind('song'),
-                state.searchKind === 'song',
-                state.busy
-              )}
-              {button(
-                'Releases',
-                () => flow?.setSearchKind('release'),
-                state.searchKind === 'release',
-                state.busy
-              )}
-            </View>
-            <View style={s.tabs}>
-              {button('MP3', () => flow?.setFormat('mp3'), state.format === 'mp3', state.busy)}
-              {button(
-                'All formats',
-                () => flow?.setFormat('all'),
-                state.format === 'all',
-                state.busy
-              )}
-            </View>
-            <Text style={s.hint}>
-              {state.format === 'mp3'
-                ? 'Search MP3 releases for smaller downloads.'
-                : 'Include all supported audio formats, including FLAC.'}
-            </Text>
-            {state.searchKind === 'song' ? (
-              <TorrentSongSearch flow={flow} state={state} />
-            ) : (
-              <>
-                {TORRENT_FILENAME_SEARCH_ENABLED && (
-                  <View style={s.tabs}>
-                    {button(
-                      'Song filenames',
-                      () => flow?.setMode('filename'),
-                      state.mode === 'filename',
-                      state.busy
-                    )}
-                    {button(
-                      'Release titles',
-                      () => flow?.setMode('release'),
-                      state.mode === 'release',
-                      state.busy
-                    )}
-                  </View>
-                )}
-                <Text style={s.hint}>
-                  {state.mode === 'filename'
-                    ? 'Find torrents containing a matching song filename, even when the album title is different.'
-                    : 'Search release titles by artist, album, or song.'}
-                </Text>
-                <TextInput
-                  accessibilityLabel={
-                    state.mode === 'filename' ? 'Song filename' : 'Artist or song title'
-                  }
-                  placeholder={
-                    state.mode === 'filename'
-                      ? 'Song filename, for example Sonne'
-                      : 'Artist or song title'
-                  }
-                  placeholderTextColor={C.dim}
-                  value={query}
-                  onChangeText={setQuery}
-                  autoCorrect={false}
-                  autoCapitalize="none"
-                  onSubmitEditing={search}
-                  returnKeyType="search"
-                  maxLength={200}
-                  style={s.input}
-                />
-                {button('Search', search, true, state.busy || !query.trim())}
-                <View style={s.stats}>
-                  <Text style={s.hint}>{state.releases.length} releases</Text>
-                  <Text style={s.sort}>↓ Most seeders first</Text>
-                </View>
+        ) : (
+          searchBody()
+        )}
+      </>
+    )
+  }
 
-                {state.coverage && (
-                  <Text style={s.notice}>
-                    {state.coverage.indexedTorrents} torrents indexed
-                    {state.coverage.expectedTorrents !== null
-                      ? ' of ' + state.coverage.expectedTorrents
-                      : ''}
-                    .
-                    {!state.coverage.complete
-                      ? ' Coverage is incomplete; unindexed torrents may be missing.'
-                      : ''}
-                    {' Seeder counts are from the catalog snapshot.'}
-                  </Text>
-                )}
-                {state.releases.map(release => (
-                  <Pressable
-                    key={release.id}
-                    accessibilityRole="button"
-                    disabled={state.busy}
-                    onPress={() => {
-                      Keyboard.dismiss()
-                      setFilter(state.mode === 'filename' ? state.query : '')
-                      void flow?.choose(release)
-                    }}
-                    style={s.release}
-                  >
-                    <View style={s.grow}>
-                      <Text style={s.fileName}>{release.title}</Text>
-                      {release.matches?.map(file => (
-                        <Text key={file.index} style={s.path}>
-                          {file.path}
-                        </Text>
-                      ))}
-                      {release.matchCount && release.matchCount > (release.matches?.length ?? 0) ? (
-                        <Text style={s.path}>{release.matchCount} matching files</Text>
-                      ) : null}
-                      <Text style={s.path}>
-                        {release.size ? fmt(release.size) : 'Size listed in the torrent'}
-                      </Text>
-                    </View>
-                    <View>
-                      <Text style={s.seeders}>{release.seeders}</Text>
-                      <Text style={s.size}>seeders</Text>
-                    </View>
-                  </Pressable>
-                ))}
-                {!state.busy && state.query && state.releases.length === 0 && (
-                  <Text style={s.hint}>
-                    {state.mode === 'filename'
-                      ? 'No matching filenames in the indexed catalog.'
-                      : 'No releases found. Try an artist or album title.'}
-                  </Text>
-                )}
-                {state.hasMore &&
-                  button(
-                    'More releases',
-                    () => void flow?.search(state.query, true),
-                    false,
-                    state.busy
-                  )}
-              </>
-            )}
-          </View>
-        ) : null}
+  return (
+    <View
+      accessibilityState={{ busy: importLocked }}
+      style={[s.root, { backgroundColor: theme.bg, paddingTop: insets.top + 8 }]}
+    >
+      <View style={s.column}>
+        <GlassHeader
+          title={header.title}
+          subtitle={'subtitle' in header ? header.subtitle : undefined}
+          onBack={back}
+          backLabel={header.back}
+          trailing={accountAction}
+        />
+      </View>
+      <ScrollView
+        contentContainerStyle={s.content}
+        automaticallyAdjustKeyboardInsets
+        keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
+        keyboardShouldPersistTaps="handled"
+      >
+        {body()}
       </ScrollView>
+      {pickerOpen && state && <TorrentFilePickerFooter state={state} onAdd={() => void addFromPicker()} />}
     </View>
   )
 }
+
 const s = StyleSheet.create({
-  root: { flex: 1, backgroundColor: C.bg },
-  nav: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: 8
+  root: { flex: 1 },
+  column: { width: '100%', maxWidth: 780, alignSelf: 'center', paddingHorizontal: 20 },
+  content: {
+    width: '100%',
+    maxWidth: 780,
+    alignSelf: 'center',
+    paddingHorizontal: 20,
+    paddingTop: 10,
+    paddingBottom: 32,
+    gap: 12
   },
-  tabs: { flexDirection: 'row', gap: 10, paddingHorizontal: 20, paddingTop: 8 },
-  navTitle: { color: C.text, fontSize: 15, fontWeight: '600' },
-  body: { padding: 20, paddingBottom: 30 },
-  section: { gap: 12 },
-  eyebrow: {
-    fontSize: 11,
-    letterSpacing: 1.2,
-    textTransform: 'uppercase',
-    color: C.dim
-  },
-  title: {
-    color: C.text,
-    fontSize: 26,
-    fontWeight: '700',
-    letterSpacing: -0.7
-  },
-  hint: { fontSize: 13, color: C.dim, lineHeight: 19 },
-  input: {
-    borderWidth: 1,
-    borderColor: C.hairline,
-    borderRadius: 11,
-    color: C.text,
-    fontSize: 16,
-    padding: 13,
-    marginVertical: 5
-  },
-  button: {
-    minHeight: 44,
-    paddingHorizontal: 14,
-    paddingVertical: 12,
-    alignItems: 'center',
-    justifyContent: 'center',
-    borderRadius: 10
-  },
-  buttonText: { color: C.amber, fontSize: 14, fontWeight: '500' },
-  primary: { backgroundColor: C.amber },
-  primaryText: { color: C.amberInk, fontWeight: '700' },
-  disabled: { opacity: 0.4 },
-  error: { color: C.red, fontSize: 13, lineHeight: 19, paddingVertical: 10 },
-  release: {
-    flexDirection: 'row',
-    gap: 13,
-    alignItems: 'center',
-    paddingVertical: 16,
-    borderTopWidth: 1,
-    borderTopColor: C.hairline
-  },
-  grow: { flex: 1, minWidth: 0 },
-  fileName: { fontSize: 14, color: C.text, fontWeight: '500' },
-  path: { fontSize: 11, color: C.dim, marginTop: 5 },
-  size: { fontSize: 11, color: C.dim },
-  seeders: {
-    fontSize: 22,
-    color: C.amber,
-    textAlign: 'right',
-    fontVariant: ['tabular-nums']
-  },
-  stats: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    gap: 10,
-    alignItems: 'center',
-    marginTop: 18
-  },
-  sort: { fontSize: 12, color: C.amber },
-  file: {
-    flexDirection: 'row',
-    gap: 10,
-    alignItems: 'center',
-    borderBottomWidth: 1,
-    borderBottomColor: C.hairline,
-    paddingVertical: 15
-  },
-  radio: { fontSize: 20, color: C.dim },
-  selected: { color: C.amber },
-  percent: {
-    fontSize: 42,
-    color: C.text,
-    fontWeight: '500',
-    marginTop: 25,
-    fontVariant: ['tabular-nums']
-  },
-  rail: {
-    height: 6,
-    backgroundColor: C.btnBg,
-    borderRadius: 4,
-    overflow: 'hidden'
-  },
-  fill: { height: 6, backgroundColor: C.amber },
-  notice: {
-    fontSize: 13,
-    lineHeight: 19,
-    color: C.dim,
-    backgroundColor: C.sheet,
-    padding: 14,
-    borderRadius: 10,
-    marginVertical: 18
-  }
+  chips: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  grow: { flex: 1 },
+  center: { paddingVertical: 48, alignItems: 'center' },
+  locked: { opacity: 0.35 },
+  dot: { width: 9, height: 9, borderRadius: 5, position: 'absolute', top: 6, right: 6 }
 })

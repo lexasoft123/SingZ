@@ -1960,6 +1960,9 @@ export default function CatalogScreen({
        focused, so `active` is the second half of visible ownership. */
     if (!TEST || !isFocused || !active) return
     TEST.openSettings = onOpenSettings
+    // the song-download screen, the same way its catalog link opens it (a
+    // store build has no such route; TEST is null there anyway)
+    TEST.openTorrent = () => onOpenTorrent(file => presentAddRef.current(file))
     TEST.refresh = refresh
     TEST.openSample = openSample
     TEST.openProject = (dir: string) => {

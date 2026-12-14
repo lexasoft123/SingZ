@@ -1,109 +1,144 @@
 import React from 'react'
-import { Pressable, StyleSheet, Text, View } from 'react-native'
+import { Alert, Text, View } from 'react-native'
+import { RoundAction, useNativeTheme } from '@singz/ui/native'
+import { Icon } from '@singz/ui/native/icons'
 import type { TorrentJob, TorrentQueue } from '../../../src/shared/torrent'
-import { C } from './bits'
+import { torrentBackgroundKey } from '../torrent'
+import { CloseGlyph, TrashGlyph } from './bits'
+import { KitCard, KitPill, KitProgress, KitSection, useKitText } from './TorrentKit'
+import { formatTorrentSize, jobKey, jobStatusText, torrentJobPercent } from './TorrentModel'
+import { describeTorrentError, tt } from './TorrentStrings'
+
 export default function TorrentDownloads({
   queue,
   busy,
+  importingKey,
   onPause,
   onResume,
   onRemove,
-  onAdd,
-  onBrowse
+  onAdd
 }: {
   queue: TorrentQueue
   busy: boolean
+  importingKey: string | null
   onPause: () => void
   onResume: () => void
   onRemove: (job: TorrentJob) => void
   onAdd: (job: TorrentJob) => void
-  onBrowse: () => void
 }): React.JSX.Element {
-  const action = (label: string, run: () => void, primary = false) => (
-    <Pressable
-      accessibilityRole="button"
-      disabled={busy}
-      onPress={run}
-      style={[s.button, primary && s.primary, busy && { opacity: 0.4 }]}
-    >
-      <Text style={[s.buttonText, primary && { color: C.bg }]}>{label}</Text>
-    </Pressable>
-  )
-  const waiting = queue.downloads.filter(j => j.state !== 'complete'),
-    ready = queue.downloads.filter(j => j.state === 'complete')
+  const theme = useNativeTheme(),
+    text = useKitText(),
+    locked = busy || importingKey !== null,
+    waiting = queue.downloads.filter(j => j.state !== 'complete'),
+    ready = queue.downloads.filter(j => j.state === 'complete'),
+    confirmRemove = (j: TorrentJob): void =>
+      Alert.alert(tt('torrent.phone.remove.title'), tt('torrent.phone.remove.body', { name: j.name }), [
+        { text: tt('torrent.phone.remove.keep'), style: 'cancel' },
+        { text: tt('torrent.downloads.remove'), style: 'destructive', onPress: () => onRemove(j) }
+      ])
   return (
-    <View style={s.section}>
-      <Text style={s.title}>Downloads</Text>
-      <Text style={s.hint}>
-        One song downloads at a time. Completed files stay here until you remove them.
-      </Text>
-      {action('Find more songs', onBrowse)}
+    <View style={{ gap: 12 }} accessibilityState={{ busy: importingKey !== null }}>
+      {queue.downloads.length === 0 && <Text style={text.hint}>{tt('torrent.downloads.empty')}</Text>}
       {waiting.length > 0 && (
         <>
-          <Text style={s.heading}>Download queue · {waiting.length}</Text>
-          {action(
-            queue.paused ? 'Resume queue' : 'Pause queue',
-            queue.paused ? onResume : onPause,
-            true
-          )}
+          <KitSection
+            label={tt('torrent.downloads.queueTitle', { n: waiting.length })}
+            trailing={
+              <RoundAction
+                size={40}
+                icon={<Icon name={queue.paused ? 'play' : 'pause'} size={18} color={theme.text} />}
+                label={tt(queue.paused ? 'torrent.downloads.resume' : 'torrent.downloads.pause')}
+                onPress={queue.paused ? onResume : onPause}
+                disabled={locked}
+              />
+            }
+          />
+          <Text style={text.caption}>{tt(torrentBackgroundKey('queue'))}</Text>
           {waiting.map(j => (
-            <View key={j.release + '-' + j.index} style={s.card}>
-              <Text style={s.name}>{j.name}</Text>
-              <Text style={s.hint}>
-                {j.state === 'queued'
-                  ? 'Queued'
-                  : j.state === 'paused'
-                    ? 'Paused'
-                    : j.state === 'error'
-                      ? 'Needs attention'
-                      : j.state === 'verifying'
-                        ? 'Finishing'
-                        : Math.min(100, Math.floor((j.done / j.size) * 100)) + '% downloaded'}{' '}
-                · {(j.size / 1e6).toFixed(1)} MB
-              </Text>
-              {j.error ? <Text style={s.error}>{j.error}</Text> : null}
-              {action('Cancel ' + j.name, () => onRemove(j))}
-            </View>
+            <KitCard
+              key={jobKey(j.release, j.index)}
+              trailing={
+                <RoundAction
+                  size={40}
+                  icon={<CloseGlyph color={theme.text} />}
+                  label={tt('torrent.downloads.cancelAria', { name: j.name })}
+                  onPress={() => onRemove(j)}
+                  disabled={locked}
+                />
+              }
+            >
+              <View style={{ flex: 1, gap: 5 }}>
+                <Text numberOfLines={1} style={text.title}>
+                  {j.name}
+                </Text>
+                <Text style={text.meta}>{jobStatusText(j)}</Text>
+                {(j.state === 'downloading' || j.state === 'verifying' || j.state === 'paused') && (
+                  <KitProgress
+                    value={torrentJobPercent(j) / 100}
+                    tone={j.state === 'paused' ? 'idle' : 'accent'}
+                    label={j.name}
+                  />
+                )}
+                {j.error ? (
+                  <Text accessibilityRole="alert" style={text.danger}>
+                    {describeTorrentError(j.error).text}
+                  </Text>
+                ) : null}
+              </View>
+            </KitCard>
           ))}
         </>
       )}
-      <Text style={s.heading}>Ready to add · {ready.length}</Text>
-      <Text style={s.hint}>
-        Closing or cancelling Add song keeps the downloaded original safe here.
-      </Text>
-      {ready.map(j => (
-        <View key={j.release + '-' + j.index} style={s.card}>
-          <Text style={s.name}>{j.name}</Text>
-          <Text style={s.hint}>{(j.size / 1e6).toFixed(1)} MB · Downloaded</Text>
-          {action('Add song: ' + j.name, () => onAdd(j), true)}
-          {action('Remove download: ' + j.name, () => onRemove(j))}
-        </View>
-      ))}
-      {!queue.downloads.length && <Text style={s.hint}>No downloads yet.</Text>}
+      {ready.length > 0 && (
+        <>
+          <KitSection label={tt('torrent.phone.ready.title', { n: ready.length })} />
+          <Text style={text.caption}>{tt('torrent.phone.ready.hint')}</Text>
+          {ready.map(j => {
+            const copying = importingKey === jobKey(j.release, j.index)
+            return (
+              <KitCard key={jobKey(j.release, j.index)}>
+                <View style={{ flex: 1, gap: 8 }}>
+                  <Text numberOfLines={1} style={text.title}>
+                    {j.name}
+                  </Text>
+                  <Text style={text.meta}>
+                    {tt('torrent.downloads.ready', { size: formatTorrentSize(j.size) })}
+                  </Text>
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'flex-end',
+                      gap: 12
+                    }}
+                  >
+                    {!copying && (
+                      <RoundAction
+                        size={40}
+                        icon={<TrashGlyph color={theme.dim} />}
+                        label={tt('torrent.downloads.removeAria', { name: j.name })}
+                        onPress={() => confirmRemove(j)}
+                        disabled={locked}
+                      />
+                    )}
+                    {copying ? (
+                      <KitPill tone="accent" busy label={tt('torrent.phone.ready.copying')} onPress={() => {}} />
+                    ) : (
+                      <KitPill
+                        tone="accent"
+                        label={tt('torrent.phone.ready.add')}
+                        accessibilityLabel={tt('torrent.phone.ready.addAria', { name: j.name })}
+                        onPress={() => onAdd(j)}
+                        disabled={locked}
+                      />
+                    )}
+                  </View>
+                </View>
+              </KitCard>
+            )
+          })}
+        </>
+      )}
     </View>
   )
 }
-const s = StyleSheet.create({
-  section: { gap: 12 },
-  title: { fontSize: 26, fontWeight: '700', color: C.text },
-  heading: { fontSize: 17, fontWeight: '700', color: C.text, marginTop: 10 },
-  name: { fontSize: 16, fontWeight: '600', color: C.text },
-  hint: { fontSize: 13, lineHeight: 19, color: C.dim },
-  error: { color: '#d66', fontSize: 13 },
-  card: {
-    borderWidth: 1,
-    borderColor: C.hairline,
-    borderRadius: 12,
-    padding: 14,
-    gap: 10
-  },
-  button: {
-    padding: 12,
-    borderWidth: 1,
-    borderColor: C.hairline,
-    borderRadius: 10,
-    alignItems: 'center'
-  },
-  primary: { backgroundColor: C.amber, borderColor: C.amber },
-  buttonText: { color: C.text, fontSize: 14, fontWeight: '600' }
-})
