@@ -19,6 +19,7 @@ const { get } = require('node:https')
 const { basename, dirname, isAbsolute, join, relative, resolve, sep } = require('node:path')
 const { spawnSync } = require('node:child_process')
 const { zcoreGitlinkRevision, boxLoopzRoutingEnabled, loopzFingerprintInputs } = require('./zcore-gitlink.cjs')
+const { ToolchainError, assertNativeToolchain, cmakeInstallAdvice } = require('./native-toolchain.cjs')
 const {
   assertHostCanBuildTarget,
   assertSourceFingerprintUnchanged,
@@ -284,19 +285,14 @@ function sourceFingerprint(targetPlatform = platform) {
   return hash.digest('hex')
 }
 
-const CMAKE_INSTALL_HINT = {
-  darwin: 'brew install cmake',
-  win32: 'winget install Kitware.CMake',
-  linux: "your distribution's cmake package"
-}
-
 /** Why a spawnSync call failed, or null when it succeeded. A command that
- * never started also has status null, which on its own reads as a crash. */
+ * never started also has status null, which on its own reads as a crash.
+ * assertNativeToolchain catches a missing CMake first; this covers the rest. */
 function spawnFailure(command, result, hostPlatform = process.platform) {
   if (result.error?.code === 'ENOENT') {
     const install = command === 'cmake'
-      ? ` Install CMake (${CMAKE_INSTALL_HINT[hostPlatform] || 'https://cmake.org/download/'}), ` +
-        'check that `cmake --version` works in this terminal, then run `npm run capture:addon` again.'
+      ? ` ${cmakeInstallAdvice(hostPlatform)}, check that \`cmake --version\` works in this terminal, ` +
+        'then run `npm run capture:addon` again.'
       : ''
     return `${command} was not found on PATH.${install} The README's Develop section lists the prerequisites.`
   }
@@ -730,8 +726,25 @@ function captureBuildDirectory(checkoutRoot, requestedTarget, override) {
   return selected
 }
 
+/** On a Mac, git is usually Apple's shim, which fails like the compiler when
+ * the developer tools are missing or broken (often after a macOS upgrade).
+ * Report those tools rather than an unreadable zCore gitlink. */
+function initialSourceFingerprint() {
+  try {
+    return sourceFingerprint()
+  } catch (error) {
+    try {
+      assertNativeToolchain()
+    } catch (toolchain) {
+      if (!(toolchain instanceof ToolchainError)) throw toolchain
+      throw new ToolchainError(`${toolchain.message}\n(Reading the sources failed with: ${String(error.message).trim()})`)
+    }
+    throw error
+  }
+}
+
 async function main() {
-  const fingerprint = sourceFingerprint()
+  const fingerprint = initialSourceFingerprint()
   if (printingFingerprint) {
     console.log(fingerprint)
     return
@@ -755,6 +768,8 @@ async function main() {
     manifest = current.manifest
     console.log(`cached: ${relative(root, addon)}`)
   } catch {
+    // Before any download or CMake run: list everything this machine lacks.
+    assertNativeToolchain()
     mkdirSync(headersRoot, { recursive: true })
     if (!existsSync(join(includeDir, 'node_api.h'))) {
       if (!existsSync(archive)) {
@@ -838,7 +853,8 @@ async function main() {
 
 if (runningAsScript) {
   main().catch((error) => {
-    console.error(error)
+    // A missing prerequisite is the user's to fix, not a bug: no stack trace.
+    console.error(error instanceof ToolchainError ? error.message : error)
     process.exitCode = 1
   })
 }

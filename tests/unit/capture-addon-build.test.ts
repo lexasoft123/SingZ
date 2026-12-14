@@ -170,11 +170,24 @@ describe('capture builder tool failures', () => {
       const message = captureBuilder.spawnFailure(
         'cmake', { status: null, signal: null, error: enoent('cmake') }, host
       )
-      expect(message).toMatch(/^cmake was not found on PATH\. Install CMake/)
+      expect(message).toMatch(/^cmake was not found on PATH\. Install /)
       expect(message).toMatch(hint)
       expect(message).toContain('npm run capture:addon')
       expect(message).not.toMatch(/exited with/)
     }
+  })
+
+  it('checks the toolchain before downloading or configuring, and prints its report without a stack', () => {
+    const source = read('scripts/build-capture-addon.cjs')
+    const main = source.slice(source.indexOf('async function main()'), source.indexOf('if (runningAsScript)'))
+    const cacheMiss = main.slice(main.indexOf('console.log(`cached:'))
+    const preflight = cacheMiss.indexOf('assertNativeToolchain()')
+    expect(preflight).toBeGreaterThan(0)
+    for (const later of ['downloadHeaderFile(', "run('cmake'"])
+      expect(cacheMiss.indexOf(later)).toBeGreaterThan(preflight)
+    // Broken Mac developer tools fail Apple's git shim inside the fingerprint first.
+    expect(main).toMatch(/^ {2}const fingerprint = initialSourceFingerprint\(\)$/m)
+    expect(source).toContain('console.error(error instanceof ToolchainError ? error.message : error)')
   })
 
   it('reports signals and exit codes as they happened', () => {
