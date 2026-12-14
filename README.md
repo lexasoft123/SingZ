@@ -129,7 +129,10 @@ manager at any time (with a Reinstall button if an install ever misbehaves).
 ## Develop
 
 You need Node.js 22.22+, 24.15+ or 26+ (CI uses 24), Git, CMake and a C++
-compiler (Xcode Command Line Tools on macOS).
+compiler (Xcode Command Line Tools on macOS). The Command Line Tools do not
+include CMake: install it with `brew install cmake` (or from
+[cmake.org](https://cmake.org/download/), with its `cmake` on your PATH) and
+check that `cmake --version` works.
 
 ```bash
 git clone --recurse-submodules https://github.com/lexasoft123/SingZ.git

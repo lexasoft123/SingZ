@@ -284,9 +284,31 @@ function sourceFingerprint(targetPlatform = platform) {
   return hash.digest('hex')
 }
 
+const CMAKE_INSTALL_HINT = {
+  darwin: 'brew install cmake',
+  win32: 'winget install Kitware.CMake',
+  linux: "your distribution's cmake package"
+}
+
+/** Why a spawnSync call failed, or null when it succeeded. A command that
+ * never started also has status null, which on its own reads as a crash. */
+function spawnFailure(command, result, hostPlatform = process.platform) {
+  if (result.error?.code === 'ENOENT') {
+    const install = command === 'cmake'
+      ? ` Install CMake (${CMAKE_INSTALL_HINT[hostPlatform] || 'https://cmake.org/download/'}), ` +
+        'check that `cmake --version` works in this terminal, then run `npm run capture:addon` again.'
+      : ''
+    return `${command} was not found on PATH.${install} The README's Develop section lists the prerequisites.`
+  }
+  if (result.error) return `${command} could not be started: ${result.error.message}`
+  if (result.signal) return `${command} was killed by ${result.signal}`
+  if (result.status !== 0) return `${command} exited with ${result.status}`
+  return null
+}
+
 function run(command, args, cwd = root) {
-  const result = spawnSync(command, args, { cwd, stdio: 'inherit' })
-  if (result.status !== 0) throw new Error(`${command} exited with ${result.status}`)
+  const failure = spawnFailure(command, spawnSync(command, args, { cwd, stdio: 'inherit' }))
+  if (failure) throw new Error(failure)
 }
 
 /** SINGZ_FFMPEG_CODECS mirrors mobile/scripts/ffmpeg-codec-selection-policy.mjs:
@@ -821,4 +843,6 @@ if (runningAsScript) {
   })
 }
 
-module.exports = { download, downloadHeaderFile, extractHeaders, findAddon, sourceFingerprint, captureBuildDirectory }
+module.exports = {
+  download, downloadHeaderFile, extractHeaders, findAddon, sourceFingerprint, captureBuildDirectory, run, spawnFailure
+}
