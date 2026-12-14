@@ -14,7 +14,7 @@ export const torrentPhone: Translation<typeof en> = {
   'torrent.phone.account.signInBody': 'SingZ откроет страницу входа RuTracker прямо здесь. Войдите там и пройдите проверки, если сайт их попросит. Пароль остаётся у сайта.',
   'torrent.phone.song.hint': 'Находит трек внутри альбомов и дискографий. Ничего не скачивается, пока вы его не добавите.',
   'torrent.phone.song.checked': 'Проверено {checked} из {known} релизов',
-  'torrent.phone.song.matches': 'Подходящих треков: {n}',
+  'torrent.phone.song.matches': 'Совпадений: {n}',
   'torrent.phone.release.summary': 'Релизов: {n} · сначала с наибольшим числом сидеров',
   'torrent.phone.picker.meta': 'Весь релиз: {size} · Сидеры: {n}',
   'torrent.phone.picker.onlyThis': 'Скачается только этот файл. Остальное в релизе не трогаем.',
