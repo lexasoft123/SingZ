@@ -248,9 +248,23 @@ class StreamingLaneGroup {
   // thread, so a test can drive the whole protocol deterministically. Returns
   // true when any lane made progress.
   bool serviceOnceForTesting();
+  // Turns the feeder thread has taken (busy or idle); a test reads the idle
+  // cadence from it.
+  // Called by the idle feeder with the wake mutex held, AFTER its predicate
+  // has come back false and immediately before it sleeps: a test can start a
+  // wake() here and hold it across the sleep entry. Set before start().
+  void setWaitSeamForTesting(void (*seam)(void*), void* context) noexcept {
+    waitSeam_ = seam;
+    waitSeamContext_ = context;
+  }
+  [[nodiscard]] uint64_t loopTurnsForTesting() const noexcept {
+    return loopTurns_.load(std::memory_order_relaxed);
+  }
 
  private:
   struct Lane {
+    // The demand seen by the previous idle round (feeder thread, mutex_).
+    uint64_t lastIdleDemand{~0ull};
     std::unique_ptr<StreamingAudioSource> source;
     // Null when the file already matches the device. Recreated on every seek:
     // its filter history belongs to the audio before the jump, and there is no
@@ -356,13 +370,15 @@ class StreamingLaneGroup {
   uint64_t fillLane(Lane& lane, float* const* ring, uint64_t index,
                     uint64_t frames);
   // Decode [frame, frame + stageFrames) into the standby ring and arm it.
-  bool stageLane(Lane& lane, uint64_t frame);
+  bool stageLane(Lane& lane, uint64_t frame, uint64_t request = 0);
   // The stage, taken back from the render thread. False when the render
   // thread swapped it in first, in which case the swap has been adopted.
   bool reclaimStage(Lane& lane);
   void adoptSwap(Lane& lane, uint32_t state);
   void loop();
   void waveformLoop();
+  // Wake the feeder thread now, from any control-domain thread.
+  void wake() noexcept;
 
   // Single control-domain writer, feeder reader: even sequence = published.
   std::atomic<uint64_t> jumpSequence_{0};
@@ -380,6 +396,8 @@ class StreamingLaneGroup {
   // The loop the transport wraps in, SOURCE frames, guarded by loopMutex_.
   // Decoder owners take mutex_ before loopMutex_; waveformMutex_ is never
   // nested with either. Control callers take only their respective leaf lock.
+  // Loop editors release loopMutex_ before wakeMutex_. Decoder-side staging
+  // may take wakeMutex_ under mutex_; the idle wait never takes mutex_.
   bool loopEnabled_{false};
   uint64_t loopStart_{0};
   uint64_t loopEnd_{0};
@@ -388,6 +406,14 @@ class StreamingLaneGroup {
   // Guards every lane's waveformBuckets, independent of decoder ownership.
   mutable std::mutex waveformMutex_;
   std::condition_variable wake_;
+  // Guards wakeEpoch_ for the wait only; never held across decoder I/O.
+  std::mutex wakeMutex_;
+  void (*waitSeam_)(void*){nullptr};
+  void* waitSeamContext_{nullptr};
+  // Bumped by every wake(): the feeder waits on it, so a wake that lands
+  // between its last pass and its sleep is not lost.
+  std::atomic<uint64_t> wakeEpoch_{0};
+  std::atomic<uint64_t> loopTurns_{0};
   std::atomic<bool> running_{false};
 
  public:

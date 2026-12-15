@@ -4,6 +4,8 @@ import React, {
   useCallback,
   useEffect,
   useLayoutEffect,
+  lazy,
+  Suspense,
   useRef,
   useState,
   useSyncExternalStore
@@ -37,6 +39,8 @@ import type {
 } from '../../../shared/types'
 import { Modal, PeakMeter } from '@singz/ui'
 import { t } from '../i18n'
+
+const NativeOfferCard = lazy(() => import('./NativeOfferCard'))
 
 export interface SettingsModalProps {
   focusAudioRoute?: boolean
@@ -1045,6 +1049,7 @@ export default function SettingsModal({
           {!devices && <p className="settings-hint">{t('settings.devicesLoading')}</p>}
           {devices?.inputLabelsHidden && <p className="settings-hint">{t('settings.inputLabelsHiddenHint')}</p>}
           {audio.nativeOutputUid && <p className="settings-hint">{t('settings.nonDefaultSpeakerTip')}</p>}
+          <Suspense fallback={null}><NativeOfferCard /></Suspense>
         </div>
       </div>
       <div className="modal-actions">

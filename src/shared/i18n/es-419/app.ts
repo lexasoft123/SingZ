@@ -1,8 +1,8 @@
 /** Latin American Spanish UI strings. Keep keys and placeholders in sync with English. */
-import type { app as en } from '../en/app'
+import type { AppStrings } from '../en/app'
 import type { Translation } from '../types'
 
-export const app: Translation<typeof en> = {
+export const app: Translation<AppStrings> = {
   "app.whatsNew.title": "¿Qué hay de nuevo?",
   "app.whatsNew.fullNotes": "Notas completas de la versión",
   "app.whatsNew.done": "Entendido",
@@ -53,6 +53,15 @@ export const app: Translation<typeof en> = {
   "app.update.get": "Obtener v{version}",
   "app.update.downloadingTitle": "Descargando la actualización en segundo plano",
   "app.update.downloading": "actualizar {percent}%",
+
+  // ── native-app offer (C-44; off unless the build enables it) ──
+  "app.nativeOffer.betaTitle": "Prueba el nuevo SingZ (beta)",
+  "app.nativeOffer.stableTitle": "Ya está el nuevo SingZ",
+  "app.nativeOffer.body": "Hay una nueva versión de SingZ ({version}). Tus canciones se quedan donde están y tus ajustes de audio y metrónomo se trasladan la primera vez que se abre. Puedes seguir usando esta versión.",
+  "app.nativeOffer.open": "Abrir la descarga",
+  "app.nativeOffer.dismiss": "Ahora no",
+  "app.nativeOffer.chip": "Obtener el nuevo SingZ",
+  "app.nativeOffer.chipTitle": "Ya está disponible el nuevo SingZ: abre la descarga",
   "app.save.tooltipProject": "Guarda las pistas, las letras y la configuración en esta carpeta del proyecto.",
   "app.save.tooltipLibrary": "Guarda la canción, las pistas, la letra y la configuración en tu biblioteca de proyectos.",
   "app.save.saved": "Guardado ✓",

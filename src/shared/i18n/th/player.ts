@@ -212,4 +212,6 @@ export const player: Translation<typeof en> = {
   "player.pitch.micBlocked": "มิคโครงการปิด  ตรวจสอบการตั้งค่าระบบ",
   "player.pitch.micMatch": "ตรงกับการร้องเพลงของฉัน",
   "player.track.untitled": "สืบสาน",
+
+
 }

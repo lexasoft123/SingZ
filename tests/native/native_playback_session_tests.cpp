@@ -861,6 +861,60 @@ void decodedSeekThenStopKeepsItsTimePitchBoundaryPrepared() {
   std::remove(path.c_str());
 }
 
+// A streamed loop caps the feeder's fill at the loop end. Replacing the loop
+// with a longer non-looping region while paused (what GPUI does when looping is
+// turned off with a selection kept) must lift that cap, or playback runs past
+// the old end into audio that was never decoded.
+void nonLoopingRegionPastAStreamedLoopEndDoesNotStarve() {
+  std::vector<float> tone(800000, 0.25F);
+  const auto path = writeWav("loop-to-region.wav", 1, tone, 48000);
+  auto backend = std::make_unique<ManualOutputBackend>();
+  auto *fake = backend.get();
+  singz::NativePlaybackSession session(std::move(backend));
+  auto request = config();
+  request.streamLanes = true;
+  std::vector<singz::NativePlaybackLaneSource> lanes;
+  lanes.push_back(lane("lead", path));
+  CHECK(session.prepare(std::move(request), std::move(lanes), 1).ok);
+  CHECK(session.openOutput(1).ok && session.start(1).ok);
+  for (int i = 0; i < 40; ++i) {
+    CHECK(fake->drive(256));
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  const uint64_t loopEnd = 140000;
+  CHECK(session.setLoop(1, 100000, static_cast<int64_t>(loopEnd)).ok);
+  // Play naturally up to just short of the loop end (a seek's own stage would
+  // decode past it and hide the cap): the feeder then fills only to B + 2.
+  CHECK(session.seek(1, 100000).ok);
+  for (int i = 0; i < 2000 && session.status().renderedProjectFrame < static_cast<int64_t>(loopEnd) - 1500; ++i) {
+    CHECK(fake->drive(256));
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  CHECK(session.status().renderedProjectFrame >= static_cast<int64_t>(loopEnd) - 1500);
+  CHECK(session.status().renderedProjectFrame < static_cast<int64_t>(loopEnd));
+  CHECK(session.pause(1).ok);
+  CHECK(fake->drive(256));
+  std::this_thread::sleep_for(std::chrono::milliseconds(700));  // feeder idles, fill capped at the loop end
+  CHECK(session.setRegion(1, 100000, 300000, false).ok);
+  std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  CHECK(session.resume(1).ok);
+  const auto before = session.status().lanes[0].starvedBlocks;
+  bool soundPastEnd = false;
+  for (int i = 0; i < 200; ++i) {
+    CHECK(fake->drive(256));
+    if (session.status().renderedProjectFrame > static_cast<int64_t>(loopEnd) + 4000)
+      soundPastEnd = soundPastEnd || std::any_of(fake->left.begin(), fake->left.begin() + 256,
+          [](float v) { return std::abs(v) > 0.001F; });
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  const auto status = session.status();
+  CHECK(status.renderedProjectFrame > static_cast<int64_t>(loopEnd) + 4000);
+  CHECK(status.lanes[0].starvedBlocks == before);
+  CHECK(soundPastEnd);
+  CHECK(session.unload(1).ok);
+  std::remove(path.c_str());
+}
+
 void streamingSeekReturnsBeforeDecoder(bool delayed = false) {
   streaming_test::HangWatchdog watchdog(
       delayed ? "streamingSeekReturnsBeforeDecoder (1500 ms)"
@@ -872,7 +926,10 @@ void streamingSeekReturnsBeforeDecoder(bool delayed = false) {
   hooks.beforeStreamingStageDecode = streaming_test::StageGate::beforeDecode;
   hooks.observeStreamingStage = streaming_test::StageGate::observe;
   std::vector<float> tone(1500000, 0.25F);
-  const auto path = writeWav("slow-stage.wav", 1, tone, 44100);
+  // This gate tests command ordering, not sanitizer resampler throughput.
+  // Resampled seek/stage recovery is covered by streamedJumpsNeverStarve and
+  // the feeder's sample-exact checkJumpsNeverStarve(44100, 48000) campaign.
+  const auto path = writeWav("slow-stage.wav", 1, tone, 48000);
   auto backend = std::make_unique<ManualOutputBackend>();
   auto* fake = backend.get();
   singz::NativePlaybackSession session(std::move(backend), &hooks);
@@ -890,12 +947,24 @@ void streamingSeekReturnsBeforeDecoder(bool delayed = false) {
   });
 
   // No helper can release this gate. A returning control call proves it did
-  // not wait for the in-flight stage decode, without measuring its duration.
+  // not wait for the in-flight stage decode. Retain the branch's latency
+  // budgets as additional assertions alongside that deterministic proof.
   gate.arm();
+  const auto seekCallAt = std::chrono::steady_clock::now();
   CHECK(session.seek(1, 1000000).ok);
+  CHECK(std::chrono::steady_clock::now() - seekCallAt < std::chrono::milliseconds(50));
+  const auto gateWaitAt = std::chrono::steady_clock::now();
   watchdog.phase("wait for initial decoder gate");
   gate.waitEntered();
+  CHECK(std::chrono::steady_clock::now() - gateWaitAt < std::chrono::milliseconds(100));
   watchdog.phase("setLoop while decoder held");
+  const auto loopCallAt = std::chrono::steady_clock::now();
+  CHECK(session.setLoop(1, 200000, 1400000).ok);
+  CHECK(std::chrono::steady_clock::now() - loopCallAt < std::chrono::milliseconds(50));
+  watchdog.phase("clearLoop while decoder held");
+  const auto clearLoopAt = std::chrono::steady_clock::now();
+  CHECK(session.clearLoop(1).ok);
+  CHECK(std::chrono::steady_clock::now() - clearLoopAt < std::chrono::milliseconds(50));
   CHECK(session.setLoop(1, 200000, 1400000).ok);
   watchdog.phase("lanePeaks while decoder held");
   const auto peaks = session.lanePeaks(1);
@@ -904,12 +973,15 @@ void streamingSeekReturnsBeforeDecoder(bool delayed = false) {
   CHECK(session.status().generation == 1);
   watchdog.phase("scrub while decoder held");
   for (int i = 0; i < 128; ++i) {
+    const auto callAt = std::chrono::steady_clock::now();
     CHECK(session.seek(1, 500000 + i * 1000).ok);
+    CHECK(std::chrono::steady_clock::now() - callAt < std::chrono::milliseconds(50));
     CHECK(fake->drive(64));
   }
   const auto waiting = session.status();
   CHECK(waiting.seekCount == 0);
   CHECK(waiting.renderedProjectFrame == 2048 + 8192);
+  CHECK(waiting.renderedProjectFrame < 100000);
   CHECK(!waiting.loopEnabled);
   CHECK(waiting.lanes[0].starvedBlocks == 0);
   CHECK(gate.entryCount() == 1);
@@ -936,6 +1008,9 @@ void streamingSeekReturnsBeforeDecoder(bool delayed = false) {
   auto after = landStaged(627000, 129);
   CHECK(after.seekCount == 129);
   CHECK(after.renderedProjectFrame == 627000 + 256);
+  CHECK(after.renderedProjectFrame >= 627000 && after.renderedProjectFrame < 700000);
+  CHECK(after.lanes[0].stagedJumps <= 3);
+  CHECK(after.lanes[0].stagedJumps > 0 && after.lanes[0].starvedBlocks == 0);
   CHECK(after.loopEnabled);
   watchdog.phase("wait for Adopted final scrub");
   gate.waitEvent(2, 627000);
@@ -950,8 +1025,10 @@ void streamingSeekReturnsBeforeDecoder(bool delayed = false) {
   const auto parkedFrame = session.status().renderedProjectFrame;
   gate.arm();
   CHECK(session.seek(1, 1100000).ok);
+  const auto pauseGateAt = std::chrono::steady_clock::now();
   watchdog.phase("wait for pause decoder gate");
   gate.waitEntered();
+  CHECK(std::chrono::steady_clock::now() - pauseGateAt < std::chrono::seconds(1));
   watchdog.phase("pause and resume while decoder held");
   CHECK(session.pause(1).ok && fake->drive(256));
   const auto checkPaused = [&] {
@@ -959,6 +1036,7 @@ void streamingSeekReturnsBeforeDecoder(bool delayed = false) {
     CHECK(paused.transportState == singz::NativePlaybackTransportState::Paused);
     CHECK(paused.seekCount == 129);
     CHECK(paused.renderedProjectFrame == parkedFrame);
+    CHECK(paused.renderedProjectFrame < 700000);
   };
   checkPaused();
   CHECK(std::all_of(fake->left.begin(), fake->left.begin() + 256,
@@ -974,14 +1052,18 @@ void streamingSeekReturnsBeforeDecoder(bool delayed = false) {
   const auto resumed = landStaged(1100000, 130);
   CHECK(resumed.transportState == singz::NativePlaybackTransportState::Playing);
   CHECK(resumed.renderedProjectFrame == 1100256);
+  CHECK(resumed.seekCount == 130 && resumed.renderedProjectFrame >= 1100000 &&
+        resumed.renderedProjectFrame < 1200000);
   CHECK(resumed.lanes[0].starvedBlocks == 0);
 
   // The host's final callback is silent even while the next seek is blocked.
   const auto beforeStop = session.status();
   gate.arm();
   CHECK(session.seek(1, 200000).ok);
+  const auto stopGateAt = std::chrono::steady_clock::now();
   watchdog.phase("wait for stop decoder gate");
   gate.waitEntered();
+  CHECK(std::chrono::steady_clock::now() - stopGateAt < std::chrono::seconds(1));
   watchdog.phase("stop while decoder held");
   fake->renderDuringStop = true;
   CHECK(session.stop(1).ok);
@@ -1895,6 +1977,16 @@ void compositionAndLifetime() {
         fake->enumerations == 1 && fake->opens == 1 && fake->starts == 0);
   CHECK(fake->lastConfig.inputDeviceUid.empty() &&
         fake->lastConfig.inputChannels.empty());
+  // Output open but not started: every region/loop command answers with the
+  // TRANSPORT's state, never as though the (valid) frames were wrong.
+  CHECK(session.setRegion(10, 0, 32, false).error ==
+        singz::NativePlaybackError::InvalidState);
+  CHECK(session.setRegion(10, 0, 32, true).error ==
+        singz::NativePlaybackError::InvalidState);
+  CHECK(session.setLoop(10, 0, 32).error ==
+        singz::NativePlaybackError::InvalidState);
+  CHECK(session.clearRegion(10).error ==
+        singz::NativePlaybackError::InvalidState);
   CHECK(session.start(10).ok);
   status = session.status();
   CHECK(status.state == singz::NativePlaybackState::Running &&
@@ -3375,6 +3467,52 @@ void countInLandsOnAnchorMidSong() {
   std::remove(wav.c_str());
 }
 
+// A count-in paused part-way keeps its landing pending. That must not keep the
+// graph rendering silence forever, and Resume must still land on the anchor.
+void pausedMidSongCountInGoesQuietAndStillLands() {
+  constexpr uint32_t landing = 19200;
+  std::vector<float> song(40000, 0.1F);
+  std::fill(song.begin() + landing, song.end(), 0.3F);
+  const std::string wav = writeWav("count-in-pause-quiet.wav", 1, song);
+  auto backend = std::make_unique<ManualOutputBackend>();
+  ManualOutputBackend *fake = backend.get();
+  singz::NativePlaybackSession session(std::move(backend));
+  singz::NativePlaybackPrepareConfig request = config();
+  request.cuePlan = cueRequest(true, 1, 0.0);
+  request.cuePlan->entrySeconds = 0.0;
+  request.cuePlan->countInAnchorSeconds = 0.4;
+  auto lanes = std::vector<singz::NativePlaybackLaneSource>{};
+  lanes.push_back(lane("song", wav));
+  CHECK(session.prepare(std::move(request), std::move(lanes), 1).ok);
+  CHECK(session.openOutput(1).ok && session.start(1).ok);
+  CHECK(fake->drive(256, singz::AudioHostDiscontinuityStart));
+  for (int i = 0; i < 7; ++i) CHECK(fake->drive(256));
+  CHECK(session.pause(1).ok);
+  CHECK(fake->drive(256));
+  for (int i = 0; i < 230; ++i) CHECK(fake->drive(256));  // > 1 s at 48 kHz
+  auto *graph = fake->renderingGraph();
+  CHECK(graph != nullptr && graph->quietSkipping);
+  const auto paused = session.status();
+  CHECK(paused.remainingPreRollFrames > 0 && paused.remainingPreRollFrames < landing);
+  CHECK(session.resume(1).ok);
+  fake->captureOutput = true;
+  fake->outputTrace.clear();
+  const uint32_t remaining = static_cast<uint32_t>(paused.remainingPreRollFrames);
+  uint32_t rendered = 0;
+  while (rendered < remaining + 1000) {
+    const uint32_t block = std::min<uint32_t>(256, remaining + 1000 - rendered);
+    CHECK(fake->drive(block));
+    rendered += block;
+  }
+  fake->captureOutput = false;
+  CHECK(!graph->quietSkipping);
+  CHECK(fake->outputTrace.size() >= remaining + 1000);
+  CHECK(near(fake->outputTrace[remaining - 1], 0.0F, 0.00001F));
+  CHECK(near(fake->outputTrace[remaining], pcm16(0.3F), 0.0001F));
+  CHECK(session.unload(1).ok);
+  std::remove(wav.c_str());
+}
+
 // The same landing, with the pre-roll ending exactly where a hardware callback
 // ends. The transport jumps to the anchor at the head of the NEXT slice, and
 // telemetry is published at the end of a callback — so for one whole callback
@@ -3702,6 +3840,14 @@ void cueGraphTransportCompositionAndLifetime() {
   const float halfPeak = rangePeak(countIn, 1, 1024);
   const float quarterPeak = rangePeak(quarter, 1, 1024);
   CHECK(near(halfPeak, quarterPeak * 2.0F, 0.002F));
+
+  auto explicitlySilent=quarterReference;explicitlySilent.referenceGainOverride=0.F;
+  singz::NativePlaybackStatus silentPrepared{},silentFirst{};
+  const auto silentReference=render(explicitlySilent,{512},1024,false,&silentPrepared,&silentFirst);
+  CHECK(silentPrepared.referenceGain==0.F && rangePeak(silentReference,0,silentReference.size())==0.F);
+  auto boostedReference=quarterReference;boostedReference.referenceGainOverride=0.5F;
+  const auto boosted=render(boostedReference,{512},1024,false,&silentPrepared,&silentFirst);
+  CHECK(silentPrepared.referenceGain==0.5F && near(rangePeak(boosted,1,1024),quarterPeak*2.F,0.002F));
 
   singz::NativePlaybackPrepareConfig stretchedReference = config();
   stretchedReference.masterGain = 0.0F;
@@ -4032,6 +4178,12 @@ void nativeReferencePreviewClickContract() {
         status.audibleProjectionQuality ==
             singz::NativePlaybackAudibleProjectionQuality::Current &&
         status.audibleProjectFrame == preparedProjectFrame);
+  CHECK(session.setSongAndReferenceGain(31,0.F,0.F).ok && fake->drive(512));
+  CHECK(session.status().masterGain==0.F && session.status().referenceGain==0.F);
+  CHECK(session.setSongAndReferenceGain(31,0.2F,0.35F).ok && fake->drive(512));
+  CHECK(session.status().masterGain==0.2F && session.status().referenceGain==0.35F);
+  CHECK(session.setSongAndReferenceGain(31,0.3F,5.F).error==singz::NativePlaybackError::InvalidConfiguration);
+  CHECK(session.status().masterGain==0.2F && session.status().referenceGain==0.35F);
   CHECK(session.previewClick(999).error ==
         singz::NativePlaybackError::InvalidGeneration);
   CHECK(session.unload(31).ok);
@@ -6526,6 +6678,117 @@ void preparedStartOverridePreservesRebuildPosition() {
   std::remove(longerWav.c_str());
 }
 
+void resumeTicketAcknowledgesRegionFinishInTheSameCallback() {
+  const std::string wav=writeWav("resume-ticket-region.wav",1,std::vector<float>(256,0.2F));
+  auto backend=std::make_unique<ManualOutputBackend>();auto* fake=backend.get();
+  singz::NativePlaybackSession session(std::move(backend));
+  auto request=config();request.initialTransport.startPaused=true;
+  request.initialTransport.region=singz::NativePlaybackInitialLoop{0,1};
+  std::vector<singz::NativePlaybackLaneSource> lanes;lanes.push_back(lane("song",wav));
+  CHECK(session.prepare(std::move(request),std::move(lanes),85).ok);
+  CHECK(session.openOutput(85).ok && session.start(85).ok && fake->drive(4));
+  const auto paused=session.status();
+  CHECK(paused.transportGeneration==85 && paused.transportState==singz::NativePlaybackTransportState::Paused);
+  CHECK(paused.transportCommandsQueued==paused.transportCommandsApplied);
+  CHECK(session.resume(85).ok);
+  const auto queued=session.status();
+  CHECK(queued.transportGeneration==85 && queued.transportCommandsQueued!=queued.transportCommandsApplied);
+  CHECK(fake->drive(8));
+  const auto completed=session.status();
+  // Resume and the one-frame non-loop region both finish inside this block.
+  // State alone is still Paused; only the ticket proves this Resume ran.
+  CHECK(completed.transportGeneration==85 && completed.transportState==singz::NativePlaybackTransportState::Paused);
+  CHECK(completed.renderedProjectFrame==1);
+  CHECK(completed.transportCommandsApplied==queued.transportCommandsQueued);
+  CHECK(session.unload(85).ok);std::remove(wav.c_str());
+}
+
+void nonLoopRegionsStopOnTheActualSampleBoundary() {
+  const std::string wav = writeWav("nonloop-region.wav", 1, std::vector<float>(256, 0.2F));
+  auto backend = std::make_unique<ManualOutputBackend>();
+  auto* fake = backend.get();
+  singz::NativePlaybackSession session(std::move(backend));
+  auto request = config();
+  request.initialTransport.region = singz::NativePlaybackInitialLoop{8, 20};
+  auto lanes = std::vector<singz::NativePlaybackLaneSource>{};lanes.push_back(lane("song", wav));
+  CHECK(session.prepare(std::move(request), std::move(lanes), 81).ok);
+  CHECK(session.openOutput(81).ok && session.start(81).ok);
+  fake->captureOutput = true;
+  CHECK(fake->drive(32, singz::AudioHostDiscontinuityStart));
+  fake->captureOutput = false;
+  CHECK(fake->outputTrace.size() == 32);
+  // Source's startOffset < end rule includes playback BEFORE selection start.
+  for (size_t frame=0;frame<32;++frame) CHECK(near(fake->outputTrace[frame], frame<20 ? pcm16(.2F) : 0.F));
+  auto status = session.status();
+  CHECK(status.regionEnabled && status.regionStartFrame==8 && status.regionEndFrame==20 && !status.regionStopArmed && !status.loopEnabled);
+  CHECK(status.transportState==singz::NativePlaybackTransportState::Paused && status.renderedProjectFrame==20);
+  CHECK(fake->drive(8));CHECK(session.status().renderedProjectFrame==20);
+  // Direct resume at end is disarmed, unlike the UI Play action which seeks
+  // selection start first. Resizing uses this actual last Play/Seek origin.
+  CHECK(session.resume(81).ok && fake->drive(4));
+  CHECK(session.status().renderedProjectFrame==24 && !session.status().regionStopArmed);
+  CHECK(session.setRegion(81,8,22,false).ok && fake->drive(4));
+  CHECK(session.status().transportState==singz::NativePlaybackTransportState::Paused && session.status().renderedProjectFrame==22);
+  CHECK(session.clearRegion(81).ok && fake->drive(1));
+  CHECK(!session.status().regionEnabled && session.status().transportState==singz::NativePlaybackTransportState::Paused);
+  const auto resumedAfterClear=session.resume(81);
+  if(!resumedAfterClear.ok)std::fprintf(stderr,"Resume after cleared stopped region: %s\n",resumedAfterClear.message.c_str());
+  CHECK(resumedAfterClear.ok);
+  CHECK(fake->drive(4));CHECK(session.status().renderedProjectFrame==26);
+  CHECK(!session.setRegion(80,1,2,false).ok && !session.setRegion(81,-1,2,false).ok && !session.setRegion(81,2,2,false).ok && !session.setRegion(81,2,257,false).ok);
+  // Compatible old aliases remain real loops and clear the entire region.
+  CHECK(session.setLoop(81,8,16).ok && fake->drive(3));
+  CHECK(session.status().regionEnabled && session.status().loopEnabled && session.status().renderedProjectFrame==13);
+  CHECK(session.clearLoop(81).ok && fake->drive(1));CHECK(!session.status().regionEnabled && !session.status().loopEnabled);
+  CHECK(session.unload(81).ok);
+  // An initial start after end must not be dragged back by a later region
+  // whose end is still before that start. Growing past the old start arms it.
+  request = config();request.preparedStartProjectFrame=40;
+  request.initialTransport.region=singz::NativePlaybackInitialLoop{8,20};
+  lanes.clear();lanes.push_back(lane("song",wav));
+  CHECK(session.prepare(std::move(request),std::move(lanes),82).ok && session.openOutput(82).ok && session.start(82).ok);
+  CHECK(fake->drive(8,singz::AudioHostDiscontinuityStart));
+  CHECK(session.setRegion(82,8,32,false).ok && fake->drive(4));
+  CHECK(session.status().renderedProjectFrame==52 && session.status().transportState==singz::NativePlaybackTransportState::Playing);
+  CHECK(session.setRegion(82,8,45,false).ok && fake->drive(4));
+  CHECK(session.status().renderedProjectFrame==45 && session.status().transportState==singz::NativePlaybackTransportState::Paused);
+  CHECK(session.unload(82).ok);std::remove(wav.c_str());
+}
+
+void nonLoopRegionSurvivesRateSwapAndRetainedRestore() {
+  const std::string wav=writeWav("region-rate-restore.wav",1,std::vector<float>(96000,.1F));
+  auto backend=std::make_unique<ManualOutputBackend>();auto* fake=backend.get();
+  singz::NativePlaybackTestHooks hooks{};hooks.timePitchPrimeNs=1'000'000;
+  singz::NativePlaybackSession session(std::move(backend),&hooks);
+  auto request=config();request.initialTransport.region=singz::NativePlaybackInitialLoop{100,80000};
+  auto lanes=std::vector<singz::NativePlaybackLaneSource>{};lanes.push_back(keyedLane("song",wav));
+  CHECK(session.prepare(std::move(request),std::move(lanes),83).ok && session.openOutput(83).ok && session.start(83).ok);
+  CHECK(fake->drive(512,singz::AudioHostDiscontinuityStart));
+  auto replacement=config();replacement.swapFromGeneration=83;replacement.playbackRate=1.5;replacement.preparedStartProjectFrame=512;
+  replacement.initialTransport.region=singz::NativePlaybackInitialLoop{100,80000};
+  lanes.clear();lanes.push_back(keyedLane("song",wav));
+  CHECK(session.prepare(std::move(replacement),std::move(lanes),84).ok);
+  for(unsigned block=0;block<128 && session.status().transportGeneration!=84;++block) CHECK(fake->drive(512));
+  auto status=session.status();CHECK(status.transportGeneration==84 && status.regionEnabled && !status.loopEnabled && status.regionStopArmed && status.adapterRenderFailures==0);
+  // The seam preserves original startOffset=0, not its current playhead.
+  const int64_t end=status.renderedProjectFrame-5;CHECK(end>100);
+  CHECK(session.setRegion(84,100,end,false).ok && fake->drive(8));
+  status=session.status();CHECK(status.renderedProjectFrame==end && status.transportState==singz::NativePlaybackTransportState::Paused);
+  const auto retired=session.unloadWithCleanup(84,singz::NativePlaybackLaneRetention::Park);CHECK(retired.playback.ok);
+  request=config();request.playbackRate=1.5;request.preparedStartProjectFrame=end-1;request.initialTransport.startPaused=true;
+  request.initialTransport.region=singz::NativePlaybackInitialLoop{100,end};request.initialTransport.regionStopArmed=true;
+  lanes.clear();lanes.push_back(keyedLane("song",wav));
+  CHECK(session.prepare(std::move(request),std::move(lanes),85).ok && session.openOutput(85).ok && session.start(85).ok);
+  CHECK(fake->drive(8,singz::AudioHostDiscontinuityStart));status=session.status();
+  CHECK(status.regionEnabled && status.regionEndFrame==end && !status.loopEnabled && status.renderedProjectFrame==end-1 && status.transportState==singz::NativePlaybackTransportState::Paused);
+  CHECK(session.resume(85).ok && fake->drive(8));status=session.status();
+  CHECK(status.renderedProjectFrame==end && status.transportState==singz::NativePlaybackTransportState::Paused && status.adapterRenderFailures==0);
+  CHECK(fake->drive(16));CHECK(session.status().renderedProjectFrame==end);
+  CHECK(session.resume(85).ok && fake->drive(8));status=session.status();
+  CHECK(status.transportState==singz::NativePlaybackTransportState::Playing && status.renderedProjectFrame==end+12 && status.adapterRenderFailures==0);
+  CHECK(session.unload(85).ok);std::remove(wav.c_str());
+}
+
 void preparedInitialTransportIsAtomicAtFirstCallback() {
   std::vector<float> ramp(64);
   for (size_t frame = 0; frame < ramp.size(); ++frame)
@@ -6865,6 +7128,152 @@ void publicationAndCancellation() {
               singz::NativePlaybackCleanupSafety::NotOwned &&
           session.unload(1).ok);
   }
+  std::remove(wav.c_str());
+}
+
+// A paused graph with nothing queued is silent after its tail, and the callback
+// then stops rendering it. Each way back to work must end the skip.
+struct QuietGateProbe {
+  zdsp::AudioHostGraphAdapter adapter{};
+  singz::NativePlaybackCallbackState callback;
+  singz::NativePlaybackRenderRouter router;
+  std::atomic<uint32_t> activity{0};
+  bool atRest{true};
+  std::array<float, 8> left{};
+  std::array<float, 8> right{};
+  QuietGateProbe() {
+    // No graph behind the adapter: any render attempt is a counted failure,
+    // so "the graph was asked to render" is observable without a session.
+    callback.adapter = &adapter;
+    callback.quietContext = &atRest;
+    callback.quietPredicate = [](void *context) noexcept {
+      return *static_cast<bool *>(context);
+    };
+    callback.quietSkipped = [](void *, const singz::AudioHostRenderBlock &) noexcept {};
+    callback.quietActivity = &activity;
+    callback.quietIdentityValid = true;
+    callback.quietRoute = 1;
+    callback.quietStream = 1;
+    callback.quietSkipping = true;
+    router.current.store(&callback, std::memory_order_release);
+  }
+  // True when the callback rendered the graph (and so ended the skip).
+  bool render(uint32_t discontinuity = 0, bool withInput = false) {
+    float *output[]{left.data(), right.data()};
+    const float *input[]{left.data(), right.data()};
+    singz::AudioHostRenderBlock block{
+        withInput ? input : nullptr, output, 0, 2, 8, 8, 48000.0, 1, 1, 1, 0,
+        0, 0, false, false, 0, 0, true, true, 0, discontinuity, true};
+    std::fill(left.begin(), left.end(), 1.0F);
+    std::fill(right.begin(), right.end(), 1.0F);
+    (void)singz::nativePlaybackRender(&router, block);
+    return adapter.renderFailures.load(std::memory_order_relaxed) != 0;
+  }
+  bool silent() const {
+    return std::all_of(left.begin(), left.end(), [](float v) { return v == 0.0F; });
+  }
+};
+
+void quietGateSkipsOnlyAtRestAndEndsOnAnyWork() {
+  {
+    QuietGateProbe probe;
+    CHECK(!probe.render() && probe.silent() && probe.callback.quietSkipping);
+  }
+  {
+    QuietGateProbe probe;
+    probe.atRest = false;  // a command, a parameter, or a moving transport
+    CHECK(probe.render() && !probe.callback.quietSkipping);
+  }
+  {
+    QuietGateProbe probe;
+    probe.activity.fetch_add(1);  // a preview click
+    CHECK(probe.render() && !probe.callback.quietSkipping);
+  }
+  {
+    QuietGateProbe probe;
+    CHECK(probe.render(singz::AudioHostDiscontinuityStart) && !probe.callback.quietSkipping);
+  }
+  {
+    QuietGateProbe probe;
+    CHECK(probe.render(0, true) && !probe.callback.quietSkipping);  // a live input route
+  }
+  {
+    QuietGateProbe probe;
+    probe.callback.quietRoute = 2;  // the route changed under the stream
+    CHECK(probe.render() && !probe.callback.quietSkipping);
+  }
+  {
+    QuietGateProbe probe;
+    probe.callback.quietPredicate = nullptr;  // a graph that never opted in
+    CHECK(probe.render());
+  }
+}
+
+// End to end on the real session: playing, then paused, the graph goes quiet
+// after its tail, the stream clock keeps counting through skipped blocks, and
+// Play's first block renders sound.
+void quietSkipKeepsTheClockAndResumesWithSound() {
+  const auto wav = writeWav("quiet-skip.wav", 1, std::vector<float>(96000 * 4, 0.25F));
+  auto backend = std::make_unique<ManualOutputBackend>();
+  auto *fake = backend.get();
+  singz::NativePlaybackSession session(std::move(backend));
+  std::vector<singz::NativePlaybackLaneSource> lanes;
+  lanes.push_back(lane("song", wav));
+  CHECK(session.prepare(config(), std::move(lanes), 1).ok);
+  CHECK(session.openOutput(1).ok && session.start(1).ok);
+  for (int i = 0; i < 8; ++i) CHECK(fake->drive(256));
+  CHECK(session.pause(1).ok);
+  CHECK(fake->drive(256));
+  // 1.2 s of paused blocks at 48 kHz: past the tail window.
+  for (int i = 0; i < 225; ++i) CHECK(fake->drive(256));
+  auto *graph = fake->renderingGraph();
+  CHECK(graph != nullptr && graph->quietSkipping);
+  const uint64_t clockBefore = session.status().continuousFrame;
+  for (int i = 0; i < 10; ++i) {
+    CHECK(fake->drive(256));
+    CHECK(std::all_of(fake->left.begin(), fake->left.begin() + 256,
+                      [](float v) { return v == 0.0F; }));
+  }
+  CHECK(session.status().continuousFrame == clockBefore + 10 * 256);
+  CHECK(graph->quietSkipping);
+  CHECK(session.resume(1).ok);
+  // The very first callback after Play must already be rendered and carry the
+  // song: a skipped first block would be a gap at the start of every resume.
+  CHECK(fake->drive(256));
+  CHECK(!graph->quietSkipping);
+  CHECK(std::any_of(fake->left.begin(), fake->left.begin() + 256,
+                    [](float v) { return std::abs(v) > 0.001F; }));
+  CHECK(session.status().transportState == singz::NativePlaybackTransportState::Playing);
+  CHECK(session.unload(1).ok);
+  std::remove(wav.c_str());
+}
+
+void quietSkipKeepsPausedPresentationHistory() {
+  const auto wav = writeWav("quiet-presentation.wav", 1, std::vector<float>(48000, 0.25F));
+  auto backend = std::make_unique<ManualOutputBackend>();
+  auto *fake = backend.get();
+  singz::NativePlaybackSession session(std::move(backend));
+  std::vector<singz::NativePlaybackLaneSource> lanes;
+  lanes.push_back(lane("song", wav));
+  CHECK(session.prepare(config(), std::move(lanes), 1).ok);
+  CHECK(session.openOutput(1).ok && session.start(1).ok);
+  CHECK(fake->drive(256) && session.pause(1).ok && fake->drive(256));
+  const auto paused = session.status().renderedProjectFrame;
+  // Longer than both the quiet gate and the entire callback-history window.
+  for (uint32_t i = 0; i < singz::PlaybackPresentationHistory::kCapacity + 225; ++i)
+    CHECK(fake->drive(256));
+  CHECK(fake->renderingGraph()->quietSkipping);
+  zdsp::test::resetAllocationTrap();
+  zdsp::test::setAllocationTrapEnabled(true);
+  const bool rendered = fake->drive(256);
+  zdsp::test::setAllocationTrapEnabled(false);
+  CHECK(rendered && zdsp::test::trappedAllocationCount() == 0);
+  // ManualOutputBackend timestamps each callback at renderedFrames * 1000.
+  const auto query = session.presentationQuery((fake->status().renderedFrames - 256) * 1000 + 1);
+  CHECK(query.found && query.paused && "quiet skipped callback retains paused presentation");
+  CHECK(query.generation == 1 && query.sampleRate == 48000 && query.rate == 0);
+  CHECK(near(query.projectFrame, static_cast<double>(paused), 1.e-6));
+  CHECK(session.unload(1).ok);
   std::remove(wav.c_str());
 }
 
@@ -8621,6 +9030,17 @@ void idleMeterDoesNotCarryClipsIntoTheNextSong() {
 } // namespace
 
 int main() {
+  if (std::getenv("SINGZ_QUIET_PRESENTATION_REGRESSION_ONLY")) {
+    quietSkipKeepsPausedPresentationHistory();
+    return 0;
+  }
+  if (std::getenv("SINGZ_NATIVE_PLAYBACK_REGIONS") != nullptr) {
+    resumeTicketAcknowledgesRegionFinishInTheSameCallback();
+    nonLoopRegionsStopOnTheActualSampleBoundary();
+    nonLoopRegionSurvivesRateSwapAndRetainedRestore();
+    std::puts("native playback region tests: ok");
+    return 0;
+  }
   if (const char* only = std::getenv("SINGZ_STREAMING_STAGE_REGRESSION_ONLY")) {
     const std::string selection(only);
     if (selection != "timeout") {
@@ -8653,6 +9073,13 @@ int main() {
     callbackPeriodChangesKeepTheSourceContinuous();aStaleReanchorNeverRewindsTheSource();return 0;
   }
 
+  // Targeted mutation modes above must reach their own assertion before the
+  // shared streaming/quiet prefix, which also exercises mono playback.
+  nonLoopingRegionPastAStreamedLoopEndDoesNotStarve();
+  quietGateSkipsOnlyAtRestAndEndsOnAnyWork();
+  quietSkipKeepsTheClockAndResumesWithSound();
+  quietSkipKeepsPausedPresentationHistory();
+  pausedMidSongCountInGoesQuietAndStillLands();
   decodedSeekThenStopKeepsItsTimePitchBoundaryPrepared();
   streamingSeekReturnsBeforeDecoder();
   streamingSeekReturnsBeforeDecoder(true);
@@ -8673,6 +9100,12 @@ int main() {
   if (std::getenv("SINGZ_NATIVE_PLAYBACK_QUARANTINED_SWAP") != nullptr) {
     aQuarantinedSwapKeepsRenderingAfterTheSessionIsGone();
     std::puts("native playback quarantined swap tests: ok");
+    return 0;
+  }
+  // Repeat the shared streaming prefix without the unrelated full-session DSP
+  // campaign; injected-failure modes above still execute their lifecycle test.
+  if (std::getenv("SINGZ_NATIVE_PLAYBACK_STREAMING_ONLY") != nullptr) {
+    std::puts("native playback streaming tests: ok");
     return 0;
   }
   serviceMasterMeterReportsDeviceOutput();
@@ -8723,6 +9156,9 @@ int main() {
   hostBoundariesWithoutSourceMovementKeepRendering();
   telemetryCollisionPublishesCoherentGeneration();
   preparedStartOverridePreservesRebuildPosition();
+  resumeTicketAcknowledgesRegionFinishInTheSameCallback();
+  nonLoopRegionsStopOnTheActualSampleBoundary();
+  nonLoopRegionSurvivesRateSwapAndRetainedRestore();
   preparedInitialTransportIsAtomicAtFirstCallback();
   roundedWholeSongLoopsUseTheResampledTimeline();
   publicationAndCancellation();

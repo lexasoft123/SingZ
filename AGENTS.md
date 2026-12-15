@@ -78,6 +78,10 @@ reboots, credential access or external publication.
   Share npm/CocoaPods/compiler caches. Reuse third-party binaries only as local
   snapshots with matching revision, target, producer, and checksum receipts;
   never write through or execute mutable sibling artifact links.
+- The GPUI crates in `experiments/gpui-player/vendor/` are not committed: they come
+  from `scripts/gpui-vendor.py`, which worktree setup runs. Edit a vendored crate in
+  `vendor/<crate>`, then run `scripts/gpui-vendor.py --update-patch <crate>` and commit
+  the patch and `vendor.lock`; never commit `vendor/` or hand-edit a `.patch`.
 - Native builds in different worktrees may run in parallel; keep each build
   within its compile-edge limit. Ordinary core/engine builds allow at most four
   compile edges; stricter producer limits apply. Stop a build above eight clang
