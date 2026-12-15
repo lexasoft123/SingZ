@@ -1043,6 +1043,48 @@ describe('torrent screen: the session', () => {
     expect(hasText(/The check was not finished/)).toBe(false)
   })
 
+  it('P8 a check that ends signed out is a finished check: the sign-in card leads, and signing in resumes the stopped search', async () => {
+    await mount('challenge-signed-out')
+    await search('Joe Cocker')
+    const searches = askedOps('searches').length
+    expect(searches).toBe(1)
+    await press(/^Open the check$/)
+    const connects = askedOps('connect') as Array<{ purpose?: string }>
+    expect(connects).toHaveLength(1)
+    expect(connects[0].purpose).toBe('check')
+    // the check ran to its end: the page said the cookie had lapsed, so the next step is signing in
+    expect(hasText(/The check was not finished/)).toBe(false)
+    expect(findAllControls(/^Open the check$/)).toHaveLength(0)
+    expect(hasText(/wants to check it/)).toBe(false)
+    expectText('Sign in to RuTracker')
+    expect(fieldNodes(FIELD)).toHaveLength(0)
+    expect(dotColor()).toBe(nightStudioNativeTheme.danger)
+    expect(askedOps('searches')).toHaveLength(searches)
+    // signing in from that card carries the search that stopped on
+    await press('Sign in to RuTracker', { tab: false })
+    expect((askedOps('connect') as Array<{ purpose?: string }>).map(c => c.purpose)).toEqual(['check', 'signIn'])
+    expect(askedOps('searches').length).toBeGreaterThan(searches)
+    expectText(/^Matching files: \d+/)
+    expect(fieldNodes(FIELD)).toHaveLength(1)
+    expect(dotColor()).toBe(KIT.success)
+    expect(hasText(/The check was not finished|wants to check it/)).toBe(false)
+  })
+
+  it('P8b the remembered resume is used once: a later sign-in asks no search', async () => {
+    await mount('challenge-signed-out')
+    await search('Joe Cocker')
+    await press(/^Open the check$/)
+    await press('Sign in to RuTracker', { tab: false })
+    const site = (): number => askedOps('searches').length + askedOps('filesMany').length
+    const after = site()
+    expect(askedOps('searches').length).toBeGreaterThanOrEqual(2)
+    // nothing is stopped now: signing in again from the account page resumes nothing
+    await press(/account/i)
+    await press(/Sign in again/)
+    expect(askedOps('connect')).toHaveLength(3)
+    expect(site()).toBe(after)
+  })
+
   it('P2 the dot waits for a page: dim while the check is held, green after; one check on open', async () => {
     await mount('idle', { holdVerify: true })
     expect(askedOps('verify')).toHaveLength(1)
@@ -1139,6 +1181,35 @@ describe('torrent screen: the session', () => {
     expect(quiet()).toHaveLength(1)
     await advance(6 * 60 * 1000)
     expect(quiet()).toHaveLength(2)
+  })
+
+  it('P5f an opening check that answers after several polls is not superseded by a quiet one', async () => {
+    const quiet = (): TorrentRequest[] => askedOps('verify').filter(r => (r as { quiet?: boolean }).quiet === true)
+    await mount('verify-signed-out', { holdVerify: true })
+    expect(askedOps('verify')).toHaveLength(1)
+    expect(accountButton().label).toBe('RuTracker account, checking the session')
+    // eleven polls and one threshold pass while the opening check is still out
+    await advance(11 * 60 * 1000)
+    expect(quiet()).toHaveLength(0)
+    expect(askedOps('verify')).toHaveLength(1)
+    expect(accountButton().label).toBe('RuTracker account, checking the session')
+    engine.openVerify()
+    await settle()
+    // its answer stands: the session is gone, and the sign-in card leads
+    expectText('Sign in to RuTracker')
+    expect(accountButton().label).toBe('RuTracker account, signed out')
+    expect(dotColor()).toBe(nightStudioNativeTheme.danger)
+    expect(askedOps('verify')).toHaveLength(1)
+  })
+
+  it('P5g a session no request has proved yet is first re-asked ten minutes after opening, not at the first poll', async () => {
+    const quiet = (): TorrentRequest[] => askedOps('verify').filter(r => (r as { quiet?: boolean }).quiet === true)
+    await mount('unconfirmed')
+    expect(askedOps('verify')).toHaveLength(1)
+    await advance(9 * 60 * 1000)
+    expect(quiet()).toHaveLength(0)
+    await advance(2 * 60 * 1000)
+    expect(quiet()).toHaveLength(1)
   })
 
   it('P5b a search within ten minutes counts as a visit: the timer asks nothing', async () => {

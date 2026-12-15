@@ -14,6 +14,7 @@ const SCENARIOS: TorrentFixtureScenario[] = [
   'expired',
   'challenge',
   'challenge-unfinished',
+  'challenge-signed-out',
   'verify-signed-out',
   'unconfirmed',
   'idle',
@@ -34,6 +35,7 @@ const QUEUE_SIZE: Record<TorrentFixtureScenario, number> = {
   expired: 2,
   challenge: 2,
   'challenge-unfinished': 2,
+  'challenge-signed-out': 2,
   'verify-signed-out': 0,
   unconfirmed: 0,
   idle: 0,
@@ -91,7 +93,7 @@ describe('torrent fixture transport', () => {
 
   it('answers verify in every scenario, as the scenario says the site would', async () => {
     const answer = async (scenario: TorrentFixtureScenario) => createFixtureTransport(scenario)({ op: 'verify' })
-    for (const scenario of SCENARIOS.filter((s) => !['signed-out', 'verify-signed-out', 'unconfirmed', 'challenge', 'challenge-unfinished'].includes(s)))
+    for (const scenario of SCENARIOS.filter((s) => !['signed-out', 'verify-signed-out', 'unconfirmed', 'challenge', 'challenge-unfinished', 'challenge-signed-out'].includes(s)))
       expect(await answer(scenario)).toEqual({ ok: true, data: { connected: true, state: 'signed-in' } })
     expect(await answer('signed-out')).toEqual({ ok: true, data: { connected: false, state: 'signed-out' } })
     // the cookie says connected, the site says no
@@ -100,6 +102,7 @@ describe('torrent fixture transport', () => {
     expect(await answer('unconfirmed')).toEqual({ ok: true, data: { connected: false, state: 'unknown' } })
     expect(await answer('challenge')).toEqual({ ok: false, error: CHALLENGE })
     expect(await answer('challenge-unfinished')).toEqual({ ok: false, error: CHALLENGE })
+    expect(await answer('challenge-signed-out')).toEqual({ ok: false, error: CHALLENGE })
   })
 
   it('expired fails every site request until connect, then succeeds', async () => {
@@ -144,6 +147,28 @@ describe('torrent fixture transport', () => {
       for (const r of await Promise.all(ask())) expect(r).toEqual({ ok: false, error: CHALLENGE })
     }
     // signing in is a different sheet and does clear it
+    expect(await t({ op: 'connect', purpose: 'signIn' })).toEqual({
+      ok: true,
+      data: { connected: true, state: 'signed-in', blocked: [] }
+    })
+    for (const r of await Promise.all(ask())) expect((r as { ok: boolean }).ok).toBe(true)
+  })
+
+  it('challenge-signed-out: the check finishes but the cookie lapsed, so it ends signed out until a sign-in', async () => {
+    const t = createFixtureTransport('challenge-signed-out')
+    const ask = (): Promise<unknown>[] => [
+      t({ op: 'searches', queries: [{ query: 'Joe Cocker' }] }),
+      t({ op: 'filesMany', releases: ['6100100'] })
+    ]
+    for (const r of await Promise.all(ask())) expect(r).toEqual({ ok: false, error: CHALLENGE })
+    expect(await t({ op: 'account' })).toEqual({ ok: true, data: { connected: true } })
+    expect(await t({ op: 'connect', purpose: 'check', title: 'RuTracker check' })).toEqual({
+      ok: true,
+      data: { connected: false, state: 'signed-out', blocked: [] }
+    })
+    // the cookie is gone: the account says so, and a check says signed out too
+    expect(await t({ op: 'account' })).toEqual({ ok: true, data: { connected: false } })
+    expect(await t({ op: 'verify' })).toEqual({ ok: true, data: { connected: false, state: 'signed-out' } })
     expect(await t({ op: 'connect', purpose: 'signIn' })).toEqual({
       ok: true,
       data: { connected: true, state: 'signed-in', blocked: [] }
@@ -389,6 +414,13 @@ describe('fixtureScript', () => {
       expect(d.find.state.progress).toBeNull()
       end(d)
     }
+  })
+
+  it('challenge-signed-out: the search meets the check like challenge does', async () => {
+    const d = await run('challenge-signed-out')
+    expect(d.api.setQuery).toHaveBeenCalledWith('Joe Cocker')
+    expect(d.find.state.error).toBe(CHALLENGE)
+    end(d)
   })
 
   it('challenge-unfinished: the search meets the check like challenge does', async () => {

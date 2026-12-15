@@ -52,6 +52,10 @@ let siteWindow: BrowserWindow | null = null
 let serial: Promise<unknown> = Promise.resolve()
 const require = createRequire(import.meta.url)
 const partition = 'persist:singz-rutracker'
+/** A sign-in or check sheet with no new page for this long is closed as unfinished. */
+const SHEET_IDLE_MS = 5 * 60 * 1000
+/** No sheet stays open longer than this, even on a page that keeps reloading itself. */
+const SHEET_MAX_MS = 30 * 60 * 1000
 function root(): string {
   return join(app.getPath('userData'), 'torrent-downloads')
 }
@@ -201,6 +205,7 @@ async function connect(
       done = true
       clearInterval(timer)
       clearTimeout(deadline)
+      clearTimeout(ceiling)
       try {
         wc.removeListener('dom-ready', onReady)
         wc.removeListener('did-fail-load', onFail)
@@ -239,6 +244,7 @@ async function connect(
     }
     const onReady = (): void => {
       committed = true
+      arm()
       void poll()
     }
     const onFail = navigationFailListener(() => {
@@ -246,11 +252,25 @@ async function connect(
       passed = false
       finish()
     })
-    const deadline = setTimeout(() => {
+    // Closes a sheet nobody is using: five minutes with no new page. The clock
+    // restarts on every page rather than counting from when the sheet opened, so
+    // a slow password or check is timed per page; the ceiling still ends a page
+    // that keeps reloading itself, which would otherwise hold the serial slot.
+    let deadline: ReturnType<typeof setTimeout> | undefined
+    const ceiling = setTimeout(() => {
       state = 'unknown'
       passed = false
       finish()
-    }, 120000)
+    }, SHEET_MAX_MS)
+    const arm = (): void => {
+      clearTimeout(deadline)
+      deadline = setTimeout(() => {
+        state = 'unknown'
+        passed = false
+        finish()
+      }, SHEET_IDLE_MS)
+    }
+    arm()
     if (!win.isDestroyed()) win.on('closed', finish)
     wc.on('dom-ready', onReady)
     wc.on('did-fail-load', onFail)

@@ -23,6 +23,7 @@ export type TorrentFixtureScenario =
   | 'expired'
   | 'challenge'
   | 'challenge-unfinished'
+  | 'challenge-signed-out'
   | 'verify-signed-out'
   | 'unconfirmed'
   | 'idle'
@@ -374,6 +375,7 @@ function initialQueue(scenario: TorrentFixtureScenario): TorrentJob[] {
     case 'expired':
     case 'challenge':
     case 'challenge-unfinished':
+    case 'challenge-signed-out':
       return [downloadingJob(), queuedJob()]
     case 'find-searching':
     case 'find-empty':
@@ -414,7 +416,10 @@ export function createFixtureTransport(scenario: TorrentFixtureScenario): Torren
   // `expired` and the two challenge scenarios fail every site request until the person signs in or
   // finishes the check. In `challenge-unfinished` the check sheet closes on a page that proves nothing
   // (the Done button on a signed-in index page), so it never finishes and the site stays in the way.
-  const challenged = scenario === 'challenge' || scenario === 'challenge-unfinished'
+  // In `challenge-signed-out` the check finishes, but the cookie lapsed meanwhile: the page it ends on
+  // says signed out, and only a sign-in clears the way.
+  const challenged =
+    scenario === 'challenge' || scenario === 'challenge-unfinished' || scenario === 'challenge-signed-out'
   let cleared = scenario !== 'expired' && !challenged
   const blocker = challenged ? CHALLENGE : EXPIRED
   const queue = initialQueue(scenario)
@@ -453,6 +458,10 @@ export function createFixtureTransport(scenario: TorrentFixtureScenario): Torren
       case 'connect':
         if (scenario === 'challenge-unfinished' && request.purpose === 'check')
           return ok({ connected: true, state: 'unknown', blocked: [] })
+        if (scenario === 'challenge-signed-out' && request.purpose === 'check') {
+          connected = false
+          return ok({ connected: false, state: 'signed-out', blocked: [] })
+        }
         connected = true
         cleared = true
         return ok({ connected, state: 'signed-in', blocked: [] })
@@ -584,6 +593,7 @@ export function fixtureScript(
         return find('bad moon rising')
       case 'challenge':
       case 'challenge-unfinished':
+      case 'challenge-signed-out':
         return find('Joe Cocker')
       case 'find-searching':
       case 'find-results':

@@ -66,8 +66,8 @@ artist, a track, an album or any mix ("Creedence Bad Moon Rising",
 release titles only, and a whole artist-plus-track query usually matches none,
 so the finder asks a ladder of title scopes at once — all words, then the first
 two, then the first — in one `searches` batch of up to three queries. It reads
-the matching releases' file lists in waves of up to ten (`filesMany`, five
-fetched at a time in the page) and keeps every audio file whose path (release
+the matching releases' file lists in waves of five, at most two waves per
+pass (`filesMany` takes up to ten, five fetched at a time in the page), and keeps every audio file whose path (release
 title, folders and file name together) contains every query word. Exact matches
 come first.
 
@@ -199,6 +199,11 @@ recovery navigation, `verify` and the check sheet use the **gate**, bare
 - The sign-in sheet starts at `login.php`, itself gated, so signing in also
   passes the check. On the iOS simulator, WKWebView does not pass the check by
   itself; it ends at an interactive "Verify you are human".
+- On desktop, a sheet that loads no new page for five minutes
+  (`SHEET_IDLE_MS`) closes as unfinished. The clock restarts on every page, so
+  the time to type a password or solve the check counts per page, not from when
+  the sheet opened. No sheet stays open longer than 30 minutes (`SHEET_MAX_MS`),
+  even on a page that keeps reloading itself.
 
 The decision logic lives in pure drivers tested against path-gated fake sites
 with a virtual clock: `mobile/ios/SingzTorrent/SiteWait.h`
@@ -270,9 +275,10 @@ including gates that the views use `@singz/ui/native` and translated strings).
 To look at one on a simulator without the site or the engine, a Debug build with
 torrents enabled takes a fixture: over the debugger, set
 `globalThis.__test.torrentFixture` to a scenario of `mobile/src/ui/TorrentFixture.ts`
-(signed-out, expired, challenge, challenge-unfinished, verify-signed-out,
-unconfirmed, idle, find-searching, find-results, find-empty, find-album,
-find-artist, find-versions, picker, queue, failed, ready, importing) and call
+(signed-out, expired, challenge, challenge-unfinished, challenge-signed-out,
+verify-signed-out, unconfirmed, idle, find-searching, find-results, find-empty,
+find-album, find-artist, find-versions, picker, queue, failed, ready,
+importing) and call
 `globalThis.__test.openTorrent()` from the catalog. Release builds never load
 the fixture.
 

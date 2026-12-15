@@ -81,7 +81,12 @@ export default function TorrentScreen({
 
   const flowRef = useRef<TorrentFlow | null>(null),
     findRef = useRef<TorrentFindSession | null>(null),
-    lastProof = useRef(0),
+    // Opening the screen starts the clock: until a request proves the session, the first
+    // look-again is ten minutes away, not at the first poll.
+    lastProof = useRef(Date.now()),
+    // A check that ended signed out finished, and cleared the stopped search's error so the
+    // sign-in card leads: the sign-in that follows carries that search on.
+    resumeAfterSignIn = useRef(false),
     mounted = useRef(false)
   const [state, setState] = useState<TorrentViewState | null>(null)
   const [findState, setFindState] = useState<TorrentFindSessionState | null>(null)
@@ -179,7 +184,10 @@ export default function TorrentScreen({
     let asking = false
     const check = (): void => {
       const f = flowRef.current
-      if (asking || !f?.state.connected || Date.now() - lastProof.current < KEEP_ALIVE_MS) return
+      // The opening check still out (the dot says "checking") is the proof being asked for:
+      // a quiet one beside it would supersede its answer.
+      if (asking || !f?.state.connected || f.state.site === 'checking') return
+      if (Date.now() - lastProof.current < KEEP_ALIVE_MS) return
       asking = true
       void f.verify(true).finally(() => {
         asking = false
@@ -222,7 +230,7 @@ export default function TorrentScreen({
     // A search that stopped on the lapsed session goes on once the person is back in
     // (the failed request counted nothing), as it does after a passed check.
     const stopped = findRef.current?.state.error
-    const resume = !!stopped && !!describeTorrentError(stopped).signIn
+    const resume = resumeAfterSignIn.current || (!!stopped && !!describeTorrentError(stopped).signIn)
     findRef.current?.stop() // free the single site slot
     await f.connect('signIn', tt('torrent.account.signInTitle'))
     const after = flowRef.current?.state
@@ -230,6 +238,7 @@ export default function TorrentScreen({
     if (after.connected && !after.error) {
       setDismissedError(null)
       findRef.current?.clearError()
+      resumeAfterSignIn.current = false
       if (resume) void findRef.current?.more()
     } else if (!after.connected && !after.error) setUnfinished('signIn')
   }
@@ -249,9 +258,17 @@ export default function TorrentScreen({
       setDismissedError(null)
       findRef.current?.clearError()
       if (resume) void findRef.current?.more()
+    } else if (after.site === 'signed-out' && !after.error) {
+      // The check ran to its end and the page it ended on says the cookie lapsed meanwhile:
+      // nothing is left unfinished, the sign-in card leads, and the search that stopped
+      // goes on after the sign-in.
+      setDismissedError(null)
+      findRef.current?.clearError()
+      resumeAfterSignIn.current = resume
     } else if (!after.error) setUnfinished('check')
   }
   const signOut = (): void => {
+    resumeAfterSignIn.current = false
     findRef.current?.reset()
     void flowRef.current?.logout()
   }
@@ -266,6 +283,7 @@ export default function TorrentScreen({
     Keyboard.dismiss()
     if (!query.trim() || findState?.searching) return
     setUnfinished(null)
+    resumeAfterSignIn.current = false
     if (find && state) void find.search(query, state.format)
   }
   // The whole release, from the file list the finder already read: no site request.
@@ -307,6 +325,7 @@ export default function TorrentScreen({
   }
   const toggleFormat = (): void => {
     if (!state) return
+    resumeAfterSignIn.current = false
     find?.reset()
     flow?.setFormat(state.format === 'mp3' ? 'all' : 'mp3')
   }
