@@ -1471,6 +1471,40 @@ export class DesktopNativePlaybackClient {
     return this.serialize(() => this.discardAheadUnlocked())
   }
 
+  /** The generation prepared ahead already is the graph `prepare` would build
+   * on `route`: the same config and the same lanes. One comparison for the
+   * retained re-prepare and for `aheadMatches`, so they cannot disagree about
+   * what "the same graph" is. `configFor` throws on a request it cannot
+   * represent; callers decide what that means. */
+  private aheadHolds(prepare: DesktopNativePlaybackPrepare, route: PreparedRoute): boolean {
+    const ahead = this.ahead
+    return ahead !== null &&
+      JSON.stringify(this.configFor(prepare, route)) === ahead.signature &&
+      JSON.stringify(prepare.lanes) === JSON.stringify(ahead.request.lanes)
+  }
+
+  /** True when the generation prepared ahead is exactly what `prepare` would
+   * build, and what Play would adopt for it: same route, graph config, lanes
+   * and start. Prepare-ahead asks before it discards, so a late setting that
+   * changed nothing keeps the graph instead of unloading it to build the
+   * identical one. Every doubt — nothing prepared, a route or request that
+   * will not resolve — answers false, which leaves the discard-and-prepare
+   * path to surface the failure exactly as before. */
+  async aheadMatches(prepare: DesktopNativePlaybackPrepare): Promise<boolean> {
+    return this.serialize(async () => {
+      const ahead = this.ahead
+      if (!ahead) return false
+      try {
+        const route = await this.resolveRoute(prepare)
+        // The same start as Play's adoption rule (the frame in the config
+        // rounds, the seconds do not): a graph kept here is one Play adopts.
+        return this.aheadHolds(prepare, route) && prepare.positionSeconds === ahead.positionSeconds
+      } catch {
+        return false
+      }
+    })
+  }
+
   async reprepareRetainedAhead(request: DesktopNativePlaybackEngineRequest): Promise<boolean> {
     return this.serialize(async () => {
       const preparedRequest: DesktopNativePlaybackPrepare = {
@@ -1491,9 +1525,7 @@ export class DesktopNativePlaybackClient {
       const provider = this.request?.provider ?? preparedRequest.provider
       if (this.ahead) {
         const route = await this.resolveRoute(preparedRequest)
-        const config = this.configFor(preparedRequest, route)
-        if (JSON.stringify(config) === this.ahead.signature &&
-            JSON.stringify(preparedRequest.lanes) === JSON.stringify(this.ahead.request.lanes)) return true
+        if (this.aheadHolds(preparedRequest, route)) return true
         await this.discardAheadUnlocked()
         return this.prepareAheadUnlocked(preparedRequest, route)
       }

@@ -118,5 +118,10 @@ export const torrent: Translation<typeof en> = {
   'torrent.error.noMp3': "Rilisan ini tidak memiliki file MP3. Pilih rilisan lain atau beralih ke Semua format.",
   'torrent.error.selectOne': "Pilih satu lagu terlebih dahulu.",
   'torrent.error.engineMissing': "Unduhan lagu tidak tersedia di versi SingZ ini.",
+  'torrent.error.savedDataBroken': 'SingZ tidak dapat membaca data tersimpan unduhan ini. Batalkan unduhan ini lalu tambahkan lagu itu lagi.',
+  'torrent.error.fileMissing': 'File unduhan hilang atau tidak lengkap. Batalkan lalu unduh lagunya lagi.',
+  'torrent.error.diskSpace': 'SingZ tidak dapat menulis lagu. Kosongkan ruang disk, lalu lanjutkan.',
+  'torrent.error.transferFailed': 'Unduhan berhenti. Periksa koneksi dan ruang disk kosong, lalu lanjutkan.',
+  'torrent.error.cannotStart': 'SingZ tidak dapat memulai unduhan ini. Coba lagi nanti.',
   'torrent.error.generic': "Terjadi kesalahan: {error}"
 }

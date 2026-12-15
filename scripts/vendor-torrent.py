@@ -57,6 +57,23 @@ def patch_certificates(lt):
   if text.count(anchor)!=1:raise RuntimeError("libtorrent trust-store patch anchor changed")
   fd,name=tempfile.mkstemp(dir=source.parent);os.close(fd);temporary=Path(name);temporary.write_text(text.replace(anchor,anchor+injection));temporary.replace(source)
 
+def msvc_tools_first(env):
+ # NMake runs the linker by the bare name `link`. A caller that already holds a
+ # Developer environment can still list another `link.exe` ahead of MSVC's: a
+ # bash step puts Git for Windows' /usr/bin first, and its GNU link answers
+ # "extra operand 'setargv.obj'". link.exe sits beside cl.exe, so move the PATH
+ # entry that supplies cl.exe to the front. Order is the only change.
+ cl=shutil.which('cl.exe',path=env.get('PATH',''))
+ if not cl:return env
+ def same(entry):return ntpath.normcase(ntpath.normpath(entry.strip().strip('"')))
+ tools=same(ntpath.dirname(cl))
+ entries=[entry for entry in env['PATH'].split(';') if entry]
+ for index,entry in enumerate(entries):
+  if same(entry)==tools:
+   if index:env['PATH']=';'.join([entry,*entries[:index],*entries[index+1:]])
+   break
+ return env
+
 def msvc_environment(environment):
  # Windows environment names are case-insensitive. Normalize before merging so
  # a captured Path never coexists with the caller's PATH in CreateProcess.
@@ -66,7 +83,7 @@ def msvc_environment(environment):
   return (arch in ('','x64','amd64') and candidate.get('INCLUDE') and candidate.get('LIB')
    and shutil.which('cl.exe',path=candidate.get('PATH',''))
    and shutil.which('nmake.exe',path=candidate.get('PATH','')))
- if ready(env):return env
+ if ready(env):return msvc_tools_first(env)
  vswhere=shutil.which('vswhere.exe',path=env.get('PATH',''))
  if not vswhere:
   vswhere=ntpath.join(env.get('PROGRAMFILES(X86)',r'C:\Program Files (x86)'),

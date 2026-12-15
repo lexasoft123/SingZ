@@ -74,8 +74,27 @@ TEXT
 # nobody outside TestFlight sees at all, because a repeat submission of an
 # unchanged MARKETING_VERSION just adds a build under the version already
 # live. Fail loud instead of shipping that quietly.
-def verify_marketing_version
+#
+# A test pre-release (`v0.27.0-test1`) carries its suffix in package.json
+# only: CFBundleShortVersionString is up to three integers, so MARKETING_VERSION
+# is the `major.minor.patch` prefix. Such a version can never ship, so the
+# prefix is accepted ONLY by a caller that passes allow_prerelease: true —
+# validate and cache_warm, which upload nothing. Every other caller gets a
+# refusal that names the pre-release, before any signing or Apple API call.
+#
+# Returns the MARKETING_VERSION, which is three integers by construction (the
+# scan below captures `[\d.]+` only), and which equals package.json's version
+# for a plain release. Callers that label or upload with the result therefore
+# can never be handed a hyphenated string.
+def verify_marketing_version(allow_prerelease: false)
   pkg = JSON.parse(File.read(File.join(REPO_ROOT, "package.json")))
+  version = pkg["version"].to_s
+  prefix = version[/\A(\d+\.\d+\.\d+)-[0-9A-Za-z.-]+\z/, 1]
+  UI.user_error!(
+    "package.json is #{version}, a test pre-release, and it cannot ship: Apple's " \
+    "CFBundleShortVersionString holds no suffix. Only the lanes that upload nothing " \
+    "(validate, cache_warm) accept it. Ship from a plain X.Y.Z package.json."
+  ) if prefix && !allow_prerelease
   pbxproj = File.read(File.join(IOS_DIR, "SingZPlayer.xcodeproj/project.pbxproj"))
   found = pbxproj.scan(/MARKETING_VERSION = ([\d.]+);/).flatten.uniq
   UI.user_error!("project.pbxproj has no MARKETING_VERSION") if found.empty?
@@ -83,11 +102,17 @@ def verify_marketing_version
     "project.pbxproj carries multiple MARKETING_VERSIONs (#{found.join(', ')}) " \
     "— every build configuration must agree"
   ) if found.length > 1
+  expected = prefix || version
   UI.user_error!(
-    "MARKETING_VERSION is #{found.first} but package.json is #{pkg['version']}. " \
+    "MARKETING_VERSION is #{found.first} but package.json is #{version}" \
+    "#{prefix ? " (expected its prefix #{prefix})" : ''}. " \
     "Bump mobile/ios/SingZPlayer.xcodeproj/project.pbxproj (every occurrence) before archiving."
-  ) unless found.first == pkg["version"]
-  pkg["version"]
+  ) unless found.first == expected
+  UI.important(
+    "package.json is the test pre-release #{version}; MARKETING_VERSION #{found.first} " \
+    "is its release prefix. This lane ships nothing."
+  ) if prefix
+  found.first
 end
 
 # The build number (CURRENT_PROJECT_VERSION) is a different question from the
@@ -336,7 +361,7 @@ platform :ios do
 
   desc "Warm the signed native archive cache without uploading or publishing"
   lane :cache_warm do
-    verify_marketing_version
+    verify_marketing_version(allow_prerelease: true)
     install_signing(api_key: api_key, type: "appstore")
     archive(build_number: ci_build_number, type: "appstore")
     UI.success("Signed native archive cache warmed; nothing uploaded")
@@ -344,7 +369,7 @@ platform :ios do
 
   desc "Check the API key and signing setup without building or uploading anything"
   lane :validate do
-    verify_marketing_version
+    verify_marketing_version(allow_prerelease: true)
     key = api_key
     # Actually FETCH rather than merely checking that secrets are non-empty:
     # a wrong MATCH_PASSWORD, an unreachable certs repo, an expired
@@ -569,6 +594,9 @@ platform :ios do
 
   desc "Upload to TestFlight; submit to the App Store when its version slot is available"
   lane :ship do
+    # `beta` checks too, but only AFTER the two Apple calls below; a test
+    # pre-release must be refused before the first one.
+    verify_marketing_version
     api_key
     reason = store_submission_blocker
     if reason

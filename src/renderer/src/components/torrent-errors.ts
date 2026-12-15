@@ -31,7 +31,20 @@ export const KNOWN_TORRENT_ERRORS: ReadonlyArray<{
   { match: 'This release has no MP3 files. Choose another release or switch to All formats.', key: 'torrent.error.noMp3' },
   { match: 'Select one song', key: 'torrent.error.selectOne' },
   { match: 'Torrent engine is not installed.', prefix: true, key: 'torrent.error.engineMissing' },
-  { match: 'The torrent addon is stale.', prefix: true, key: 'torrent.error.engineMissing' }
+  { match: 'The torrent addon is stale.', prefix: true, key: 'torrent.error.engineMissing' },
+  // Raised by the native engine (native/torrent/torrent_engine.cpp) on a job or a resume.
+  { match: 'Cannot read saved torrent data', key: 'torrent.error.savedDataBroken' },
+  { match: 'Saved torrent data is too large', key: 'torrent.error.savedDataBroken' },
+  { match: 'Saved torrent data is incomplete', key: 'torrent.error.savedDataBroken' },
+  { match: 'Saved download does not match its torrent metadata', key: 'torrent.error.savedDataBroken' },
+  { match: 'Queued torrent metadata has changed', key: 'torrent.error.savedDataBroken' },
+  { match: 'The downloaded file is missing or incomplete', key: 'torrent.error.fileMissing' },
+  { match: 'The downloaded song is missing or incomplete', key: 'torrent.error.fileMissing' },
+  { match: 'Cannot write the song.', prefix: true, key: 'torrent.error.diskSpace' },
+  { match: 'Cannot finish the download.', prefix: true, key: 'torrent.error.diskSpace' },
+  { match: 'Cannot save the torrent download.', prefix: true, key: 'torrent.error.diskSpace' },
+  { match: 'Torrent download failed.', prefix: true, key: 'torrent.error.transferFailed' },
+  { match: 'Cannot start the selected torrent', key: 'torrent.error.cannotStart' }
 ]
 
 /** What to show for a failure, and whether signing in again would fix it. */

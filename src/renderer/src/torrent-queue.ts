@@ -38,15 +38,22 @@ export function torrentJobPercent(job: Pick<TorrentJob, 'done' | 'size'>): numbe
   return Math.min(100, Math.floor((job.done / job.size) * 100))
 }
 
-/** Anything the engine is (or is about to be) transferring: the reason to keep polling. */
+const isTransferring = (j: TorrentJob): boolean => j.state === 'downloading' || j.state === 'verifying'
+
+/**
+ * Anything the engine is (or is about to be) transferring: the reason to keep polling.
+ * A queued song behind a paused or failed one is not about to start: the engine
+ * waits for the person, so polling it would only spin. Only a paused or failed
+ * song in FRONT of the first queued one holds it up: a finished song whose file
+ * went missing is listed after the queue and blocks nothing.
+ */
 export function torrentQueueIsActive(queue: TorrentQueue | null | undefined): boolean {
-  return (
-    !!queue &&
-    !queue.paused &&
-    queue.downloads.some(
-      (j) => j.state === 'downloading' || j.state === 'verifying' || j.state === 'queued'
-    )
-  )
+  if (!queue || queue.paused) return false
+  const jobs = queue.downloads
+  if (jobs.some(isTransferring)) return true
+  const firstQueued = jobs.findIndex((j) => j.state === 'queued')
+  if (firstQueued < 0) return false
+  return !jobs.slice(0, firstQueued).some((j) => j.state === 'paused' || j.state === 'error')
 }
 
 /** The queue boiled down to what one button can say. */
@@ -55,9 +62,15 @@ export function summarizeTorrentQueue(queue: TorrentQueue | null | undefined): T
   if (!queue || jobs.length === 0) return IDLE
   const ready = jobs.filter((j) => j.state === 'complete').length
   const unfinished = jobs.filter((j) => j.state !== 'complete' && j.state !== 'error')
-  const active = jobs.find((j) => j.state === 'downloading' || j.state === 'verifying')
+  const active = jobs.find(isTransferring)
   const base = { ready, total: jobs.length }
-  if (unfinished.length > 0 && (queue.paused || unfinished.every((j) => j.state === 'paused')))
+  // Paused when the queue says so, and also when a song is paused and nothing is
+  // moving behind it, whatever the queue flag says: a queued song waiting behind
+  // a paused one must not read as "downloading" at the paused one's percent.
+  if (
+    unfinished.length > 0 &&
+    (queue.paused || (!active && unfinished.some((j) => j.state === 'paused')))
+  )
     return { ...base, kind: 'paused', name: unfinished[0].name, percent: 0 }
   if (unfinished.length > 0) {
     const job = active ?? unfinished[0]

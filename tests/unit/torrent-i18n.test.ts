@@ -15,7 +15,7 @@ import { library as enLibrary } from '../../src/shared/i18n/en/library'
 import { LOCALE_VALUES, type Locale } from '../../src/shared/i18n/rules'
 import { getLocale, setLocale, t } from '../../src/shared/i18n'
 import { loadTorrentStrings } from '../../src/renderer/src/components/torrent-strings'
-import { KNOWN_TORRENT_ERRORS } from '../../src/renderer/src/components/torrent-errors'
+import { KNOWN_TORRENT_ERRORS, describeTorrentError } from '../../src/renderer/src/components/torrent-errors'
 
 const root = resolve(__dirname, '../..')
 const read = (path: string): string => readFileSync(resolve(root, path), 'utf8')
@@ -165,11 +165,36 @@ describe('the components print nothing of their own', () => {
 })
 
 describe('error wording', () => {
-  const sources = ['src/shared/torrent.ts', 'src/main/torrent.ts', 'src/shared/torrent-song-search.ts'].map(read).join('\n')
+  const sources = [
+    'src/shared/torrent.ts',
+    'src/main/torrent.ts',
+    'src/shared/torrent-song-search.ts',
+    'native/torrent/torrent_engine.cpp'
+  ]
+    .map(read)
+    .join('\n')
   it.each(KNOWN_TORRENT_ERRORS.map((e) => e.match))('still finds %j in the code that raises it', (message) => {
     expect(sources).toContain(message)
   })
   it('translates every known error into a key every language holds', () => {
     for (const e of KNOWN_TORRENT_ERRORS) expect(Object.keys(enTorrent), e.key).toContain(e.key)
+  })
+  it.each([
+    'Cannot read saved torrent data',
+    'The downloaded file is missing or incomplete',
+    'Cannot write the song. Check free space and resume',
+    'Cannot finish the download. Check free space and resume',
+    'Cannot save the torrent download. Check free space',
+    'Torrent download failed. Check your connection or free space, then resume',
+    'Cannot start the selected torrent'
+  ])('shows what the native engine raised (%j) in plain words, not as "Something went wrong"', (message) => {
+    const { text, signIn } = describeTorrentError(message)
+    // the generic frame is "Something went wrong: {error}"; a mapped message is its own sentence
+    expect(text).not.toContain(enTorrent['torrent.error.generic'].replace('{error}', ''))
+    expect(Object.values(enTorrent)).toContain(text)
+    expect(signIn).toBe(false)
+  })
+  it('keeps an unknown engine message visible so it can be quoted in a report', () => {
+    expect(describeTorrentError('Some brand new native failure').text).toContain('Some brand new native failure')
   })
 })

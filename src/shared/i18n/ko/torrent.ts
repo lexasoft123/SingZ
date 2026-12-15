@@ -118,5 +118,10 @@ export const torrent: Translation<typeof en> = {
   'torrent.error.noMp3': "이 릴리스에는 MP3 파일이 없습니다. 다른 릴리스를 선택하거나 “모든 형식”으로 전환하세요.",
   'torrent.error.selectOne': "먼저 노래를 하나 선택하세요.",
   'torrent.error.engineMissing': "이 SingZ 빌드에서는 노래 다운로드를 사용할 수 없습니다.",
+  'torrent.error.savedDataBroken': 'SingZ가 이 다운로드의 저장된 데이터를 읽지 못했습니다. 취소한 뒤 노래를 다시 추가하세요.',
+  'torrent.error.fileMissing': '다운로드한 파일이 없거나 불완전합니다. 취소한 뒤 노래를 다시 다운로드하세요.',
+  'torrent.error.diskSpace': 'SingZ가 곡을 쓰지 못했습니다. 디스크 공간을 확보한 뒤 다시 시작하세요.',
+  'torrent.error.transferFailed': '다운로드가 중단되었습니다. 연결 상태와 디스크 여유 공간을 확인한 뒤 다시 시작하세요.',
+  'torrent.error.cannotStart': 'SingZ가 이 다운로드를 시작하지 못했습니다. 나중에 다시 시도하세요.',
   'torrent.error.generic': "문제가 발생했습니다: {error}"
 }

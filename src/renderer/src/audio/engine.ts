@@ -488,7 +488,14 @@ export class MultitrackEngine {
    * while playing or while native already owns a generation. Play adopts
    * the prepared generation when its request still matches, and prepares
    * afresh otherwise — never slower than before, ~1.5 s faster when the
-   * singer presses Play on the song as it opened. */
+   * singer presses Play on the song as it opened.
+   *
+   * A setter arms this only after a REAL change. The same value again (an
+   * effect re-running with a new object, a selection restored to itself)
+   * changes nothing the graph was built from, and re-arming on it is what let
+   * a no-op unload the prepared generation and build the same one again. The
+   * perform step below still compares before it discards, for the callers
+   * that cannot tell (a scrub to where the transport already is). */
   private scheduleNativePrepareAhead(): void {
     if (this.aheadTimer !== null) clearTimeout(this.aheadTimer)
     this.aheadTimer = null
@@ -555,9 +562,22 @@ export class MultitrackEngine {
           prepared = await module.client.reprepareRetainedAhead(withVoiceTakeLane(this.nativePlaybackRequest(true)).request)
         } else {
           if (module.client.active) return
-          if (module.client.preparedAhead) await module.client.discardAhead()
-          if (stale()) return
-          prepared = await module.prepareAhead(module.client, this.nativePlaybackRequest(true))
+          // The request may be the very one the standing generation was built
+          // for (a late setting restored to what it already was). Unloading it
+          // to build the identical graph costs seconds of decode and, when
+          // Play lands inside that window, a Play that waits on the rebuild.
+          // Asked without the voice-take callback: this probe publishes nothing.
+          let kept = false
+          if (module.client.preparedAhead) {
+            const next = await module.decide({ ...this.nativePlaybackRequest(true), onVoiceTakeState: undefined })
+            kept = next !== null && await module.client.aheadMatches(next)
+            if (!kept) await module.client.discardAhead()
+          }
+          if (kept) prepared = true
+          else {
+            if (stale()) return
+            prepared = await module.prepareAhead(module.client, this.nativePlaybackRequest(true))
+          }
         }
         // A song switch/discard queues behind the native prepare and takes it
         // with it. Never retry or publish an old song's error in the new one.
@@ -1025,8 +1045,8 @@ export class MultitrackEngine {
   }
 
   async setBeats(info: BeatInfo | null): Promise<void> {
-    this.scheduleNativePrepareAhead()
     if (JSON.stringify(info) === JSON.stringify(this.beatsInfo)) return
+    this.scheduleNativePrepareAhead()
     if (this.nativePlayback?.active) {
       await this.nativePlayback.reconfigure({ beat: info })
       this.beatsInfo = info
@@ -1113,8 +1133,8 @@ export class MultitrackEngine {
   }
 
   async setMetronome(m: MetronomeConfig): Promise<void> {
-    this.scheduleNativePrepareAhead()
     if (JSON.stringify(m) === JSON.stringify(this.met)) return
+    this.scheduleNativePrepareAhead()
     if (this.nativePlayback?.active) {
       await this.nativePlayback.reconfigure({ metronome: m })
       this.met = m
@@ -1156,12 +1176,12 @@ export class MultitrackEngine {
    * inside the region stops at its end. Live-updatable while playing.
    */
   async setRegion(region: { start: number; end: number } | null, loop: boolean): Promise<void> {
-    this.scheduleNativePrepareAhead()
     const targetRegion = region && region.end - region.start > 0.05 ? region : null
     const targetLoop = loop && targetRegion !== null
     if (targetLoop === this.regionLoop &&
         targetRegion?.start === this.region?.start && targetRegion?.end === this.region?.end &&
         (targetRegion !== null) === (this.region !== null)) return
+    this.scheduleNativePrepareAhead()
     if (this.nativePlayback?.active) {
       await this.nativePlayback.reconfigure({
         loop: targetLoop ? targetRegion : null
@@ -1218,8 +1238,8 @@ export class MultitrackEngine {
    * exactly when training ends.
    */
   async setTraining(spec: TrainingSpec | null): Promise<void> {
-    this.scheduleNativePrepareAhead()
     if (JSON.stringify(spec) === JSON.stringify(this.training)) return
+    this.scheduleNativePrepareAhead()
     if (this.nativePlayback?.active) {
       await this.nativePlayback.reconfigure({ training: spec })
       this.training = spec
@@ -1524,10 +1544,10 @@ export class MultitrackEngine {
   }
 
   async setTranspose(st: number): Promise<void> {
-    this.scheduleNativePrepareAhead()
     if (this.teardownStarted) return
     const target = clampNativeTranspose(st)
     if (target === this.semitones) return
+    this.scheduleNativePrepareAhead()
     if (this.nativePlayback?.active) {
       await this.nativePlayback.reconfigure({ transpose: target })
       this.semitones = target
@@ -1546,10 +1566,10 @@ export class MultitrackEngine {
    * resulting pitch shift by -12*log2(rate) on top of the user's transpose.
    */
   async setTempo(rate: number): Promise<void> {
-    this.scheduleNativePrepareAhead()
     if (this.teardownStarted) return
     const target = clampPlaybackRate(rate, this.nativeActive)
     if (Math.abs(target - this.rate) < 0.0001) return
+    this.scheduleNativePrepareAhead()
     if (this.nativePlayback?.active) {
       await this.nativePlayback.reconfigure({ playbackRate: target })
       this.rate = target

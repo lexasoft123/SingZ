@@ -48,6 +48,9 @@ describe('the titlebar button', () => {
     const button = host.querySelector('button')!
     expect(button.textContent).toBe('Get songs')
     expect(button.title).toBe('Find a song and download it from RuTracker')
+    // its name survives the label being hidden in a narrow window (the name would
+    // otherwise become the long tooltip, and screen readers and tests look for "Get songs")
+    expect(button.getAttribute('aria-label')).toBe('Get songs')
     act(() => button.click())
     expect(onOpen).toHaveBeenCalledExactlyOnceWith('search')
   })

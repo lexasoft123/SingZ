@@ -1116,6 +1116,22 @@ was driven; the gotchas that follow from it are below.
   every Drive listing is numbered as it begins (`listGen`): an older one never
   replaces a newer one on screen or on disk.
 
+- **A graph prepared ahead is kept when the request is unchanged** — desktop
+  `engine.ts` arms the prepare-ahead timer from a setter only AFTER its equality
+  check, and the perform step asks the client (`aheadMatches(prepare)`: the graph
+  config on the resolved route and the lanes, the same `aheadHolds` comparison the
+  retained re-prepare uses, plus the exact start Play adopts on) before it
+  discards the standing generation. Arming on a no-op (an equal beat
+  grid, a restored selection, a metronome flag the graph does not carry) used to
+  unload generation 1 and build the identical generation 2 about two seconds
+  after the open, with no Play in the log (`dsp: unload · generation 1`, then
+  `preparing graph · generation 2 · fresh start`). Setters with no equality check
+  (lane level/mute/solo, master volume, a scrub) still arm; the perform check is
+  what keeps them from rebuilding. A new setter compares before it arms, and a new
+  field in the prepare config needs no change here: the comparison is the config
+  itself. `tests/unit/engine-prepare-ahead.test.ts` runs the real engine against
+  the real client and pins each layer on its own.
+
 ## Conventions
 
 - **Native artifact identity is checked against this checkout** — analyzer
@@ -1333,7 +1349,10 @@ installs only on registered UDIDs: `fastlane ios add_device` then
 retroactively change an existing profile, and a profile covering zero
 devices looks exactly like a healthy one until an install fails on the
 phone. Every lane checks
-`MARKETING_VERSION` against `package.json` and refuses a mismatch, but does
+`MARKETING_VERSION` against `package.json` and refuses a mismatch — for a test
+pre-release (`0.27.0-test1`) against its `major.minor.patch` prefix, which only
+`validate` and `cache_warm` accept (they ship nothing; every other lane refuses
+a hyphenated `package.json`) — but does
 **not** bump it for you — still hand-bumped per the paragraph above. The
 **build number** is the one version CI does own end to end: it passes
 `github.run_number`, which never repeats and never goes backwards **for this

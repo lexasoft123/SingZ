@@ -15,7 +15,7 @@ use std::{
     },
 };
 
-pub const CURRENT_VERSION: &str = "0.26.7";
+pub const CURRENT_VERSION: &str = "0.27.0-test1";
 const CONTENT: &str = include_str!("../../../src/shared/release-content.json");
 const NAME: &str = "release-highlights.json";
 const LIMIT: u64 = 64 * 1024;
@@ -71,6 +71,11 @@ pub struct Service {
 }
 impl Service {
     pub fn new(config_dir: PathBuf) -> Self {
+        Self::start(config_dir, CURRENT_VERSION)
+    }
+    /// `new` for an explicit running version, so tests can drive a bundled release
+    /// while `CURRENT_VERSION` is a test build that is never announced.
+    fn start(config_dir: PathBuf, version: &'static str) -> Self {
         // Capture whether this installation predates the feature before any
         // later native service can create a preference marker for this launch.
         // Only these bounded metadata probes run here; contents and writes are
@@ -96,11 +101,11 @@ impl Service {
                 *output.lock().unwrap_or_else(|e| e.into_inner()) =
                     std::sync::Arc::new(snapshot.clone());
             };
-            publish(load(&config_dir, CURRENT_VERSION, returning));
+            publish(load(&config_dir, version, returning));
             while let Ok(request) = received.recv() {
                 match request {
                     Request::Acknowledge => {
-                        publish(acknowledge(&config_dir, CURRENT_VERSION, CURRENT_VERSION))
+                        publish(acknowledge(&config_dir, version, version))
                     }
                     Request::Quit => break,
                 }
@@ -251,8 +256,11 @@ fn locale(tag: &str) -> &'static str {
 }
 /// `previous=None` reopens only the current release. Automatic startup passes
 /// the saved acknowledgement to include all bundled skipped desktop releases.
+/// Only a plain `x.y.z` release is announced: Electron's validReleaseVersion
+/// rejects a `-suffix`, so a test build never shows (or acknowledges) notes for
+/// itself, although `valid_version` still accepts its fresh-install baseline.
 pub fn notes(current: &str, previous: Option<&str>, language: &str) -> Option<ReleaseNotes> {
-    if !valid_version(current) {
+    if !valid_version(current) || current.contains(['-', '+']) {
         return None;
     }
     let seen = previous.filter(|s| valid_version(s));
@@ -489,7 +497,9 @@ mod localization_tests {
     use super::*;
     #[test]
     fn open_release_relocalization_retains_exact_selection_and_ids() {
-        let mut selected = notes(CURRENT_VERSION, Some("0.26.1"), "en").unwrap();
+        // The latest bundled release, as CURRENT_VERSION may be a never-announced test build.
+        let release = content().version.as_str();
+        let mut selected = notes(release, Some("0.26.1"), "en").unwrap();
         selected.entries.truncate(1);
         selected.entries[0].highlights.truncate(1);
         let original = selected.clone();
@@ -509,7 +519,7 @@ mod localization_tests {
             item.desktop_only,
             original.entries[0].highlights[0].desktop_only
         );
-        let expected = notes(CURRENT_VERSION, Some("0.26.1"), "ru").unwrap();
+        let expected = notes(release, Some("0.26.1"), "ru").unwrap();
         assert_eq!(item, &expected.entries[0].highlights[0]);
         assert_ne!(item.title, original.entries[0].highlights[0].title);
         assert_eq!(localized(&translated, "en"), original);

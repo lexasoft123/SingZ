@@ -579,7 +579,8 @@ An app-local workspace setup command can invoke this same script; there is no
 second bootstrap implementation and no assumption that creating a worktree
 provisions it automatically.
 
-Re-runs restore Electron's binary if npm skipped its installer; macOS mobile
+Setup downloads Electron's binary, which `npm ci` leaves out since Electron 42
+(`npm run dev` and `preview` fetch it too, via `install-electron`); macOS mobile
 setup restores **all three** audio-api prebuilt directories before pod install,
 compares `mobile/ios/SingzCore/core` against top-level `zcore`, and checks the
 Pods manifest against `Podfile.lock`. It builds the host analyzer and verifies
@@ -934,7 +935,7 @@ Rules learned the hard way:
 - A hidden document deliberately suspends the Settings microphone preview.
   Live meter checks use a visible, non-activating window (see
   `tests/e2e/mac/capture-visibility.cjs`) and wait for `document.hidden === false`.
-- `npm run build` and `npm run dev` never install, so after a pull that moved
+- `npm run build` and `npm run dev` never install dependencies, so after a pull that moved
   `package-lock.json` (a new `@singz/ui` pin, most often) run `npm ci` first.
   Both refuse to start on a `node_modules` that is not the lockfile's
   (`scripts/check-installed-deps.cjs`: every installed `package.json` must
@@ -1135,7 +1136,8 @@ Four things are worth knowing before touching this code:
 ## Releasing
 
 Everything in steps 1-3 is committed and pushed **before** the tag exists. What
-checks them is uneven: step 1 is never checked at all; steps 2 and 3 warn on
+checks them is uneven: step 1 is checked only by the iOS workflow, and only
+`MARKETING_VERSION`; steps 2 and 3 warn on
 main and are *enforced* only by the Android publish job, which runs after the
 tag — and skipping step 2 does both, degrading the GitHub release silently
 while also redding that job. A missing piece is a red release to clean up, not
@@ -1157,11 +1159,14 @@ a push that was stopped.
      and the five mic testers at 28-32. Never set it to the semver: that reads
      far *lower* than the counter already installed.
 
-   Nothing in this repo checks either one. iOS refuses an install it reads as a
-   downgrade, and treats an install of a version it already has as nothing to
-   do — so a forgotten bump ships an `.ipa` that silently will not replace the
-   copy on the phone. Successive builds of *one* release are told apart by the
-   counter alone, which is why it moves per build and not per version.
+   Nothing checks `CURRENT_PROJECT_VERSION`; the iOS workflow checks
+   `MARKETING_VERSION` (exact for a plain `package.json`, the prefix for a
+   prerelease one, which only `validate` and `cache_warm` accept). iOS refuses
+   an install it reads as a downgrade, and treats an install of a version it
+   already has as nothing to do — so a forgotten bump ships an `.ipa` that
+   silently will not replace the copy on the phone. Successive builds of *one*
+   release are told apart by the counter alone, which is why it moves per build
+   and not per version.
 2. Write `docs/release-notes/v<version>.md` and commit it with the bump. First
    line is the release title, the rest (after a blank line) the body — both
    `build.yml` and `android.yml` read it at release-create time, so whichever
@@ -1195,7 +1200,13 @@ a push that was stopped.
    never "latest", so neither the updater nor the in-app pack URL ever picks
    one up — only the person handed the link installs it. That is how a single
    tester gets a build, and the tag may sit on a feature branch (bump
-   `package.json` to the full prerelease string).
+   `package.json` to the full prerelease string). Such a build needs no new
+   in-app highlights: `src/shared/release-content.json` stays at the last
+   released version, which `scripts/check-release-highlights.cjs` accepts for a
+   hyphenated `package.json` as long as it is not newer than the build, and the
+   desktop shows no What's New for a version carrying a suffix. It also needs no
+   `<!-- store:LOCALE -->` blocks (the Play `publish` job skips hyphenated tags),
+   so `--check` in step 3 only warns.
 5. CI (`.github/workflows/build.yml`) builds mac arm64+x64 dmg, win x64 NSIS,
    compiles the lyrics engines (llama-server, crispasr) and all three
    splitter packs, Developer ID-signs and

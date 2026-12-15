@@ -118,5 +118,10 @@ export const torrent: Translation<typeof en> = {
   'torrent.error.noMp3': "Bản phát hành này không có tệp MP3. Hãy chọn bản phát hành khác hoặc chuyển sang “Tất cả định dạng”.",
   'torrent.error.selectOne': "Hãy chọn một bài hát trước.",
   'torrent.error.engineMissing': "Bản dựng SingZ này không hỗ trợ tải bài hát.",
+  'torrent.error.savedDataBroken': 'SingZ không đọc được dữ liệu đã lưu của lượt tải này. Hãy hủy nó rồi thêm lại bài hát.',
+  'torrent.error.fileMissing': 'Tệp đã tải bị thiếu hoặc chưa đầy đủ. Hãy hủy nó rồi tải lại bài hát.',
+  'torrent.error.diskSpace': 'SingZ không ghi được bài hát. Hãy giải phóng dung lượng ổ đĩa rồi tiếp tục.',
+  'torrent.error.transferFailed': 'Lượt tải đã dừng. Hãy kiểm tra kết nối và dung lượng ổ đĩa trống rồi tiếp tục.',
+  'torrent.error.cannotStart': 'SingZ không bắt đầu được lượt tải này. Hãy thử lại sau.',
   'torrent.error.generic': "Đã xảy ra sự cố: {error}"
 }

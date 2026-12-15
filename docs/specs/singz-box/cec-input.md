@@ -33,8 +33,20 @@ with Report Power Status: On, describing this running appliance.
 
 `SINGZ_BOX_CEC=0` disables the app bridge. Otherwise visible Linux Box launches
 start it automatically; hidden automated app runs disable hardware input.
-`SINGZ_BOX_CEC_DEVICE=/dev/cecN` optionally selects an adapter. By default exactly
-one connected HDMI **transmitter** is required. Receiver adapters such as
+`SINGZ_BOX_CEC_DEVICE=/dev/cecN` optionally binds directly to one capable HDMI
+**transmitter**, including when disconnected. In automatic discovery:
+
+- One capable transmitter is selected even when disconnected.
+- With several capable transmitters, the sole connected output is selected.
+- If several transmitters are connected, discovery fails closed and asks for
+  an explicit adapter choice.
+- If several transmitters are all disconnected (physical address `0` or
+  `0xffff`), the helper stays alive with `unavailable` and the bounded detail
+  “Waiting for a connected HDMI CEC output.” It rescans every 200 ms, closing
+  every unselected descriptor after each scan, and binds when one output is
+  uniquely connected. No logical registration is claimed while discovery waits.
+
+Receiver adapters such as
 `snps_hdmirx` are rejected even when explicitly configured; an HDMI input cannot
 receive the remote for the TV's HDMI output.
 During automatic discovery an adapter that cannot be opened or queried (for
@@ -49,10 +61,43 @@ may require recreating that container. The standard Debian Box package depends
 on Python 3 and ships `resources/box-audio/cec-input.py`. Infrastructure device
 exposure and kernel backport instructions belong in the `singz-box` repository.
 
+The helper moves from discovery waiting (when no output is uniquely selected)
+to adapter waiting, claiming and ready. Once selected, it keeps one process and
+one owned descriptor through HDMI loss and return on that output.
+Physical addresses `0` and `0xffff` mean waiting; it checks state every 200 ms
+without repeatedly requesting an address while a claim is pending. If the kernel
+clears the pending request itself, a new attempt is limited to once per second.
+A changed
+physical address, HPD pin event, lost event or playback address change among
+4, 8 and 11 resynchronizes state in place. A kernel-cleared logical mask can
+be reclaimed; a live logical address is never cleared for a physical change.
+An invalid physical address blocks key delivery even if a stale mask remains.
+In auto mode only, a disconnected bound output also checks other capable
+transmitters at most once per second, reusing its existing descriptor when
+inspecting the bound adapter. If another output is connected, it releases only
+its old registration and exits with code 2 and the detail “HDMI CEC output moved;
+restarting input discovery.” The next normal supervised restart selects the new
+output. A bound output with a valid physical address is never abandoned, even
+if another output connects. An explicit adapter choice never follows other
+outputs.
+
 Settings → Diagnostics reports disabled/starting/connected/unavailable/error
-and the latest recognized input time. Discovery/receive failures reconnect the
-helper after 5 s, doubling per consecutive failed run up to 60 s; a run that
-stayed ready for 60 s resets the delay. Helper output is decoded as streamed
+and the latest recognized input time. The helper protocol still accepts exactly
+`ready`, `unavailable` and `error`. Each status transition emits once: `ready`
+means the playback address is claimed; `unavailable` while the helper lives
+means waiting, with bounded detail such as “Waiting for an HDMI CEC physical
+address.” or “Waiting for a CEC playback address.” Main releases held keys,
+shows that detail and starts no retry timer while the helper remains alive.
+
+Adapter discovery/access failures, device removal, foreign ownership and
+unrecoverable errors can exit the helper. Only process exits start supervision
+backoff: 5 s initially, doubling after consecutive unhealthy exits up to 60 s.
+A process that remained alive for at least 60 s after first becoming ready
+resets its next retry to 5 s, even when its final status was `unavailable`.
+`SIGTERM` and `SIGINT` stop normally; unavailable/access failures retain exit
+code 2 and internal I/O failures retain exit code 1.
+
+Helper output is decoded as streamed
 UTF-8, so a chunk boundary cannot split a multibyte character. Reload, focus
 loss and disconnect release browser-held keys. A key code blocked as a held
 repeat, or because it arrived on blur or before the window was ready, stays
@@ -81,8 +126,16 @@ transitions on both focus entry and exit.
 - `npx vitest run tests/unit/box-cec.test.ts tests/unit/box-remote.test.ts` checks
   wake/repeats, focus, reconnect, bounded parsing and lifecycle with fake input.
 - `node --test tests/tooling/box-cec-input.test.cjs` checks the real helper against
-  injected UAPI operations and a foreign-initiator negative control, without
-  opening hardware. The Unix-only fixture is skipped on Windows.
+  injected UAPI operations and filtering/telemetry/power-status negative controls,
+  without opening hardware. It includes cold disconnected start, lost-event
+  resynchronization, changed playback addresses and 50 simulated hot-plug cycles.
+  Multi-output cases include two transmitters plus a receiver, mirrored cabling,
+  disconnected discovery, ambiguous connected outputs, explicit binding and
+  cable movement. It reports simulated valid-address-to-input latency, checks
+  one owned descriptor after selection and bounded descriptor use during
+  discovery, and checks live helper allocations for growth. The Unix-only
+  fixture is skipped on Windows. Set `SINGZ_CEC_TEST_HELPER` to an old helper
+  snapshot when demonstrating the hot-plug regressions reject old behavior.
 - `electron tests/e2e/box-cec-input-smoke.cjs` verifies real DOM key names,
   repeat flags and native slider behavior in a hidden isolated window. On Linux,
   run under `xvfb-run -a` with `--ozone-platform=x11 --disable-gpu`; use the
@@ -110,7 +163,8 @@ The snapshot is available through the existing diagnostics API. Ready means the
 local address is registered; it does not establish that the display forwards keys.
 Compare counters around a remote press after power-on to separate absent bus
 traffic, filtering and main delivery. This adds no source announcement, power
-command, address retry, global input or second CEC client.
+command, global input or second CEC client. Reclaiming a kernel-cleared mask
+uses the existing descriptor and retains the same ownership checks.
 
 ### Solicited power-status reply
 

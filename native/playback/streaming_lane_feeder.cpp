@@ -519,6 +519,8 @@ bool StreamingLaneGroup::stageLane(Lane& lane, uint64_t frame, uint64_t request)
                    std::memory_order_release);
   lane.stats.stages.fetch_add(1, std::memory_order_relaxed);
   lane.stats.framesDecoded.fetch_add(written, std::memory_order_relaxed);
+  if (options_.observeStage != nullptr)
+    options_.observeStage(options_.stageDecodeContext, 1, frame);
   return true;
 }
 
@@ -564,6 +566,8 @@ void StreamingLaneGroup::adoptSwap(Lane& lane, uint32_t state) {
   lane.staleDemand = demand;
   lane.stats.swaps.fetch_add(1, std::memory_order_relaxed);
   lane.stage.store(nextStage(state, kStageIdle), std::memory_order_release);
+  if (options_.observeStage != nullptr)
+    options_.observeStage(options_.stageDecodeContext, 2, lane.residentStart);
 }
 
 void StreamingLaneGroup::transportJumped(uint64_t sourceFrame) noexcept {
@@ -1017,7 +1021,7 @@ void StreamingLaneGroup::waveformLoop() {
               : static_cast<float>(std::min(1.0, std::sqrt(
                     energy[bucket] / static_cast<double>(counted[bucket]))));
     {
-      std::lock_guard<std::mutex> lock(mutex_);
+      std::lock_guard<std::mutex> lock(waveformMutex_);
       lane.waveformBuckets = std::move(buckets);
     }
     lane.waveformReady.store(true, std::memory_order_release);
@@ -1031,7 +1035,7 @@ void StreamingLaneGroup::seedWaveform(size_t lane, const float* buckets,
       bucketCount != kStreamingWaveformBuckets)
     return;
   {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::mutex> lock(waveformMutex_);
     lanes_[lane]->waveformBuckets.assign(buckets, buckets + bucketCount);
   }
   lanes_[lane]->waveformReady.store(true, std::memory_order_release);
@@ -1061,7 +1065,7 @@ bool StreamingLaneGroup::waveform(size_t lane, float* buckets,
       bucketCount != kStreamingWaveformBuckets ||
       !lanes_[lane]->waveformReady.load(std::memory_order_acquire))
     return false;
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> lock(waveformMutex_);
   if (lanes_[lane]->waveformBuckets.size() != bucketCount)
     return false;
   for (size_t index = 0; index < bucketCount; ++index)

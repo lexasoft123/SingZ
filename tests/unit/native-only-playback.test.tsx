@@ -4,7 +4,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { MultitrackEngine } from '../../src/renderer/src/audio/engine'
 import PlaybackFailurePanel from '../../src/renderer/src/components/PlaybackFailurePanel'
 import { NATIVE_PLAYBACK_FAILURE_KEYS, nativePlaybackFailureCopy, type DesktopNativePlaybackFailureCode } from '../../src/renderer/src/audio/native-playback-failure'
-import { DesktopNativePlaybackClient, DesktopNativePlaybackError, prepareDesktopNativePlaybackAhead, type DesktopNativePlaybackEngineRequest } from '../../src/renderer/src/audio/desktop-native-playback'
+import { DesktopNativePlaybackClient, DesktopNativePlaybackError, decideDesktopNativePlayback, prepareDesktopNativePlaybackAhead, type DesktopNativePlaybackEngineRequest } from '../../src/renderer/src/audio/desktop-native-playback'
 import { sanitizeAudioPrefs } from '../../src/renderer/src/model'
 import { MET_DEFAULTS } from '../../src/renderer/src/audio/beat'
 import { retainedStatus } from '../shared/box-retained-native-fixture'
@@ -189,6 +189,10 @@ function busyAhead(failures: number, code: 'native-audio-busy' | 'recovery-requi
   const failure = { code, detail: 'Native preparation is busy or awaiting recovery' }
   const client = { active: false, recoveryPending: false, preparedAhead: false,
     lastFailure: null as typeof failure | null,
+    // A standing generation here is never the next request's (the tests that
+    // reach one add a lane or change the song); the real comparison is pinned
+    // against the real client in engine-prepare-ahead.test.ts.
+    aheadMatches: vi.fn(async () => false),
     discardAhead: vi.fn(async () => { client.preparedAhead = false }) }
   let attempts = 0
   const prepareAhead = vi.fn(async (_client: unknown, _request: DesktopNativePlaybackEngineRequest) => {
@@ -198,7 +202,7 @@ function busyAhead(failures: number, code: 'native-audio-busy' | 'recovery-requi
     return true
   })
   const tryStart = vi.fn(async () => true)
-  Object.assign(engine, { nativePlayback: client, ensureNativePlayback: async () => ({ client, prepareAhead, tryStart }) })
+  Object.assign(engine, { nativePlayback: client, ensureNativePlayback: async () => ({ client, prepareAhead, tryStart, decide: decideDesktopNativePlayback }) })
   engine.load([{ id: 'guide', path: '/song/guide.flac', duration: 10, buffer: null }])
   return { engine, client, failure, prepareAhead, tryStart }
 }

@@ -128,15 +128,31 @@ manager at any time (with a Reinstall button if an install ever misbehaves).
 
 ## Develop
 
+You need Node.js 22.22+, 24.15+ or 26+ (CI uses 24), Git, CMake and a C++
+compiler (Xcode Command Line Tools on macOS).
+
 ```bash
-npm install
-npm run dev
+git clone --recurse-submodules https://github.com/lexasoft123/SingZ.git
+cd SingZ
+npm ci
+npm run capture:addon   # the native audio addon; the app will not start without it
+npm run dev             # the first run downloads Electron's binary
 ```
 
-The lyrics engines are vendored binaries; they and the splitter packs are
-built by scripts:
+Cloned without `--recurse-submodules`? Run
+`git submodule update --init --recursive` first: the audio engine lives in the
+`third_party/` submodules. After pulling native changes, run
+`npm run capture:addon` again; the app refuses an addon that does not match
+the sources and names the command at startup.
+`scripts/worktree-setup.sh --desktop-only` does all of this in one step, also
+builds the analyzer below and installs the maintainers' Git review hook (see
+[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)).
+
+The analyzer and the lyrics engines are vendored binaries; they and the
+splitter packs are built by scripts:
 
 ```bash
+scripts/vendor-analyze.sh              # singz-analyze, the C++ core's song analyzer (needs cmake)
 scripts/vendor-llama.sh                # llama-server, the recogniser's engine (needs cmake)
 scripts/vendor-crispasr.sh             # crispasr, the word aligner's engine (needs cmake)
 scripts/build-gpu-pack.sh              # torch/MPS pack (Apple Silicon)

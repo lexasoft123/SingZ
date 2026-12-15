@@ -40,7 +40,7 @@ ReviewPipelineHarness.class_eval(helper, fastfile, source[0...source.index(helpe
 class ReviewPipelineHarness
   alias archive_with_real_build_flow archive
   # Override helpers after registering the real lane bodies.
-  def verify_marketing_version = '0.26.1'
+  def verify_marketing_version(**) = '0.26.1'
   def ci_build_number = 30
   def api_key = :test_key
   def testflight_groups = groups
