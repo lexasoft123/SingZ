@@ -36,6 +36,14 @@ jest.mock('../src/torrent', () => {
 
 const realCreate = fixtureModule.createFixtureTransport
 
+// Loaded with the file, not inside the first test's mount(): a cold transform of the
+// screen's module tree counted against S1's 5 s timeout and exceeded it on CI (2.1 s
+// even on a fast Mac with --no-cache). The mocks above are hoisted, so they still apply.
+const Screen = require('../src/ui/TorrentScreen').default as React.ComponentType<{
+  onClose: () => void
+  onImport: (file: unknown) => void
+}>
+
 interface EngineOptions {
   /** Let this many `files` requests through, then hold the next one until open(). */
   holdFilesAfter?: number
@@ -94,10 +102,6 @@ async function mount(scenario: TorrentFixtureScenario, opts: EngineOptions = {})
     jest.spyOn(fixtureModule, 'createFixtureTransport').mockImplementation(() => engine)
   }
   TEST!.torrentFixtureScript = false
-  const Screen = require('../src/ui/TorrentScreen').default as React.ComponentType<{
-    onClose: () => void
-    onImport: (file: unknown) => void
-  }>
   await act(async () => {
     tree = TestRenderer.create(<Screen onClose={onClose} onImport={onImport} />)
   })
@@ -113,7 +117,7 @@ beforeEach(() => {
   mockNav.setOptions.mockClear()
   mockPreventRemove.mockClear()
 })
-afterEach(() => {
+function teardown(): void {
   act(() => {
     tree?.unmount()
   })
@@ -123,7 +127,17 @@ afterEach(() => {
   delete TEST!.torrentFixture
   delete TEST!.torrentFixtureScript
   i18nSetLocale('en')
-})
+}
+afterEach(teardown)
+// The first render pulls the screen's lazily required React Native components and kit
+// pieces through the transform. With a cold cache on a loaded CI runner that cost counted
+// against S1's 5 s and exceeded it (2.3 s here in the full cold suite). Render once now,
+// under its own limit, so each test times only its own work.
+beforeAll(async () => {
+  jest.useFakeTimers()
+  await mount('expired')
+  teardown()
+}, 30_000)
 
 // ---------------------------------------------------------------- queries
 
