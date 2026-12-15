@@ -24,8 +24,9 @@ app, out = args.app.resolve(), args.out.resolve()
 out.mkdir(parents=True, exist_ok=True)
 checkout = Path(__file__).resolve().parents[3]
 content_path = checkout / 'src/shared/release-content.json'
-content = json.loads(content_path.read_text())
+content = json.loads(content_path.read_text(encoding='utf-8'))
 version = content['version']
+SKIPPED_SEEN = '0.26.1'
 
 
 def sha(path):
@@ -66,13 +67,15 @@ with tempfile.TemporaryDirectory(prefix='singz-whats-new-') as temporary:
             (config / 'audio.json').write_text(json.dumps({'inputUid': '', 'fixtureForeignAudio': {'keep': stage}}))
         if stage in ['skipped', 'downgrade']:
             (config / 'release-highlights.json').write_text(json.dumps({'version': 1,
-                'releaseNotesSeen': '9.9.9' if stage == 'downgrade' else '0.26.1',
+                'releaseNotesSeen': '9.9.9' if stage == 'downgrade' else SKIPPED_SEEN,
                 'fixtureForeignRelease': {'keep': stage}}))
     configurations['restart'] = configurations['skipped']
     environment = {k: v for k, v in os.environ.items() if not k.startswith('SINGZ_GPUI_')
                    and k not in ['SINGZ_PACK_DIR', 'SINGZ_MODELS_DIR', 'OneDrive']}
     environment.update(SINGZ_MUTE='1', SINGZ_GPUI_BACKGROUND='1', SINGZ_GPUI_TEST_NO_CAPTURE='1',
                        SINGZ_GPUI_RELEASE_AUTOMATIC='1', SINGZ_GPUI_MODEL_FIXTURE=str(catalog),
+                       # package.json may carry a hyphenated test build, which is never announced; announce the bundled release.
+                       SINGZ_GPUI_RELEASE_ANNOUNCED_VERSION=version,
                        SINGZ_GPUI_PROJECTS_ROOT=str(root / 'library'),
                        SINGZ_PACK_DIR=str(root / 'missing-pack'), SINGZ_MODELS_DIR=str(root / 'missing-models'))
     results = {}
@@ -189,7 +192,15 @@ with tempfile.TemporaryDirectory(prefix='singz-whats-new-') as temporary:
         if stage == 'skipped':
             automatic = json.loads((folder / 'automatic-1280.state.json').read_text())
             entries = automatic['release']['notes']['entries']
-            assert [entry['version'] for entry in entries] == ['0.26.5', '0.26.4', '0.26.3', '0.26.2']
+            # Derived from the bundled content so it cannot go stale: desktop releases after the seeded
+            # acknowledgement and not newer than the announced version, newest first.
+            def order(release_version):
+                return tuple(int(part) for part in release_version.split('.'))
+            expected = sorted((release['version'] for release in content['releases']
+                               if any('desktop' in item['platforms'] for item in release['highlights'])
+                               and order(SKIPPED_SEEN) < order(release['version']) <= order(version)),
+                              key=order, reverse=True)
+            assert expected and [entry['version'] for entry in entries] == expected, (expected, entries)
             assert all(not item['desktopOnly'] for entry in entries for item in entry['highlights'])
         all_states.extend(states)
         results[stage] = result

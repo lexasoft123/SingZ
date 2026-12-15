@@ -398,6 +398,10 @@ def main():
             SINGZ_NO_SYSTEM_ENGINES="1",
             SINGZ_GPUI_BACKGROUND="1",
             SINGZ_GPUI_TEST_NO_CAPTURE="1",
+            # The What's New walk needs an announced release; a hyphenated test build is never announced.
+            SINGZ_GPUI_RELEASE_ANNOUNCED_VERSION=json.loads(
+                (Path(__file__).resolve().parents[3] / "src/shared/release-content.json").read_text(encoding="utf-8")
+            )["version"],
             SINGZ_GPUI_CONFIG_DIR=str(config),
             SINGZ_GPUI_PROJECTS_ROOT=str(library),
             SINGZ_GPUI_AUDIO_HELPER=str(helper),

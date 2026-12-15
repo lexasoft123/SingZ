@@ -1717,7 +1717,7 @@ impl Player {
     }
     fn open_release_highlights(&mut self,cx:&mut Context<Self>){
         if !self.release_surface_available(cx){return;}
-        if let Some(notes)=release_highlights::notes(release_highlights::CURRENT_VERSION,None,i18n::current().as_str()) {
+        if let Some(notes)=release_highlights::notes(release_highlights::announced_version(),None,i18n::current().as_str()) {
             self.release_startup_ready=true;self.release_pending=None;
             self.metronome_open=false;
             self.header.update(cx,|h,cx|h.cancel_title(cx));
@@ -1764,7 +1764,7 @@ impl Player {
                     #[cfg(feature="ui-tests")]
                     {automatic|=std::env::var_os("SINGZ_GPUI_RELEASE_AUTOMATIC").is_some();}
                     if automatic && snapshot.error.is_none(){
-                        self.release_pending=release_highlights::notes(release_highlights::CURRENT_VERSION,snapshot.state.seen.as_deref(),i18n::current().as_str());
+                        self.release_pending=release_highlights::notes(release_highlights::announced_version(),snapshot.state.seen.as_deref(),i18n::current().as_str());
                     }
                 }
             }

@@ -153,7 +153,10 @@ def run_app(app, out, env_extra, deadline, step, log_name='app.log'):
                SINGZ_PACK_DIR=str(private / 'pack'), SINGZ_MODELS_DIR=str(private / 'models'),
                TMPDIR=str(private / 'tmp'), XDG_CACHE_HOME=str(private / 'cache'),
                PYTHONDONTWRITEBYTECODE='1', SINGZ_A11Y_STEP_SECONDS=str(step), RUST_BACKTRACE='0',
-               RUST_LOG='gpui=info')
+               RUST_LOG='gpui=info',
+               # dialog-whats-new needs an announced release; a hyphenated test build is never announced.
+               SINGZ_GPUI_RELEASE_ANNOUNCED_VERSION=json.loads(
+                   (Path(__file__).resolve().parents[3] / 'src/shared/release-content.json').read_text(encoding='utf-8'))['version'])
     env.update(env_extra)
     started, failure = time.monotonic(), None
     with (out / log_name).open('w') as log:

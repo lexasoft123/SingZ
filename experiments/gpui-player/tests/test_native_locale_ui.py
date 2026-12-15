@@ -174,7 +174,9 @@ with tempfile.TemporaryDirectory(prefix='singz-locale-ui-') as temporary:
     environment.update(SINGZ_MUTE='1', SINGZ_NO_SYNC='1', SINGZ_NO_SYSTEM_ENGINES='1',
         SINGZ_GPUI_BACKGROUND='1', SINGZ_GPUI_TEST_NO_CAPTURE='1',
         SINGZ_GPUI_CONFIG_DIR=str(preferences), SINGZ_GPUI_PROJECTS_ROOT=str(root/'library'),
-        SINGZ_GPUI_TEST_PROJECT=str(project), SINGZ_PACK_DIR=str(root/'missing-pack'), SINGZ_MODELS_DIR=str(root/'missing-models'))
+        SINGZ_GPUI_TEST_PROJECT=str(project), SINGZ_PACK_DIR=str(root/'missing-pack'), SINGZ_MODELS_DIR=str(root/'missing-models'),
+        # The release route needs an announced release; a hyphenated test build is never announced.
+        SINGZ_GPUI_RELEASE_ANNOUNCED_VERSION=json.loads((repository/'src/shared/release-content.json').read_text(encoding='utf-8'))['version'])
     helper = app.with_name('singz-gpui-audio.exe' if os.name == 'nt' else 'singz-gpui-audio')
     sources = [repository/'src/renderer/src/components/LanguageControl.tsx',
         repository/'src/renderer/src/components/Flags.tsx', repository/'src/shared/i18n/rules.ts',
@@ -292,7 +294,7 @@ with tempfile.TemporaryDirectory(prefix='singz-locale-ui-') as temporary:
             alternate = (1060,640) if width == 1280 else (1280,800)
             capture(out/stage, f'resized-open-from-{width}', alternate)
             guide = json.loads((repository/'experiments/gpui-player/src/quick_start_copy.json').read_text())
-            release = json.loads((repository/'src/shared/release-content.json').read_text())
+            release = json.loads((repository/'src/shared/release-content.json').read_text(encoding='utf-8'))
             for locale in ('en','ru'):
                 log = capture(out/stage, f'log-{locale}-{width}', (width,height))
                 assert log['locale']['locale'] == locale and log['log']['open'] and log['log']['copied']

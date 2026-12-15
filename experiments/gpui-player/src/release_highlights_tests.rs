@@ -47,21 +47,24 @@ fn bundled_current_version_matches_the_actual_desktop_package() {
 fn hyphenated_test_build_is_never_announced_but_still_baselines_a_fresh_install() {
     // Mirrors Electron: validReleaseVersion rejects a -suffix, so a test build shows
     // no automatic or manual notes for itself and cannot acknowledge any, while a
-    // fresh install still records its version as the baseline. The literals keep the
+    // fresh install still records its version as the baseline. The literal keeps the
     // test meaningful once CURRENT_VERSION is a plain release again.
     assert_eq!(
         notes(CURRENT_VERSION, None, "en").is_some(),
         !CURRENT_VERSION.contains('-'),
         "only a plain release announces itself"
     );
-    let mut builds = vec!["0.27.0-test1", "99.0.0-beta.2"];
+    let mut builds = vec!["99.0.0-beta.2"];
     if CURRENT_VERSION.contains('-') {
         builds.push(CURRENT_VERSION);
     }
     for build in builds {
-        // Every bundled release is older than the build, so only its suffix keeps
-        // the skipped 0.26.x releases out of an automatic announcement.
-        assert_eq!(compare(bundled_release(), build), Ordering::Less);
+        // Bundled releases newer than the saved 0.26.1 and not newer than the build
+        // exist, so only the suffix keeps them out of the automatic announcement.
+        assert!(content().releases.iter().any(|release| {
+            compare(&release.version, "0.26.1") == Ordering::Greater
+                && compare(&release.version, build) != Ordering::Greater
+        }));
         assert!(notes(build, None, "en").is_none(), "manual {build}");
         assert!(notes(build, Some("0.26.1"), "en").is_none(), "automatic {build}");
         let fresh = Fixture::new();
@@ -89,9 +92,36 @@ fn hyphenated_test_build_is_never_announced_but_still_baselines_a_fresh_install(
     let fresh = Fixture::new();
     drop(Service::new(fresh.0.clone()));
     assert_eq!(
-        load(&fresh.0, CURRENT_VERSION, true).unwrap().seen.as_deref(),
-        Some(CURRENT_VERSION)
+        load(&fresh.0, announced_version(), true).unwrap().seen.as_deref(),
+        Some(announced_version())
     );
+}
+#[test]
+fn announced_version_is_the_running_version_unless_a_ui_tests_build_names_a_plain_one() {
+    const NAME: &str = "SINGZ_GPUI_RELEASE_ANNOUNCED_VERSION";
+    const TEST: &str = "release_highlights::tests::announced_version_is_the_running_version_unless_a_ui_tests_build_names_a_plain_one";
+    if let Some(value) = std::env::var_os(NAME) {
+        // Child process: the answer is cached once per process, so each value needs its own.
+        let value = value.into_string().unwrap();
+        let expected = if cfg!(feature = "ui-tests") && plain_release(&value) {
+            value.as_str()
+        } else {
+            CURRENT_VERSION
+        };
+        assert_eq!(announced_version(), expected);
+        return;
+    }
+    assert_eq!(announced_version(), CURRENT_VERSION);
+    for value in ["0.26.7", "99.0.0", "0.26.7-beta.1", "0.26.7+build", "0.26", ""] {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([TEST, "--exact"])
+            .env(NAME, value)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{value:?}: {stdout}");
+        assert!(stdout.contains("1 passed"), "{value:?} did not run the child: {stdout}");
+    }
 }
 #[test]
 fn first_launch_manual_reopen_and_pre_feature_install_follow_desktop_rules() {

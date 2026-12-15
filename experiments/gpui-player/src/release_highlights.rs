@@ -16,6 +16,20 @@ use std::{
 };
 
 pub const CURRENT_VERSION: &str = "0.27.0-test1";
+/// The version What's New announces and acknowledges. Always `CURRENT_VERSION`,
+/// except that a `ui-tests` build may name a plain version in this variable so the
+/// UI drivers can exercise announcement while the tree carries a hyphenated test
+/// build, which is never announced. `gated_env!` drops the read (and the name) from
+/// every other build.
+pub fn announced_version() -> &'static str {
+    static VERSION: OnceLock<String> = OnceLock::new();
+    VERSION.get_or_init(|| {
+        gated_env!("SINGZ_GPUI_RELEASE_ANNOUNCED_VERSION")
+            .and_then(|value| value.into_string().ok())
+            .filter(|value| plain_release(value))
+            .unwrap_or_else(|| CURRENT_VERSION.to_owned())
+    })
+}
 const CONTENT: &str = include_str!("../../../src/shared/release-content.json");
 const NAME: &str = "release-highlights.json";
 const LIMIT: u64 = 64 * 1024;
@@ -71,7 +85,7 @@ pub struct Service {
 }
 impl Service {
     pub fn new(config_dir: PathBuf) -> Self {
-        Self::start(config_dir, CURRENT_VERSION)
+        Self::start(config_dir, announced_version())
     }
     /// `new` for an explicit running version, so tests can drive a bundled release
     /// while `CURRENT_VERSION` is a test build that is never announced.
@@ -201,6 +215,10 @@ pub fn localized(notes: &ReleaseNotes, language: &str) -> ReleaseNotes {
     }
     translated
 }
+/// Only a plain `x.y.z` release is announced (Electron's validReleaseVersion).
+fn plain_release(version: &str) -> bool {
+    valid_version(version) && !version.contains(['-', '+'])
+}
 pub fn valid_version(version: &str) -> bool {
     if version.contains('-') || version.contains('+') { return crate::updater_manifest::valid_version(version); }
     let parts: Vec<_> = version.split('.').collect();
@@ -260,7 +278,7 @@ fn locale(tag: &str) -> &'static str {
 /// rejects a `-suffix`, so a test build never shows (or acknowledges) notes for
 /// itself, although `valid_version` still accepts its fresh-install baseline.
 pub fn notes(current: &str, previous: Option<&str>, language: &str) -> Option<ReleaseNotes> {
-    if !valid_version(current) || current.contains(['-', '+']) {
+    if !plain_release(current) {
         return None;
     }
     let seen = previous.filter(|s| valid_version(s));

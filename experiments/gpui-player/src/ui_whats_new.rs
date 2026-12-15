@@ -94,6 +94,27 @@ fn shot(
     )?;
     Ok(())
 }
+/// Desktop releases an automatic announcement must list, newest first, derived from the bundled content
+/// rather than a hard-coded range: newer than `seen` (or only the announced release without one) and not
+/// newer than the announced version.
+fn expected_release_range(seen: Option<&str>) -> Vec<String> {
+    #[derive(serde::Deserialize)]
+    struct Item { platforms: Vec<String> }
+    #[derive(serde::Deserialize)]
+    struct Release { version: String, highlights: Vec<Item> }
+    #[derive(serde::Deserialize)]
+    struct Content { releases: Vec<Release> }
+    let content: Content = serde_json::from_str(include_str!("../../../src/shared/release-content.json")).expect("bundled release content");
+    let order = |v: &str| v.split('.').map(|p| p.parse::<u64>().expect("plain release version")).collect::<Vec<_>>();
+    let announced = release_highlights::announced_version();
+    let mut versions: Vec<&str> = content.releases.iter()
+        .filter(|r| r.highlights.iter().any(|h| h.platforms.iter().any(|p| p == "desktop")))
+        .map(|r| r.version.as_str())
+        .filter(|v| order(v) <= order(announced) && seen.map_or(*v == announced, |s| order(v) > order(s)))
+        .collect();
+    versions.sort_by(|a, b| order(b).cmp(&order(a)));
+    versions.into_iter().map(str::to_owned).collect()
+}
 pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut App) {
     let stage = std::env::var("SINGZ_GPUI_RELEASE_STAGE").unwrap_or_else(|_| "fresh".into());
     // Establish the real blocking route before yielding to startup polling.
@@ -142,8 +163,12 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
     wait!(p,w,app=>p.whats_new.read(app).is_open());settle!();shot!("startup-released-1280");press!("whats-new-done");closed!();flags.insert("startupPrecedence".into(),serde_json::json!(true));
    } else if matches!(stage.as_str(),"prefeature"|"skipped") {
     wait!(p,w,app=>p.whats_new.read(app).is_open());settle!();
-    let count=handle.update(cx,|_,w,cx|state(&view,w,cx)["notes"]["entries"].as_array().map(Vec::len).unwrap_or(0))?;
-    anyhow::ensure!(count==if stage=="skipped"{4}else{1},"Automatic release range incorrect: {count}");
+    let (actual,seeded)=handle.update(cx,|_,w,cx|(state(&view,w,cx)["notes"]["entries"].as_array().map(|a|a.iter().filter_map(|e|e["version"].as_str().map(str::to_owned)).collect::<Vec<_>>()).unwrap_or_default(),
+     view.read(cx).release_service.as_ref().and_then(|s|s.snapshot().state.seen.clone())))?;
+    // Skipped upgrades list every bundled desktop release after the seeded acknowledgement; a pre-feature install lists only the running one.
+    anyhow::ensure!(stage!="skipped"||seeded.is_some(),"Skipped stage lost its seeded acknowledgement");
+    let expected=expected_release_range(if stage=="skipped"{seeded.as_deref()}else{None});
+    anyhow::ensure!(!expected.is_empty()&&actual==expected,"Automatic release range incorrect: {actual:?}, expected {expected:?} after seen {seeded:?}");
     shot!("automatic-1280");
     if stage=="skipped" {
      resize!(1060.,640.);
@@ -171,7 +196,7 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
     flags.insert("automaticSuppressed".into(),serde_json::json!(true));
     if stage=="fresh" {
      let seen=handle.update(cx,|_,_,cx|view.read(cx).release_service.as_ref().unwrap().snapshot().state.seen.clone())?;
-     anyhow::ensure!(seen.as_deref()==Some(release_highlights::CURRENT_VERSION),"Fresh installation did not establish baseline");flags.insert("freshBaseline".into(),serde_json::json!(true));
+     anyhow::ensure!(seen.as_deref()==Some(release_highlights::announced_version()),"Fresh installation did not establish baseline");flags.insert("freshBaseline".into(),serde_json::json!(true));
     }
     for (width,height) in [(1280.,800.),(1060.,640.)] {
      resize!(width,height);manual!();
@@ -197,11 +222,11 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
      press!("whats-new-close");closed!();manual!();press!("whats-new-done");closed!();manual!();handle.update(cx,|_,w,cx|key(w,cx,"escape"))?;closed!();manual!();handle.update(cx,|_,w,cx|click(w,cx,point(px(5.),px(5.))))?;closed!();
     }
     let urls=handle.update(cx,|_,_,cx|view.read(cx).release_external_urls.clone())?;
-    let expected=vec!["https://t.me/SingZapp".to_string(),format!("https://github.com/lexasoft123/SingZ/releases/tag/v{}",release_highlights::CURRENT_VERSION)];
+    let expected=vec!["https://t.me/SingZapp".to_string(),format!("https://github.com/lexasoft123/SingZ/releases/tag/v{}",release_highlights::announced_version())];
     anyhow::ensure!(urls==expected.iter().chain(expected.iter()).cloned().collect::<Vec<_>>(),"External links did not carry source URLs: {urls:?}");
     flags.insert("manualReopen".into(),serde_json::json!(true));flags.insert("twoSizes".into(),serde_json::json!(true));flags.insert("focusTrap".into(),serde_json::json!(true));flags.insert("allDismissals".into(),serde_json::json!(true));flags.insert("linksCapturedWithoutClosing".into(),serde_json::json!(true));flags.insert("keyboardSuppressed".into(),serde_json::json!(true));
    }
-   let expected=if stage=="downgrade"{"9.9.9"}else{release_highlights::CURRENT_VERSION};
+   let expected=if stage=="downgrade"{"9.9.9"}else{release_highlights::announced_version()};
    wait!(p,w,app=>p.release_service.as_ref().unwrap().snapshot().state.seen.as_deref()==Some(expected));
    shot!("settled-final");
    std::fs::write(out.join("result.json"),serde_json::to_vec_pretty(&flags)?)?;Ok(())
