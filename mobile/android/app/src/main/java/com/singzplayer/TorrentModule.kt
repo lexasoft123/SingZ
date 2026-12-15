@@ -3,17 +3,22 @@ package com.singzplayer
 import android.app.Dialog
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import android.util.Base64
+import android.os.SystemClock
+import android.text.TextUtils
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
 import android.webkit.*
 import android.widget.Button
 import android.widget.LinearLayout
-import android.view.ViewGroup
+import android.widget.ProgressBar
+import android.widget.TextView
 import com.facebook.react.bridge.*
 import org.json.JSONObject
-import org.json.JSONTokener
 import java.io.File
 import java.util.concurrent.Executors
 
@@ -29,18 +34,45 @@ class TorrentModule(private val ctx:ReactApplicationContext):ReactContextBaseJav
  private val worker=Executors.newCachedThreadPool()
  private var web:WebView?=null
  private var dialog:Dialog?=null
- private var pending:((Any?,String?)->Unit)?=null
- private var auth:((Boolean)->Unit)?=null
- private var script=""
- private var generation=0
- private var asyncTicket:Int?=null
+ private var siteBrowser:SiteBrowser?=null
  private var closed=false
+ // Bodies running in the page, by one-use key. They overlap: a quiet verify runs beside a search.
+ private val outstanding=LinkedHashMap<String,(String?)->Unit>()
  private fun failure(text:String)=JSONObject().put("ok",false).put("error",text).toString()
  private fun connected(value:Boolean)=JSONObject().put("ok",true).put("data",JSONObject().put("connected",value)).toString()
  private fun trusted(url:String):Boolean=try{val u=android.net.Uri.parse(url);u.scheme=="https"&&u.host=="rutracker.org"&&(u.port==-1||u.port==443)}catch(_:Exception){false}
- private fun asset(name:String)=ctx.assets.open("singz-torrent/$name.js").bufferedReader().use{it.readText()}
- private fun finish(value:Any?,error:String?=null){
-  val callback=pending;pending=null;asyncTicket=null;++generation;callback?.invoke(value,error)
+ private fun asset(name:String,extension:String="js")=ctx.assets.open("singz-torrent/$name.$extension").bufferedReader().use{it.readText()}
+
+ /** The web view as the driver sees it (TorrentSiteWait.kt). Every call and callback is on the main thread. */
+ private val page=object:SitePage{
+  override fun stamp(done:(Boolean)->Unit){browser().evaluateJavascript("window.__szStale=1"){raw->done(decodeEvaluation(raw)=="1")}}
+  override fun navigate(url:String){browser().loadUrl(url)}
+  override fun evaluate(script:String,done:(String?)->Unit){browser().evaluateJavascript(script){raw->done(decodeEvaluation(raw))}}
+  override fun evaluateFresh(script:String,done:(String?)->Unit)=evaluate(staleGuarded(script),done)
+  override fun evaluateTrusted(script:String,done:(String?)->Unit)=evaluate(originGuarded(script),done)
+  override fun runAsync(body:AsyncBody,done:(String?)->Unit):()->Unit{
+   val key=java.util.UUID.randomUUID().toString()
+   outstanding[key]=done
+   browser().evaluateJavascript(asyncWrapper(key,body),null)
+   return{outstanding.remove(key);Unit}
+  }
+  override fun abortBodies(){
+   val all=outstanding.values.toList();outstanding.clear()
+   for(callback in all)callback(null)
+  }
+ }
+ private val clock=object:SiteClock{
+  override fun now()=SystemClock.elapsedRealtime()
+  override fun postDelayed(ms:Long,task:()->Unit):()->Unit{
+   val runnable=Runnable{task()};main.postDelayed(runnable,ms)
+   return{main.removeCallbacks(runnable)}
+  }
+ }
+ private fun sentinels()=SiteSentinels(asset("wait-loading","txt").trim(),asset("wait-challenge","txt").trim())
+ private fun site():SiteBrowser{
+  siteBrowser?.let{return it}
+  val created=SiteBrowser(page,clock,SiteScripts(asset("held"),asset("anchor"),asset("gate"),asset("page")),sentinels())
+  siteBrowser=created;return created
  }
  private fun browser():WebView {
   web?.let{return it}
@@ -52,14 +84,9 @@ class TorrentModule(private val ctx:ReactApplicationContext):ReactContextBaseJav
   CookieManager.getInstance().setAcceptThirdPartyCookies(view,false)
   view.setDownloadListener{_,_,_,_,_->} // No default Downloads-folder path.
   view.addJavascriptInterface(object{
-   @JavascriptInterface fun result(ticket:Int,value:String){
-    main.post{
-     if(ticket!=asyncTicket)return@post
-     try{
-      val decoded=JSONTokener(value).nextValue()
-      if(decoded is JSONObject&&decoded.has("error"))finish(null,decoded.optString("error"))else finish(decoded)
-     }catch(_:Exception){finish(null,"Invalid RuTracker response")}
-    }
+   // Called on a bridge thread by the async wrapper (asyncWrapper). The key is unguessable to any other frame.
+   @JavascriptInterface fun result(key:String,value:String){
+    main.post{outstanding.remove(key)?.invoke(value)}
    }
   },"SingzTorrentResult")
   view.webChromeClient=object:WebChromeClient(){
@@ -67,63 +94,83 @@ class TorrentModule(private val ctx:ReactApplicationContext):ReactContextBaseJav
    override fun onGeolocationPermissionsShowPrompt(origin:String,callback:GeolocationPermissions.Callback){callback.invoke(origin,false,false)}
   }
   view.webViewClient=object:WebViewClient(){
-   override fun shouldOverrideUrlLoading(v:WebView,request:WebResourceRequest):Boolean=request.isForMainFrame&&!trusted(request.url.toString())
+   override fun shouldOverrideUrlLoading(v:WebView,request:WebResourceRequest):Boolean{
+    val refuse=request.isForMainFrame&&!trusted(request.url.toString())
+    if(refuse)siteBrowser?.onBlocked(request.url.host)
+    return refuse
+   }
+   override fun onPageStarted(v:WebView,url:String,favicon:Bitmap?){
+    val driver=siteBrowser?:return
+    driver.onNavigationStart(url)
+    // shouldOverrideUrlLoading is not asked about a POST, so a form can send this view to another origin
+    // without the policy hearing of it. Stop that navigation before it commits.
+    if(!isBlankUrl(url)&&!isRutrackerOrigin(url)){v.stopLoading();driver.onNavigationCancelled()}
+   }
+   // Polling starts here; onPageFinished is only the fallback (a WebView that is not on screen may never paint).
+   // Both hand over the address: the driver judges the origin of the document that is really on screen.
+   override fun onPageCommitVisible(v:WebView,url:String){siteBrowser?.onCommit(url)}
    override fun onPageFinished(v:WebView,url:String){
-    if(!trusted(url)){finish(null,"RuTracker redirected to another site");return}
-    if(auth!=null){
-     v.evaluateJavascript(asset("account")){value->if(value=="true")completeAuth(true)}
-    }else if(pending!=null&&asyncTicket==null){
-     v.evaluateJavascript(script){value->
-      try{finish(JSONTokener(value).nextValue())}catch(_:Exception){finish(null,"Could not read the RuTracker page")}
-     }
-    }
+    if(url=="about:blank")return
+    siteBrowser?.onFinished(url)
    }
    override fun onReceivedError(v:WebView,request:WebResourceRequest,error:WebResourceError){
-    if(request.isForMainFrame){if(auth!=null)completeAuth(false)else finish(null,"Could not load RuTracker. Check your connection and try again.")}
+    if(request.isForMainFrame)siteBrowser?.onNavigationError()
    }
   }
   web=view;return view
  }
- private fun page(url:String,expression:String,done:(Any?,String?)->Unit){
-  if(pending!=null||auth!=null){done(null,"Another RuTracker request is in progress");return}
-  if(!trusted(url)){done(null,"Invalid RuTracker URL");return}
-  pending=done;script=expression;val ticket=++generation
-  browser().loadUrl(url)
-  main.postDelayed({if(ticket==generation&&pending!=null){web?.stopLoading();finish(null,"Could not reach RuTracker. Check your connection and try again.")}},40000)
- }
- private fun completeAuth(value:Boolean){
-  val callback=auth;auth=null
+
+ /** Detaches the web view from the sheet and dismisses it. Cookies are flushed so a sign-in survives a process kill. */
+ private fun closeSheet(){
   CookieManager.getInstance().flush()
+  web?.stopLoading()
   (web?.parent as? ViewGroup)?.removeView(web)
-  dialog?.dismiss();dialog=null;callback?.invoke(value)
+  dialog?.dismiss();dialog=null
  }
- private fun connect(done:(Boolean)->Unit){
+ private fun openSheet(purpose:String,title:String,done:(String)->Unit){
   val activity=ctx.currentActivity
-  if(activity==null||pending!=null||auth!=null){done(false);return}
+  val driver=site()
+  if(activity==null){done(SheetResult(false,"unknown",emptyList()).json());return}
+  if(!driver.canStartSheet()){done(failure(SiteWait.BUSY));return}
   val view=browser();(view.parent as? ViewGroup)?.removeView(view)
+  val density=activity.resources.displayMetrics.density
+  val pad=(8*density).toInt()
+  val cancel=Button(activity);cancel.setText(android.R.string.cancel)
+  val label=TextView(activity);label.text=title;label.gravity=Gravity.CENTER;label.maxLines=1;label.ellipsize=TextUtils.TruncateAt.END
+  val spinner=ProgressBar(activity,null,android.R.attr.progressBarStyleSmall);spinner.isIndeterminate=true;spinner.visibility=View.INVISIBLE
+  val finish=Button(activity);finish.setText(android.R.string.ok) // Done: closes with whatever the page classifies as
+  val bar=LinearLayout(activity);bar.orientation=LinearLayout.HORIZONTAL;bar.gravity=Gravity.CENTER_VERTICAL;bar.setPadding(pad,0,pad,0)
+  bar.addView(cancel);bar.addView(label,LinearLayout.LayoutParams(0,ViewGroup.LayoutParams.WRAP_CONTENT,1f))
+  bar.addView(spinner,LinearLayout.LayoutParams((24*density).toInt(),(24*density).toInt()));bar.addView(finish)
   val layout=LinearLayout(activity);layout.orientation=LinearLayout.VERTICAL
-  val close=Button(activity);close.text="Cancel"
-  close.setOnClickListener{completeAuth(false)}
-  layout.addView(close);layout.addView(view,LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,0,1f))
+  layout.addView(bar);layout.addView(view,LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,0,1f))
+  cancel.setOnClickListener{driver.sheetCancel()}
+  finish.setOnClickListener{driver.sheetDone()}
   val window=Dialog(activity,android.R.style.Theme_Material_Light_NoActionBar)
-  window.setContentView(layout);window.setOnCancelListener{completeAuth(false)}
-  auth=done;dialog=window;window.show()
+  window.setContentView(layout);window.setOnCancelListener{driver.sheetCancel()}
+  dialog=window;window.show()
   window.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT,ViewGroup.LayoutParams.MATCH_PARENT)
-  view.loadUrl("https://rutracker.org/forum/login.php")
+  val started=driver.startSheet(purpose,object:SheetUi{
+   override fun loading(on:Boolean){spinner.visibility=if(on)View.VISIBLE else View.INVISIBLE}
+  }){result->closeSheet();done(result.json())}
+  if(!started){closeSheet();done(failure(SiteWait.BUSY))}
  }
- private fun metadata(topic:String,done:(ByteArray?,String?)->Unit){
-  page("https://rutracker.org/forum/index.php",asset("account")){value,error->
-   if(error!=null||value!=true){done(null,error?:"Your RuTracker session has expired. Sign in again.");return@page}
-   pending={result,problem->
-    if(problem!=null||result !is String){done(null,problem?:"Invalid torrent metadata")}
-    else try{val bytes=Base64.decode(result,Base64.DEFAULT);if(bytes.size>16777216)done(null,"Torrent metadata is too large")else done(bytes,null)}catch(_:Exception){done(null,"Invalid torrent metadata")}
-   }
-   val ticket=++generation;asyncTicket=ticket
-   val js="(async()=>{try{const topic="+JSONObject.quote(topic)+";const value=await(async()=>{"+asset("metadata")+"})();SingzTorrentResult.result("+ticket+",JSON.stringify(value));}catch(e){SingzTorrentResult.result("+ticket+",JSON.stringify({error:String(e.message||e)}));}})()"
-   browser().evaluateJavascript(js,null)
-   main.postDelayed({if(asyncTicket==ticket)finish(null,"RuTracker did not finish sending the torrent file. Try again.")},40000)
+
+ /**
+  * One request to the site: a single body in the page (its fetches run concurrently there), then the
+  * cookie jar is flushed so a refreshed clearance survives a process kill. [transform] (parsing, torrent
+  * inspection) runs on the worker: a file-list answer can be tens of megabytes.
+  */
+ private fun askSite(promise:Promise,spec:AskSpec,transform:((String)->String)?=null){
+  site().ask(spec){answer->
+   CookieManager.getInstance().flush()
+   if(transform==null)promise.resolve(answer)
+   else try{
+    worker.execute{promise.resolve(try{transform(answer)}catch(_:Throwable){failure("RuTracker operation failed. Try again.")})}
+   }catch(_:Exception){promise.resolve(failure(SiteWait.CLOSED))}
   }
  }
+ private fun inspect(release:String,bytes:ByteArray)=TorrentNative.call(TorrentNative.root(ctx),"inspect",release,-1,bytes)
  // Every Add song attempt receives a copy; the verified original remains recoverable.
  private fun consume(release:String,index:Int):String {
   val result=JSONObject(TorrentNative.call(TorrentNative.root(ctx),"consume",release,index,null))
@@ -163,7 +210,12 @@ class TorrentModule(private val ctx:ReactApplicationContext):ReactContextBaseJav
    if(closed){promise.resolve(failure("Torrent screen is closed"));return@post}
    try{
     when(op){
-     "connect"->connect{promise.resolve(connected(it))}
+     "connect"->{
+      val purpose=request.optString("purpose","signIn").ifEmpty{"signIn"}
+      if(purpose!="signIn"&&purpose!="check")promise.resolve(failure("Invalid RuTracker request"))
+      else openSheet(purpose,clampSheetTitle(request.opt("title"),"RuTracker")){promise.resolve(it)}
+     }
+     "verify"->askSite(promise,verifySpec(asset("verify"),request.optBoolean("quiet",false)))
      "account"->promise.resolve(connected((CookieManager.getInstance().getCookie("https://rutracker.org/forum/")?:"").split(';').any{val cookie=it.trim();cookie.substringBefore('=') in listOf("bb_session","bb_data")&&cookie.substringAfter('=',"").isNotEmpty()}))
      "logout"->{
       // WebView's CookieManager has no per-host removal API. Expire only
@@ -180,18 +232,26 @@ class TorrentModule(private val ctx:ReactApplicationContext):ReactContextBaseJav
        }
       }
      }
+     // search and files are a batch of one; their answer has the shape it always had.
      "search"->{
       val url=request.optString("url")
-      if(!trusted(url)||android.net.Uri.parse(url).path!="/forum/tracker.php")promise.resolve(failure("Invalid RuTracker search"))
-      else page(url,asset("search")){value,error->promise.resolve(if(error!=null)failure(error)else value as? String?:failure("Invalid search result"))}
+      if(!trackerSearchUrl(url))promise.resolve(failure("Invalid RuTracker search"))
+      else askSite(promise,searchesSpec(asset("searches"),listOf(url))){unwrapOnly(it)}
+     }
+     "searches"->{
+      val urls=parseSearchUrls(request.optJSONArray("queries"))
+      if(urls==null)promise.resolve(failure("Invalid RuTracker search"))
+      else askSite(promise,searchesSpec(asset("searches"),urls))
      }
      "files"->{
       val topic=request.optString("release")
-      if(!Regex("^[1-9][0-9]{0,11}$").matches(topic))promise.resolve(failure("Invalid RuTracker release"))
-      else metadata(topic){bytes,error->
-       if(error!=null||bytes==null)promise.resolve(failure(error?:"Invalid torrent metadata"))
-       else worker.execute{try{promise.resolve(TorrentNative.call(TorrentNative.root(ctx),"inspect",topic,-1,bytes))}catch(_:Throwable){promise.resolve(failure("The C++ torrent engine could not load"))}}
-      }
+      if(!SiteWait.TOPIC.matches(topic))promise.resolve(failure("Invalid RuTracker release"))
+      else askSite(promise,filesSpec(asset("files"),listOf(topic))){unwrapOnly(assembleFiles(listOf(topic),it,::inspect))}
+     }
+     "filesMany"->{
+      val releases=parseReleases(request.optJSONArray("releases"))
+      if(releases==null)promise.resolve(failure("Invalid RuTracker release"))
+      else askSite(promise,filesSpec(asset("files"),releases)){assembleFiles(releases,it,::inspect)}
      }
      else->promise.resolve(failure("Unknown torrent command"))
     }
@@ -200,7 +260,7 @@ class TorrentModule(private val ctx:ReactApplicationContext):ReactContextBaseJav
  }
  override fun invalidate(){
   closed=true
-  main.post{completeAuth(false);finish(null,"Torrent browser closed");web?.destroy();web=null}
+  main.post{siteBrowser?.release();closeSheet();web?.destroy();web=null}
   // The foreground download service owns active jobs beyond JS reloads.
   worker.shutdown()
   super.invalidate()

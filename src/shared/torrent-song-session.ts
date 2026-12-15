@@ -114,14 +114,18 @@ export class TorrentSongSession {
 
 const message = (error: unknown): string => String(error instanceof Error ? error.message : error)
 
-/** FIFO for the site's single request slot: files, connect, logout, and search unless mode is 'filename'.
- *  Everything else (status, queue, start, pause, resume, cancel, remove, consume, account) passes straight through. */
+/** FIFO for the site's single request slot: files, filesMany, searches, connect, logout, verify unless quiet,
+ *  and search unless mode is 'filename'. A batch (searches, filesMany) holds the slot once, however many fetches it carries.
+ *  Everything else (status, queue, start, pause, resume, cancel, remove, consume, account, a quiet verify) passes straight through. */
 export function serializeSiteRequests(transport: TorrentTransport): TorrentTransport {
   let tail: Promise<unknown> = Promise.resolve()
   const queued = (r: TorrentRequest): boolean =>
     r.op === 'files' ||
+    r.op === 'filesMany' ||
+    r.op === 'searches' ||
     r.op === 'connect' ||
     r.op === 'logout' ||
+    (r.op === 'verify' && !r.quiet) ||
     (r.op === 'search' && r.mode !== 'filename')
   return (request) => {
     if (!queued(request)) return transport(request)

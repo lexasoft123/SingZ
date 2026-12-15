@@ -16,7 +16,7 @@ export const torrent: Translation<typeof en> = {
 
   // ── RuTracker account ──
   'torrent.account.connectedTitle': "เชื่อมต่อกับ RuTracker แล้ว",
-  'torrent.account.connectedBody': "ค้นหาและดาวน์โหลดได้ตามปกติ หาก RuTracker แจ้งว่าเซสชันหมดอายุ ให้ลงชื่อเข้าใช้อีกครั้ง หากต้องการเปลี่ยนบัญชี ให้ลงชื่อออก",
+  'torrent.account.connectedBody': "ค้นหาและดาวน์โหลดได้ตามปกติ หากต้องการเปลี่ยนบัญชี ให้ลงชื่อออก",
   'torrent.account.signInTitle': "ลงชื่อเข้าใช้ RuTracker",
   'torrent.account.signInBody': "SingZ จะเปิดเว็บไซต์ RuTracker ในหน้าต่างแยกต่างหาก ให้ลงชื่อเข้าใช้ที่นั่น รวมถึงการตรวจสอบใด ๆ ที่เว็บไซต์ร้องขอ รหัสผ่านของคุณจะอยู่กับเว็บไซต์เท่านั้น",
   'torrent.account.notFinished': "ยังลงชื่อเข้าใช้ไม่เสร็จสมบูรณ์ ลองอีกครั้งเมื่อคุณพร้อม",
@@ -24,6 +24,11 @@ export const torrent: Translation<typeof en> = {
   'torrent.account.signInAgain': "ลงชื่อเข้าใช้อีกครั้ง",
   'torrent.account.back': "กลับไปที่การค้นหา",
   'torrent.account.signOut': "ลงชื่อออก",
+  'torrent.account.openCheck': "เปิดการตรวจสอบ",
+  'torrent.account.checkTitle': "การตรวจสอบของ RuTracker",
+  'torrent.account.checkNotFinished': "การตรวจสอบยังไม่เสร็จสมบูรณ์ เปิดอีกครั้งเมื่อคุณพร้อม",
+  'torrent.account.unconfirmedTitle': "ยังไม่ได้ยืนยันเซสชัน RuTracker",
+  'torrent.account.unconfirmedBody': "SingZ ยืนยันเซสชันไม่ได้ในตอนนี้ หากคุณลงชื่อเข้าใช้อยู่ การค้นหายังใช้งานได้",
 
   // ── the two switches above every search ──
   'torrent.search.kindLabel': "ประเภทการค้นหา",
@@ -110,6 +115,7 @@ export const torrent: Translation<typeof en> = {
 
   // ── what went wrong, in words ──
   'torrent.error.sessionExpired': "เซสชัน RuTracker หมดอายุแล้ว ลงชื่อเข้าใช้อีกครั้งเพื่อดาวน์โหลดต่อ",
+  'torrent.error.challenge': "RuTracker ต้องการตรวจสอบว่าเป็นคุณก่อนจะตอบกลับ",
   'torrent.error.unfamiliarPage': "RuTracker ส่งหน้าที่ SingZ ไม่รู้จักกลับมา โปรดลองอีกครั้งภายหลัง",
   'torrent.error.unreachable': "เชื่อมต่อ RuTracker ไม่ได้ ตรวจสอบการเชื่อมต่อแล้วลองอีกครั้ง",
   'torrent.error.redirected': "RuTracker เปลี่ยนเส้นทางไปยังเว็บไซต์อื่น จึงหยุดคำขอนี้",

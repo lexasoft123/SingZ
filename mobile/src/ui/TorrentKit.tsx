@@ -261,6 +261,33 @@ export function KitCard(p: {
   )
 }
 
+/**
+ * Kit candidate: a pressable row with no surface of its own, for the header of a
+ * card that holds more rows (KitCard is a whole card, and only this file may
+ * import Pressable). Same body, trailing slot and pressed/disabled opacities.
+ */
+export function KitRow(p: {
+  children: React.ReactNode
+  trailing?: React.ReactNode
+  onPress: () => void
+  disabled?: boolean
+  accessibilityLabel?: string
+}): React.JSX.Element {
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={p.accessibilityLabel}
+      accessibilityState={{ disabled: !!p.disabled }}
+      disabled={p.disabled}
+      onPress={p.onPress}
+      style={({ pressed }) => [k.row, p.disabled && { opacity: DISABLED }, pressed && { opacity: PRESSED }]}
+    >
+      <View style={k.cardBody}>{p.children}</View>
+      {p.trailing}
+    </Pressable>
+  )
+}
+
 /** Kit candidate: the kit's list chevron (ListEntry's trailing glyph), decorative. */
 export function KitChevron(): React.JSX.Element {
   const theme = useNativeTheme()
@@ -381,6 +408,7 @@ const k = StyleSheet.create({
   railFill: { height: '100%', borderRadius: 3 },
   card: { paddingTop: 14, paddingRight: 12, paddingBottom: 14, paddingLeft: 16, flexDirection: 'row', alignItems: 'center', gap: 12 },
   cardBody: { flex: 1, minWidth: 0 },
+  row: { paddingTop: 14, paddingRight: 12, paddingBottom: 14, paddingLeft: 16, flexDirection: 'row', alignItems: 'center', gap: 12 },
   // the kit's listChevron
   chevron: { fontSize: 32 },
   radioRow: { minHeight: 58, paddingHorizontal: 16, flexDirection: 'row', alignItems: 'center', gap: 12 },

@@ -37,8 +37,7 @@ describe('torrent screens use the design system', () => {
       'TorrentScreen.tsx',
       'TorrentKit.tsx',
       'TorrentAccount.tsx',
-      'TorrentSongSearch.tsx',
-      'TorrentReleaseSearch.tsx',
+      'TorrentFind.tsx',
       'TorrentFilePicker.tsx',
       'TorrentDownloads.tsx'
     ])
@@ -74,12 +73,23 @@ describe('torrent screens use the design system', () => {
     expect(all).not.toMatch(/<ChoiceChip\b|import\s*\{[^}]*\bChoiceChip\b/)
     for (const part of [
       /<KitChip\b/,
+      /<KitRow\b/,
       /\bPrimaryAction\b/,
       /\bRoundAction\b/,
       /\bGlassSurface\b|<Kit(Card|FieldGroup|RadioRow|Notice)\b/,
       /\bStickyActionFooter\b/
     ])
       expect(all).toMatch(part)
+  })
+
+  it('3b. the two search modes are gone: one field, one view file', () => {
+    expect(files).not.toContain('TorrentSongSearch.tsx')
+    expect(files).not.toContain('TorrentReleaseSearch.tsx')
+    const find = read('TorrentFind.tsx')
+    // every release is one glass card of the search card's radius, and a long folder keeps both ends
+    expect(find).toMatch(/<GlassSurface[^>]*radius=\{26\}/)
+    expect(find).toMatch(/ellipsizeMode="middle"/)
+    expect(find).toMatch(/ellipsizeMode="tail"/)
   })
 
   it('4. TorrentKit draws from @singz/ui/native and the theme', () => {

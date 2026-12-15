@@ -60,13 +60,13 @@ export const tt = (key: TorrentKey, vars?: Vars): string => i18nLookup(key, vars
 /** Phone-raised messages the shared table cannot pin (native modules, the finder's constructor). */
 export const PHONE_TORRENT_ERRORS: ReadonlyArray<{ match: string; prefix?: boolean; key: keyof typeof enPhone }> = [
   { match: 'Another RuTracker request is in progress', key: 'torrent.phone.error.busy' },
-  { match: 'Enter an artist and song title', prefix: true, key: 'torrent.phone.error.needArtistTitle' }
+  { match: 'Enter an artist, track or album', prefix: true, key: 'torrent.phone.error.needQuery' }
 ]
 
-/** A raw engine/site message as words the user can act on; `signIn` offers "Sign in again". */
-export function describeTorrentError(message: string): { text: string; signIn: boolean } {
+/** A raw engine/site message as words the user can act on. `signIn` offers "Sign in again"; `check` offers "Open the check". */
+export function describeTorrentError(message: string): { text: string; signIn: boolean; check?: true } {
   const known = matchTorrentError(message)
-  if (known) return { text: tt(known.key), signIn: known.signIn }
+  if (known) return { text: tt(known.key), signIn: known.signIn, ...(known.action === 'check' ? { check: true as const } : {}) }
   const phone = PHONE_TORRENT_ERRORS.find((e) => (e.prefix ? message.startsWith(e.match) : message === e.match))
   if (phone) return { text: tt(phone.key), signIn: false }
   return { text: tt('torrent.error.generic', { error: message }), signIn: false }

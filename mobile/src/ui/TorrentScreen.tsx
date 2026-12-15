@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
-import { ActivityIndicator, Keyboard, Platform, ScrollView, StyleSheet, View } from 'react-native'
+import { ActivityIndicator, AppState, Keyboard, Platform, ScrollView, StyleSheet, View } from 'react-native'
 import { useNavigation, usePreventRemove } from '@react-navigation/native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { GlassHeader, HeaderAction, useNativeTheme } from '@singz/ui/native'
@@ -8,15 +8,14 @@ import {
   type TorrentImport,
   type TorrentJob,
   type TorrentRelease,
+  type TorrentRequest,
+  type TorrentResult,
   type TorrentTransport,
   type TorrentViewState
 } from '../../../src/shared/torrent'
-import type { TorrentSongMatch } from '../../../src/shared/torrent-song-search'
-import {
-  TorrentSongSession,
-  serializeSiteRequests,
-  type TorrentSongSessionState
-} from '../../../src/shared/torrent-song-session'
+import type { TorrentFindMatch } from '../../../src/shared/torrent-find'
+import { TorrentFindSession, type TorrentFindSessionState } from '../../../src/shared/torrent-find-session'
+import { serializeSiteRequests } from '../../../src/shared/torrent-song-session'
 import { useLocale } from '../i18n'
 import { torrentBackgroundKey, torrentTransport } from '../torrent'
 import { Seg } from './bits'
@@ -25,16 +24,41 @@ import { KIT } from './tokens'
 import TorrentAccount from './TorrentAccount'
 import { TorrentFilePicker, TorrentFilePickerFooter } from './TorrentFilePicker'
 import TorrentDownloads from './TorrentDownloads'
-import { KitChip, KitNotice, KitPanel, PersonGlyph } from './TorrentKit'
+import { KitNotice, KitPanel, PersonGlyph } from './TorrentKit'
+import { TorrentFindForm, TorrentFindResults } from './TorrentFind'
 import { jobKey, queuedKeys } from './TorrentModel'
-import { TorrentReleaseForm, TorrentReleaseResults } from './TorrentReleaseSearch'
-import { TorrentSongForm, TorrentSongResults } from './TorrentSongSearch'
 import { describeTorrentError, tt } from './TorrentStrings'
 import type { TorrentFixtureScenario } from './TorrentFixture'
 
 type Tab = 'search' | 'downloads'
 type Page = 'main' | 'account'
-type Kind = 'song' | 'release'
+
+/** A session nobody has asked the site about for this long is checked again (quietly) when the screen is open. */
+const KEEP_ALIVE_MS = 10 * 60 * 1000
+/**
+ * How often the screen looks at that clock. Shorter than the threshold: the proof is stamped when an
+ * answer arrives, a few seconds after the timer started, so a timer exactly as long would find 9 min
+ * 57 s on its first tick, skip, and look again only 10 minutes later.
+ */
+const KEEP_ALIVE_POLL_MS = 60 * 1000
+/** Requests whose success proves the session, as a check does. */
+const SITE_OPS: ReadonlySet<string> = new Set(['search', 'searches', 'files', 'filesMany'])
+
+/**
+ * Reports every request that proves the session. A successful search or file
+ * list means a page answered as a signed-in one, so the dot turns green without
+ * another check, and the keep-alive timer counts it as a visit.
+ */
+function observeSite(
+  transport: TorrentTransport,
+  proved: (request: TorrentRequest, result: TorrentResult) => void
+): TorrentTransport {
+  return async request => {
+    const result = await transport(request)
+    proved(request, result)
+    return result
+  }
+}
 
 export default function TorrentScreen({
   onClose,
@@ -56,22 +80,20 @@ export default function TorrentScreen({
   const importLocked = importing && imported === null
 
   const flowRef = useRef<TorrentFlow | null>(null),
-    songsRef = useRef<TorrentSongSession | null>(null),
+    findRef = useRef<TorrentFindSession | null>(null),
+    lastProof = useRef(0),
     mounted = useRef(false)
   const [state, setState] = useState<TorrentViewState | null>(null)
-  const [songState, setSongState] = useState<TorrentSongSessionState | null>(null)
+  const [findState, setFindState] = useState<TorrentFindSessionState | null>(null)
   const [ready, setReady] = useState(false)
   const [tab, setTab] = useState<Tab>('search')
   const [page, setPage] = useState<Page>('main')
-  const [kind, setKind] = useState<Kind>('song')
-  const [artist, setArtist] = useState(''),
-    [title, setTitle] = useState(''),
-    [query, setQuery] = useState(''),
+  const [query, setQuery] = useState(''),
     [filter, setFilter] = useState('')
-  const [adding, setAdding] = useState<string | null>(null)
+  const [adding, setAdding] = useState<ReadonlySet<string>>(() => new Set())
   const [notice, setNotice] = useState<'added' | null>(null)
   const [dismissedError, setDismissedError] = useState<string | null>(null)
-  const [signInUnfinished, setSignInUnfinished] = useState(false)
+  const [unfinished, setUnfinished] = useState<'signIn' | 'check' | null>(null)
   const importRef = useRef<(job?: TorrentJob) => Promise<void>>(async () => {})
 
   const pickerOpen =
@@ -90,38 +112,48 @@ export default function TorrentScreen({
   }, [imported])
 
   const transport = useMemo<TorrentTransport>(() => {
+    let site: TorrentTransport = torrentTransport
     if (__DEV__ && TEST?.torrentFixture) {
       const fixture = require('./TorrentFixture') as typeof import('./TorrentFixture')
       // Wrapped like the real transport, so tests and screenshots exercise the same FIFO.
-      return serializeSiteRequests(
+      site = serializeSiteRequests(
         fixture.createFixtureTransport(TEST.torrentFixture as TorrentFixtureScenario)
       )
     }
-    return torrentTransport
+    return observeSite(site, (request, result) => {
+      if (!result.ok) return
+      const verified =
+        request.op === 'verify' && (result.data as { state?: string } | null)?.state === 'signed-in'
+      if (!verified && !SITE_OPS.has(request.op)) return
+      lastProof.current = Date.now()
+      // a page answered as a signed-in one: the dot need not wait for a check
+      if (!verified) flowRef.current?.markSite('signed-in')
+    })
   }, [])
 
   useEffect(() => {
     mounted.current = true
     const flow = new TorrentFlow(transport, 'mp3')
-    const songs = new TorrentSongSession(transport)
+    const find = new TorrentFindSession(transport)
     flowRef.current = flow
-    songsRef.current = songs
+    findRef.current = find
     const offFlow = flow.subscribe(() => setState(flow.state))
-    const offSongs = songs.subscribe(() => setSongState(songs.state))
+    const offFind = find.subscribe(() => setFindState(find.state))
     setState(flow.state)
-    setSongState(songs.state)
+    setFindState(find.state)
     void flow.initialize().then(() => {
       if (!mounted.current) return
       setReady(true)
+      // The dot says what a page proved, not what the cookies remember: ask the
+      // site once now. It is also the request that gives the site browser a
+      // RuTracker page, so the first search does not pay that navigation.
+      if (flow.state.connected) void flow.verify()
       if (__DEV__ && TEST?.torrentFixture && TEST.torrentFixtureScript !== false) {
         const fixture = require('./TorrentFixture') as typeof import('./TorrentFixture')
         void fixture.fixtureScript(TEST.torrentFixture as TorrentFixtureScenario)({
           flow,
-          songs,
+          find,
           setTab,
-          setKind,
-          setArtist,
-          setTitle,
           setQuery,
           importSong: job => void importRef.current(job)
         })
@@ -130,16 +162,41 @@ export default function TorrentScreen({
     return () => {
       mounted.current = false
       offFlow()
-      offSongs()
+      offFind()
       flow.dispose()
-      songs.dispose()
+      find.dispose()
       flowRef.current = null
-      songsRef.current = null
+      findRef.current = null
     }
   }, [transport])
 
+  // Keep the session honest while the screen is open: a quiet check when the
+  // app comes back to the foreground and every ten minutes, but only when no
+  // request has proved the session in that time (an active person never costs
+  // an extra request). A quiet check takes no slot and never navigates.
+  useEffect(() => {
+    if (!ready) return undefined
+    let asking = false
+    const check = (): void => {
+      const f = flowRef.current
+      if (asking || !f?.state.connected || Date.now() - lastProof.current < KEEP_ALIVE_MS) return
+      asking = true
+      void f.verify(true).finally(() => {
+        asking = false
+      })
+    }
+    const timer = setInterval(check, KEEP_ALIVE_POLL_MS)
+    const sub = AppState.addEventListener('change', next => {
+      if (next === 'active') check()
+    })
+    return () => {
+      clearInterval(timer)
+      sub.remove()
+    }
+  }, [ready])
+
   const flow = flowRef.current,
-    songs = songsRef.current
+    find = findRef.current
   const queued = useMemo(() => (state ? queuedKeys(state.queue) : new Set<string>()), [state])
 
   const importSong = async (job?: TorrentJob): Promise<void> => {
@@ -161,55 +218,85 @@ export default function TorrentScreen({
   const signIn = async (): Promise<void> => {
     const f = flowRef.current
     if (!f) return
-    setSignInUnfinished(false)
-    songsRef.current?.stop() // free the single site slot
-    await f.connect()
+    setUnfinished(null)
+    // A search that stopped on the lapsed session goes on once the person is back in
+    // (the failed request counted nothing), as it does after a passed check.
+    const stopped = findRef.current?.state.error
+    const resume = !!stopped && !!describeTorrentError(stopped).signIn
+    findRef.current?.stop() // free the single site slot
+    await f.connect('signIn', tt('torrent.account.signInTitle'))
     const after = flowRef.current?.state
     if (!mounted.current || !after) return
     if (after.connected && !after.error) {
       setDismissedError(null)
-      songsRef.current?.clearError()
-    } else if (!after.connected && !after.error) setSignInUnfinished(true)
+      findRef.current?.clearError()
+      if (resume) void findRef.current?.more()
+    } else if (!after.connected && !after.error) setUnfinished('signIn')
+  }
+  // RuTracker asked for a browser check before it would answer: the same page,
+  // in the sheet. A check that ends signed in clears the error and carries on
+  // with the search that stopped (the failed request counted nothing).
+  const openCheck = async (): Promise<void> => {
+    const f = flowRef.current
+    if (!f) return
+    setUnfinished(null)
+    const resume = !!findRef.current?.state.error
+    findRef.current?.stop()
+    await f.connect('check', tt('torrent.account.checkTitle'))
+    const after = flowRef.current?.state
+    if (!mounted.current || !after) return
+    if (after.site === 'signed-in' && !after.error) {
+      setDismissedError(null)
+      findRef.current?.clearError()
+      if (resume) void findRef.current?.more()
+    } else if (!after.error) setUnfinished('check')
   }
   const signOut = (): void => {
-    songsRef.current?.reset()
+    findRef.current?.reset()
     void flowRef.current?.logout()
   }
   const selectTab = (next: Tab): void => {
     setTab(next)
     setNotice(null)
   }
-  // The keyboard's Search key reaches these too, past the buttons' own
-  // disabled states: an empty field must not become a site request (MP3 mode
-  // would send ' mp3'), and a running batch is not restarted by Enter.
-  const searchSongs = (): void => {
+  // The keyboard's Search key reaches this too, past the button's own disabled
+  // state: an empty field must not become a site request (MP3 mode would send
+  // ' mp3'), and a running batch is not restarted by Enter.
+  const search = (): void => {
     Keyboard.dismiss()
-    if (!artist.trim() || !title.trim() || songState?.searching) return
-    if (songs && state) void songs.search(artist, title, state.format)
+    if (!query.trim() || findState?.searching) return
+    setUnfinished(null)
+    if (find && state) void find.search(query, state.format)
   }
-  const searchReleases = (): void => {
-    Keyboard.dismiss()
-    if (!query.trim() || state?.busy) return
-    void flow?.search(query)
-  }
-  const chooseRelease = (release: TorrentRelease): void => {
+  // The whole release, from the file list the finder already read: no site request.
+  const openRelease = (release: TorrentRelease): void => {
+    const listing = find?.listing(release.id)
+    if (!listing) return
     Keyboard.dismiss()
     setFilter('')
-    void flow?.choose(release)
+    flow?.openListing(release, listing)
   }
   const selectFile = (index: number): void => {
     Keyboard.dismiss()
     flow?.select(index)
   }
-  const addMatch = async (match: TorrentSongMatch): Promise<void> => {
+  // Adding takes no busy lock and sends no site request (the engine kept the
+  // release's torrent when its file list was read), so polling, Pause, Remove
+  // and other adds stay live while a search runs.
+  const addMatch = async (match: TorrentFindMatch): Promise<void> => {
     const f = flowRef.current
-    if (!f || f.state.busy) return
+    if (!f) return
     Keyboard.dismiss()
-    setAdding(jobKey(match.release.id, match.file.index))
-    await f.queueSong(match) // waits its turn behind the search's in-flight site request
+    const key = jobKey(match.release.id, match.file.index)
+    setAdding(prev => new Set(prev).add(key))
+    const added = await f.addMatch(match)
     if (!mounted.current) return
-    setAdding(null)
-    if (!f.state.error) setNotice('added')
+    setAdding(prev => {
+      const next = new Set(prev)
+      next.delete(key)
+      return next
+    })
+    if (added) setNotice('added')
   }
   const addFromPicker = async (): Promise<void> => {
     const f = flowRef.current
@@ -220,7 +307,7 @@ export default function TorrentScreen({
   }
   const toggleFormat = (): void => {
     if (!state) return
-    songs?.reset()
+    find?.reset()
     flow?.setFormat(state.format === 'mp3' ? 'all' : 'mp3')
   }
 
@@ -228,7 +315,7 @@ export default function TorrentScreen({
   const signInJobError = state?.queue.downloads.find(
     j => j.error && describeTorrentError(j.error).signIn
   )?.error
-  const rawError = state?.error ?? songState?.error ?? signInJobError ?? null
+  const rawError = state?.error ?? findState?.error ?? signInJobError ?? null
   const described = rawError ? describeTorrentError(rawError) : null
   // A dismissal covers one occurrence: every request clears the error first,
   // so the same failure coming back after a retry is shown again.
@@ -249,26 +336,32 @@ export default function TorrentScreen({
         ? {
             title: tt('torrent.release.filesLabel'),
             subtitle: state?.listing?.name,
-            back: tt('torrent.phone.back.releases')
+            back: tt('torrent.phone.back.results')
           }
         : { title: tt('torrent.phone.title'), back: tt('torrent.phone.back.library') }
+  // The dot says what a page proved. Red only when one showed the session is
+  // gone (or there is no sign-in at all); green once a page confirmed it; dim
+  // while that is unknown, being checked, or waiting on RuTracker's check.
+  const site = state?.site ?? 'unknown'
+  const sessionGone = !connected || site === 'signed-out' || !!described?.signIn
+  const dotColor = sessionGone ? theme.danger : site === 'signed-in' ? KIT.success : theme.dim
+  const siteWord = sessionGone
+    ? tt('torrent.phone.site.signedOut')
+    : site === 'signed-in'
+      ? tt('torrent.phone.site.signedIn')
+      : site === 'checking'
+        ? tt('torrent.phone.site.checking')
+        : tt('torrent.phone.site.unconfirmed')
+  const accountLabel = `${tt('torrent.dialog.account')}, ${siteWord}`
   const accountAction =
     page === 'main' && !pickerOpen ? (
       <HeaderAction
-        label={tt('torrent.dialog.account')}
+        label={accountLabel}
         onPress={() => setPage('account')}
         disabled={importLocked}
       >
         <PersonGlyph color={theme.accent} />
-        <View
-          style={[
-            s.dot,
-            {
-              backgroundColor:
-                connected && !described?.signIn ? KIT.success : theme.danger
-            }
-          ]}
-        />
+        <View style={[s.dot, { backgroundColor: dotColor }]} />
       </HeaderAction>
     ) : undefined
 
@@ -293,7 +386,26 @@ export default function TorrentScreen({
   )
 
   const notices = (): React.ReactNode => {
-    if (described && rawError !== dismissedError)
+    if (described && rawError !== dismissedError) {
+      // RuTracker's check is not a failure of the session: an info banner with
+      // the way through, not a red "sign in again".
+      // A check that closed on a page that proved nothing leaves the stopped search's
+      // banner standing, now saying so: the search is not asked again until the person
+      // opens the check once more.
+      if (described.check)
+        return (
+          <KitNotice
+            tone="info"
+            text={unfinished === 'check' ? tt('torrent.account.checkNotFinished') : described.text}
+            action={{
+              label: tt('torrent.account.openCheck'),
+              onPress: () => void openCheck(),
+              disabled: !!state?.busy
+            }}
+            onDismiss={() => setDismissedError(rawError)}
+            dismissLabel={tt('torrent.phone.dismiss')}
+          />
+        )
       return (
         <KitNotice
           tone="danger"
@@ -312,8 +424,11 @@ export default function TorrentScreen({
               })}
         />
       )
-    if (signInUnfinished && !connected)
+    }
+    if (unfinished === 'signIn' && !connected)
       return <KitNotice tone="info" text={tt('torrent.account.notFinished')} />
+    if (unfinished === 'check' && site !== 'signed-in')
+      return <KitNotice tone="info" text={tt('torrent.account.checkNotFinished')} />
     if (notice === 'added' && tab === 'search')
       return (
         <KitNotice
@@ -329,14 +444,16 @@ export default function TorrentScreen({
   }
 
   const searchBody = (): React.ReactNode => {
-    if (!state || !songState) return null
+    if (!state || !findState) return null
     if (!connected)
       return (
         <TorrentAccount
           connected={false}
+          site={site}
           busy={state.busy}
           onSignIn={() => void signIn()}
           onSignOut={signOut}
+          onCheck={() => void openCheck()}
         />
       )
     if (pickerOpen)
@@ -349,73 +466,36 @@ export default function TorrentScreen({
           onSelect={selectFile}
         />
       )
-    const chips = (
-      <View
-        accessibilityRole="toolbar"
-        accessibilityLabel={tt('torrent.search.kindLabel')}
-        style={s.chips}
-      >
-        <KitChip
-          label={tt('torrent.search.kindSongs')}
-          selected={kind === 'song'}
-          onPress={() => setKind('song')}
-        />
-        <KitChip
-          label={tt('torrent.search.kindReleases')}
-          selected={kind === 'release'}
-          onPress={() => setKind('release')}
-        />
-        <View style={s.grow} />
-        <KitChip
-          label={tt('torrent.phone.format.mp3Only')}
-          selected={state.format === 'mp3'}
-          disabled={state.busy}
-          onPress={toggleFormat}
-        />
-      </View>
-    )
-    // One card for both modes: only the form inside it swaps, so the chip row
-    // keeps its identity (and screen-reader focus) when the mode changes.
+    // One card, one field: the finder works out whether the words name an
+    // artist, a track or an album.
     return (
       <View style={s.search}>
         <KitPanel>
-          {chips}
-          {kind === 'song' ? (
-            <TorrentSongForm
-              songs={songState}
-              artist={artist}
-              title={title}
-              onArtist={setArtist}
-              onTitle={setTitle}
-              onSearch={searchSongs}
-              onStop={() => songs?.stop()}
-            />
-          ) : (
-            <TorrentReleaseForm state={state} query={query} onQuery={setQuery} onSearch={searchReleases} />
-          )}
+          <TorrentFindForm
+            find={findState}
+            query={query}
+            format={state.format}
+            onQuery={setQuery}
+            onSearch={search}
+            onStop={() => find?.stop()}
+            onToggleFormat={toggleFormat}
+            formatDisabled={state.busy || findState.searching}
+          />
         </KitPanel>
-        {kind === 'song' ? (
-          <TorrentSongResults
-            songs={songState}
-            onMore={() => void songs?.more()}
-            queued={queued}
-            adding={adding}
-            addDisabled={state.busy}
-            onAdd={match => void addMatch(match)}
-          />
-        ) : (
-          <TorrentReleaseResults
-            state={state}
-            onMore={() => void flow?.search(state.query, true)}
-            onChoose={chooseRelease}
-          />
-        )}
+        <TorrentFindResults
+          find={findState}
+          onMore={() => void find?.more()}
+          onOpen={openRelease}
+          onAdd={match => void addMatch(match)}
+          queued={queued}
+          adding={adding}
+        />
       </View>
     )
   }
 
   const body = (): React.ReactNode => {
-    if (!state || !songState || !ready)
+    if (!state || !findState || !ready)
       return (
         <View style={s.center}>
           <ActivityIndicator color={theme.accent} accessibilityLabel={tt('torrent.dialog.working')} />
@@ -436,9 +516,11 @@ export default function TorrentScreen({
           )}
           <TorrentAccount
             connected={connected}
+            site={site}
             busy={state.busy}
             onSignIn={() => void signIn()}
             onSignOut={signOut}
+            onCheck={() => void openCheck()}
           />
         </>
       )
@@ -504,10 +586,7 @@ const s = StyleSheet.create({
     paddingBottom: 32,
     gap: 16
   },
-  // Wraps: in es-419, pt-BR or fil the three chips outgrow a small phone's card.
-  chips: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 8 },
   search: { gap: 12 },
-  grow: { flex: 1 },
   center: { paddingVertical: 48, alignItems: 'center' },
   locked: { opacity: 0.35 },
   dot: { width: 9, height: 9, borderRadius: 5, position: 'absolute', top: 6, right: 6 }

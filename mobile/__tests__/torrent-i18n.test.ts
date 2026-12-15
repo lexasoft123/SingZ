@@ -34,9 +34,9 @@ const brandOnly = (value: string): boolean =>
   value.replace(/\{\w+\}|RuTracker|SingZ|MP3/g, '').replace(/[\s\p{P}\p{S}\d]/gu, '') === ''
 
 describe('English phone dictionary', () => {
-  it('has the 29 keys, all torrent.phone.*, none colliding with a shared torrent.* key', () => {
+  it('has the 51 keys, all torrent.phone.*, none colliding with a shared torrent.* key', () => {
     const keys = Object.keys(enPhone)
-    expect(keys).toHaveLength(29)
+    expect(keys).toHaveLength(51)
     expect(keys.filter((k) => !k.startsWith('torrent.phone.'))).toEqual([])
     expect(keys.filter((k) => k in enShared)).toEqual([])
   })
@@ -65,7 +65,9 @@ describe('PHONE_TORRENT_ERRORS', () => {
     const sources = [
       'mobile/ios/SingzTorrent/TorrentModule.mm',
       'mobile/android/app/src/main/java/com/singzplayer/TorrentModule.kt',
-      'src/shared/torrent-song-search.ts'
+      'src/shared/torrent-song-search.ts',
+      // the one-field finder raises 'Enter an artist, track or album (up to 195 characters).'
+      'src/shared/torrent-find.ts'
     ].map(read)
     expect(PHONE_TORRENT_ERRORS.map((e) => e.match).filter((m) => !sources.some((s) => s.includes(m)))).toEqual([])
   })

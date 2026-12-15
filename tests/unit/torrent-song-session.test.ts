@@ -265,6 +265,65 @@ describe('serializeSiteRequests', () => {
   })
 })
 
+describe('serializeSiteRequests: batches and verify (C6)', () => {
+  /** Inner transport that holds every request but `queue` until its label is released. */
+  function held() {
+    const arrived: string[] = []
+    const gates = new Map<string, () => void>()
+    const inner: TorrentTransport = async (r) => {
+      const label = r.op === 'verify' && r.quiet ? 'verify:quiet' : r.op
+      arrived.push(label)
+      await new Promise<void>((resolve) => gates.set(label, resolve))
+      return ok(label)
+    }
+    const release = async (label: string): Promise<void> => {
+      gates.get(label)!()
+      await tick()
+    }
+    return { arrived, release, inner }
+  }
+
+  it('lets a batch of title queries and a batch of file lists each hold the slot once, however many fetches they carry', async () => {
+    const h = held()
+    const t = serializeSiteRequests(h.inner)
+    const searches = t({ op: 'searches', queries: [{ query: 'a' }, { query: 'b' }, { query: 'c' }] })
+    void t({ op: 'filesMany', releases: ['1', '2', '3', '4', '5'] })
+    void t({ op: 'files', release: '9' })
+    await tick()
+    expect(h.arrived).toEqual(['searches'])
+    await h.release('searches')
+    expect(await searches).toEqual(ok('searches'))
+    expect(h.arrived).toEqual(['searches', 'filesMany'])
+    await h.release('filesMany')
+    expect(h.arrived).toEqual(['searches', 'filesMany', 'files'])
+  })
+
+  it('queues a plain verify behind the request in flight, and lets a quiet one pass beside it', async () => {
+    const h = held()
+    const t = serializeSiteRequests(h.inner)
+    void t({ op: 'filesMany', releases: ['1'] })
+    void t({ op: 'verify' })
+    const quiet = t({ op: 'verify', quiet: true })
+    await tick()
+    expect(h.arrived).toEqual(['verify:quiet', 'filesMany'])
+    await h.release('verify:quiet')
+    expect(await quiet).toEqual(ok('verify:quiet'))
+    await h.release('filesMany')
+    expect(h.arrived).toEqual(['verify:quiet', 'filesMany', 'verify'])
+  })
+
+  it('keeps the sheet in the same line: a check sheet waits for a batch that is out', async () => {
+    const h = held()
+    const t = serializeSiteRequests(h.inner)
+    void t({ op: 'searches', queries: [{ query: 'a' }] })
+    void t({ op: 'connect', purpose: 'check' })
+    await tick()
+    expect(h.arrived).toEqual(['searches'])
+    await h.release('searches')
+    expect(h.arrived).toEqual(['searches', 'connect'])
+  })
+})
+
 describe('Songs session beside a real TorrentFlow on one serialized transport', () => {
   it('keeps the flow idle, polling and able to queue a song while a batch is held open', async () => {
     vi.useFakeTimers()

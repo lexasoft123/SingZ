@@ -13,6 +13,7 @@ import {
   KitPill,
   KitProgress,
   KitRadioRow,
+  KitRow,
   KitSection,
   useKitText
 } from '../src/ui/TorrentKit'
@@ -78,6 +79,29 @@ describe('TorrentKit', () => {
       .root.findByProps({ accessibilityRole: 'radio' }).props.accessibilityState
     expect(r(true).checked).toBe(true)
     expect(r(false).checked).toBe(false)
+  })
+
+  it('KitRow is a pressable row with no surface of its own: body, trailing slot, disabled and pressed', () => {
+    const press = jest.fn()
+    const r = render(
+      <KitRow onPress={press} accessibilityLabel="Open it" trailing={<Text>trail</Text>}>
+        <Text>body</Text>
+      </KitRow>
+    )
+    const row = r.root.findByProps({ accessibilityRole: 'button' })
+    expect(row.props.accessibilityLabel).toBe('Open it')
+    const style = (pressed: boolean): any => StyleSheet.flatten(row.props.style({ pressed }))
+    // no glass of its own: the card around it supplies the surface
+    expect(style(false).backgroundColor).toBeUndefined()
+    expect(style(false).borderRadius).toBeUndefined()
+    expect(style(true).opacity).toBe(0.65)
+    expect(r.root.findAllByType(Text).map(t => t.props.children)).toEqual(['body', 'trail'])
+    act(() => { row.props.onPress() })
+    expect(press).toHaveBeenCalledTimes(1)
+    const off = render(<KitRow onPress={press} disabled><Text>x</Text></KitRow>).root.findByProps({ accessibilityRole: 'button' })
+    expect(off.props.disabled).toBe(true)
+    expect(off.props.accessibilityState).toEqual({ disabled: true })
+    expect(StyleSheet.flatten(off.props.style({ pressed: false })).opacity).toBe(0.35)
   })
 
   it('KitField forwards submit and text', () => {

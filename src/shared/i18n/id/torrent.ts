@@ -16,7 +16,7 @@ export const torrent: Translation<typeof en> = {
 
   // ── RuTracker account ──
   'torrent.account.connectedTitle': "Terhubung ke RuTracker",
-  'torrent.account.connectedBody': "Cari dan unduh seperti biasa. Jika RuTracker menyatakan sesi Anda telah berakhir, masuk lagi; keluar untuk berganti akun.",
+  'torrent.account.connectedBody': "Cari dan unduh seperti biasa. Keluar untuk berganti akun.",
   'torrent.account.signInTitle': "Masuk ke RuTracker",
   'torrent.account.signInBody': "SingZ membuka situs web RuTracker di jendelanya sendiri. Masuklah di sana, termasuk pemeriksaan apa pun yang diminta. Kata sandi Anda tetap berada di situs tersebut.",
   'torrent.account.notFinished': "Proses masuk belum selesai. Coba lagi kapan pun Anda siap.",
@@ -24,6 +24,11 @@ export const torrent: Translation<typeof en> = {
   'torrent.account.signInAgain': "Masuk lagi",
   'torrent.account.back': "Kembali ke pencarian",
   'torrent.account.signOut': "Keluar",
+  'torrent.account.openCheck': "Buka pemeriksaan",
+  'torrent.account.checkTitle': "Pemeriksaan RuTracker",
+  'torrent.account.checkNotFinished': "Pemeriksaan belum selesai. Buka lagi kapan pun Anda siap.",
+  'torrent.account.unconfirmedTitle': "Sesi RuTracker belum dikonfirmasi",
+  'torrent.account.unconfirmedBody': "SingZ tidak dapat mengonfirmasi sesi saat ini. Pencarian tetap berfungsi jika Anda sudah masuk.",
 
   // ── the two switches above every search ──
   'torrent.search.kindLabel': "Jenis pencarian",
@@ -110,6 +115,7 @@ export const torrent: Translation<typeof en> = {
 
   // ── what went wrong, in words ──
   'torrent.error.sessionExpired': "Sesi RuTracker Anda telah berakhir. Masuk lagi untuk melanjutkan unduhan.",
+  'torrent.error.challenge': "RuTracker ingin memastikan ini Anda sebelum menjawab.",
   'torrent.error.unfamiliarPage': "RuTracker mengirim halaman yang tidak dikenali SingZ. Coba lagi nanti.",
   'torrent.error.unreachable': "Tidak dapat menjangkau RuTracker. Periksa koneksi Anda lalu coba lagi.",
   'torrent.error.redirected': "RuTracker mengalihkan ke situs lain, sehingga permintaan dihentikan.",

@@ -10,22 +10,23 @@ import type { torrent as en } from './i18n/en/torrent'
  * pins every entry to a literal that still exists in the source.
  */
 export type TorrentErrorKey = keyof typeof en
+/** What fixes the failure: sign in again, or open the check RuTracker asked for. */
+export type TorrentErrorAction = 'signIn' | 'check'
 
 export const KNOWN_TORRENT_ERRORS: ReadonlyArray<{
   /** Exact message, or a prefix when `prefix` is set. */
   match: string
   prefix?: boolean
   key: TorrentErrorKey
-  /** The fix is signing in again, so the banner offers that button. */
-  signIn?: boolean
+  /** The banner offers this button: sign in again, or open the check. */
+  action?: TorrentErrorAction
 }> = [
-  { match: 'Your RuTracker session has expired. Sign in again.', key: 'torrent.error.sessionExpired', signIn: true },
-  { match: 'Your RuTracker session may have expired. Sign in again.', key: 'torrent.error.sessionExpired', signIn: true },
-  { match: 'RuTracker did not return the torrent file. Sign in again or try later.', key: 'torrent.error.sessionExpired', signIn: true },
+  { match: 'Your RuTracker session has expired. Sign in again.', key: 'torrent.error.sessionExpired', action: 'signIn' },
+  { match: 'RuTracker is checking the browser. Open the check to continue.', key: 'torrent.error.challenge', action: 'check' },
   { match: 'RuTracker returned an unfamiliar search page. Try again later.', key: 'torrent.error.unfamiliarPage' },
+  { match: 'RuTracker returned a page instead of the torrent file. Try again later.', key: 'torrent.error.unfamiliarPage' },
   { match: 'Could not reach RuTracker. Check your connection and try again.', key: 'torrent.error.unreachable' },
   { match: 'Could not load RuTracker. Check your connection and try again.', key: 'torrent.error.unreachable' },
-  { match: 'RuTracker redirected to another site. The request was stopped.', key: 'torrent.error.redirected' },
   { match: 'RuTracker redirected to another site.', key: 'torrent.error.redirected' },
   { match: 'RuTracker supports Latin and Cyrillic text. Remove unsupported characters.', key: 'torrent.error.unsupportedChars' },
   { match: 'This release changed. Search for the song again before downloading.', key: 'torrent.error.releaseChanged' },
@@ -49,10 +50,14 @@ export const KNOWN_TORRENT_ERRORS: ReadonlyArray<{
   { match: 'Cannot start the selected torrent', key: 'torrent.error.cannotStart' }
 ]
 
-/** The table entry for a message, or null when it is not a known one. */
-export function matchTorrentError(message: string): { key: TorrentErrorKey; signIn: boolean } | null {
+/** The table entry for a message, or null when it is not a known one. `signIn` mirrors `action === 'signIn'` for callers that only know that button. */
+export function matchTorrentError(
+  message: string
+): { key: TorrentErrorKey; signIn: boolean; action: TorrentErrorAction | null } | null {
   const known = KNOWN_TORRENT_ERRORS.find((e) =>
     e.prefix ? message.startsWith(e.match) : message === e.match
   )
-  return known ? { key: known.key, signIn: known.signIn === true } : null
+  return known
+    ? { key: known.key, signIn: known.action === 'signIn', action: known.action ?? null }
+    : null
 }
