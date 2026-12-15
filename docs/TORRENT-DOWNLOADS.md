@@ -21,8 +21,25 @@ desktop that is **Open in SingZ** on the Downloads screen, which loads a copy as
 a loose song (save it from the player to put it in the library; the original
 stays under Ready to open until removed).
 
-Phones default to MP3 release searches; All formats includes lossless audio.
-Desktop exposes the same choice and defaults to All formats. MP3 adds the
+The phone screen (`mobile/src/ui/TorrentScreen.tsx`) has Search and Downloads
+tabs under a glass header whose account button carries the session state
+(green: signed in, red: signed out or expired) and opens the account page. Like
+Player and Train's pages, it paints no fill of its own: the app's scene gradient
+shows through, and the search form (chips for Songs or Releases and MP3 only,
+the fields and the search action) sits in one glass card as on Train. A request that needs the site session
+reports an expired session as a banner with **Sign in again**, not a dead end;
+the account page always offers sign-in. A Songs search runs beside the rest of
+the screen: Downloads, Pause and adding a found song stay live while it checks
+releases, because site requests (search, file list, connect, sign-out) queue in
+order on the native single site slot (`serializeSiteRequests` in
+`src/shared/torrent-song-session.ts`). The screen speaks the phone's language:
+the desktop dialog's `torrent.*` strings plus its own `torrent.phone.*` ones,
+registered by `mobile/src/ui/TorrentStrings.ts` so that store builds, which
+drop the feature module, carry none of them. Error texts come from the table
+the desktop shares (`src/shared/torrent-errors.ts`).
+
+Phones default to MP3 release searches; turning MP3 only off includes lossless
+audio. Desktop exposes the same choice and defaults to All formats. MP3 adds the
 format keyword to the site search while preserving seeders-descending order.
 Opening a release checks its actual metadata and offers only .mp3 files in
 MP3 mode. A release title is not treated as proof of its contents; a release
@@ -171,6 +188,16 @@ cmake -S native/torrent -B .engines-src/torrent/tests \
 cmake --build .engines-src/torrent/tests --parallel 4
 ctest --test-dir .engines-src/torrent/tests --output-on-failure
 ```
+
+The phone screen's states have Jest coverage (`mobile/__tests__/torrent-*.test.*`,
+including gates that the views use `@singz/ui/native` and translated strings).
+To look at one on a simulator without the site or the engine, a Debug build with
+torrents enabled takes a fixture: over the debugger, set
+`globalThis.__test.torrentFixture` to a scenario of `mobile/src/ui/TorrentFixture.ts`
+(signed-out, expired, idle, songs-searching, songs-results, songs-empty,
+releases, picker, queue, failed, ready, importing) and call
+`globalThis.__test.openTorrent()` from the catalog. Release builds never load
+the fixture.
 
 Run `mobile/scripts/test-torrent-navigation.sh` on macOS for the iOS navigation
 allowlist regression cases (including Cloudflare frames and blocked external

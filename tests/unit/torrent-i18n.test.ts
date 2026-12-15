@@ -169,6 +169,7 @@ describe('error wording', () => {
     'src/shared/torrent.ts',
     'src/main/torrent.ts',
     'src/shared/torrent-song-search.ts',
+    'mobile/src/torrent.ts',
     'native/torrent/torrent_engine.cpp'
   ]
     .map(read)

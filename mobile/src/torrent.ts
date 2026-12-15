@@ -2,8 +2,10 @@ import { NativeModules, Platform } from 'react-native'
 import {
   ruTrackerSearchURL,
   type TorrentRequest,
-  type TorrentResult
+  type TorrentResult,
+  type TorrentTransport
 } from '../../src/shared/torrent'
+import { serializeSiteRequests } from '../../src/shared/torrent-song-session'
 import { log } from './log'
 import { searchTorrentFilenames } from '../../src/shared/torrent-filenames'
 import { requestForegroundNotification } from './foreground-notification'
@@ -50,7 +52,16 @@ export async function torrentRequest(request: TorrentRequest): Promise<TorrentRe
     return { ok: false, error: message }
   }
 }
-export const torrentBackgroundHint =
-  Platform.OS === 'ios'
-    ? 'Keep SingZ open while downloading. Downloads pause when the app goes into the background.'
-    : 'You can keep downloading while SingZ is in the background.'
+/** Catalog key for the background-download note; the screen translates it. */
+export function torrentBackgroundKey(
+  where: 'queue' | 'added'
+):
+  | 'torrent.phone.background.ios'
+  | 'torrent.phone.background.android'
+  | 'torrent.phone.added.ios'
+  | 'torrent.phone.added.android' {
+  const os = Platform.OS === 'ios' ? 'ios' : 'android'
+  return where === 'queue' ? `torrent.phone.background.${os}` : `torrent.phone.added.${os}`
+}
+/** The transport screens use: the site's single request slot is serialized. */
+export const torrentTransport: TorrentTransport = serializeSiteRequests(torrentRequest)

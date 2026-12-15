@@ -18,7 +18,7 @@ function resolveTorrentModule(context, moduleName, platform) {
   if (result.filePath === feature) return { type: 'sourceFile', filePath: disabled }
   // An accidental new direct import must fail the store build, rather than
   // quietly putting the optional engine's provider code back into the bundle.
-  if (/[\\/]src[\\/](?:torrent\.ts$|ui[\\/]Torrent[^\\/]*|shared[\\/]torrent[^\\/]*)/.test(result.filePath)) {
+  if (/[\\/]src[\\/](?:torrent\.ts$|ui[\\/]Torrent[^\\/]*|shared[\\/]torrent[^\\/]*|(?:shared[\\/])?i18n[\\/][^\\/]+[\\/]torrent\.ts$)/.test(result.filePath)) {
     throw new Error('Optional download source reached a disabled iOS build: ' + result.filePath)
   }
   return result
