@@ -17,6 +17,7 @@ try:
         before = helper.command('test-status')
         begin(helper, 1, 'song', path)
         refused = helper.command('project-apply', accepted=False)
+        assert 'native cleanup is uncertain' not in refused['error'], refused
         during = helper.command('test-status')
         time.sleep(.15)
         after = helper.command('test-status')

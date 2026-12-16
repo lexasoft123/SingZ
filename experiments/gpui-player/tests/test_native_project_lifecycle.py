@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Real helper/fake host: process lifetime, PCM isolation, cue continuity and idle cost.
+"""macOS-only real helper/fake host: lifetime, PCM, cue continuity and idle cost.
+
+Live heap evidence requires the helper's macOS malloc_zone_statistics probe.
 
 Usage: python3 test_native_project_lifecycle.py HELPER OUT --baseline BASELINE_JSON
 Only generated tones reach the fake backend. No physical output or user profile.

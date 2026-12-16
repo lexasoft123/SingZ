@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Long-run measurements using the lifecycle test's exact project switch checks.
+"""macOS-only long-run measurements using the exact lifecycle switch checks.
+
+Requires malloc_zone_statistics in the fake helper and macOS vmmap.
 
 Usage: test_native_project_soak.py HELPER OUT [--no-stream-lanes] [--switches 200]
 Runs only generated marker tones on the fake host. The original 20-switch RSS

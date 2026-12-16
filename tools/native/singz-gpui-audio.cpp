@@ -502,7 +502,8 @@ class TestDefaultAudioHost final : public singz::AudioHostBackend {
     if(timed.outputTimestampValid)timed.outputHostTimeNs+=self.clockOrigin_;
     if(timed.inputTimestampValid)timed.inputSampleHostTimeNs+=self.clockOrigin_;
     const bool ok=self.render_(self.context_,timed);
-    self.probeSequence_.fetch_add(1,std::memory_order_acq_rel);
+    self.probeSequence_.fetch_add(1,std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
     auto at=self.frames_.load(std::memory_order_relaxed);bool silent=true;
     for(uint32_t frame=0;frame<block.frames;++frame){
       const float sample=block.output && block.outputChannels && block.output[0]?block.output[0][frame]:0;
@@ -1433,7 +1434,8 @@ int run(int argc, char** argv) {
           const auto hostState=service->status().state;
           physicalReleased=emptyCleanup->globallyComplete() &&
             (hostState==AudioHostState::Stopped || hostState==AudioHostState::Closed || hostState==AudioHostState::Unsupported);
-          if(!physicalReleased)result.message+="; native cleanup is uncertain, reopen this project";
+          if(!emptyCleanup->globallyComplete() || (!physicalReleased && !cueMixer.active(cueGeneration)))
+            result.message+="; native cleanup is uncertain, reopen this project";
         }
         reply(result,lanesCommitted);continue;
       }

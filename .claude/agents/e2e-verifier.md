@@ -290,7 +290,6 @@ drive_retirement 300 s, lyrics_live 1200 s, lyrics_real 3900 s, Qwen drivers 900
 | `test_native_graph.py` | <helper> <out> | - | hidden | unmeasured |
 | `test_native_graph_ui.py` | <app> <out> | --karaoke --navigation --region --output --catalog --timeline --lyrics-countdown --keyboard --footer-keyboard | hidden | unmeasured |
 | `test_native_helper_lifecycle.py` | <app> <out> | - | hidden | unmeasured |
-| `test_native_project_soak.py` | <helper> <out> | --switches 200 --no-stream-lanes | hidden | unmeasured |
 | `test_native_idle_redraw.py` | <app> <out> | --only-models | hidden | unmeasured |
 | `test_native_input.py` | sys.argv, see the driver and NATIVE_INTEGRATION.md "Verification" | - | hidden | unmeasured |
 | `test_native_library_import.py` | <app> <out> | - | hidden | unmeasured |
@@ -320,6 +319,7 @@ drive_retirement 300 s, lyrics_live 1200 s, lyrics_real 3900 s, Qwen drivers 900
 | `test_native_project_delete.py` | <app> <out> | - | hidden | unmeasured |
 | `test_native_project_key_ui.py` | <app> <out> | --tools-dir | hidden | unmeasured |
 | `test_native_project_picker.py` | <app> <out> | - | hidden | unmeasured |
+| `test_native_project_soak.py` | <helper> <out> | both: --switches 200 (default streamed); --switches 200 --no-stream-lanes | hidden | unmeasured |
 | `test_native_quick_start.py` | <app> <out> | - | hidden | unmeasured |
 | `test_native_quick_start_drive.py` | <app> <out> | - | hidden | 180 s (native_ui_observer.run) |
 | `test_native_recording_publication_recovery.py` | <app> <out> | --helper-stage | hidden | unmeasured |

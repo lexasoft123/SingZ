@@ -230,6 +230,30 @@ pub(super) fn settled_seek(child: &mut Connection, position: f64) -> Result<Stat
     }
 }
 
+#[derive(Default)]
+pub(crate) struct AutomaticRecoveryBudget {
+    epoch:u64,
+    consecutive:u8,
+    automatic_serial:Option<u64>,
+}
+impl AutomaticRecoveryBudget {
+    pub(crate) fn permits(&self,epoch:u64)->bool {self.epoch!=epoch || self.consecutive<3}
+    pub(crate) fn admitted(&mut self,epoch:u64,serial:u64) {
+        if self.epoch!=epoch {self.reset(epoch);}
+        assert!(self.permits(epoch));
+        self.consecutive+=1;
+        self.automatic_serial=Some(serial);
+    }
+    pub(crate) fn finished(&mut self,epoch:u64,serial:u64,success:bool) {
+        if self.epoch==epoch && self.automatic_serial==Some(serial) {
+            // A paused automatic restore alone must not enable an endless
+            // crash/restore loop. Normal Open, manual reload or Play resets it.
+            self.automatic_serial=None;
+        }else if success {self.reset(epoch);}
+    }
+    pub(crate) fn reset(&mut self,epoch:u64) {self.epoch=epoch;self.consecutive=0;self.automatic_serial=None;}
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -397,27 +421,4 @@ mod tests {
         std::os::unix::fs::symlink(&moved, &source).unwrap();
         assert!(captured_project(&request).is_err());
     }
-}
-#[derive(Default)]
-pub(crate) struct AutomaticRecoveryBudget {
-    epoch:u64,
-    consecutive:u8,
-    automatic_serial:Option<u64>,
-}
-impl AutomaticRecoveryBudget {
-    pub(crate) fn permits(&self,epoch:u64)->bool {self.epoch!=epoch || self.consecutive<3}
-    pub(crate) fn admitted(&mut self,epoch:u64,serial:u64) {
-        if self.epoch!=epoch {self.reset(epoch);}
-        assert!(self.permits(epoch));
-        self.consecutive+=1;
-        self.automatic_serial=Some(serial);
-    }
-    pub(crate) fn finished(&mut self,epoch:u64,serial:u64,success:bool) {
-        if self.epoch==epoch && self.automatic_serial==Some(serial) {
-            // A paused automatic restore alone must not enable an endless
-            // crash/restore loop. Normal Open, manual reload or Play resets it.
-            self.automatic_serial=None;
-        }else if success {self.reset(epoch);}
-    }
-    pub(crate) fn reset(&mut self,epoch:u64) {self.epoch=epoch;self.consecutive=0;self.automatic_serial=None;}
 }

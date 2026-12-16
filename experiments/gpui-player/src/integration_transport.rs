@@ -425,7 +425,7 @@ pub(super) fn run(
                         *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         training_intent.store(0, Ordering::Release);
                         active_training = None;
-                        let _ = events.send(Event::TransportFailed(epoch, "Native audio process exited".into()));
+                        let _ = events.send(Event::TransportFailed(epoch, crate::i18n::t("player.failure.providerFailure")));
                     }
                 }
             }
