@@ -27,5 +27,9 @@ Later decisions:
 
 - [0018: Box song clock domain](0018-box-song-clock-domain.md). The eligible song-only route renders on the physical device callback; other routes retain history reads.
 
+- [0019: GPUI voice through the common mixer](0019-gpui-voice-through-the-common-mixer.md).
+  The GPUI app monitors, records and analyses the voice in one long-lived audio helper
+  through main's shared mixer; its private duplex monitor and input helper retire.
+
 Any incompatible interface or persistence change supersedes the relevant ADR rather
 than silently changing version 1.
