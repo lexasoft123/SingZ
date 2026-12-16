@@ -5,7 +5,7 @@
 #include <windows.h>
 #endif
 // Private GPUI bridge, protocol 1. Commands are bounded ASCII lines; audio
-// sources arrive as argv paths, never shell text. The shared session owns DSP.
+// sources arrive as bounded hex-encoded project transactions, never shell text.
 #include <native_playback_session.h>
 #include <shared_audio_service.h>
 #include <training_pcm_mixer.h>
@@ -40,6 +40,7 @@
 #include <sys/stat.h>
 #if defined(__APPLE__)
 #include <mach/mach_time.h>
+#include <malloc/malloc.h>
 #endif
 #if defined(_WIN32)
 #include <fcntl.h>
@@ -110,6 +111,12 @@ std::optional<singz::NativePlaybackTrainingDuckConfig> nativeCarry(
 struct LaneManifest {
   size_t count{0};
   std::vector<std::pair<std::string,std::string>> sources;
+};
+struct ProjectDraft {
+  uint64_t loadId{0};
+  double tempo{1}, transpose{0};
+  LaneManifest lanes;
+  std::optional<singz::NativePlaybackGraphDocument> graph;
 };
 bool decodeManifestText(const std::string& hex,size_t maximum,std::string& text) {
   if(hex.empty() || hex.size()%2 || hex.size()>maximum*2)return false;
@@ -443,15 +450,74 @@ class TestDefaultAudioHost final : public singz::AudioHostBackend {
     auto translated = config;
     if (translated.outputDeviceUid == alternateUid() && alternate_->load(std::memory_order_acquire))
       translated.outputDeviceUid = host_->enumerate().defaultOutputUid;
-    return host_->open(translated, render, context);
+    render_=render;context_=context;++opens_;
+    return host_->open(translated,renderProbe,this);
   }
-  singz::AudioHostResult start() override { return host_->start(); }
+  singz::AudioHostResult start() override { clockOrigin_=cueClockNs();return host_->start(); }
   void stop() noexcept override { host_->stop(); }
   singz::AudioHostStatus status() const noexcept override { return host_->status(); }
   singz::AudioHostResult suspend() override { return host_->suspend(); }
   singz::AudioHostResult resume() override { return host_->resume(); }
   static const char* alternateUid() { return "singz:fake-new-default"; }
+  void writeProbe(std::ostream& out) const {
+#if defined(__APPLE__)
+    // Control-thread-only observation of all malloc zones. This distinguishes
+    // live project ownership from allocator pages retained after Release.
+    malloc_statistics_t heap{};malloc_zone_statistics(nullptr,&heap);
+    out<<",\"testHeapBlocks\":"<<heap.blocks_in_use<<",\"testHeapBytes\":"<<heap.size_in_use
+       <<",\"testHeapReserved\":"<<heap.size_allocated;
+#endif
+    // Freeze a coherent window before slow pipe/JSON writes. Reading the live
+    // ring while serializing can splice different wraps of the same tone.
+    std::array<float,4096> snapshot;
+    uint64_t end=0,silent=0,count=0;
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(100);
+    for(;;){
+      const auto sequence=probeSequence_.load(std::memory_order_acquire);
+      if(!(sequence&1)){
+        end=frames_.load(std::memory_order_relaxed);count=std::min<uint64_t>(end,snapshot.size());
+        for(uint64_t i=0;i<count;++i)snapshot[i]=samples_[(end-count+i)%samples_.size()].load(std::memory_order_relaxed);
+        silent=silent_.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if(probeSequence_.load(std::memory_order_relaxed)==sequence)break;
+      }
+      if(std::chrono::steady_clock::now()>=deadline)throw std::runtime_error("Fake PCM snapshot did not settle");
+      std::this_thread::yield();
+    }
+    out<<",\"testOutputOpens\":"<<opens_<<",\"testSilentBlocks\":"<<silent
+       <<",\"testRenderedFrames\":"<<end<<",\"testOutputSamples\":[";
+    for(uint64_t i=0;i<count;++i){if(i)out<<',';out<<snapshot[i];}
+    out<<']';
+  }
  private:
+  // Fake-host observation only. Fixed storage and lock-free atomics keep the
+  // real callback's allocation/lock/blocking contract intact even under TSan.
+  static_assert(std::atomic<float>::is_always_lock_free);
+  static_assert(std::atomic<uint64_t>::is_always_lock_free);
+  static bool renderProbe(void* context,const singz::AudioHostRenderBlock& block) noexcept {
+    auto& self=*static_cast<TestDefaultAudioHost*>(context);
+    // The core fake uses time since Start. The helper protocol schedules cues
+    // in the platform's monotonic clock domain, just like a physical provider.
+    auto timed=block;timed.callbackHostTimeNs+=self.clockOrigin_;
+    if(timed.outputTimestampValid)timed.outputHostTimeNs+=self.clockOrigin_;
+    if(timed.inputTimestampValid)timed.inputSampleHostTimeNs+=self.clockOrigin_;
+    const bool ok=self.render_(self.context_,timed);
+    self.probeSequence_.fetch_add(1,std::memory_order_acq_rel);
+    auto at=self.frames_.load(std::memory_order_relaxed);bool silent=true;
+    for(uint32_t frame=0;frame<block.frames;++frame){
+      const float sample=block.output && block.outputChannels && block.output[0]?block.output[0][frame]:0;
+      self.samples_[at++%self.samples_.size()].store(sample,std::memory_order_relaxed);
+      if(std::abs(sample)>1.e-7F)silent=false;
+    }
+    if(silent)self.silent_.fetch_add(1,std::memory_order_relaxed);
+    self.frames_.store(at,std::memory_order_release);
+    self.probeSequence_.fetch_add(1,std::memory_order_release);return ok;
+  }
+  singz::AudioHostRender render_{nullptr};void* context_{nullptr};
+  uint64_t opens_{0},clockOrigin_{0};
+  std::atomic<uint64_t> frames_{0},silent_{0};
+  std::atomic<uint64_t> probeSequence_{0};
+  std::array<std::atomic<float>,4096> samples_{};
   std::unique_ptr<singz::AudioHostBackend> host_;
   std::shared_ptr<std::atomic<bool>> alternate_;
 };
@@ -625,10 +691,11 @@ int run(int argc, char** argv) {
   if(argc==2 && std::string(argv[1])=="--providers") {singz::tools::writeGpuiAudioProviders(std::cout);std::cout<<'\n'<<std::flush;return 0;}
   bool fake=false,trainingOnly=false,emptyProject=false,devicesOnly=false,explicitProvider=false;
   bool forceDecodedLanes=false,testFailUnparkPrepareOnce=false,testFailUnparkBeforeLeaseClaimOnce=false;
+  bool testFailProjectPrepareOnce=false;
   std::string requestedProvider;
   int first=1;
   auto providerFailure=[&](const std::string& id,const std::string& code,const std::string& message,int exitCode=1) {
-    std::cout<<"{\"protocol\":1,\"ok\":false,\"provider\":"<<singz::tools::jsonString(id)
+    std::cout<<"{\"protocol\":1,\"ok\":false,\"loadId\":0,\"graphGeneration\":0,\"provider\":"<<singz::tools::jsonString(id)
       <<",\"backendProvider\":null,\"fixture\":"<<(fake?"true":"false")
       <<",\"errorCode\":"<<singz::tools::jsonString(code)<<",\"detail\":"<<singz::tools::jsonString(message)
       <<",\"error\":"<<singz::tools::jsonString(message)<<"}\n"<<std::flush;return exitCode;
@@ -637,17 +704,16 @@ int run(int argc, char** argv) {
     const std::string option=argv[first];
     if(option=="--test-fake-host") {if(fake)return providerFailure(requestedProvider,"invalid-arguments","Duplicate fake host option",2);fake=true;++first;}
     else if(option=="--no-stream-lanes") {if(forceDecodedLanes)return providerFailure(requestedProvider,"invalid-arguments","Duplicate decoded-lane override",2);forceDecodedLanes=true;++first;}
+    else if(option=="--test-fail-project-prepare-once") {if(testFailProjectPrepareOnce)return providerFailure(requestedProvider,"invalid-arguments","Duplicate project failure injection",2);testFailProjectPrepareOnce=true;++first;}
     else if(option=="--test-fail-unpark-prepare-once") {if(testFailUnparkPrepareOnce)return providerFailure(requestedProvider,"invalid-arguments","Duplicate unpark failure injection",2);testFailUnparkPrepareOnce=true;++first;}
     else if(option=="--test-fail-unpark-before-lease-claim-once") {if(testFailUnparkBeforeLeaseClaimOnce)return providerFailure(requestedProvider,"invalid-arguments","Duplicate unpark failure injection",2);testFailUnparkBeforeLeaseClaimOnce=true;++first;}
     else if(option=="--provider") {
       if(explicitProvider || first+1>=argc)return providerFailure(requestedProvider,"invalid-provider","Expected one explicit Windows provider",2);
       requestedProvider=argv[first+1];explicitProvider=true;first+=2;
-    } else if(option=="--training-only") {if(trainingOnly||emptyProject||devicesOnly)return providerFailure(requestedProvider,"invalid-arguments","Conflicting native helper modes",2);trainingOnly=true;++first;}
-    else if(option=="--empty-project") {if(trainingOnly||emptyProject||devicesOnly)return providerFailure(requestedProvider,"invalid-arguments","Conflicting native helper modes",2);emptyProject=true;++first;}
-    else if(option=="--devices") {if(trainingOnly||emptyProject||devicesOnly)return providerFailure(requestedProvider,"invalid-arguments","Conflicting native helper modes",2);devicesOnly=true;++first;}
+    } else if(option=="--devices") {if(devicesOnly)return providerFailure(requestedProvider,"invalid-arguments","Duplicate inventory option",2);devicesOnly=true;++first;}
     else break;
   }
-  if((forceDecodedLanes||testFailUnparkPrepareOnce||testFailUnparkBeforeLeaseClaimOnce)&&!fake)
+  if((forceDecodedLanes||testFailUnparkPrepareOnce||testFailUnparkBeforeLeaseClaimOnce||testFailProjectPrepareOnce)&&!fake)
     return providerFailure(requestedProvider,"invalid-arguments","Native test options require the fake host",2);
   singz::tools::GpuiAudioProviderSelection providerSelection;
   singz::tools::GpuiAudioProviderInfo unavailableProvider;
@@ -664,23 +730,8 @@ int run(int argc, char** argv) {
   if(first+1<argc && std::string(argv[first])=="--output"){selectedOutput=argv[first+1];first+=2;}
   if(!providerSelection.validOutputUid(selectedOutput))
     return providerFailure(providerSelection.id,"provider-device-mismatch","Output device identity does not match the selected provider");
-  double initialTempo=1.,initialTranspose=0.;
-  while(first+1<argc && (std::string(argv[first])=="--tempo" || std::string(argv[first])=="--transpose")) {
-    double value=0.;size_t consumed=0;try{value=std::stod(argv[first+1],&consumed);}catch(...){return providerFailure(providerSelection.id,"invalid-arguments","Invalid playback tempo or transpose",2);}
-    if(consumed!=std::string(argv[first+1]).size()||!std::isfinite(value))return providerFailure(providerSelection.id,"invalid-arguments","Invalid playback tempo or transpose",2);
-    if(std::string(argv[first])=="--tempo")initialTempo=value;else initialTranspose=value;
-    first+=2;
-  }
-  if(initialTempo<0.25||initialTempo>4.||initialTranspose<-24.||initialTranspose>24.||std::floor(initialTranspose)!=initialTranspose)return providerFailure(providerSelection.id,"invalid-arguments","Playback tempo or transpose is out of range",2);
-  std::optional<NativePlaybackGraphDocument> graphDocument;
-  if(first+1<argc && std::string(argv[first])=="--graph-manifest") {
-    NativePlaybackGraphDocument graph;
-    if(trainingOnly||emptyProject||!readGpuiGraphManifest(argv[first+1],graph)){
-      return providerFailure(providerSelection.id,"invalid-graph","Invalid native graph manifest");
-    }
-    graphDocument=std::move(graph);first+=2;
-  }
-  if ((trainingOnly || emptyProject) ? argc!=first : ((argc-first)%2 || argc-first < 2 || argc-first > static_cast<int>(kNativePlaybackMaximumLanes*2))) return providerFailure(providerSelection.id,"invalid-arguments","Invalid native playback lane arguments",2);
+  if(first!=argc)return providerFailure(providerSelection.id,"invalid-arguments","Unexpected playback arguments; use project transactions",2);
+  trainingOnly=true;emptyProject=true;
   // One physical owner serves both the song and training PCM. Client unload
   // alone does not close that base output; Park below verifies both layers.
   // Routing is explicit in this helper. Disable the service's automatic route
@@ -689,7 +740,8 @@ int run(int argc, char** argv) {
   FakeAudioHostOptions fakeOptions;fakeOptions.callbackCount=1000000;fakeOptions.realtimePaced=true;
   auto testDefault = fake ? std::make_shared<std::atomic<bool>>(false) : nullptr;
   std::unique_ptr<AudioHostBackend> provider;
-  if(fake)provider=std::make_unique<TestDefaultAudioHost>(fakeOptions,testDefault);
+  TestDefaultAudioHost* testHost=nullptr;
+  if(fake){auto host=std::make_unique<TestDefaultAudioHost>(fakeOptions,testDefault);testHost=host.get();provider=std::move(host);}
   else provider=singz::tools::createGpuiPlatformAudioProvider(providerSelection);
   provider=singz::tools::scopeGpuiOutputProvider(std::move(provider),providerSelection);
   if(!provider)return providerFailure(providerSelection.id,"runtime-unavailable","The selected native provider could not be created");
@@ -719,8 +771,10 @@ int run(int argc, char** argv) {
     }
     service->clearTrainingRenderer();cueMixer.clearQuiesced();cueStart=cueEnd=0;cueGain=0;cueNotes.clear();
   };
-  uint64_t generation=emptyProject?0:1;
-  uint64_t nextGeneration=emptyProject?1:2;
+  uint64_t loadId=0;
+  uint64_t generation=0;
+  std::optional<ProjectDraft> projectDraft;
+  uint64_t nextGeneration=1;
   uint64_t laneSetRevision=1;
   bool emptyNeverClaimed=emptyProject;
   std::optional<NativePlaybackCleanupResult> emptyCleanup;
@@ -731,7 +785,6 @@ int run(int argc, char** argv) {
   config.streamLanes = true;
 #endif
   if(forceDecodedLanes)config.streamLanes=false;
-  config.graphDocument=std::move(graphDocument);
   const auto inventory=engine.enumerate();
   const AudioHostDeviceInfo* output=nullptr;
   for(const auto& device:inventory.devices) if(device.uid==(selectedOutput.empty()?inventory.defaultOutputUid:selectedOutput) && device.outputChannels>0) {output=&device;break;}
@@ -748,11 +801,11 @@ int run(int argc, char** argv) {
     // device, but a later Add must not silently turn this into system default.
     config.outputDeviceUid=selectedOutput;config.requestedSampleRate=48000;
   }
-  config.playbackRate=initialTempo;config.transposeSemitones=initialTranspose;
+  config.playbackRate=1.;config.transposeSemitones=0.;
   // Desktop playback always has a reference bus, including a zero-event plan
   // used by click previews. Explicit saved graphs must be admitted against that
   // same context on their initial prepare, before metronome configuration.
-  if(config.graphDocument){PlaybackCuePlanRequest silent;silent.playbackRate=initialTempo;config.cuePlan=silent;}
+  if(config.graphDocument){PlaybackCuePlanRequest silent;silent.playbackRate=1.;config.cuePlan=silent;}
   config.masterGain = muted ? 0.0F : 1.0F;
   config.initialTransport.startPaused = true;
   config.maximumRetainedBytes = size_t{1} << 30;
@@ -761,22 +814,6 @@ int run(int argc, char** argv) {
   std::vector<OwnedFileDescriptor> pinned;
   std::vector<std::string> sourceKeys;
   std::vector<double> laneDurations;
-  for (int i=first; i<argc; i+=2) {
-#if defined(_WIN32)
-    const int fd = _wopen(std::filesystem::u8path(argv[i+1]).c_str(), _O_RDONLY | _O_BINARY);
-#else
-    const int fd = ::open(argv[i+1], O_RDONLY);
-#endif
-    if (fd < 0) return providerFailure(providerSelection.id,"source-unavailable","Cannot open audio source");
-    NativePlaybackLaneSource lane;
-    lane.id = argv[i]; lane.descriptor = OwnedFileDescriptor(fd);
-    const double duration=nativeLaneDuration(fd,config.decodeOptions);
-    if(!std::isfinite(duration)||duration<=0)return providerFailure(providerSelection.id,"invalid-source-duration","Cannot determine native lane duration");
-    laneDurations.push_back(duration);
-    const int copy=duplicateSource(fd);if(copy<0)return providerFailure(providerSelection.id,"source-pin-failed","Cannot retain native audio source");
-    pinned.emplace_back(copy);lane.sourceKey=std::string(argv[i])+":"+argv[i+1];sourceKeys.push_back(lane.sourceKey);
-    ids.push_back(lane.id); lanes.push_back(std::move(lane));
-  }
   std::string outputUid=output?output->uid:selectedOutput,outputLabel=output?output->label:"";
   bool parked=false,physicalReleased=emptyProject;
   NativePlaybackStatus parkedStatus{};
@@ -840,9 +877,11 @@ int run(int argc, char** argv) {
     }
     const bool countingIn=secondsToLanding.has_value();
     std::cout << "{\"protocol\":1,\"ok\":" << (receipt.ok?"true":"false");
+    if(testHost && peaks)testHost->writeProbe(std::cout);
     singz::tools::writeGpuiAudioProviderIdentity(std::cout,providerSelection);
     std::cout << ",\"trainingOnly\":" << (trainingOnly?"true":"false")
-      << ",\"emptyProject\":" << (emptyProject?"true":"false")
+      << ",\"emptyProject\":" << (emptyProject&&!trainingOnly?"true":"false")
+      << ",\"loadId\":" << loadId
       << ",\"laneSetRevision\":" << laneSetRevision
       << ",\"lanesCommitted\":" << (lanesCommitted?"true":"false")
       << ",\"lanesWarning\":" << singz::tools::jsonString(lanesCommitted&&!receipt.ok?receipt.message:"")
@@ -990,6 +1029,31 @@ int run(int argc, char** argv) {
     }return receipt;
   };
   bool completionParked = false;
+  auto unloadProject=[&] {
+    NativePlaybackResult receipt;receipt.ok=true;
+    if(generation){
+      const auto retired=engine.unloadWithCleanup(generation,NativePlaybackLaneRetention::Release);
+      emptyCleanup=retired.cleanup;emptyNeverClaimed=false;
+      receipt=retired.playback;
+      receipt.ok=receipt.ok && retired.cleanup.globallyComplete();
+      if(!receipt.ok){receipt.message="Project cleanup is uncertain; refusing another generation";return receipt;}
+    }
+    // The cue renderer is a service client, independent of the song client.
+    // Never clear it or park its provider while it still owns output.
+    if(!cueMixer.active(cueGeneration))service->parkOutput();
+    generation=0;trainingOnly=true;emptyProject=true;
+    ids.clear();sourceKeys.clear();pinned.clear();laneDurations.clear();
+    lanes.clear();parked=false;parkedStatus={};parkedBytes=0;parkedHandoffLease=0;
+    unparkAdoptedParkedPcm=false;started=false;songStarted=false;wantsPlaying=false;completionParked=false;
+    loopIntent.reset();regionIntent.reset();metronome.reset();metDraft.reset();laneDraft.reset();carryDraft.reset();carry.reset();
+    countInPending=false;countInSeen=false;countInLandingSeconds=-1.;
+    baseConfig.graphDocument.reset();baseConfig.cuePlan.reset();baseConfig.referenceGainOverride.reset();baseConfig.trainingDuck.reset();
+    baseConfig.initialTransport={};baseConfig.initialTransport.startPaused=true;
+    baseConfig.preparedStartProjectFrame.reset();baseConfig.swapFromGeneration=0;
+    baseConfig.handoffLease=0;baseConfig.playbackRate=1.;baseConfig.transposeSemitones=0.;
+    config=baseConfig;laneSetRevision=1;carryRevision=1;publishInventory=true;
+    return receipt;
+  };
   std::string line;
   while (true) {
     line.clear();
@@ -998,7 +1062,7 @@ int run(int argc, char** argv) {
     char c;
     while(std::cin.get(c) && c!='\n') { if(line.size()>=4096)oversized=true;else line.push_back(c); }
     if(line.empty() && !std::cin) break;
-    if(oversized){laneDraft.reset();carryDraft.reset();NativePlaybackResult invalid;invalid.message="Protocol command exceeds 4096 bytes";reply(invalid);continue;}
+    if(oversized){projectDraft.reset();laneDraft.reset();carryDraft.reset();NativePlaybackResult invalid;invalid.message="Protocol command exceeds 4096 bytes";reply(invalid);continue;}
     std::istringstream input(line);
     std::string command; input >> command;
     if(command=="output")publishInventory=true;
@@ -1006,6 +1070,56 @@ int run(int argc, char** argv) {
     auto validEnd=[&] { input >> std::ws; return input.eof(); };
     auto invalid=[&] { NativePlaybackResult r; r.message="Invalid protocol command"; return r; };
     result=invalid();
+    bool projectApplying=false;
+    if(command=="project-begin") {
+      ProjectDraft draft;
+      if(readCueGeneration(input,draft.loadId) && input>>draft.tempo>>draft.transpose>>draft.lanes.count && validEnd() &&
+         draft.loadId>loadId && draft.loadId<=kNativePlaybackMaximumJsSafeInteger &&
+         std::isfinite(draft.tempo) && draft.tempo>=.25 && draft.tempo<=4 &&
+         std::isfinite(draft.transpose) && draft.transpose>=-24 && draft.transpose<=24 &&
+         std::floor(draft.transpose)==draft.transpose && draft.lanes.count<=kNativePlaybackMaximumLanes){
+        loadId=draft.loadId;projectDraft.reset();
+        result=unloadProject();
+        if(result.ok)projectDraft=std::move(draft);
+      }
+      reply(result);continue;
+    }
+    if(command=="project-cancel" || command=="project-unload") {
+      uint64_t requested=0;
+      if(readCueGeneration(input,requested) && validEnd() && requested==loadId){
+        result=unloadProject();if(result.ok)projectDraft.reset();
+      }
+      reply(result);continue;
+    }
+    if(command=="project-lane") {
+      std::string encodedId,encodedPath,id,path;
+      const bool valid=projectDraft && input>>encodedId>>encodedPath && validEnd() &&
+        decodeManifestText(encodedId,128,id) && decodeManifestText(encodedPath,1800,path) &&
+        std::filesystem::u8path(path).is_absolute() && projectDraft->lanes.sources.size()<projectDraft->lanes.count &&
+        std::none_of(projectDraft->lanes.sources.begin(),projectDraft->lanes.sources.end(),[&](const auto& source){return source.first==id;});
+      if(valid){projectDraft->lanes.sources.emplace_back(std::move(id),std::move(path));result.ok=true;}
+      else projectDraft.reset();
+      reply(result);continue;
+    }
+    if(command=="project-graph") {
+      std::string encoded,path;NativePlaybackGraphDocument graph;
+      if(projectDraft && !projectDraft->graph && projectDraft->lanes.count && input>>encoded && validEnd() &&
+         decodeManifestText(encoded,1800,path) && readGpuiGraphManifest(path,graph)){
+        projectDraft->graph=std::move(graph);result.ok=true;
+      }else projectDraft.reset();
+      reply(result);continue;
+    }
+    if(command=="project-apply") {
+      auto draft=std::move(projectDraft);projectDraft.reset();
+      if(!validEnd() || !draft || draft->lanes.sources.size()!=draft->lanes.count){reply(result);continue;}
+      trainingOnly=false;config.playbackRate=draft->tempo;config.transposeSemitones=draft->transpose;
+      baseConfig.playbackRate=draft->tempo;baseConfig.transposeSemitones=draft->transpose;
+      baseConfig.graphDocument=std::move(draft->graph);config.graphDocument=baseConfig.graphDocument;
+      if(baseConfig.graphDocument){PlaybackCuePlanRequest silent;silent.playbackRate=draft->tempo;baseConfig.cuePlan=silent;}
+      if(draft->lanes.count==0){result.ok=true;reply(result,true);continue;}
+      laneDraft=std::move(draft->lanes);command="lanes-apply";projectApplying=true;
+    }
+    if(command=="test-status" && testHost && validEnd()) {result.ok=true;reply(result,true);continue;}
     if(command=="test-default") {
       std::string choice;
       if(testDefault && input>>choice && validEnd() && (choice=="original" || choice=="alternate")) {
@@ -1247,9 +1361,10 @@ int run(int argc, char** argv) {
         auto file=openManifestSource(entry.second);
         if(!file.valid()){result.ok=false;result.message="Cannot open ordinary bounded replacement audio source";break;}
         LaneMeasureRequest request;request.id=entry.first;request.descriptor=OwnedFileDescriptor(duplicateSource(file.get()));request.policy.minimumPeaks=2;request.policy.maximumPeaks=2;
-        const auto measured=measureLane(std::move(request),cancellation);
-        double seconds=measured.ok?measured.durationSeconds:0.;
-        if(!measured.ok){
+        LaneMeasure measured;
+        if(!projectApplying)measured=measureLane(std::move(request),cancellation);
+        double seconds=projectApplying?nativeLaneDuration(file.get(),baseConfig.decodeOptions):(measured.ok?measured.durationSeconds:0.);
+        if(!projectApplying && !measured.ok){
           // The streaming measurer handles WAV/FLAC/MP3. Keep every other
           // format supported by the actual native decoder available too.
           auto options=baseConfig.decodeOptions;options.requiredSampleRate=static_cast<uint32_t>(rate);
@@ -1264,6 +1379,15 @@ int run(int argc, char** argv) {
         // path was reused. Later rate rebuilds keep this committed key and may
         // safely adopt the newly decoded PCM during their own transaction.
         lane.sourceKey=entry.first+":"+entry.second+":lanes-"+std::to_string(nextGeneration);
+        if(projectApplying){
+          // Opaque comparison identity, including nanosecond mtime/ctime.
+          // This stat identity is not a content-bound waveform cache key.
+          // Reusing measured envelopes needs a proper shared-core seam.
+          MeasureInputStamp stamp;
+          if(!measureInputStamp(file.get(),stamp)){result.ok=false;result.message="Cannot identify project audio source";break;}
+          lane.sourceKey=entry.first+":"+entry.second+":project";
+          for(const auto field:stamp.fields)lane.sourceKey+=":"+std::to_string(field);
+        }
         if(!lane.descriptor.valid()){result.ok=false;result.message="Cannot pin replacement audio source";break;}
         for(const auto& control:before.lanes)if(control.id==lane.id){lane.gain=control.gain;lane.muted=control.muted;lane.solo=control.solo;break;}
         candidateIds.push_back(lane.id);candidateKeys.push_back(lane.sourceKey);candidateSources.push_back(std::move(lane));candidatePinned.push_back(std::move(file));
@@ -1282,15 +1406,16 @@ int run(int argc, char** argv) {
       replacement.initialTransport.startPaused=!wantsPlaying;replacement.initialTransport.loop=nextLoop;replacement.initialTransport.region=nextRegion;replacement.initialTransport.regionStopArmed=before.regionStopArmed;
       replacement.preparedStartProjectFrame=std::clamp<int64_t>(before.renderedProjectFrame<0?audibleFrame():before.renderedProjectFrame,0,durationFrames);
       if(emptyProject){
-        clearCues();service->parkOutput();
+        if(!projectApplying){clearCues();service->parkOutput();}
         const auto emptyHostState=service->status().state;
-        if(emptyHostState!=AudioHostState::Stopped && emptyHostState!=AudioHostState::Closed && emptyHostState!=AudioHostState::Unsupported){result.ok=false;result.message="Native training output did not release before adding audio";reply(result);continue;}
+        if(!cueMixer.active(cueGeneration) && emptyHostState!=AudioHostState::Stopped && emptyHostState!=AudioHostState::Closed && emptyHostState!=AudioHostState::Unsupported){result.ok=false;result.message="Native training output did not release before adding audio";reply(result);continue;}
         // No generation-zero device open and no zero-lane PCM placeholder.
         // Consume the precise native cleanup lease in a fresh paused prepare.
         replacement.swapFromGeneration=0;replacement.initialTransport.startPaused=true;
         replacement.initialTransport.loop.reset();replacement.initialTransport.region.reset();replacement.initialTransport.regionStopArmed.reset();replacement.preparedStartProjectFrame=0;
         replacement.handoffLease=emptyCleanup?emptyCleanup->handoffLease:0;
         const auto candidate=nextGeneration++;
+        if(projectApplying && testFailProjectPrepareOnce){testFailProjectPrepareOnce=false;replacement.maximumRetainedBytes=1;}
         result=engine.prepare(std::move(replacement),std::move(candidateSources),candidate,cancellation);
         emptyNeverClaimed=false;
         if(result.ok){
@@ -1303,7 +1428,8 @@ int run(int argc, char** argv) {
         }else{
           // A failed admission can itself have claimed ownership. Recover its
           // real cleanup capability rather than reusing a consumed old lease.
-          emptyCleanup=engine.abortPrepareDelivery(candidate);service->parkOutput();
+          emptyCleanup=engine.abortPrepareDelivery(candidate);
+          if(!cueMixer.active(cueGeneration))service->parkOutput();
           const auto hostState=service->status().state;
           physicalReleased=emptyCleanup->globallyComplete() &&
             (hostState==AudioHostState::Stopped || hostState==AudioHostState::Closed || hostState==AudioHostState::Unsupported);
@@ -1339,7 +1465,10 @@ int run(int argc, char** argv) {
     if(command=="quit" && validEnd()) break;
     const bool emptyCueCommand=command=="cue" || command=="cue-timed" || command=="cue-confirm" || command=="cue-cancel" || command=="cue-gain";
     if(emptyProject && emptyCueCommand && !emptyNeverClaimed && (!emptyCleanup || !emptyCleanup->globallyComplete())){result.message="Empty project cleanup is uncertain; reopen before training";reply(result);continue;}
-    if(emptyProject && !emptyCueCommand){
+    if(trainingOnly && command=="master" && input>>a && validEnd() && std::isfinite(a) && a>=0 && a<=4){
+      config.masterGain=muted?0.F:static_cast<float>(a);baseConfig.masterGain=config.masterGain;result.ok=true;reply(result);continue;
+    }
+    if(emptyProject && !trainingOnly && !emptyCueCommand){
       if(command=="status" && validEnd())result.ok=true;
       else if((command=="pause" || command=="unpark" || command=="unloop" || command=="unregion") && validEnd())result.ok=emptyNeverClaimed || (emptyCleanup && emptyCleanup->globallyComplete());
       else if(command=="park" && validEnd()){clearCues();service->parkOutput();const auto hostState=service->status().state;result.ok=(emptyNeverClaimed || (emptyCleanup && emptyCleanup->globallyComplete())) && (hostState==AudioHostState::Stopped || hostState==AudioHostState::Closed || hostState==AudioHostState::Unsupported);if(!result.ok)result.message="Native empty project output cleanup is uncertain";}
@@ -1568,7 +1697,7 @@ int run(int argc, char** argv) {
       else if(!songStarted)result=startSong();
       else result.ok=true;
       if(result.ok){result=engine.seek(generation,std::min<int64_t>(engine.status().durationFrames,static_cast<int64_t>(a*rate)));if(result.ok){countInPending=false;countInSeen=false;countInLandingSeconds=-1.;}}
-    } else if(command=="master" && input>>a && validEnd() && std::isfinite(a) && a>=0 && a<=4) result=engine.setSongAndReferenceGain(generation,muted?0.0F:static_cast<float>(a),muted?0.0F:static_cast<float>(a*(metronome?metronome->volume:0.)));
+    } else if(command=="master" && input>>a && validEnd() && std::isfinite(a) && a>=0 && a<=4) {result=engine.setSongAndReferenceGain(generation,muted?0.0F:static_cast<float>(a),muted?0.0F:static_cast<float>(a*(metronome?metronome->volume:0.)));if(result.ok){baseConfig.masterGain=muted?0.F:static_cast<float>(a);config.masterGain=baseConfig.masterGain;}}
     else if(command=="lane" && input>>index>>a>>mute>>solo && validEnd() && index<ids.size() && std::isfinite(a) && a>=0 && a<=4 && mute<=1 && solo<=1) result=engine.setLaneControl(generation,ids[index],static_cast<float>(a),mute,solo);
     else if(command=="rate" && input>>a>>b && validEnd() && std::isfinite(a)&&std::isfinite(b)&&a>=0.25&&a<=4.&&b>=-24.&&b<=24.&&std::floor(b)==b) {
       auto replacement=baseConfig;replacement.playbackRate=a;replacement.transposeSemitones=b;

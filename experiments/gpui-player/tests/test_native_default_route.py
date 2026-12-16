@@ -22,9 +22,8 @@ records = []
 
 
 def run(source, selected=None, trigger='play', name='default-play'):
-    options = ['--test-fake-host'] + (['--training-only'] if source is None else [])
+    options = ['--test-fake-host']
     options += [] if selected is None else ['--output', selected]
-    options += [] if source is None else ['vocals', str(source)]
     with (out / (name + '.stderr.log')).open('w') as stderr:
         child = subprocess.Popen([str(helper), *options],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, text=True,
@@ -55,10 +54,14 @@ def run(source, selected=None, trigger='play', name='default-play'):
                 raise AssertionError(value)
 
             initial = reply()
+            assert initial['trainingOnly'] and initial['graphGeneration'] == 0 and not initial['laneIds'], initial
             original = initial['outputUid']
             assert original == 'singz:fake-duplex', initial
             assert [d['uid'] for d in initial['deviceInventory']['devices']] == [original]
             if source is not None:
+                reply('project-begin 1 1 0 1')
+                reply('project-lane ' + 'vocals'.encode().hex() + ' ' + str(source).encode().hex())
+                reply('project-apply')
                 reply('lane 0 0.3 1 0')
                 reply('loop 0.2 6')
                 reply('rate 0.8 2')
@@ -103,8 +106,14 @@ def run(source, selected=None, trigger='play', name='default-play'):
                 if trigger.startswith('cue '):
                     assert active['cueGeneration'] == 1 and int(active['cueStartHostNs']) > 0, active
             assert active['outputUid'] == expected
-            for key in ['playbackRate', 'transpose', 'looping', 'loopStart', 'loopEnd', 'lanes', 'duration']:
+            for key in ['playbackRate', 'transpose', 'looping', 'loopStart', 'loopEnd', 'duration']:
                 assert active[key] == before[key], (key, before[key], active[key])
+            # Pre-existing before the main merge (reproduced at 5c310215):
+            # met-preview reprepare stages its retained seek, changing the live
+            # feeder counters. Compare every other lane field exactly.
+            controls=lambda lanes:[{key:value for key,value in lane.items() if key not in ('stagedJumps','starvedBlocks')} for lane in lanes]
+            assert controls(active['lanes'])==controls(before['lanes']), (before['lanes'],active['lanes'])
+            assert all(lane['starvedBlocks']==0 and 0<=lane['stagedJumps']<=1 for lane in active['lanes']),active['lanes']
             assert active['laneSetRevision'] == before['laneSetRevision']
             for command in ['status', 'pause' if source is not None else 'cue-cancel 1', 'status']:
                 assert 'deviceInventory' not in reply(command), 'Ordinary status/Pause enumerated devices'
@@ -138,12 +147,18 @@ with tempfile.TemporaryDirectory(prefix='singz-default-route-') as temporary:
     run(None, trigger='cue 1 0 .4 1 1 0 1 60', name='default-training-cue')
 if args.check_real_guard:
     with (out / 'real-empty-guard.stderr.log').open('w') as stderr:
-        child = subprocess.Popen([str(helper), '--empty-project'], stdin=subprocess.PIPE,
+        child = subprocess.Popen([str(helper)], stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=stderr, text=True, env={**os.environ, 'SINGZ_MUTE': '1'})
         selector = selectors.DefaultSelector()
         selector.register(child.stdout, selectors.EVENT_READ)
         try:
             assert selector.select(10), 'Empty session did not reply'
+            startup = json.loads(child.stdout.readline())
+            assert startup['ok'] and startup['trainingOnly'] and startup['graphGeneration'] == 0, startup
+            child.stdin.write('project-begin 1 1 0 0\nproject-apply\n');child.stdin.flush()
+            assert selector.select(10), 'Empty Begin did not reply'
+            begun=json.loads(child.stdout.readline());assert begun['ok'] and begun['loadId']==1, begun
+            assert selector.select(10), 'Empty Apply did not reply'
             before = json.loads(child.stdout.readline())
             assert before['ok'] and before['emptyProject'] and before['physicalOutputReleased'] and before['baseCallbacks'] == 0, before
             child.stdin.write('test-default alternate\n');child.stdin.flush()

@@ -108,46 +108,26 @@ pub(super) fn run(
             if let Some((_,_,child,_))=pending_recovery.take() {child.retire();}
             recovery_inflight = None;
         }
-        owner_busy.store(
-            connection.is_some()
-                || pending_recovery.is_some()
-                || monitor_lease
-                || active_training.is_some(),
-            Ordering::Release,
-        );
-        provider_state.publish(
-            &events,
-            latest.load(Ordering::Acquire),
-            connection.is_some() || pending_recovery.is_some(),
-            monitor_lease,
-            active_training.is_some(),
-            training_intent.load(Ordering::Acquire),
-        );
+        let idle_helper=connection.as_ref().is_some_and(|c|c.project_dir.is_none())
+            && active_training.is_none() && training_intent.load(Ordering::Acquire)==0 && !monitor_lease;
+        let logical_owner=connection.is_some() && !idle_helper;
+        owner_busy.store(logical_owner || pending_recovery.is_some() || monitor_lease || active_training.is_some(),Ordering::Release);
+        provider_state.publish(&events,latest.load(Ordering::Acquire),logical_owner || pending_recovery.is_some(),
+            monitor_lease,active_training.is_some(),training_intent.load(Ordering::Acquire),idle_helper);
         // Cancellation intent bypasses the bounded command queue. Navigation
         // must still retire a live cue if that queue is full.
         if let Some((epoch, generation)) = active_training {
             if training_intent.load(Ordering::Acquire) != generation
-                || latest.load(Ordering::Acquire) != epoch
             {
                 if let Some(child) = connection.as_mut().filter(|c| c.epoch == epoch) {
-                    match child.command(&format!("cue-cancel {generation}")) {
-                        Ok(status)
-                            if status.training_only
-                                && (training_intent.load(Ordering::Acquire) == 0
-                                    || latest.load(Ordering::Acquire) != epoch) =>
-                        {
-                            retire_connection(&mut connection)
-                        }
-                        Err(error) => retire_failed_connection(&mut connection,&error),
-                        _ => {}
-                    }
+                    if let Err(error)=child.command(&format!("cue-cancel {generation}")) {retire_failed_connection(&mut connection,&error);}
                 }
                 active_training = None;
             }
         }
         let request = if let Some(request) = ready.pop_front() {
             Ok(request)
-        } else if connection.is_none() && active_training.is_none() {
+        } else if connection.as_ref().is_none_or(|c|c.project_dir.is_none()) && active_training.is_none() {
             #[cfg(test)]
             jobs.hooks.idle_recv.store(true, Ordering::Release);
             let received = requests
@@ -339,16 +319,8 @@ pub(super) fn run(
                         },
                         CommandOutcome::Fault(error)=>return Err(error),
                     };
-                    if training_intent.load(Ordering::Acquire) != generation
-                        || epoch != latest.load(Ordering::Acquire)
-                    {
-                        let stopped = child.command(&format!("cue-cancel {generation}"))?;
-                        if stopped.training_only
-                            && (training_intent.load(Ordering::Acquire) == 0
-                                || latest.load(Ordering::Acquire) != epoch)
-                        {
-                            retire_connection(&mut connection);
-                        }
+                    if training_intent.load(Ordering::Acquire) != generation {
+                        child.command(&format!("cue-cancel {generation}"))?;
                         return Ok(None);
                     }
                     Ok(Some(status))
@@ -358,8 +330,12 @@ pub(super) fn run(
                     *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     let _ = events.send(Event::TransportFailed(epoch, format!("{error:#}")));
                 }
-                if matches!(&result, Ok(Some(_))) {
+                if let Ok(Some(status))=&result {
                     active_training = Some((epoch, generation));
+                    // This receipt also changes the song's output ownership
+                    // (notably a zero-lane document). Publish it with the cue
+                    // event instead of leaving UI state at its pre-cue poll.
+                    *telemetry.lock().unwrap_or_else(|e|e.into_inner())=Some((epoch,status.clone()));
                 }
                 let _ = events.send(Event::Training(
                     epoch,
@@ -380,7 +356,6 @@ pub(super) fn run(
                             && !status.cue.active
                             && status.cue.start_host_ns == 0
                         {
-                            retire_connection(&mut connection);
                             return Ok(None);
                         }
                         return Ok(Some(status));
@@ -723,13 +698,14 @@ pub(super) fn run(
                     Err(error) => {
                         // A failed read may leave a late reply in the stream.
                         // Supersession cannot make a faulted connection safe to reuse.
+                        let failure=transport_failure_event(epoch,&error,last_native_position(&connection));
                         retire_failed_connection(&mut connection,&error);
                         training_intent.store(0, Ordering::Release);
                         active_training = None;
                         *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         if alive.load(Ordering::Acquire) && epoch == latest.load(Ordering::Acquire)
                         {
-                            let _ = events.send(Event::TransportFailed(epoch, error.to_string()));
+                            let _ = events.send(failure);
                         }
                     }
                 }
@@ -812,11 +788,12 @@ pub(super) fn run(
                             let _=events.send(Event::Error(epoch,error,Severity::Refused(refused)));
                         }
                         CommandOutcome::Fault(e) => {
+                            let failure=transport_failure_event(epoch,&e,last_native_position(&connection));
                             retire_failed_connection(&mut connection,&e);
                             *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
                             training_intent.store(0, Ordering::Release);
                             active_training = None;
-                            let _ = events.send(Event::TransportFailed(epoch, e.to_string()));
+                            let _ = events.send(failure);
                         }
                     }
                 }
@@ -853,27 +830,21 @@ pub(super) fn run(
                 if !adopt_current(epoch, None, &latest, &alive) {
                     continue;
                 }
-                let result = (|| -> Result<(Connection, Project, Status, Vec<Vec<f32>>)> {
-                    // Validate before retiring the previous output. Reaping proves it no longer owns a device.
+                let result = (|| -> Result<(Project, Status, Vec<Vec<f32>>)> {
+                    // Validate the recovery path before releasing the previous project.
                     if let Some(target) = confirmed.as_ref() {
                         verify_delete_recovery_path(&path, target)?;
                     }
-                    retire_connection(&mut connection);
-                    let prepared = Connection::open(
-                        Some(&project),
-                        epoch,
-                        latest.clone(),
-                        alive.clone(),
-                        copy_handoff.clone(),
-                        &output_uid,
-                        crate::audio_devices::Provider::from_code(
-                            provider_selected.load(Ordering::Acquire),
-                        ),
-                        provider_retired.clone(),
-                        manifest,
-                    )?;
-                    let (mut child, value) =
-                        checked_delete_recovery(&path, confirmed.as_ref(), prepared)?;
+                    if connection.is_none() {
+                        let (child,_)=Connection::open(
+                            None,epoch,latest.clone(),alive.clone(),copy_handoff.clone(),
+                            &output_uid,crate::audio_devices::Provider::from_code(provider_selected.load(Ordering::Acquire)),
+                            provider_retired.clone(),None)?;
+                        connection=Some(child);
+                    }
+                    let value=connection.as_mut().unwrap().load_project(&project,epoch,manifest)?;
+                    let value=checked_delete_recovery(&path,confirmed.as_ref(),value)?;
+                    let child=connection.as_mut().unwrap();
                     child.command(&format!("master {}", project.master))?;
                     // Prepare even gridless intent: previews and the global
                     // count-in preference must survive songs without settings.
@@ -888,9 +859,7 @@ pub(super) fn run(
                             u8::from(project.solo[*i])
                         ))?;
                     }
-                    if epoch != latest.load(Ordering::Acquire) {
-                        bail!("Project load superseded")
-                    }
+                    ensure_project_load_current(epoch,&latest)?;
                     let status = Status::parse_prepare(&value)?;
                     let expected_lane_ids: Vec<String> = project.lanes.iter()
                         .filter_map(|(slot, _)| project.lane_id(*slot).map(str::to_owned))
@@ -932,12 +901,12 @@ pub(super) fn run(
                     checked_delete_recovery(
                         &path,
                         confirmed.as_ref(),
-                        (child, project, status, peaks),
+                        (project, status, peaks),
                     )
                 })();
                 match result {
-                    Ok((child, mut project, status, peaks)) => {
-                        connection = Some(child);
+                    Ok((mut project, status, peaks)) => {
+                        if let Some((_,generation))=active_training {active_training=Some((epoch,generation));}
                         if pending_adoption == Some(PendingAdoption::Open(epoch)) {
                             retire_adoption(&mut pending_adoption, &mut pending_lane_met);
                             ready.append(&mut deferred);
@@ -964,10 +933,11 @@ pub(super) fn run(
                                 true,
                             );
                         }
-                        // A remaining connection is the previous healthy owner:
-                        // a failed prepared child was local to the closure and
-                        // has already taken the fault Drop path.
-                        retire_connection(&mut connection);
+                        if e.is::<ProjectLoadRefused>() {
+                            if let Some(child)=connection.as_mut() {
+                                if child.unload_project(epoch).is_err(){drop(connection.take());}
+                            }
+                        }else {retire_failed_connection(&mut connection,&e);}
                         let _ = events.send(Event::Error(epoch, error, Severity::Fatal));
                     }
                 }
@@ -1181,8 +1151,8 @@ pub(super) fn run(
                     if let Some(child) = &mut connection {
                         child.epoch = epoch;
                     }
-                } else {
-                    retire_connection(&mut connection);
+                } else if let Some(child)=connection.as_mut() {
+                    if let Err(error)=child.unload_project(epoch){retire_failed_connection(&mut connection,&error);}
                 }
                 let _ =
                     copy_handoff.compare_exchange(epoch, 0, Ordering::AcqRel, Ordering::Acquire);
@@ -1204,7 +1174,7 @@ pub(super) fn run(
                 if !adopt_current(epoch, None, &latest, &alive) {
                     continue;
                 }
-                retire_connection(&mut connection);
+                if let Some(child)=connection.as_mut(){if let Err(error)=child.unload_project(epoch){retire_failed_connection(&mut connection,&error);}}
                 *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 let _ = jobs.send(jobs::Job::Rename(
                     epoch,
@@ -1229,7 +1199,7 @@ pub(super) fn run(
                             "Project changed before deletion could start"
                         );
                         active_training = None;
-                        retire_connection(&mut connection);
+                        if let Some(child)=connection.as_mut(){if let Err(error)=child.unload_project(epoch){retire_failed_connection(&mut connection,&error);}}
                         copy_handoff.store(0, Ordering::Release);
                         *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     } else {
@@ -1271,6 +1241,11 @@ pub(super) fn run(
                         Some("Audio provider eligibility changed; refresh Settings".into());
                     let _ = events.send(Event::Provider(refused));
                     continue;
+                }
+                // Provider factories are process-fixed. Reap an idle helper
+                // only for an explicitly admitted provider-change request.
+                if idle_helper && revision==provider_state.snapshot.revision && epoch==latest.load(Ordering::Acquire) {
+                    retire_connection(&mut connection);
                 }
                 let state = provider_state.clone();
                 {
@@ -1314,6 +1289,7 @@ pub(super) fn run(
                     monitor_lease,
                     active_training.is_some(),
                     training_intent.load(Ordering::Acquire),
+                    false,
                 );
                 if provider_state.snapshot.revision == revision {
                     provider_state.snapshot.revision += 1;
@@ -1454,7 +1430,7 @@ pub(super) fn run(
                         };
                         (status, None, None)
                     } else {
-                        retire_connection(&mut connection);
+                        let existing=connection.take();
                         *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         active_training = None;
                         training_intent.store(0, Ordering::Release);
@@ -1470,6 +1446,7 @@ pub(super) fn run(
                             ),
                             provider_retired.clone(),
                             manifest,
+                            existing,
                         )?;
                         (status, Some(media), Some(child))
                     };
@@ -1616,6 +1593,7 @@ pub(super) fn run(
                         *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = Some((epoch, s));
                     }
                     Err(e) => {
+                        let failure=transport_failure_event(epoch,&e,last_native_position(&connection));
                         retire_failed_connection(&mut connection,&e);
                         *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         training_intent.store(0, Ordering::Release);
@@ -1625,7 +1603,7 @@ pub(super) fn run(
                         // transport failure for either adopted epoch.
                         if alive.load(Ordering::Acquire) && epoch == latest.load(Ordering::Acquire)
                         {
-                            let _ = events.send(Event::TransportFailed(epoch, e.to_string()));
+                            let _ = events.send(failure);
                         }
                     }
                 }

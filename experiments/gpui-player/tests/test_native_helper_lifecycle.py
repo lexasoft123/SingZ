@@ -94,6 +94,13 @@ def main():
                     action('launch')
                     action('open')
                     if cycle == 0:
+                        first = {row['pid'] for row in map(json.loads, launches.read_text().splitlines()) if not row['probe']}
+                        assert len(first) == 1, f'Open spawned multiple audio owners: {first}'
+                        for switch in range(19):
+                            action('open')
+                            current = {row['pid'] for row in map(json.loads, launches.read_text().splitlines()) if not row['probe']}
+                            assert current == first, f'project switch {switch + 2} replaced the helper: {current}'
+                        (folder / 'switch-pid.json').write_text(json.dumps({'opens': 20, 'pids': sorted(first)}) + '\n')
                         for test_action in ('invalid-control-refusal', 'seek-refusal'):
                             refusal = action(test_action)
                             (folder / f'{test_action}.json').write_text(json.dumps(refusal, indent=2) + '\n')
@@ -121,7 +128,7 @@ def main():
                 return {'p50': values[24], 'p95': values[47], 'max': values[-1]}
             result = {'cycles': 50, 'helperQuitMs': summary(helper_ms), 'applicationQuitMs': summary(quit_ms),
                 'ownedHelpers': len(owned), 'longLivedHelpers': sum(not row['probe'] for row in rows), 'orphanHelpers': 0, 'quitBoundMs': 750,
-                'hidden': True, 'muted': True, 'profile': 'ui-tests (dev opt-level=2)', 'displayMode': 'hidden', 'platform': platform.platform(),
+                'hidden': True, 'muted': True, 'profile': 'ui-tests (caller-supplied build)', 'displayMode': 'hidden', 'platform': platform.platform(),
                 'machine': platform.machine(), 'commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True, timeout=30).strip(),
                 'worktreeDirty': bool(subprocess.check_output(['git', 'status', '--porcelain'], text=True, timeout=30).strip()),
                 'appSha256': hashlib.sha256(app.read_bytes()).hexdigest(),

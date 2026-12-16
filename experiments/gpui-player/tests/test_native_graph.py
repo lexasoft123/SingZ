@@ -16,14 +16,25 @@ def wire(g):
 class Session:
  def __init__(self,manifest,audio):
   env={k:v for k,v in os.environ.items() if k!='SINGZ_MUTE'}
-  self.child=subprocess.Popen([str(helper),'--test-fake-host',*(['--no-stream-lanes'] if a.no_stream_lanes else []),'--graph-manifest',str(manifest),'vocals',str(audio)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,env=env);self.lines=queue.Queue()
+  self.child=subprocess.Popen([str(helper),'--test-fake-host',*(['--no-stream-lanes'] if a.no_stream_lanes else [])],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,env=env);self.lines=queue.Queue();self.initial=None
   def reader():
    for line in self.child.stdout:self.lines.put(line)
    self.lines.put(None)
   threading.Thread(target=reader,daemon=True).start()
- def read(self,ok=True):
+  startup=self.packet();assert startup['ok'] and startup['trainingOnly'] and startup['graphGeneration']==0,startup
+  self.command('project-begin 1 1 0 1')
+  self.command('project-lane '+'vocals'.encode().hex()+' '+str(audio).encode().hex())
+  self.child.stdin.write('project-graph '+str(manifest).encode().hex()+'\n');self.child.stdin.flush()
+  staged=self.packet()
+  if staged['ok']:
+   self.child.stdin.write('project-apply\n');self.child.stdin.flush();self.initial=self.packet()
+  else:self.initial=staged
+ def packet(self):
   line=self.lines.get(timeout=20);assert line,('helper exited',self.child.poll())
-  value=json.loads(line);receipts.append(value);assert value['ok']==ok,value;return value
+  value=json.loads(line);receipts.append(value);assert value['protocol']==1,value;return value
+ def read(self,ok=True):
+  value=self.initial if self.initial is not None else self.packet();self.initial=None
+  assert value['ok']==ok,value;return value
  def command(self,text,ok=True):
   self.child.stdin.write(text+'\n');self.child.stdin.flush();return self.read(ok)
  def close(self):
@@ -79,7 +90,8 @@ with tempfile.TemporaryDirectory(prefix='singz-native-graph-') as tmp:
   manifest=root/f'bad-{i}';manifest.write_text(text);session=Session(manifest,audio)
   try:
    refused=session.read(False);assert refused['error'],refused
-   session.child.wait(timeout=8);assert session.child.returncode!=0
+   assert session.child.poll() is None,'Graph refusal killed the persistent helper'
+   blocked=session.command('play',False);assert blocked['graphGeneration']==0 and blocked['laneIds']==[] and blocked['baseCallbacks']==0,blocked
   finally:
-   if session.child.poll() is None:session.child.kill();session.child.wait(timeout=10)
+   session.close()
 (out/'result.json').write_text(json.dumps({'passed':True,'helperSha256':hashlib.sha256(helper.read_bytes()).hexdigest(),'fakeHostOnly':True,'streamLanes':not a.no_stream_lanes,'measurements':measurements,'malformedAndSemanticRefusals':len(invalid),'receipts':receipts},indent=2))

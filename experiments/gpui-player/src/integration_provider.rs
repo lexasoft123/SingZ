@@ -48,9 +48,9 @@ pub(super) struct ProviderState {
     pub renderer:Arc<AtomicU64>,pub pending:Arc<AtomicU64>,pub retired:Arc<AtomicU64>,pub gate:Arc<Mutex<()>>,pub reserved:Arc<AtomicBool>,
 }
 impl ProviderState {
-    pub fn publish(&mut self,events:&mpsc::Sender<Event>,epoch:u64,connection:bool,monitor:bool,training:bool,intent:u64) {
+    pub fn publish(&mut self,events:&mpsc::Sender<Event>,epoch:u64,connection:bool,monitor:bool,training:bool,intent:u64,idle_helper:bool) {
         let renderer=self.renderer.load(Ordering::Acquire);
-        let change=can_change(cfg!(windows),connection,monitor,training,intent,self.pending.load(Ordering::Acquire),self.retired.load(Ordering::Acquire)==0,renderer)
+        let change=can_change(cfg!(windows),connection,monitor,training,intent,self.pending.load(Ordering::Acquire),self.retired.load(Ordering::Acquire)==u64::from(idle_helper),renderer)
             &&self.snapshot.availability.is_some()&&!self.reserved.load(Ordering::Acquire);
         if self.snapshot.epoch!=epoch||self.snapshot.renderer_revision!=renderer||self.snapshot.can_change!=change||self.snapshot.revision==0 {
             self.snapshot.epoch=epoch;self.snapshot.renderer_revision=renderer;self.snapshot.can_change=change;

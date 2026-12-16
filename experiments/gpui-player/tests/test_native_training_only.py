@@ -8,7 +8,7 @@ import sys
 
 helper = Path(sys.argv[1]).resolve()
 hardware = '--hardware' in sys.argv[2:]
-child = subprocess.Popen([str(helper), *([] if hardware else ['--test-fake-host']), '--training-only'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env={**os.environ, 'SINGZ_MUTE': '1'})
+child = subprocess.Popen([str(helper), *([] if hardware else ['--test-fake-host'])], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env={**os.environ, 'SINGZ_MUTE': '1'})
 selector = selectors.DefaultSelector()
 selector.register(child.stdout, selectors.EVENT_READ)
 def read():

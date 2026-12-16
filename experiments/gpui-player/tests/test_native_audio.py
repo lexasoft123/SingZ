@@ -23,7 +23,7 @@ with tempfile.TemporaryDirectory(prefix='singz-gpui-native-') as folder:
     with wave.open(str(source), 'wb') as stream:
         stream.setparams((1, 2, 48000, 0, 'NONE', 'not compressed'))
         stream.writeframes(b''.join(struct.pack('<h', int(5000 * math.sin(i * math.tau * 220 / 48000))) for i in range(48000 * 4)))
-    child = subprocess.Popen([helper, *([] if hardware else ['--test-fake-host']), 'vocals', str(source)],
+    child = subprocess.Popen([helper, *([] if hardware else ['--test-fake-host'])],
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
                              env={**os.environ, 'SINGZ_MUTE': '1'})
     selector = selectors.DefaultSelector()
@@ -51,7 +51,11 @@ with tempfile.TemporaryDirectory(prefix='singz-gpui-native-') as folder:
             time.sleep(.025)
         raise AssertionError(status)
     try:
-        prepared = reply()
+        startup = reply()
+        assert startup['ok'] and startup['trainingOnly'] and startup['graphGeneration'] == 0
+        command('project-begin 1 1 0 1')
+        command('project-lane ' + 'vocals'.encode().hex() + ' ' + str(source).encode().hex())
+        prepared = command('project-apply')
         assert prepared['ok'] and not prepared['playing'], prepared
         assert abs(prepared['duration'] - 4) < .001, prepared
         assert prepared.get('peaksValid') in ([False], [True]), prepared

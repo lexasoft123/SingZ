@@ -55,7 +55,7 @@ fn fixture_connection_mode(backend: &Backend, log: Option<&Path>, mode: &str) ->
         .0;
     }
     let script = r#"import sys,json,time
-v={"protocol":1,"provider":"coreaudio","backendProvider":"fake","fixture":True,"ok":True,"state":3,"duration":600,"position":2,"playing":False,"graphGeneration":1,"laneSetRevision":1,"carryRevision":1,"transportGeneration":1,"transportCommandsQueued":0,"transportCommandsApplied":0,"cueGeneration":0,"cueStartHostNs":"0","cueEndHostNs":"0","cueNowHostNs":"0","cueActive":False,"cueOutputLatencyMs":0,"cueNotes":[]}
+v={"loadId":1,"protocol":1,"provider":"coreaudio","backendProvider":"fake","fixture":True,"ok":True,"state":3,"duration":600,"position":2,"playing":False,"graphGeneration":1,"laneSetRevision":1,"carryRevision":1,"transportGeneration":1,"transportCommandsQueued":0,"transportCommandsApplied":0,"cueGeneration":0,"cueStartHostNs":"0","cueEndHostNs":"0","cueNowHostNs":"0","cueActive":False,"cueOutputLatencyMs":0,"cueNotes":[]}
 v['provider']=sys.argv[1]
 mode=sys.argv[3] if len(sys.argv)>3 else ''
 for line in sys.stdin:
@@ -63,6 +63,7 @@ for line in sys.stdin:
  if len(sys.argv)>2 and sys.argv[2]!='-':
   with open(sys.argv[2],"a") as log:print(c,file=log,flush=True)
  if c=='quit':sys.exit(0)
+ if mode=='unload-disconnect' and c.startswith('project-unload '):sys.exit(0)
  if mode=='stall-status' and c=='status':time.sleep(.1)
  if not mode or mode=='stall-status':
   if c in ('play','pause'):
@@ -114,6 +115,7 @@ for line in sys.stdin:
         ownership: serde_json::json!({"graphGeneration":1,"laneSetRevision":1,"carryRevision":1}),
         replies,
         epoch: 1,
+        load_id:1,
         latest: backend.epoch.clone(),
         alive: backend.alive.clone(),
         copy_handoff: backend.copy_handoff.clone(),
@@ -1921,13 +1923,63 @@ fn c18_v01_command_after_read_cancel_returns_error() {
     let backend = Backend::new(cx.text_system().clone());
     backend.epoch.store(1, Ordering::Release);
     let mut child = fixture_connection(&backend, None);
+    let pid=child.helper.id().unwrap();
     backend.epoch.store(2, Ordering::Release);
     assert!(child.command("status").unwrap_err().is::<ReadCancelled>());
-    assert_eq!(backend.provider_retired.load(Ordering::Acquire), 0);
+    // Superseding an open revokes this reader's authority while the process
+    // remains owned for the next project transaction.
+    assert_eq!(backend.provider_retired.load(Ordering::Acquire), 1);
+    assert_eq!(child.helper.id().unwrap(),pid);
     let followup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| child.command("lanes-cancel")));
     assert!(followup.is_ok(), "post-cancel command panicked");
     let error = followup.unwrap().unwrap_err();
-    assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::BrokenPipe);
+    assert!(error.is::<ReadCancelled>());
+    assert_eq!(child.helper.id().unwrap(),pid);
+    child.retire_now();
+    assert_eq!(backend.provider_retired.load(Ordering::Acquire),0);
     assert_eq!(child.helper.id().unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
     assert_eq!(child.helper.kill().unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+}
+
+#[test]
+fn project_superseded_after_prepare_preserves_the_owned_pid() {
+    let Some(_root)=isolated("project_superseded_after_prepare_preserves_the_owned_pid") else{return;};
+    let cx=gpui_kit::TestAppContext::build(gpui_kit::TestDispatcher::new(447),None);
+    let backend=Backend::new(cx.text_system().clone());backend.epoch.store(1,Ordering::Release);
+    let mut connection=Some(fixture_connection(&backend,None));
+    let pid=connection.as_ref().unwrap().helper.id().unwrap();
+    backend.epoch.store(2,Ordering::Release);
+    let error=ensure_project_load_current(1,&backend.epoch).unwrap_err();
+    assert!(error.is::<ReadCancelled>());
+    retire_failed_connection(&mut connection,&error);
+    assert_eq!(connection.as_ref().expect("superseded load retired its process").helper.id().unwrap(),pid);
+    assert_eq!(backend.provider_retired.load(Ordering::Acquire),1);
+}
+
+#[test]
+fn loaded_delete_continues_after_unload_disconnect_and_reaps_connection() {
+    let Some(root)=isolated("loaded_delete_continues_after_unload_disconnect_and_reaps_connection") else{return;};
+    let library=root.join("library");let dir=library.join("Delete me");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("project.json"),br#"{"version":2,"name":"Delete me","settings":{"nativeEmptyTracks":true,"custom":[]}}"#).unwrap();
+    let spare=library.join("Keep me");fs::create_dir_all(&spare).unwrap();
+    fs::write(spare.join("project.json"),br#"{"version":2,"name":"Keep me","settings":{"nativeEmptyTracks":true,"custom":[]}}"#).unwrap();
+    let target=crate::project_delete::inspect(&library,&dir).unwrap();
+    let cx=gpui_kit::TestAppContext::build(gpui_kit::TestDispatcher::new(448),None);
+    let backend=Backend::new(cx.text_system().clone());backend.epoch.store(1,Ordering::Release);
+    let child=fixture_connection_mode(&backend,None,"unload-disconnect");
+    let (ack,ready)=mpsc::sync_channel(1);
+    backend.requests.send(Request::InstallTestConnection(child,ack)).unwrap();
+    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (epoch,_)=backend.delete(target,91,true).unwrap();
+    let deadline=Instant::now()+Duration::from_secs(5);
+    loop {
+        if let Some(result)=backend.drain().into_iter().find_map(|event|match event {
+            Event::Deleted(91,e,true,result) if e==epoch=>Some(result),_=>None
+        }) {result.unwrap();break;}
+        assert!(Instant::now()<deadline,"Delete did not continue after unload failed");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(backend.provider_retired.load(Ordering::Acquire),0);
+    assert!(!dir.exists());
 }

@@ -284,6 +284,8 @@ mod ui_review;
 #[cfg(feature = "ui-tests")]
 mod ui_smoke;
 #[cfg(feature = "ui-tests")]
+mod ui_project_lifecycle;
+#[cfg(feature = "ui-tests")]
 mod ui_source;
 #[cfg(feature = "ui-tests")]
 mod ui_migration;
@@ -741,6 +743,8 @@ struct Player {
     tracks_audio_failed: bool,
     audio_recovery: Option<audio_recovery_host::PendingRecovery>,
     audio_recovery_serial: u64,
+    helper_recovery: Option<u64>,
+    helper_recovery_budget: integration::AutomaticRecoveryBudget,
     source_publication: Option<audio_recovery_host::PendingPublication>,
     source_save_seq: u64,
     lane_entered: HashMap<String,Instant>,
@@ -1662,6 +1666,8 @@ impl Player {
             tracks_audio_failed: false,
             audio_recovery: None,
             audio_recovery_serial: 0,
+            helper_recovery: None,
+            helper_recovery_budget: Default::default(),
             source_publication: None,
             source_save_seq: 0,
             lane_entered: HashMap::new(),
@@ -2705,7 +2711,11 @@ impl Player {
         self.header.update(cx, |h, cx| h.cancel_title(cx));
         self.disown_source(cx);
         self.rename_pending = None;
+        // The exercise belongs to the old song; its already scheduled cue is
+        // an independent service client and may finish across this Open.
+        let continuing_cue=self.training_test.take();
         self.stop_training(cx);
+        self.training_test=continuing_cue;
         self.training.update(cx, |s, cx| s.clear_song(cx));
         if self.defer_monitor(DeferredAudio::Open(path.clone()), cx) {
             return source_jobs::OpenAttempt::Deferred;
@@ -3000,7 +3010,20 @@ impl Player {
                 integration::Event::SourceSeekRestored(epoch,status) if epoch==self.native_epoch => { self.source_seek_receipt=Some(status); },
                 integration::Event::Region(epoch,serial,result) => self.region_applied(epoch,serial,result,cx),
                 integration::Event::TransportFailed(epoch,error) => self.transport_failed(epoch,error,cx),
-                integration::Event::OutputRecovered(epoch,serial,uid,result) => self.output_recovered(epoch,serial,uid,result,cx),
+                integration::Event::HelperExited(epoch,error,position) if epoch==self.native_epoch => {
+                    self.transport_failed(epoch,error,cx);
+                    // A dead process cannot advance the projected wall clock.
+                    // Restore its last acknowledged native position exactly.
+                    if let Some(position)=position {self.playhead.reset(position);}
+                    if self.project.is_some() {self.helper_recovery=Some(epoch);}
+                },
+                integration::Event::OutputRecovered(epoch,serial,uid,result) => {
+                    let pending=self.audio_recovery.is_some();let success=result.is_ok();
+                    self.output_recovered(epoch,serial,uid,result,cx);
+                    if pending && self.audio_recovery.is_none() && epoch==self.native_epoch {
+                        self.helper_recovery_budget.finished(epoch,serial,success && !self.tracks_audio_failed);
+                    }
+                },
                 integration::Event::PublicationRead(epoch,serial,result) => self.source_publication_read(epoch,serial,result,cx),
                 integration::Event::OutputChanged(epoch, uid, status, error) => {
                     if error.is_none() {
@@ -3064,6 +3087,7 @@ impl Player {
                 integration::Event::Opened(epoch, project, status, peaks)
                     if epoch == self.native_epoch =>
                 {
+                    self.helper_recovery_budget.reset(epoch);
                     let split_handoff = if self.source_split_handoff.as_ref().is_some_and(|handoff| handoff.epoch == epoch) {
                         self.source_split_handoff.take()
                     } else { None };
@@ -3248,7 +3272,11 @@ impl Player {
                         self.start_beat_detection(false, cx);
                     }
                 }
-                integration::Event::Status(epoch,status)=>self.playback_status(epoch,status,cx),
+                integration::Event::Status(epoch,status)=>{
+                    let playing=status.playing;
+                    self.playback_status(epoch,status,cx);
+                    if epoch==self.native_epoch && playing && self.playing && !self.tracks_audio_failed {self.helper_recovery_budget.reset(epoch);}
+                },
                 integration::Event::Metronome(epoch, serial, met, beat, result)
                     if epoch == self.native_epoch =>
                 {
@@ -3451,7 +3479,9 @@ impl Player {
                     if self.transport_flight.native_play.is_current(serial) {
                         self.transport_flight.native_play.cancel();
                     }
+                    let playing=status.playing;
                     self.playback_status(epoch,status,cx);
+                    if playing && self.playing && !self.tracks_audio_failed {self.helper_recovery_budget.reset(epoch);}
                 }
                 integration::Event::Rate(epoch,serial,result) => self.rate_changed(epoch,serial,result,cx),
                 integration::Event::RateTransportFailed(epoch,serial,error) => self.rate_transport_failed(epoch,serial,error,cx),
@@ -3616,7 +3646,28 @@ impl Player {
         self.flush_metronome_intents(cx);
         self.flush_carry(cx);
         self.flush_carry_navigation(cx);
+        self.retry_helper_recovery(cx);
         self.pump_output_meter(cx);
+    }
+    fn retry_helper_recovery(&mut self,cx:&mut Context<Self>) {
+        let Some(epoch)=self.helper_recovery else{return;};
+        if epoch!=self.native_epoch || self.project.is_none() || self.audio_recovery.is_some() {
+            self.helper_recovery=None;return;
+        }
+        // A save/publication already in flight must first publish its current
+        // metadata hash. One deferred EOF intent then captures that same owned
+        // document, rather than losing recovery to a transient busy refusal.
+        if self.saving || self.source_job.is_some() || self.source_publication.is_some()
+            || self.tracks_flight.tracks_pending.is_some() || self.carry_flight.carry.is_some()
+            || self.metronome_flight.metronome.is_some() || self.rate_busy() || self.loading || self.monitor_busy() {return;}
+        if !self.helper_recovery_budget.permits(epoch) {
+            // HelperExited already surfaced the existing retained-project
+            // failure state. Leave manual Settings retry available.
+            self.helper_recovery=None;return;
+        }
+        let uid=self.settings.read(cx).output_uid();self.begin_audio_recovery(uid,cx);
+        // A saturated admission queue has not consumed the one recovery intent.
+        if self.audio_recovery.is_some(){self.helper_recovery_budget.admitted(epoch,self.audio_recovery_serial);self.helper_recovery=None;}
     }
     fn open_models(&mut self, origin: models::Origin, cx: &mut Context<Self>) {
         if self.engine_setup.read(cx).is_open(){self.close_engine_setup(cx);}
@@ -6832,7 +6883,10 @@ fn main() {
         #[cfg(feature = "ui-tests")]
         if let Some(directory) = std::env::var_os("SINGZ_GPUI_PERF_SCENARIO") {
             assert!(background && std::env::var("SINGZ_MUTE").as_deref() == Ok("1"));
-            ui_perf_scenario::run(window_handle, view.clone(), directory.into(), cx);
+            let directory=std::path::PathBuf::from(directory);
+            if directory.join("wp1-auto-crash").is_file() {
+                ui_project_lifecycle::run(window_handle,view.clone(),directory,cx);
+            }else {ui_perf_scenario::run(window_handle, view.clone(), directory, cx);}
         }
         #[cfg(feature = "ui-tests")]
         if let Some(directory) = std::env::var_os("SINGZ_GPUI_FRAMES_VISIBLE") {

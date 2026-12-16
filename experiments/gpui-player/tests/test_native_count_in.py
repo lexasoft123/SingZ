@@ -27,7 +27,7 @@ with tempfile.TemporaryDirectory(prefix='singz-count-in-native-') as temp:
         audio.writeframes(bytes(48000 * 8 * 2))
     environment = {k: v for k, v in os.environ.items() if k != 'SINGZ_MUTE'}
     with (out / 'helper.stderr.log').open('w') as stderr:
-        child = subprocess.Popen([str(helper), '--test-fake-host', 'vocals', str(source)],
+        child = subprocess.Popen([str(helper), '--test-fake-host'],
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                  text=True, env=environment, stderr=stderr)
         selector = selectors.DefaultSelector()
@@ -71,7 +71,10 @@ with tempfile.TemporaryDirectory(prefix='singz-count-in-native-') as temp:
                 time.sleep(.005)
             raise AssertionError(value)
         try:
-            read()
+            startup=read();assert startup['trainingOnly'] and startup['graphGeneration']==0,startup
+            command('project-begin 1 1 0 1')
+            command('project-lane '+'vocals'.encode().hex()+' '+str(source).encode().hex())
+            command('project-apply')
             beats = [.23 + i * .25 for i in range(28)]
             for rate, anchor, bars in [(1., 0., []), (1.5, 1.24, [0, 4, 6, 10, 14, 18, 22, 26])]:
                 command('pause')

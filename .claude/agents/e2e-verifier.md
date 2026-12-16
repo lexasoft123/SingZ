@@ -290,6 +290,7 @@ drive_retirement 300 s, lyrics_live 1200 s, lyrics_real 3900 s, Qwen drivers 900
 | `test_native_graph.py` | <helper> <out> | - | hidden | unmeasured |
 | `test_native_graph_ui.py` | <app> <out> | --karaoke --navigation --region --output --catalog --timeline --lyrics-countdown --keyboard --footer-keyboard | hidden | unmeasured |
 | `test_native_helper_lifecycle.py` | <app> <out> | - | hidden | unmeasured |
+| `test_native_project_soak.py` | <helper> <out> | --switches 200 --no-stream-lanes | hidden | unmeasured |
 | `test_native_idle_redraw.py` | <app> <out> | --only-models | hidden | unmeasured |
 | `test_native_input.py` | sys.argv, see the driver and NATIVE_INTEGRATION.md "Verification" | - | hidden | unmeasured |
 | `test_native_library_import.py` | <app> <out> | - | hidden | unmeasured |
