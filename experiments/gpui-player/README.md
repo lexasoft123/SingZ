@@ -27,7 +27,8 @@ releases input while restoring the paused song. The healthy playback output
 route is no longer shown as a monitoring owner. Active-monitor/narrow header
 titles and physical microphone/audible monitoring still need qualification.
 
-Requires Rust and GPUI Kit's native platform prerequisites (macOS 15+ for this Mac setup).
+Requires Rust 1.100.0 (the toolchain CI pins in `.github/workflows/checks.yml`) and GPUI Kit's native
+platform prerequisites (macOS 15+ for this Mac setup).
 Cargo fetches `singz-uikit` at the revision pinned in `Cargo.toml`. The patched GPUI crates
 are not committed: `scripts/worktree-setup.sh` materializes them into `vendor/`, or run
 `scripts/gpui-vendor.py` yourself (see `vendor-patches/README.md`).
