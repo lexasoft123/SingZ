@@ -58,7 +58,7 @@ def main():
         wrapper.write_text(f'#!{sys.executable}\nimport os,sys,json\nif "--output" in sys.argv:\n with open({str(launches)!r},"a") as log:log.write(json.dumps({{"pid":os.getpid()}})+"\\n")\nos.execv({str(helper)!r},[{str(helper)!r},*sys.argv[1:]])\n')
         wrapper.chmod(0o700)
         environment={key:value for key,value in os.environ.items() if not key.startswith('SINGZ_')}
-        environment.update(SINGZ_MUTE='1',SINGZ_NO_SYNC='1',SINGZ_GPUI_BACKGROUND='1',
+        environment.update(SINGZ_LANG='en',SINGZ_MUTE='1',SINGZ_NO_SYNC='1',SINGZ_GPUI_BACKGROUND='1',
             SINGZ_GPUI_TEST_NO_CAPTURE='1',SINGZ_GPUI_CONFIG_DIR=str(root/'config'),
             SINGZ_GPUI_PROJECTS_ROOT=str(root/'library'),SINGZ_GPUI_TEST_PROJECT=str(project),
             SINGZ_GPUI_PERF_SCENARIO=str(scenario),SINGZ_GPUI_AUDIO_HELPER=str(wrapper))
@@ -93,6 +93,8 @@ def main():
                     assert exhausted['automaticRecoveries']==3 and exhausted['observationMs']>=1000
                     assert exhausted['failureState']['tracksAudioFailed'] and not exhausted['failureState']['playing']
                     assert exhausted['failureState']['notice']==exhausted['failureState']['routeError']
+                    # The notice is user copy, never a raw OS error (a kill during a write is a broken pipe).
+                    assert 'stopped responding' in exhausted['failureState']['notice'] and 'os error' not in exhausted['failureState']['notice'], exhausted['failureState']
                     (scenario/'retry').touch()
                 else:
                     os.kill(before['pid'],signal.SIGKILL)

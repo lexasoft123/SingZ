@@ -1846,7 +1846,9 @@ impl std::fmt::Display for HelperEof {
 impl std::error::Error for HelperEof {}
 fn transport_failure_event(epoch:u64,error:&anyhow::Error,position:Option<f64>)->Event {
     if error.is::<HelperEof>() || error.downcast_ref::<std::io::Error>().is_some_and(|e|e.kind()==std::io::ErrorKind::BrokenPipe) {
-        Event::HelperExited(epoch,error.to_string(),position)
+        // The notice is user copy; the OS detail (for example a broken pipe) goes to diagnostics only.
+        crate::diagnostics::event("audio",format!("Audio helper exited: {error:#}"),crate::diagnostics::Level::Warn);
+        Event::HelperExited(epoch,HelperEof.to_string(),position)
     }else {Event::TransportFailed(epoch,error.to_string())}
 }
 fn last_native_position(connection:&Option<Connection>)->Option<f64> {
