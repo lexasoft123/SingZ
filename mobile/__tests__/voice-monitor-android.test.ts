@@ -594,6 +594,36 @@ describe('Android: the monitor is engaged by the playing edge (ADR 0020, Android
     expect(r.controller.snapshot()).toMatchObject({ engaged: false, reason: 'device-lost' })
   })
 
+  it('a skipped edge is forgotten by a return that ends early, so a later return does not engage an ended monitor', async () => {
+    const r = trackedRig({ saved: { enabled: true, gainDb: 0 } })
+    await settle()
+    r.controller.setForeground(false)
+    r.kotlin.foreground = false
+    await settle()
+    r.startPlaying() // the edge is skipped behind the home screen
+    await settle()
+    // Switched off while backgrounded (a driver can): the return ends early.
+    await r.controller.setEnabled(false, false)
+    r.kotlin.foreground = true
+    r.controller.setForeground(true)
+    await settle()
+    // On again in the foreground while the song plays: engaged, then ended mid-song.
+    await r.controller.setEnabled(true, true)
+    await settle()
+    expect(r.controller.snapshot().engaged).toBe(true)
+    const begins = r.module.begin.mock.calls.length
+    r.interrupt('device-lost')
+    await settle()
+    r.controller.setForeground(false)
+    r.kotlin.foreground = false
+    await settle()
+    r.kotlin.foreground = true
+    r.controller.setForeground(true)
+    await settle()
+    expect(r.module.begin).toHaveBeenCalledTimes(begins)
+    expect(r.controller.snapshot()).toMatchObject({ engaged: false, reason: 'device-lost' })
+  })
+
   it('follows the song only on Android: iOS never subscribes, and Android stops following when the song is detached', async () => {
     const subscribe = jest.fn(() => () => undefined)
     const iosSong: VoiceMonitorSong = {

@@ -666,6 +666,10 @@ export class VoiceMonitorController implements VoiceMonitorUi, VoiceMonitorPlaye
   }
 
   private async onForeground(): Promise<void> {
+    // Consumed on every return, also one that ends early: a stale flag would let a
+    // later return re-engage a monitor the module ended while the song played.
+    const skipped = this.edgeSkippedBehindHome
+    this.edgeSkippedBehindHome = false
     if (this.permissionBlocked) {
       // Back from Settings: look again, without asking.
       await this.checkPermission(false)
@@ -684,8 +688,6 @@ export class VoiceMonitorController implements VoiceMonitorUi, VoiceMonitorPlaye
     // notification) had its edge skipped, and nothing is engaged or held to begin in
     // place: take the edge now. Only that edge: a monitor the module ended while the
     // song played stays ended until the next Play (decision 6).
-    const skipped = this.edgeSkippedBehindHome
-    this.edgeSkippedBehindHome = false
     const song = this.song
     if (skipped && song && !rebegin && !this.engaged && song.backend.playing)
       await this.onPlayingEdge(song)
