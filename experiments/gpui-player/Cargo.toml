@@ -9,6 +9,7 @@ ui-tests = ["dep:gpui_linux_capture"]
 test-hooks = []
 
 [dependencies]
+downloads-core = { path = "crates/downloads-core" }
 gpui-kit = "=0.9.0"
 # Enable native offscreen rendering without gpui-kit optional fast-backend features.
 gpui-test-platform = { package = "gpui-pre-platform", version = "=0.3.11", features = ["test-support"] }
