@@ -2,6 +2,7 @@
 
 #import <AVFAudio/AVFAudio.h>
 
+#include <atomic>
 #include <cmath>
 #include <string>
 #include <utility>
@@ -9,6 +10,12 @@
 namespace {
 
 constexpr const char* kOutputUidPrefix = "ios-output:";
+static_assert(kSingzMonitorCaptureOptions ==
+              (AVAudioSessionCategoryOptionAllowBluetoothHFP |
+               AVAudioSessionCategoryOptionAllowBluetoothA2DP |
+               AVAudioSessionCategoryOptionAllowAirPlay |
+               AVAudioSessionCategoryOptionDefaultToSpeaker));
+std::atomic<bool> monitorLeaseHeld{false};
 
 std::string fromNSString(NSString* value) {
   if (value == nil)
@@ -73,6 +80,14 @@ SingzPlaybackAudioSessionResult configurationFailure(
 
 }  // namespace
 
+bool SingzPlaybackMonitorLeaseHeld() noexcept {
+  return monitorLeaseHeld.load(std::memory_order_acquire);
+}
+
+void SingzSetPlaybackMonitorLease(bool held) noexcept {
+  monitorLeaseHeld.store(held, std::memory_order_release);
+}
+
 SingzPlaybackAudioSessionResult SingzConfigurePlaybackAudioSession(
     uint64_t requestedGeneration, uint64_t currentGeneration,
     uint64_t cancelledThrough, singz::NativePlaybackState state,
@@ -83,6 +98,12 @@ SingzPlaybackAudioSessionResult SingzConfigurePlaybackAudioSession(
     return result;
 
   AVAudioSession* session = AVAudioSession.sharedInstance;
+  if (intent.monitor) {
+    // The input coordinator acquired the active capture session before the
+    // song opened. Any session write here would invalidate that host snapshot.
+    return SingzVerifyPlaybackAudioSession(requestedGeneration, state, intent,
+                                           snapshot(session, true));
+  }
   NSError* error = nil;
   if (![session setCategory:AVAudioSessionCategoryPlayback
                        mode:AVAudioSessionModeDefault

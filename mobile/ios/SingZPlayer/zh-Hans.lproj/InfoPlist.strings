@@ -1,2 +1,2 @@
 /* The microphone prompt, per language. English also lives in Info.plist. */
-"NSMicrophoneUsageDescription" = "SingZ 会在你练习时聆听，以显示每个音是否唱准。";
+"NSMicrophoneUsageDescription" = "SingZ 会在你练习时聆听，以显示每个音是否唱准，并可在你唱歌时通过有线耳机播放你的声音。";

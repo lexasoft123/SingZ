@@ -5,6 +5,8 @@
 
 namespace singz {
 namespace {
+constexpr char kRouteVetoDetail[] = "Voice monitoring is unavailable on the current route";
+
 VoiceMonitorResult monitorFailure(const std::string& reason, const std::string& detail) {
   VoiceMonitorResult result;
   result.reason = reason;
@@ -77,7 +79,22 @@ VoiceMonitorAvailability classifyCommonVoiceMonitorRoute(const AudioHostInventor
 CommonVoiceMonitor::CommonVoiceMonitor(SharedAudioService& service, VoiceMonitorCapture& capture)
     : service_(service), capture_(capture) {}
 CommonVoiceMonitor::~CommonVoiceMonitor() { close(); }
+void CommonVoiceMonitor::setRouteVeto(VoiceMonitorRouteVeto veto, void* context) noexcept {
+  std::lock_guard lock(routeVetoMutex_);
+  routeVeto_ = veto;
+  routeVetoContext_ = context;
+}
+bool CommonVoiceMonitor::routeVetoed() const noexcept {
+  std::lock_guard lock(routeVetoMutex_);
+  return routeVeto_ && routeVeto_(routeVetoContext_);
+}
 VoiceMonitorAvailability CommonVoiceMonitor::availability(const std::string& uid, uint32_t channel, bool permission) const {
+  if (routeVetoed()) {
+    VoiceMonitorAvailability result;
+    result.reason = "route";
+    result.detail = kRouteVetoDetail;
+    return result;
+  }
   return classifyCommonVoiceMonitorRoute(service_.inventory(), uid, channel,
       service_.commonOutputConfig().outputDeviceUid, permission);
 }
@@ -117,6 +134,9 @@ VoiceMonitorResult CommonVoiceMonitor::begin(const std::string& uid, uint32_t ch
     close(); return monitorFailure("route-latency", "Monitor queue is below the safe floor");
   }
   service_.setVoiceMonitorRenderer(CommonVoiceMonitorRender::render, &render_, admit);
+  if (admissionVetoed_.load(std::memory_order_acquire)) {
+    close(); return monitorFailure("route", kRouteVetoDetail);
+  }
   const auto admitted = availability(uid, channel, permission);
   if (!admitted.available) { close(); return monitorFailure(admitted.reason, admitted.detail); }
   auto notes = monitorWarnings(capture_.stats().bufferWarnings);
@@ -183,10 +203,12 @@ VoiceMonitorStatus CommonVoiceMonitor::status() {
     } else {
       const auto eligible = availability(input_, channel_, true);
       if (!eligible.available) refuse(eligible.reason);
+      else if (admissionVetoed_.load(std::memory_order_acquire)) refuse("route");
       else if (!service_.hasVoiceMonitorRenderer(&render_)) refuse("error");
       else if (host.state == AudioHostState::Error) refuse("error");
       else if (host.state == AudioHostState::Stopped || host.state == AudioHostState::Closed) {
         if (!service_.ensureOutput().ok) refuse("error");
+        else if (admissionVetoed_.load(std::memory_order_acquire)) refuse("route");
       }
       // A song/output reopen is a migration, never a new capture user.
       if (retained_) route_ = service_.outputRouteGeneration();
@@ -237,6 +259,10 @@ bool CommonVoiceMonitor::admit(void* context, const AudioHostInventory& inventor
   if (!context) return false;
   auto& self = *static_cast<CommonVoiceMonitorRender*>(context);
   if (!self.owner) return false; // Admission requires a live control owner.
+  const auto& owner = *static_cast<const CommonVoiceMonitor*>(self.owner);
+  const bool vetoed = owner.routeVetoed();
+  owner.admissionVetoed_.store(vetoed, std::memory_order_release);
+  if (vetoed) return false;
   self.hostPeriod.store(result.latency.bufferFrames, std::memory_order_release);
   self.outputLeadFrames.store(0, std::memory_order_relaxed);
   self.outputLeadWindow.reset();
@@ -244,7 +270,6 @@ bool CommonVoiceMonitor::admit(void* context, const AudioHostInventory& inventor
   // The service has drained callbacks before admission: reset the callback-owned
   // envelope so every successful reopen fades in through the existing ramp.
   self.current = self.destination = self.step = 0; self.remaining = 0; // Re-admission ramp.
-  const auto& owner = *static_cast<const CommonVoiceMonitor*>(self.owner);
   const AudioHostDeviceInfo* input = nullptr;
   for (const auto& device : inventory.devices) if (device.uid == owner.input_ && device.inputChannels) input = &device;
   // Check feedback before reopening the callback gate, not only on the next poll.

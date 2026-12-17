@@ -235,21 +235,22 @@ class AudioInputPolicyTest {
   }
 
   @Test
-  fun `one owner and generation rejects stale stop and unplug`() {
-    val ownership = AudioInputOwnership()
+  fun `teardown releases only the current owner and generation`() {
+    val ownership = AudioInputOwnership(AudioInputOwnership.Gate())
     val first = ownership.acquire("training", 41)!!
     assertNull(ownership.acquire("settings", 41))
     assertNull(ownership.release("training", first.generation + 1))
-    assertEquals(first, ownership.removeDevice(41))
+    assertEquals(first, ownership.releaseAfterTeardown(first) { true })
     val second = ownership.acquire("settings", 8)!!
     assertTrue(second.generation > first.generation)
     assertNull(ownership.release("training", first.generation))
+    assertNull(ownership.releaseAfterTeardown(first) { error("stale teardown stopped a new owner") })
     assertEquals(second, ownership.release("settings", second.generation))
   }
 
   @Test
   fun `start racing invalidation cannot commit or reacquire`() {
-    val ownership = AudioInputOwnership()
+    val ownership = AudioInputOwnership(AudioInputOwnership.Gate())
     val starting = ownership.acquire("training", 41)!!
     assertEquals(starting, ownership.invalidate())
     assertFalse(ownership.isCurrent(starting))
@@ -258,7 +259,7 @@ class AudioInputPolicyTest {
 
   @Test
   fun `callback after shutdown is rejected deterministically`() {
-    val ownership = AudioInputOwnership()
+    val ownership = AudioInputOwnership(AudioInputOwnership.Gate())
     val held = ownership.acquire("training", 41)!!
     assertTrue(ownership.isCurrent(held))
     ownership.invalidate()
@@ -268,7 +269,7 @@ class AudioInputPolicyTest {
 
   @Test
   fun `production stop seam retains token until native confirms and supports retry`() {
-    val ownership = AudioInputOwnership()
+    val ownership = AudioInputOwnership(AudioInputOwnership.Gate())
     val held = ownership.acquire("training", 41)!!
     var attempts = 0
     val controller = AudioInputStopController(ownership) {
@@ -286,7 +287,7 @@ class AudioInputPolicyTest {
 
   @Test
   fun `production stop seam retains token when native throws`() {
-    val ownership = AudioInputOwnership()
+    val ownership = AudioInputOwnership(AudioInputOwnership.Gate())
     val held = ownership.acquire("training", 41)!!
     val controller = AudioInputStopController(ownership) {
       throw IllegalStateException("native stop failed")

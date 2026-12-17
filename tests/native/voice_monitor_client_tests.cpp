@@ -378,5 +378,76 @@ int main(){
   std::printf("monitor timing lifecycle: ordinary=%u, sustained=%u, recovered=%u, outliers=2000/20000 frames, running=1\n",
     ordinary,increased.latency.queueFrames,recovered.latency.queueFrames);
   CHECK(monitor.end(16).ok);
+
+  // The fake platform route changes before the service starts the new output.
+  auto speaker = other;
+  speaker.uid = "speaker";
+  speaker.label = "Built-in speaker";
+  speaker.transport = AudioHostTransport::BuiltIn;
+  output->inventory.devices.push_back(speaker);
+  service.refreshInventory();
+  bool routeRefused = false;
+  monitor.setRouteVeto([](void* context) noexcept { return *static_cast<bool*>(context); }, &routeRefused);
+  CHECK(monitor.begin("in", 0, true, 0, 17).ok);
+  render(64);
+  const auto wiredStatus = monitor.status();
+  CHECK(wiredStatus.running && left[63] > 0);
+
+  routeRefused = true;
+  const auto wiredGeneration = service.outputRouteGeneration();
+  CHECK(service.configureOutput("speaker").ok);
+  CHECK(service.activeOutputUid() == "speaker" && service.outputRouteGeneration() > wiredGeneration);
+  CHECK(output->current.state == AudioHostState::Running);
+  block.frames = 32;
+  render(4); // The physical callback runs before the first monitor status poll.
+  const auto silent = [](float sample) { return sample == 0; };
+  CHECK(std::all_of(left.begin(), left.begin() + block.frames, silent));
+  CHECK(std::all_of(right.begin(), right.begin() + block.frames, silent));
+  const auto refusedRoute = monitor.status();
+  CHECK(!refusedRoute.running && refusedRoute.reason == "route");
+  CHECK(refusedRoute.observedCallbackFrames == wiredStatus.observedCallbackFrames);
+  CHECK(capture.users(VoiceCaptureUser::Monitor) == 0);
+  CHECK(monitor.availability("in", 0, true).reason == "route");
+  CHECK(monitor.begin("in", 0, true, 0, 18).reason == "route");
+
+  routeRefused = false;
+  CHECK(service.configureOutput("out").ok && monitor.begin("in", 0, true, 0, 18).ok);
+  service.parkOutput();
+  routeRefused = true;
+  const auto startsBeforePoll = output->starts;
+  const auto refusedStoppedHost = monitor.status();
+  CHECK(!refusedStoppedHost.running && refusedStoppedHost.reason == "route");
+  CHECK(output->starts == startsBeforePoll && capture.users(VoiceCaptureUser::Monitor) == 0);
+
+  // The route can also change after the stopped host passes the status preflight.
+  routeRefused = false;
+  CHECK(monitor.begin("in", 0, true, 0, 19).ok);
+  service.parkOutput();
+  unsigned vetoQueries = 0;
+  monitor.setRouteVeto([](void* context) noexcept { return ++*static_cast<unsigned*>(context) == 2; }, &vetoQueries);
+  const auto refusedDuringReopen = monitor.status();
+  CHECK(vetoQueries == 2 && output->starts > startsBeforePoll);
+  CHECK(!refusedDuringReopen.running && refusedDuringReopen.reason == "route");
+  CHECK(capture.users(VoiceCaptureUser::Monitor) == 0);
+
+  // A running host whose re-admission was vetoed keeps its gate closed even
+  // when the route facts clear before the next poll: never report running.
+  monitor.setRouteVeto([](void* context) noexcept { return *static_cast<bool*>(context); }, &routeRefused);
+  routeRefused = false;
+  CHECK(monitor.begin("in", 0, true, 0, 20).ok);
+  CHECK(output->current.state == AudioHostState::Running);
+  render(64);
+  CHECK(monitor.status().running);
+  routeRefused = true;
+  CHECK(service.configureOutput("speaker").ok);
+  CHECK(output->current.state == AudioHostState::Running);
+  routeRefused = false;
+  render(4);
+  CHECK(std::all_of(left.begin(), left.begin() + block.frames, silent));
+  CHECK(std::all_of(right.begin(), right.begin() + block.frames, silent));
+  const auto clearedBeforePoll = monitor.status();
+  CHECK(!clearedBeforePoll.running && clearedBeforePoll.reason == "route");
+  CHECK(capture.users(VoiceCaptureUser::Monitor) == 0);
+  monitor.setRouteVeto(nullptr, nullptr);
   std::puts("common monitor client: ok");
 }
