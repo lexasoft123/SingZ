@@ -676,10 +676,19 @@ export class VoiceMonitorController implements VoiceMonitorUi, VoiceMonitorPlaye
       return
     }
     // Android returns to a paused song without a begin: the playing edge does it.
-    if (this.lease !== null && this.backgroundEnded && this.shown && !this.androidWaitsForPlay)
-      await this.rebegin()
+    const rebegin = this.lease !== null && this.backgroundEnded && this.shown && !this.androidWaitsForPlay
+    if (rebegin) await this.rebegin()
     if (this.lease !== null && (!this.engaged || !this.shown) && !this.song?.backend.playing)
       await this.releaseOnly()
+    // Android: a song that started playing behind the home screen (a Play from the
+    // notification) had its edge skipped, and nothing is engaged or held to begin in
+    // place: take the edge now. Only that edge: a monitor the module ended while the
+    // song played stays ended until the next Play (decision 6).
+    const skipped = this.edgeSkippedBehindHome
+    this.edgeSkippedBehindHome = false
+    const song = this.song
+    if (skipped && song && !rebegin && !this.engaged && song.backend.playing)
+      await this.onPlayingEdge(song)
   }
 
   /** `begin` again under the lease already held: no session change, no reopen. */
@@ -753,7 +762,7 @@ export class VoiceMonitorController implements VoiceMonitorUi, VoiceMonitorPlaye
     // Android's module ends itself with the activity (`onHostPause`) and says so,
     // which can land before the Player's own `setForeground(false)`: that is the
     // background end, whichever arrives first, so coming back begins again in place.
-    if (reason === 'background') this.backgroundEnded = true
+    if (this.androidFollowsSong && reason === 'background') this.backgroundEnded = true
     else if (this.androidWaitsForPlay) {
       // Ended while the song is not playing (a Play that reopened the output host):
       // no line, the route line says what is true and the playing edge begins again.
@@ -777,6 +786,10 @@ export class VoiceMonitorController implements VoiceMonitorUi, VoiceMonitorPlaye
   private get androidFollowsSong(): boolean {
     return this.deps.changesSession === false
   }
+
+  /** A playing edge came while the app was behind the home screen and was left for
+   * the return. */
+  private edgeSkippedBehindHome = false
 
   /** Android with the song not playing: no output host to monitor beside. */
   private get androidWaitsForPlay(): boolean {
@@ -807,12 +820,30 @@ export class VoiceMonitorController implements VoiceMonitorUi, VoiceMonitorPlaye
     // Off and nothing held: not a single module call.
     if (!this.pref.enabled && this.lease === null) return
     if (this.song !== song || !song.backend.playing) return
-    // Behind the home screen the lease the background kept stays for the return.
-    if (!this.foreground) return
+    // Behind the home screen the lease the background kept stays for the return,
+    // and the edge is taken when the app is back in front (`onForeground`).
+    if (!this.foreground) {
+      this.edgeSkippedBehindHome = true
+      return
+    }
     if (this.engaged) {
-      const status = await this.deps.native.status().catch(() => undefined)
+      const generation = this.activeGeneration
+      let status: VoiceMonitorStatus | null
+      try {
+        status = await this.deps.native.status()
+      } catch (error) {
+        // The module's answer is the only truth about a monitor a reopen may have
+        // ended, and it did not come: the state is unknown, so make sure nothing is
+        // left running (`end` is idempotent: no monitor, ok) and begin again below.
+        log('voice-monitor', `status unreadable at the playing edge · ${errorText(error)}`, 'warn')
+        status = null
+      }
       if (this.song !== song || !song.backend.playing) return
-      if (this.engaged && status !== undefined && !status.running) this.endQuietly()
+      if (this.engaged && (status === null || !status.running)) {
+        if (status === null) await this.endMonitor(generation).catch(() => undefined)
+        if (this.song !== song || !song.backend.playing) return
+        if (this.engaged) this.endQuietly()
+      }
     }
     await this.applyWanted(await this.evaluate(false), { resume: false })
   }

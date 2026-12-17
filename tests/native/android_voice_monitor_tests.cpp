@@ -124,6 +124,27 @@ void callbackDrainFailsClosed() {
   CHECK(hitTimeout);
 }
 
+void stopRequestsRequireAStartedStream() {
+  for (const bool start : {false, true}) {
+    MonitorInput input(oboe::InputPreset::VoiceRecognition);
+    AudioInputConfig config;
+    config.deviceUid = "android:42";
+    auto push = [](void*, const float*, uint32_t, uint64_t, uint64_t,
+                   AudioInputTimestampQuality) noexcept { return true; };
+
+    std::shared_ptr<oboe::AudioStream> stream;
+    oboe::observeOpenedStream = &stream;
+    const auto opened = input.open(config, push, nullptr);
+    oboe::observeOpenedStream = nullptr;
+    CHECK(opened.ok && stream);
+    if (start) CHECK(input.start().ok);
+
+    input.stop();
+    CHECK(stream->closes == 1);
+    CHECK(stream->stopRequests == (start ? 1u : 0u));
+  }
+}
+
 } // namespace
 
 int main() {
@@ -132,6 +153,7 @@ int main() {
   CHECK(static_cast<int>(reasonFor("route-wireless")) == 8);
   CHECK(static_cast<int>(reasonFor("permission")) == 9);
   CHECK(static_cast<int>(reasonFor("route-feedback")) == 10);
+  stopRequestsRequireAStartedStream();
   callbackDrainFailsClosed();
   std::puts("Android voice monitor host checks passed");
 }

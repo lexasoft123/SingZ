@@ -164,6 +164,7 @@ class MonitorInput final : public AudioInputBackend {
     callbacks_->gate.open();
     if (stream_->start(2000000000LL) != oboe::Result::OK)
       return fail("Could not start Android monitor input");
+    started_ = true;
     try {
       sampler_ = std::thread([this] {
         while (!stopSampler_.load(std::memory_order_acquire)) {
@@ -183,7 +184,7 @@ class MonitorInput final : public AudioInputBackend {
     if (callbacks_) callbacks_->gate.beginClose();
     stopSampler_.store(true, std::memory_order_release);
     if (sampler_.joinable()) sampler_.join();
-    if (stream_) (void)stream_->requestStop();
+    if (stream_ && started_) (void)stream_->requestStop();
     // The tap belongs to VoiceMonitorCapture. A timed-out callback still
     // borrows it, so abort before either close or the caller can free it.
     if (callbacks_) drainInputCallbacks(callbacks_->gate);
@@ -191,6 +192,7 @@ class MonitorInput final : public AudioInputBackend {
       (void)stream_->close();
       stream_.reset();
     }
+    started_ = false;
     callbacks_.reset();
   }
 
@@ -221,6 +223,7 @@ class MonitorInput final : public AudioInputBackend {
   std::string uid_;
   std::shared_ptr<InputCallbacks> callbacks_;
   std::shared_ptr<oboe::AudioStream> stream_;
+  bool started_{false};
   std::atomic<bool> stopSampler_{false};
   std::thread sampler_;
 };

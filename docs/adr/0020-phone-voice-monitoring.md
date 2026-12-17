@@ -369,15 +369,15 @@ Nothing here has run on a device; both release flags stay off.
 
 Facts. The Android monitor needs the song's output host open: no routed
 output is reported unless the host is Open or Running
-(`mobile/native/bindings/android/voice_monitor_jni.cpp:242-252`), a missing
+(`mobile/native/bindings/android/voice_monitor_jni.cpp:260-270`), a missing
 output reads as `route-unknown`
-(`VoiceMonitorModule.kt:207-220`, `audio/VoiceMonitorRoutePolicy.kt:43`) and
-`nativeBegin` refuses it (`voice_monitor_jni.cpp:339-343`). Android opens the
+(`VoiceMonitorModule.kt:231-245`, `audio/VoiceMonitorRoutePolicy.kt:55`) and
+`nativeBegin` refuses it (`voice_monitor_jni.cpp:360-362`). Android opens the
 host inside Play (`mobile/src/playback/native.ts:4065`, `:4089`), after the
 controller's `beforePlay` (`mobile/src/ui/PlayerScreen.tsx:297`, `:303`). A
 reopened or parked output gets a new generation
 (`native/playback/shared_audio_service.cpp:468`, `:988`), which ends a running
-monitor (`voice_monitor_jni.cpp:276-282`, `:370-373`). iOS prepares the host
+monitor (`voice_monitor_jni.cpp:294-300`, `:388-391`). iOS prepares the host
 before Play and is not changed by this amendment.
 
 Decision, Android only (the controller's `changesSession === false`):
@@ -401,7 +401,8 @@ Decision, Android only (the controller's `changesSession === false`):
    `route-bluetooth` (a Bluetooth sink is connected) or `route-speaker`;
    otherwise it answers no refusal (or `no-input`). It never promises a route:
    `begin` and its route check keep reading only the opened host
-   (`VoiceMonitorModule.kt:144`, `:162`), so with wired and Bluetooth both
+   (`VoiceMonitorModule.kt:168-169`; `routeFacts` takes the idle path at
+   `:142-148`, `audio/VoiceMonitorRoutePolicy.kt:28-37`), so with wired and Bluetooth both
    connected the switch is usable and the refusal appears after Play. Same
    keys and reasons as today; no new string.
 4. **Audio.** The voice joins a playing song one bridge round trip and one
@@ -416,8 +417,12 @@ Decision, Android only (the controller's `changesSession === false`):
 Changes: `mobile/src/playback/voice-monitor.ts` (the edge step, the
 `beforePlay` return, the playing condition on `begin`, the quiet end);
 `VoiceMonitorRoutePolicy.kt` gains a pure `idleRefusal` and
-`VoiceMonitorModule.routeFacts` uses it when no output is open. No JNI
-change.
+`VoiceMonitorModule.routeFacts` uses it when no output is open. The JNI
+changed in two places and not in `begin` or the admission veto: the input
+close waits at most 2 s for in-flight Oboe callbacks and aborts if they have
+not quiesced (`voice_monitor_jni.cpp:46-53`, called at `:190`), and the
+module's reasons carry the iOS labels (`route-bluetooth`, `route-wireless`,
+`permission`, `route-unknown`; `:239-253`).
 
 Tests, each with its reversal: jest on a module fake that refuses the route
 and `begin` while no host is open (first Play engages after the edge and

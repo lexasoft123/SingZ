@@ -537,6 +537,63 @@ describe('Android: the monitor is engaged by the playing edge (ADR 0020, Android
     expect(r.module.begin).toHaveBeenCalledTimes(2)
   })
 
+  it('a status read that fails at the edge leaves the state unknown: the monitor is ended, begun again, and no line shows', async () => {
+    const r = await engagedRig()
+    r.pauseSong()
+    await settle()
+    r.reopenHost({ event: false }) // the module ended it; JS has not been told
+    r.module.status.mockRejectedValueOnce(new Error('bridge down'))
+    const ended = r.module.end.mock.calls.length
+
+    r.startPlaying()
+    await settle()
+    expect(r.module.end).toHaveBeenCalledWith(1) // nothing is left running that JS no longer tracks
+    expect(r.module.end.mock.calls.length).toBe(ended + 1)
+    expect(r.controller.snapshot()).toMatchObject({ engaged: true, reason: '' })
+    expect(r.module.begin).toHaveBeenCalledTimes(2)
+    expect(r.module.begin).toHaveBeenLastCalledWith(0, 2)
+    expect(r.kotlin.running).toBe(true)
+
+    jest.advanceTimersByTime(5000) // the next polls find a running monitor, not a dead one
+    await settle()
+    expect(r.controller.snapshot()).toMatchObject({ engaged: true, reason: '' })
+    expect(r.module.begin).toHaveBeenCalledTimes(2)
+  })
+
+  it('a Play from the notification while backgrounded is engaged when the app returns', async () => {
+    const r = trackedRig({ saved: { enabled: true, gainDb: 0 } })
+    await settle()
+    r.controller.setForeground(false)
+    r.kotlin.foreground = false
+    await settle()
+    r.startPlaying() // the edge is left for the return: nothing is held to begin in place
+    await settle()
+    expect(r.module.begin).not.toHaveBeenCalled()
+
+    r.kotlin.foreground = true
+    r.controller.setForeground(true)
+    await settle()
+    expect(r.controller.snapshot()).toMatchObject({ enabled: true, engaged: true, reason: '' })
+    expect(r.module.begin).toHaveBeenCalledTimes(1)
+    expect(r.beginSawHost).toEqual([true])
+  })
+
+  it('the return does not engage again a monitor the module ended while the song played', async () => {
+    const r = await engagedRig()
+    r.interrupt('device-lost')
+    await settle()
+    r.controller.setForeground(false)
+    r.kotlin.foreground = false
+    await settle()
+    r.kotlin.foreground = true
+    r.controller.setForeground(true)
+    await settle()
+    jest.advanceTimersByTime(5000)
+    await settle()
+    expect(r.module.begin).toHaveBeenCalledTimes(1)
+    expect(r.controller.snapshot()).toMatchObject({ engaged: false, reason: 'device-lost' })
+  })
+
   it('follows the song only on Android: iOS never subscribes, and Android stops following when the song is detached', async () => {
     const subscribe = jest.fn(() => () => undefined)
     const iosSong: VoiceMonitorSong = {
@@ -580,6 +637,58 @@ describe('Android: the monitor is engaged by the playing edge (ADR 0020, Android
     r.startPlaying()
     await settle()
     expect(r.module.begin).not.toHaveBeenCalled()
+  })
+})
+
+describe('iOS keeps its handling of a module-reported background end', () => {
+  it('shows it as the reason, and the return does not begin again in place', async () => {
+    let status = { running: true, reason: '', queueMs: 11, peak: 0.2, missingFrames: 0, droppedBlocks: 0 }
+    const native: VoiceMonitorNative = {
+      present: true,
+      routeFacts: async () => ({ output: 'wired', inputUid: 'ios:x', refusal: '' }),
+      begin: jest.fn(async () => ({ ok: true, reason: '', queueMs: 11 })),
+      setGain: async () => true,
+      status: jest.fn(async () => status),
+      end: jest.fn(async () => ({ ok: true })),
+      setMonitorLease: jest.fn(async () => undefined),
+      subscribeState: () => () => undefined
+    }
+    const song: VoiceMonitorSong = {
+      backend: {
+        kind: 'ios-native',
+        playing: false,
+        pause: jest.fn(),
+        subscribe: jest.fn(() => () => undefined),
+        reopenAroundSessionChange: jest.fn(async (change: () => Promise<void>) => change())
+      } as unknown as VoiceMonitorSong['backend'],
+      resume: jest.fn()
+    }
+    const controller = new VoiceMonitorController({
+      native,
+      system: { checkPermission: async () => 'Granted', requestPermission: async () => 'Granted', openSettings: jest.fn() },
+      preferences: { load: async () => ({ formatVersion: 1, enabled: false, gainDb: 0 }), save: jest.fn() },
+      acquire: acquireWithoutSession // no `changesSession: false`: the iOS path around it
+    })
+    const detach = controller.attach(song)
+    try {
+      await controller.setEnabled(true, true)
+      await settle()
+      expect(controller.snapshot().engaged).toBe(true)
+
+      status = { ...status, running: false, reason: 'background' }
+      jest.advanceTimersByTime(1100)
+      await settle()
+      // as at HEAD: the module's reason is the line, not a background end under a kept lease
+      expect(controller.snapshot()).toMatchObject({ engaged: false, reason: 'background' })
+
+      controller.setForeground(false)
+      controller.setForeground(true)
+      await settle()
+      expect(native.begin).toHaveBeenCalledTimes(1)
+    } finally {
+      detach()
+      await settle()
+    }
   })
 })
 
