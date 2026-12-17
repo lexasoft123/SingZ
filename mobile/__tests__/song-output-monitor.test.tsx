@@ -276,7 +276,7 @@ describe('Hear my voice level', () => {
     expect(textOf(hostById(root, 'voice-monitor-gain')[0])).toBe('+9.0 dB')
     expect(bar(root).props.value).toBeCloseTo(0.75)
   })
-  it('shows a negative level with a true minus and reads the published value back', () => {
+  it('shows a negative level and reads the published value back', () => {
     const { ui, change } = fakeController({ enabled: true, gainDb: -12 })
     const root = render(ui)
     expect(textOf(hostById(root, 'voice-monitor-gain')[0])).toBe('-12.0 dB')
