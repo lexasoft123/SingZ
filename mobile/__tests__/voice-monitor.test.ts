@@ -6,6 +6,7 @@ import {
 } from '../src/ios-audio-input-session'
 import type { PlaybackBackend } from '../src/playback/backend'
 import {
+  VOICE_MONITOR_IDLE_POLL_MS,
   VOICE_MONITOR_LEVEL_INTERVAL_MS,
   VOICE_MONITOR_STATUS_POLL_MS,
   VoiceMonitorController,
@@ -81,7 +82,7 @@ function rig(
       currentInput = id
     }
   }
-  const sessionNative: IosAudioInputLeaseNative & { restoreFails?: boolean } = {
+  const sessionNative: IosAudioInputLeaseNative & { restoreFails?: boolean; releaseFails?: boolean } = {
     prepareCapturePreferences: async () => ({ ok: true, token: '11' }),
     restoreCapturePreferences: async () => {
       if (sessionNative.restoreFails) throw new Error('restore failed')
@@ -97,6 +98,7 @@ function rig(
       return '7'
     },
     releaseLease: async () => {
+      if (sessionNative.releaseFails) throw new Error('lease release failed')
       note('lease:release')
       leaseHeld = false
     },
@@ -121,7 +123,9 @@ function rig(
     listener: null as null | ((event: VoiceMonitorStateEvent) => void),
     subscribers: 0,
     /** The module's global lease flag: while true the song's configure is verify-only. */
-    leaseFlag: false
+    leaseFlag: false,
+    /** Holds every status read until it resolves (a read in flight). */
+    statusGate: null as Promise<void> | null
   }
   const native: VoiceMonitorNative = {
     get present() {
@@ -141,6 +145,9 @@ function rig(
     }),
     status: jest.fn(async () => {
       note('vm:status')
+      // A read on a monitor whose host is closed reopens that host under the capture session.
+      if (host.parked) host.statusWhileParked++
+      if (module.statusGate) await module.statusGate
       return module.statusValue
     }),
     end: jest.fn(async (generation: number) => {
@@ -165,6 +172,12 @@ function rig(
   let preparedFor: string | null = 'playback'
   const host = {
     reopens: 0,
+    /** Between the shared output's park and the end of the reopen the host is closed. */
+    parked: false,
+    statusWhileParked: 0,
+    /** Held at the park (before the change), and after the change (before the prepare). */
+    gate: null as Promise<void> | null,
+    afterChangeGate: null as Promise<void> | null,
     /** The song's host was killed (a media-services reset): the song is in error. */
     errored: false,
     kill: () => {
@@ -199,14 +212,19 @@ function rig(
       if (options.reopenIsPlainChange) return change()
       note('host:release-generation')
       preparedFor = null
+      note('host:park')
+      host.parked = true
       try {
+        if (host.gate) await host.gate
         await change()
+        if (host.afterChangeGate) await host.afterChangeGate
       } finally {
         // an errored song has no graph to prepare again: Play prepares it
         if (!host.errored) {
           note('host:prepare')
           preparedFor = category
         }
+        host.parked = false
       }
     })
   }
@@ -1001,9 +1019,266 @@ describe('VoiceMonitorController: gain and level', () => {
     await r.controller.setEnabled(true, true)
     await settle()
     r.module.statusValue = { ...r.module.statusValue, running: false, reason: 'device-lost' }
-    jest.advanceTimersByTime(50)
+    // nobody is watching the meter, so the poll that notices it runs at the idle rate
+    jest.advanceTimersByTime(VOICE_MONITOR_IDLE_POLL_MS)
     await settle()
     expect(r.controller.snapshot()).toMatchObject({ engaged: false, reason: 'device-lost', level: null })
+  })
+})
+
+describe('VoiceMonitorController: the status poll and the session changes', () => {
+  const gate = () => {
+    let open!: () => void
+    const promise = new Promise<void>(resolve => {
+      open = resolve
+    })
+    return { promise, open }
+  }
+  const statusReads = (r: Rig, from = 0): number => r.since(from).filter(line => line === 'vm:status').length
+
+  it.each([
+    ['the switch turned off', (r: Rig) => r.controller.setEnabled(false, true)],
+    ['Training taking the microphone', (r: Rig) => r.controller.releaseForMic()],
+    ['the Songs tab hidden', async (r: Rig) => r.controller.setTabShown(false)]
+  ])('no status read lands while the song host is parked: %s', async (_name, release) => {
+    const r = await trackedEngaged({ statusPollMs: 25 })
+    r.controller.subscribe(() => undefined) // someone watches: the poll runs at full rate
+    jest.advanceTimersByTime(100)
+    await settle()
+    expect(statusReads(r)).toBeGreaterThan(0)
+    const parked = gate()
+    r.host.gate = parked.promise
+    const before = r.calls.length
+    const releasing = release(r)
+    await settle()
+    const park = r.at('host:park', before)
+    // twenty poll periods pass with the host closed and the session about to change
+    for (let i = 0; i < 20; i++) {
+      jest.advanceTimersByTime(25)
+      await settle()
+    }
+    expect(r.host.statusWhileParked).toBe(0)
+    expect(r.calls.slice(park).filter(line => line === 'vm:status')).toEqual([])
+    parked.open()
+    await releasing
+    await settle()
+    expect(r.host.statusWhileParked).toBe(0)
+    expect(r.leaseHeld()).toBe(false)
+    expect(r.host.start()).toBe('ok')
+    // and with the monitor gone nothing reads it any more
+    const mark = r.calls.length
+    jest.advanceTimersByTime(2000)
+    await settle()
+    expect(statusReads(r, mark)).toBe(0)
+  })
+
+  it('a monitor started inside the reopen is not read until the song is prepared again', async () => {
+    const r = trackedRig({ statusPollMs: 25 })
+    r.controller.subscribe(() => undefined)
+    await settle()
+    const prepared = gate()
+    r.host.afterChangeGate = prepared.promise
+    const enabling = r.controller.setEnabled(true, true)
+    await settle()
+    // the monitor is engaged and polling is armed, but the song is not prepared yet
+    expect(r.calls).toContain('vm:begin:1')
+    expect(r.calls).not.toContain('host:prepare')
+    for (let i = 0; i < 20; i++) {
+      jest.advanceTimersByTime(25)
+      await settle()
+    }
+    expect(r.host.statusWhileParked).toBe(0)
+    expect(statusReads(r)).toBe(0)
+    prepared.open()
+    await enabling
+    await settle()
+    // the host is prepared: the meter runs
+    jest.advanceTimersByTime(100)
+    await settle()
+    expect(statusReads(r)).toBeGreaterThan(0)
+    expect(r.host.statusWhileParked).toBe(0)
+  })
+
+  it('a read in flight when the reopen is asked for settles before the song is released', async () => {
+    const r = await trackedEngaged({ statusPollMs: 25 })
+    r.controller.subscribe(() => undefined)
+    const inFlight = gate()
+    r.module.statusGate = inFlight.promise
+    jest.advanceTimersByTime(25)
+    await settle()
+    expect(statusReads(r)).toBeGreaterThan(0)
+    const mark = r.calls.length
+    const releasing = r.controller.setEnabled(false, true)
+    await settle()
+    // the read has not come back: the song's generation is not released under it
+    expect(r.since(mark)).not.toContain('host:release-generation')
+    r.module.statusGate = null
+    inFlight.open()
+    await releasing
+    await settle()
+    expect(r.since(mark)).toContain('host:release-generation')
+    expect(r.leaseHeld()).toBe(false)
+    expect(r.host.statusWhileParked).toBe(0)
+  })
+
+  it('a reopen refused before it began leaves the monitor engaged and read again', async () => {
+    const r = await trackedEngaged({ statusPollMs: 25 })
+    r.controller.subscribe(() => undefined)
+    r.backend.reopenAroundSessionChange.mockRejectedValueOnce(new Error('could not start'))
+    await r.controller.setEnabled(false, true)
+    await settle()
+    expect(r.controller.snapshot().engaged).toBe(true)
+    const mark = r.calls.length
+    for (let i = 0; i < 8; i++) {
+      jest.advanceTimersByTime(25)
+      await settle()
+    }
+    expect(statusReads(r, mark)).toBeGreaterThan(3)
+  })
+
+  it('a gain moved while the host is parked is sent when the reopen is over, not before', async () => {
+    const r = await trackedEngaged({ statusPollMs: 25 })
+    const parked = gate()
+    r.host.gate = parked.promise
+    const disabling = r.controller.setEnabled(false, true)
+    await settle()
+    r.controller.setGain(-5, false)
+    await settle()
+    expect(r.calls.filter(line => line.startsWith('vm:setGain'))).toEqual([])
+    parked.open()
+    await disabling
+    await settle()
+    // the monitor is gone: there is nothing to send the gain to
+    expect(r.calls.filter(line => line.startsWith('vm:setGain'))).toEqual([])
+    r.controller.setGain(-5, true)
+    await r.controller.setEnabled(true, true)
+    await settle()
+    expect(r.native.begin).toHaveBeenLastCalledWith(-5, 2)
+  })
+
+  it('polls at about 1 Hz with no listener and at full rate while someone subscribes', async () => {
+    const r = await trackedEngaged({ statusPollMs: 25 })
+    const mark = r.calls.length
+    for (let i = 0; i < 40; i++) {
+      jest.advanceTimersByTime(100)
+      await settle()
+    }
+    // 4 s with the sheet closed: about 4 reads
+    expect(statusReads(r, mark)).toBeGreaterThanOrEqual(3)
+    expect(statusReads(r, mark)).toBeLessThanOrEqual(5)
+    const open = r.calls.length
+    const unsubscribe = r.controller.subscribe(() => undefined)
+    for (let i = 0; i < 40; i++) {
+      jest.advanceTimersByTime(25)
+      await settle()
+    }
+    // 1 s with it open: a read every 25 ms
+    expect(statusReads(r, open)).toBeGreaterThanOrEqual(35)
+    unsubscribe()
+    const closed = r.calls.length
+    for (let i = 0; i < 40; i++) {
+      jest.advanceTimersByTime(100)
+      await settle()
+    }
+    expect(statusReads(r, closed)).toBeLessThanOrEqual(5)
+  })
+})
+
+describe('VoiceMonitorController: the Songs tab is not the app going to the background', () => {
+  it('hidden with the app in front and the song not playing: the session is given back, and the next Play engages again', async () => {
+    const r = await trackedEngaged()
+    const mark = r.calls.length
+    r.controller.setTabShown(false)
+    await settle()
+    const since = r.since(mark)
+    const order = ['vm:end:1', 'vm:lease:false', 'lease:release', 'session:verify-playback', 'host:prepare'].map(line =>
+      since.indexOf(line)
+    )
+    expect(order.every(index => index >= 0)).toBe(true)
+    expect(order).toEqual(order.slice().sort((a, b) => a - b))
+    expect(r.leaseHeld()).toBe(false)
+    expect(r.module.leaseFlag).toBe(false)
+    expect(r.category()).toBe('playback')
+    expect(r.host.start()).toBe('ok')
+    expect(r.controller.snapshot()).toMatchObject({ enabled: true, engaged: false })
+    // the singer's switch is still on: back on the tab, nothing happens until Play
+    const shown = r.calls.length
+    r.controller.setTabShown(true)
+    await settle()
+    expect(r.since(shown)).toEqual([])
+    await r.controller.beforePlay()
+    await settle()
+    expect(r.calls).toContain('vm:begin:2')
+    expect(r.controller.snapshot()).toMatchObject({ engaged: true, reason: '' })
+    expect(r.host.start()).toBe('ok')
+  })
+
+  it('hidden while the song plays: nothing changes under it, and the session goes back when it stops', async () => {
+    const r = await trackedEngaged()
+    r.backend.playing = true
+    const mark = r.calls.length
+    r.controller.setTabShown(false)
+    await settle()
+    expect(r.since(mark)).toEqual([])
+    expect(r.leaseHeld()).toBe(true)
+    // the song stops with a healthy monitor: it is released, because the tab is hidden
+    r.backend.playing = false
+    await r.controller.afterStop()
+    await settle()
+    expect(r.leaseHeld()).toBe(false)
+    expect(r.module.leaseFlag).toBe(false)
+    expect(r.host.start()).toBe('ok')
+  })
+
+  it('a pause on the shown tab keeps a healthy monitor, as before', async () => {
+    const r = await trackedEngaged()
+    r.backend.playing = false
+    await r.controller.afterStop()
+    await settle()
+    expect(r.leaseHeld()).toBe(true)
+  })
+
+  it('the app backgrounded is not the tab hidden: end and keep the lease until the song stops', async () => {
+    const r = await trackedEngaged()
+    const mark = r.calls.length
+    r.controller.setForeground(false)
+    await settle()
+    expect(r.since(mark)).toEqual(['vm:end:1'])
+    expect(r.leaseHeld()).toBe(true)
+    // hidden as well, behind the home screen: still nothing until the app returns
+    r.controller.setTabShown(false)
+    await settle()
+    expect(r.leaseHeld()).toBe(true)
+    r.controller.setForeground(true)
+    await settle()
+    expect(r.leaseHeld()).toBe(false)
+    expect(r.calls).not.toContain('vm:begin:2')
+    expect(r.host.start()).toBe('ok')
+  })
+
+  it('Play while the tab is hidden gives the session back and does not engage', async () => {
+    const r = await trackedEngaged()
+    r.backend.playing = true // the song went on playing past the tab switch
+    r.controller.setTabShown(false)
+    await settle()
+    r.backend.playing = false
+    await r.controller.beforePlay()
+    await settle()
+    expect(r.leaseHeld()).toBe(false)
+    expect(r.calls).not.toContain('vm:begin:2')
+  })
+
+  it('a song that is playing when the tab is hidden keeps the monitor if the singer comes straight back', async () => {
+    const r = await trackedEngaged()
+    r.backend.playing = true
+    r.controller.setTabShown(false)
+    r.controller.setTabShown(true)
+    await settle()
+    r.backend.playing = false
+    await r.controller.afterStop()
+    await settle()
+    expect(r.leaseHeld()).toBe(true)
+    expect(r.controller.snapshot().engaged).toBe(true)
   })
 })
 
@@ -1067,6 +1342,26 @@ describe('VoiceMonitorController: preference and serialization', () => {
     await settle()
     expect(r.retryRelease).toHaveBeenCalled()
     expect(r.controller.snapshot()).toMatchObject({ engaged: true })
+  })
+
+  it("Training's acquire is not blocked by an earlier failed restore when no lease is held", async () => {
+    const r = trackedRig({ beginResult: { ok: false, reason: 'error', queueMs: 0 } })
+    r.sessionNative.releaseFails = true // the lease cannot be given back: the coordinator latches
+    await r.controller.setEnabled(true, true)
+    await settle()
+    r.sessionNative.releaseFails = false
+    // the coordinator refuses every acquire, Training's included, until it is retried
+    await expect(r.coordinator.acquire({ requestPermission: false })).rejects.toThrow(/must be retried/)
+    await r.controller.releaseForMic()
+    await settle()
+    expect(r.retryRelease).toHaveBeenCalled()
+    const training = await r.coordinator.acquire({ requestPermission: false })
+    expect(r.startCapture).toHaveBeenCalledTimes(1)
+    await training.release()
+    // nothing left to retry: the next release is a plain no-op
+    const retries = r.retryRelease.mock.calls.length
+    await r.controller.releaseForMic()
+    expect(r.retryRelease.mock.calls.length).toBe(retries)
   })
 
   it('openSettings goes to the system', () => {

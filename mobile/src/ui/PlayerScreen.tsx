@@ -1193,12 +1193,18 @@ export default function PlayerScreen({
       resume: () => finishPlaybackActionRef.current(engine.play())
     })
   }, [voiceMonitor, engine])
+  // The app in front and the Songs tab showing are two facts: a tab switch is not
+  // the app going to the background, and the monitor treats them differently.
   useEffect(() => {
     if (!voiceMonitor) return
-    const follow = (state: string): void => voiceMonitor.setForeground(active && state !== 'background')
+    const follow = (state: string): void => voiceMonitor.setForeground(state !== 'background')
     follow(AppState.currentState)
     const subscription = AppState.addEventListener('change', follow)
     return () => subscription.remove()
+  }, [voiceMonitor])
+  useEffect(() => {
+    if (!voiceMonitor) return
+    voiceMonitor.setTabShown(active)
   }, [voiceMonitor, active])
   const wasPlayingRef = useRef(false)
   useEffect(() => {

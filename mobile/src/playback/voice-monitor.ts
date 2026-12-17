@@ -48,6 +48,9 @@ export const VOICE_MONITOR_LEVEL_INTERVAL_MS = 50
  * publication by a fraction of its period rather than skipping one, and the loudest
  * of the reads in between is what is shown. */
 export const VOICE_MONITOR_STATUS_POLL_MS = 25
+/** With no listener (the sheet is closed) nobody watches the meter: the poll that
+ * still notices a monitor the module ended runs at about 1 Hz. */
+export const VOICE_MONITOR_IDLE_POLL_MS = 1000
 
 /** What the controller needs of the song it monitors beside. */
 export interface VoiceMonitorSong {
@@ -66,8 +69,13 @@ export interface VoiceMonitorPlayerHooks {
   /** The song is no longer playing. Gives the session back when the monitor is
    * not running; leaves a healthy monitor alone. Never rejects. */
   afterStop(): Promise<void>
-  /** False for the background, the lock screen and a hidden Player. */
+  /** False while the app is in the background or the screen is locked. The song may
+   * go on playing; the monitor ends and keeps its lease until the song stops. */
   setForeground(active: boolean): void
+  /** False while the Songs tab is hidden with the app in front (Catalog,
+   * Settings, Training). The session is given back as soon as the song is not
+   * playing; it is taken again at the next Play. */
+  setTabShown(shown: boolean): void
 }
 
 export type VoiceMonitorForPlayer = VoiceMonitorUi & VoiceMonitorPlayerHooks
@@ -126,7 +134,10 @@ export class VoiceMonitorController implements VoiceMonitorUi, VoiceMonitorPlaye
   private readonly pollMs: number
 
   private song: VoiceMonitorSong | null = null
+  /** The app is in front (not backgrounded, not locked). */
   private foreground = true
+  /** The Songs tab is the one showing; false behind Catalog, Settings, Training. */
+  private shown = true
   private permission: MicPermission | null = null
   private routeRefusal = ''
   /** The last attempt's failure, kept until the next attempt starts. */
@@ -151,6 +162,11 @@ export class VoiceMonitorController implements VoiceMonitorUi, VoiceMonitorPlaye
   private gainTimer: ReturnType<typeof setTimeout> | null = null
   private pollTimer: ReturnType<typeof setInterval> | null = null
   private polling = false
+  /** The status read in flight, awaited before a reopen so none is outstanding. */
+  private pollInflight: Promise<void> | null = null
+  /** Session changes under way: the host is closed, and nothing may read the monitor. */
+  private reopening = 0
+  private gainPendingAfterReopen = false
   private unsubscribeState: (() => void) | null = null
 
   constructor(private readonly deps: VoiceMonitorDeps) {
@@ -175,11 +191,15 @@ export class VoiceMonitorController implements VoiceMonitorUi, VoiceMonitorPlaye
 
   subscribe(listener: () => void): () => void {
     this.listeners.add(listener)
-    // The sheet opening is the moment the route line has to be current.
-    if (this.listeners.size === 1 && this.deps.native.present)
-      void this.enqueue(() => this.refreshRoute()).catch(() => undefined)
+    // The sheet opening is the moment the route line has to be current, and the
+    // meter has a reader: the poll runs at full rate.
+    if (this.listeners.size === 1) {
+      this.retunePolling()
+      if (this.deps.native.present) void this.enqueue(() => this.refreshRoute()).catch(() => undefined)
+    }
     return () => {
-      this.listeners.delete(listener)
+      if (!this.listeners.delete(listener)) return
+      if (this.listeners.size === 0) this.retunePolling()
     }
   }
 
@@ -264,10 +284,12 @@ export class VoiceMonitorController implements VoiceMonitorUi, VoiceMonitorPlaye
   async afterStop(): Promise<void> {
     await this.guarded('afterStop', () =>
       this.enqueue(async () => {
-        if (this.lease === null || this.engaged) return
-        // A healthy monitor stays through a pause (decision 5); one that ended
-        // gives the session back, once the app is in front to do it.
-        if (this.song?.backend.playing || !this.foreground) return
+        if (this.lease === null || this.song?.backend.playing) return
+        // A healthy monitor stays through a pause (decision 5), unless the Songs
+        // tab is hidden; one that ended gives the session back. Either waits for
+        // the app to be in front to do it.
+        if (this.engaged && this.shown) return
+        if (!this.foreground) return
         await this.releaseOnly()
       })
     )
@@ -282,12 +304,32 @@ export class VoiceMonitorController implements VoiceMonitorUi, VoiceMonitorPlaye
     )
   }
 
+  setTabShown(shown: boolean): void {
+    if (this.shown === shown) return
+    this.shown = shown
+    void this.guarded('setTabShown', () =>
+      this.enqueue(async () => {
+        // Hidden with the app in front and the song not playing: the session goes
+        // back now. A song still playing releases it when it stops (afterStop); a
+        // backgrounded app, when it returns. Shown again: nothing, the next Play.
+        if (shown || !this.foreground || this.lease === null || this.song?.backend.playing) return
+        await this.releaseOnly()
+      })
+    )
+  }
+
   /** Training or Diagnostics wants the microphone: the monitor goes first. */
   async releaseForMic(): Promise<void> {
     this.attempt++
     await this.guarded('releaseForMic', () =>
       this.enqueue(async () => {
         if (this.lease !== null) await this.releaseOnly()
+        else if (this.restoreRetryNeeded) {
+          // An earlier restore failed and nothing is held: the coordinator still
+          // refuses every acquire, Training's included, until it is retried.
+          await this.deps.retryRelease?.()
+          this.restoreRetryNeeded = false
+        }
       })
     )
   }
@@ -400,7 +442,7 @@ export class VoiceMonitorController implements VoiceMonitorUi, VoiceMonitorPlaye
       this.publish()
       return false
     }
-    if (!this.foreground) {
+    if (!this.foreground || !this.shown) {
       this.publish()
       return false
     }
@@ -413,9 +455,32 @@ export class VoiceMonitorController implements VoiceMonitorUi, VoiceMonitorPlaye
 
   // --- session changes ------------------------------------------------------
 
-  private reopen(change: () => Promise<void>, song: VoiceMonitorSong | null = this.song): Promise<void> {
+  /**
+   * Every session change the controller makes goes through here. A status read on
+   * a monitor whose host is closed reopens that host under the capture session, so
+   * the poll is stopped before the song's output is released and stays stopped
+   * until the song is prepared again: no read is outstanding when the reopen
+   * starts and none is made until it is over.
+   */
+  private async reopen(change: () => Promise<void>, song: VoiceMonitorSong | null = this.song): Promise<void> {
     const reopen = song?.backend.reopenAroundSessionChange
-    return reopen ? reopen.call(song!.backend, change) : change()
+    if (!reopen) return change()
+    this.reopening++
+    if (this.gainTimer !== null) this.gainPendingAfterReopen = true
+    this.stopPolling()
+    try {
+      await this.pollInflight
+      await reopen.call(song!.backend, change)
+    } finally {
+      this.reopening--
+      // The monitor is still engaged (the reopen was refused before it began, or
+      // it kept it): read it again, at the gain the singer left it on.
+      if (this.reopening === 0 && this.engaged) {
+        if (this.pollTimer === null) this.startPolling()
+        if (this.gainPendingAfterReopen) this.pushGain(true)
+      }
+      if (this.reopening === 0) this.gainPendingAfterReopen = false
+    }
   }
 
   /** One reopen that leaves the old session and enters the wanted one. */
@@ -576,8 +641,9 @@ export class VoiceMonitorController implements VoiceMonitorUi, VoiceMonitorPlaye
       if (this.listeners.size > 0) await this.refreshRoute()
       return
     }
-    if (this.lease !== null && this.backgroundEnded) await this.rebegin()
-    if (this.lease !== null && !this.engaged && !this.song?.backend.playing) await this.releaseOnly()
+    if (this.lease !== null && this.backgroundEnded && this.shown) await this.rebegin()
+    if (this.lease !== null && (!this.engaged || !this.shown) && !this.song?.backend.playing)
+      await this.releaseOnly()
   }
 
   /** `begin` again under the lease already held: no session change, no reopen. */
@@ -652,10 +718,21 @@ export class VoiceMonitorController implements VoiceMonitorUi, VoiceMonitorPlaye
     this.publish()
   }
 
+  private pollPeriod(): number {
+    return this.listeners.size > 0 ? this.pollMs : VOICE_MONITOR_IDLE_POLL_MS
+  }
+
   private startPolling(): void {
     this.stopPolling()
     this.lastLevelAt = Number.NEGATIVE_INFINITY
-    this.pollTimer = setInterval(() => void this.pollOnce(), this.pollMs)
+    this.pollTimer = setInterval(() => void this.pollOnce(), this.pollPeriod())
+  }
+
+  /** A listener came or went: the running poll changes its rate. */
+  private retunePolling(): void {
+    if (this.pollTimer === null) return
+    clearInterval(this.pollTimer)
+    this.pollTimer = setInterval(() => void this.pollOnce(), this.pollPeriod())
   }
 
   private stopPolling(): void {
@@ -665,20 +742,25 @@ export class VoiceMonitorController implements VoiceMonitorUi, VoiceMonitorPlaye
     this.gainTimer = null
   }
 
-  private async pollOnce(): Promise<void> {
-    if (!this.engaged || this.polling) return
+  private pollOnce(): Promise<void> {
+    // Not while a session change is under way: the song's host is closed then.
+    if (!this.engaged || this.polling || this.reopening > 0) return Promise.resolve()
     this.polling = true
     const generation = this.activeGeneration
-    try {
-      const status = await this.deps.native.status()
-      if (!this.engaged || generation !== this.activeGeneration) return
-      if (!status.running) this.markEnded(status.reason)
-      else this.ingest(status)
-    } catch (error) {
-      log('voice-monitor', `status unreadable · ${errorText(error)}`, 'warn')
-    } finally {
-      this.polling = false
-    }
+    const run = (async (): Promise<void> => {
+      try {
+        const status = await this.deps.native.status()
+        if (!this.engaged || generation !== this.activeGeneration) return
+        if (!status.running) this.markEnded(status.reason)
+        else this.ingest(status)
+      } catch (error) {
+        log('voice-monitor', `status unreadable · ${errorText(error)}`, 'warn')
+      } finally {
+        this.polling = false
+      }
+    })()
+    this.pollInflight = run
+    return run
   }
 
   /** The meter's rate is the publication rate: samples between two publications
@@ -696,6 +778,11 @@ export class VoiceMonitorController implements VoiceMonitorUi, VoiceMonitorPlaye
   }
 
   private pushGain(immediately: boolean): void {
+    if (this.reopening > 0) {
+      // Held back while the host is closed; sent when the reopen is over.
+      this.gainPendingAfterReopen = true
+      return
+    }
     const send = (): void => {
       this.gainTimer = null
       this.lastGainPushAt = this.now()

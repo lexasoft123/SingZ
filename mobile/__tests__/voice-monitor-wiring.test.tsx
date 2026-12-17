@@ -228,6 +228,9 @@ function fakeVoiceMonitor(order: string[]): VoiceMonitorForPlayer & {
     }),
     setForeground: jest.fn((active: boolean) => {
       order.push(`foreground:${active}`)
+    }),
+    setTabShown: jest.fn((shown: boolean) => {
+      order.push(`tab:${shown}`)
     })
   }
 }
@@ -241,7 +244,7 @@ describe('the release flag: Play is today\'s path', () => {
     const reads = jest.fn(() => undefined)
     const descriptor = Object.getOwnPropertyDescriptor(NativeModules, 'VoiceMonitor')
     Object.defineProperty(NativeModules, 'VoiceMonitor', { configurable: true, get: reads })
-    const hooks = (['attach', 'beforePlay', 'afterStop', 'setForeground', 'releaseForMic'] as const).map(name =>
+    const hooks = (['attach', 'beforePlay', 'afterStop', 'setForeground', 'setTabShown', 'releaseForMic'] as const).map(name =>
       jest.spyOn(VoiceMonitorController.prototype, name)
     )
     const h = nativeHarness()
@@ -404,7 +407,7 @@ describe('PlayerScreen and the voice monitor hooks', () => {
     })
   })
 
-  it('follows the app state and the tab: foreground only when the Player is shown and the app is active', async () => {
+  it('carries the app state and the tab separately: a tab switch is not the app going to the background', async () => {
     const order: string[] = []
     const monitor = fakeVoiceMonitor(order)
     const handlers = new Set<(state: string) => void>()
@@ -424,6 +427,7 @@ describe('PlayerScreen and the voice monitor hooks', () => {
     try {
       const { tree, rerender } = await mount(monitor)
       expect(monitor.setForeground).toHaveBeenLastCalledWith(true)
+      expect(monitor.setTabShown).toHaveBeenLastCalledWith(true)
       await ReactTestRenderer.act(async () => {
         appState('background')
       })
@@ -432,9 +436,14 @@ describe('PlayerScreen and the voice monitor hooks', () => {
         appState('active')
       })
       expect(monitor.setForeground).toHaveBeenLastCalledWith(true)
+      // the Songs tab hidden with the app in front: the tab, not the app state
+      const foregrounds = (monitor.setForeground as jest.Mock).mock.calls.length
       await rerender(false)
-      expect(monitor.setForeground).toHaveBeenLastCalledWith(false)
+      expect(monitor.setTabShown).toHaveBeenLastCalledWith(false)
+      expect(monitor.setForeground).toHaveBeenLastCalledWith(true)
+      expect((monitor.setForeground as jest.Mock).mock.calls.length).toBe(foregrounds)
       await rerender(true)
+      expect(monitor.setTabShown).toHaveBeenLastCalledWith(true)
       expect(monitor.setForeground).toHaveBeenLastCalledWith(true)
       await ReactTestRenderer.act(async () => {
         tree.unmount()
