@@ -65,7 +65,10 @@ const RUN_MIN = Number(process.env.VM_RUN_MIN || 10)
 const WARMUP_S = Number(process.env.VM_WARMUP_S || 20)
 const TEMPO = Number(process.env.VM_TEMPO || 1.25)
 const TOGGLES = Number(process.env.VM_TOGGLES || 20)
-const receiptDir = process.env.VM_RECEIPTS || path.join(repoRoot, 'build', 'p5-device-run')
+// Receipts and the staged songs live under mobile/build/, which git ignores: a run's screenshots
+// and route facts are private evidence, not tree content.
+const scratchRoot = path.join(mobileRoot, 'build', 'voice-monitor')
+const receiptDir = process.env.VM_RECEIPTS || path.join(scratchRoot, 'device')
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const { createDevice } = require('./player-session/ios-device.cjs')
@@ -82,12 +85,16 @@ const SAME = 'String(globalThis.__psRun)'
   let gainBefore
   let nativeBefore
   let exitCode = null
+  // Set when the monitor may still engage by itself later (a microphone prompt is up): cleanup must
+  // then leave the gain at its minimum and not try to switch anything.
+  let leavePending = false
   const stop = (code, why) => {
     log(`\nSTOP · ${why}`)
     exitCode = code
     return code
   }
 
+  try {
   /* ---- before anything is launched: the phone, the build, Metro ---------- */
   const preflight = await dev.preflight()
   run.note('device', { model: 'physical iPhone', bundle })
@@ -99,13 +106,13 @@ const SAME = 'String(globalThis.__psRun)'
     log(`lock state unreadable: ${error.message}`)
   }
   run.note('lockState', lock)
-  if (lock && lock.passcodeRequired && !lock.unlockedSinceBoot) {
+  if (lock && lock.passcodeRequired) {
     run.rule('the phone is unlocked', false, 'the phone reports it is locked')
     return finish(stop(EXIT.NEEDS_UNLOCK, 'the phone is locked: unlock it and keep it awake'))
   }
   const apps = deviceTools.installedApps(deviceId)
-  run.note('installedApps', apps.map((a) => ({ bundleId: a.bundleId, version: a.version })))
   const mine = apps.find((a) => a.bundleId === bundle)
+  run.note('testBuild', mine ? { bundleId: mine.bundleId, version: mine.version } : null)
   if (!mine) {
     run.rule('the test build is installed', false, `no app with bundle id ${bundle} is installed: build and install it beside SingZ first`)
     return finish(stop(EXIT.ERROR, `${bundle} is not installed`))
@@ -180,7 +187,7 @@ const SAME = 'String(globalThis.__psRun)'
 
   /* ---- seed one native song (and the sixteen-lane one) -------------------- */
   const { stageMonitorSongs, SIX, SIXTEEN } = require('./voice-monitor/songs.cjs')
-  const songs = stageMonitorSongs(mobileRoot, path.join(repoRoot, 'build', 'p5-device-songs'))
+  const songs = stageMonitorSongs(mobileRoot, path.join(scratchRoot, 'songs-device'))
   dev.seed(songs)
   nativeBefore = JSON.parse(await dev.val('__ps.status()')).enabled
   await dev.val('__ps.setNative(true).then(() => 1)')
@@ -218,6 +225,8 @@ const SAME = 'String(globalThis.__psRun)'
       run.rule(`silent (${label})`, false, verdict.reason)
       await hook.mute()
       try { await hook.pause() } catch {}
+      // Never carry on to another Play with a song that is not silent.
+      throw Object.assign(new Error(`not silent (${label}): ${verdict.reason}`), { quietFailure: true })
     }
     return verdict.ok
   }
@@ -260,10 +269,19 @@ const SAME = 'String(globalThis.__psRun)'
     return finish(stop(EXIT.FAIL, 'microphone permission is denied'))
   }
   if (permission === 'Undetermined') {
-    // The switch's own tap raises the prompt; do not wait for an answer nobody gave.
+    // The switch's own tap raises the prompt; do not wait for an answer nobody gave. That engage
+    // stays pending on the prompt, so it must not be left able to engage at a loud gain: the gain
+    // stays at its minimum (-36 dB, committed above) and is NOT restored on this path, and a switch-off
+    // is queued behind the engage, so a tap on Allow ends with the switch off (after at most a moment
+    // at the minimum gain). The gain is restored only once a later run has confirmed the monitor off.
+    leavePending = true
     await dev.ev('__test.voiceMonitor.setEnabled(true, true).catch(() => {})')
-    await sleep(4000)
-    run.rule('the microphone prompt is waiting', null, 'needs Allow on the phone: tap Allow once for this test bundle, then run the driver again')
+    await sleep(1500)
+    await dev.ev('__test.voiceMonitor.setEnabled(false, false).catch(() => {})')
+    await sleep(2500)
+    fs.mkdirSync(receiptDir, { recursive: true })
+    const shot = deviceTools.screenshot(deviceId, path.join(receiptDir, 'microphone-prompt.png'))
+    run.rule('the microphone prompt is waiting', null, `needs Allow on the phone: tap Allow once for this test bundle, then run the driver again (monitor gain left at -36 dB, a switch-off queued) · screen kept ${shot ? path.relative(mobileRoot, shot) : '(screenshot failed)'}`)
     return finish(stop(EXIT.NEEDS_ALLOW, 'needs Allow on the phone'))
   }
 
@@ -366,6 +384,10 @@ const SAME = 'String(globalThis.__psRun)'
   const raceNotes = []
   for (let i = 0; i < TOGGLES; i++) {
     const immediate = i % 2 === 1
+    const problems = []
+    // Every toggle starts from an engaged monitor and a playing song, or the iteration proves nothing.
+    const before = await hook.view()
+    if (before.engaged !== true) problems.push(`not engaged before the toggle (${before.reason || 'no reason'})`)
     if (!(await hook.transport()).playing) await hook.play()
     let race = null
     if (immediate) {
@@ -383,6 +405,8 @@ const SAME = 'String(globalThis.__psRun)'
         { timeoutMs: 30000, everyMs: 150 }
       )
       race = settled.value
+      if (!settled.ok) problems.push('the toggle and Play never settled')
+      else if (race.error !== null) problems.push(`a call rejected: ${race.error}`)
     } else {
       await hook.setEnabled(false, false)
       await hook.pause()
@@ -391,19 +415,21 @@ const SAME = 'String(globalThis.__psRun)'
     }
     const started = await until(() => hook.transport(), (tr) => tr && tr.playing === true, { timeoutMs: 12000, everyMs: 200 })
     const adv = await advancing(`toggle ${i + 1}`, 2)
-    const view = await hook.view()
-    const ok = started.ok && adv.ok
-    if (ok) racesOk += 1
-    raceNotes.push({ i: i + 1, immediate, started: started.ok, moved: adv.moved, engaged: view.engaged, reason: view.reason, race })
-    if (!ok) log(`  toggle ${i + 1} (${immediate ? 'immediate' : 'awaited'}): the Play did not start · ${JSON.stringify(raceNotes[raceNotes.length - 1])}`)
+    if (!started.ok) problems.push('the Play never started')
+    else if (!adv.ok) problems.push(`the song did not advance (${adv.moved})`)
     await quiet(`toggle ${i + 1}`)
-    await hook.setEnabled(true, false)
+    const again = await hook.setEnabled(true, false)
+    if (again.engaged !== true) problems.push(`the monitor did not re-engage (${again.reason || 'no reason'})`)
+    const ok = problems.length === 0
+    if (ok) racesOk += 1
+    raceNotes.push({ i: i + 1, immediate, ok, problems, moved: adv.moved, race })
+    if (!ok) log(`  toggle ${i + 1} (${immediate ? 'immediate' : 'awaited'}): ${problems.join('; ')}`)
   }
   const windows = raceNotes.filter((n) => n.race && n.race.toggleMs > 0).map((n) => n.race.toggleMs)
   run.rule(
     `toggle off while playing ${TOGGLES} times, each followed by a Play that starts`,
     racesOk === TOGGLES,
-    `${racesOk}/${TOGGLES} started and advanced · ${windows.length} Plays issued while the toggle was in flight (reopen ${windows.length ? `${Math.min(...windows)}-${Math.max(...windows)}` : 'n/a'} ms)`
+    `${racesOk}/${TOGGLES} engaged before, started and advanced, and re-engaged after · ${windows.length} Plays issued while the toggle was in flight (reopen ${windows.length ? `${Math.min(...windows)}-${Math.max(...windows)}` : 'n/a'} ms)`
   )
   run.note('races', raceNotes)
   const engagedAfterRaces = await hook.view()
@@ -440,25 +466,34 @@ const SAME = 'String(globalThis.__psRun)'
   await until(() => dev.val('__test.screen'), (screen) => screen === 'catalog' || screen === 'library' || screen !== 'player', { timeoutMs: 15000 })
   const opened16 = await openSong(SIXTEEN)
   run.rule('the sixteen-lane song opens on the native engine', /native/.test(String(opened16.marks.kind)), `kind ${opened16.marks.kind}`)
+  // The lane count is what the backend reports, not what the staging script meant to write.
+  const lanes16 = Number(await dev.val('__test.backend.getTrackStates().length'))
+  run.rule('the backend reports 16 lanes for the sixteen-lane song', lanes16 === 16, `${lanes16} lanes`)
   await quiet('sixteen')
   await dev.ev(`__test.backend.setPitchTempo(0, ${TEMPO})`)
-  await until(() => dev.val('__test.backend.capabilities && __test.backend.capabilities.seek'), (ok) => ok === true || ok === 'true', { timeoutMs: 60000, everyMs: 500 })
+  const seekable = await until(() => dev.val('__test.backend.capabilities && __test.backend.capabilities.seek'), (ok) => ok === true || ok === 'true', { timeoutMs: 60000, everyMs: 500 })
+  run.rule('the tempo change settled (the backend can seek again)', seekable.ok, `capabilities.seek ${seekable.value}`)
+  if (!seekable.ok) return finish(stop(EXIT.FAIL, 'the tempo change never settled'))
   await hook.play()
   const view16 = await until(() => hook.view(), (v) => v && v.engaged === true, { timeoutMs: 20000 })
   run.rule('the monitor is engaged on the sixteen-lane song', view16.ok, JSON.stringify(view16.value))
   await quiet('sixteen playing')
-  const host0 = await (async () => { await sleep(10000); return hook.songHost() })()
+  await sleep(10000)
+  const host0 = await hook.songHost()
   await sleep(120000)
   const host1 = await hook.songHost()
+  await quiet('sixteen after two minutes')
   const m3 = noNewXruns(host0, host1)
   const transport16 = await hook.transport()
-  run.rule(`M3: no new xruns, 16 lanes at tempo x${TEMPO}`, m3.ok && transport16.playing === true, `${m3.reason} · state ${host1 && host1.state} · rate ${host1 && host1.playbackRate}`)
-  run.note('m3', { before: host0, after: host1, lanes: songs[1].lanes, tempo: TEMPO })
+  const rateOk = Boolean(host0 && host1 && Math.abs(host0.playbackRate - TEMPO) < 0.01 && Math.abs(host1.playbackRate - TEMPO) < 0.01)
+  run.rule(`M3: the song host really runs at tempo x${TEMPO}`, rateOk, `playbackRate ${host0 && host0.playbackRate} -> ${host1 && host1.playbackRate}`)
+  run.rule(`M3: no new xruns, 16 lanes at tempo x${TEMPO}`, m3.ok && transport16.playing === true && view16.ok && rateOk && lanes16 === 16, `${m3.reason} · state ${host1 && host1.state} · playing ${transport16.playing}`)
+  run.note('m3', { before: host0, after: host1, lanes: lanes16, tempo: TEMPO })
 
   /* ---- Training afterwards opens its mic ------------------------------------ */
   await hook.pause()
   const training = await hook.trainingMic(3000)
-  run.rule("Training's microphone opens (the monitor lets go first)", training.ok, JSON.stringify(training))
+  run.rule("Training's own microphone opens after the monitor and delivers audio windows", training.ok === true && training.windows > 0, JSON.stringify(training))
   const afterTraining = await hook.view()
   run.rule('the monitor is released while Training holds the input', afterTraining.engaged === false, JSON.stringify(afterTraining))
   const playback2 = await hook.verifyPlaybackSession()
@@ -484,6 +519,13 @@ const SAME = 'String(globalThis.__psRun)'
 
   await hook.pause()
   return finish(null)
+  } catch (error) {
+    // Every way out goes through finish(): receipt, the monitor off and the gain back. A silence
+    // failure is a verdict (FAIL); anything else is a harness error (ERROR).
+    const quietFailure = error && error.quietFailure === true
+    run.rule(quietFailure ? 'silent throughout' : 'the driver ran without a harness error', false, String((error && error.stack) || error).split('\n').slice(0, 3).join(' | '))
+    return finish(stop(quietFailure ? EXIT.FAIL : EXIT.ERROR, quietFailure ? error.message : `harness error: ${error && error.message}`))
+  }
 
   function finish(forced) {
     const code = run.finish()
@@ -491,9 +533,23 @@ const SAME = 'String(globalThis.__psRun)'
     return cleanup(final)
   }
   async function cleanup(final) {
-    // Hand the test bundle back as found: the monitor gain and the playback preference.
-    try { if (hook && gainBefore !== undefined && gainBefore !== null) await hook.setGain(gainBefore, true) } catch {}
-    try { if (nativeBefore !== undefined) await dev.val(`__ps.setNative(${nativeBefore ? 'true' : 'false'}).then(() => 1)`) } catch {}
+    // Hand the test bundle back as found. The monitor goes OFF first and is confirmed off; only then
+    // is its gain restored, so a restored gain can never meet a monitor that is still able to engage.
+    // With a microphone prompt pending (leavePending) nothing is touched: the gain stays at -36 dB.
+    const bounded = (promise, ms) => Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error('timed out')), ms))])
+    let monitorOff = false
+    if (hook && !leavePending) {
+      try {
+        await bounded(hook.setEnabled(false, false), 30000)
+        monitorOff = (await bounded(hook.status(), 10000)).running === false
+      } catch {}
+    }
+    if (hook && monitorOff && gainBefore !== undefined && gainBefore !== null) {
+      try { await hook.setGain(gainBefore, true) } catch {}
+    } else if (hook && gainBefore !== undefined) {
+      log(`monitor gain left at its minimum (${leavePending ? 'an engage is pending on the prompt' : 'the monitor could not be confirmed off'})`)
+    }
+    try { if (!leavePending && nativeBefore !== undefined) await dev.val(`__ps.setNative(${nativeBefore ? 'true' : 'false'}).then(() => 1)`) } catch {}
     try { await dev.detach() } catch {}
     process.exitCode = final
     return final

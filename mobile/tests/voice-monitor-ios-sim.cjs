@@ -53,7 +53,9 @@ const languages = (process.env.VM_LANGUAGES || 'en,ru').split(',')
 
 const repoRoot = path.resolve(__dirname, '..', '..')
 const mobileRoot = path.resolve(__dirname, '..')
-const receiptDir = process.env.VM_RECEIPTS || path.join(repoRoot, 'build', 'p5-sim-run')
+// Under mobile/build/, which git ignores: screenshots and route facts are private evidence.
+const scratchRoot = path.join(mobileRoot, 'build', 'voice-monitor')
+const receiptDir = process.env.VM_RECEIPTS || path.join(scratchRoot, 'sim')
 const BUNDLE = 'io.s-dev.singz'
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -87,7 +89,7 @@ const bootedHere = () => {
   defaults('write', BUNDLE, 'RCT_jsLocation', `localhost:${port}`)
 
   const { stageMonitorSongs, SIX } = require('./voice-monitor/songs.cjs')
-  const [six] = stageMonitorSongs(mobileRoot, path.join(repoRoot, 'build', 'p5-sim-songs'))
+  const [six] = stageMonitorSongs(mobileRoot, path.join(scratchRoot, 'songs-sim'))
   let seeded = false
   let nativeBefore
 
@@ -162,6 +164,12 @@ const bootedHere = () => {
     await hook.mute()
     const quiet = silent(await hook.silence(), await hook.view())
     run.rule(`[${lang}] quiet: master 0 and the monitor at its minimum`, quiet.ok, quiet.reason)
+    if (!quiet.ok) {
+      // Never go on to a Play with a song that is not silent.
+      log('  not silent: stopping before any Play')
+      await hook.mute()
+      break
+    }
 
     // The route as the module reads it, then as the controller shows it: BEFORE any tap.
     const route = await hook.routeFacts()
@@ -208,6 +216,11 @@ const bootedHere = () => {
     const quietPlaying = silent(await hook.silence(), await hook.view())
     run.rule(`[${lang}] quiet while playing`, quietPlaying.ok, quietPlaying.reason)
     await hook.pause()
+    if (!quietPlaying.ok) {
+      await hook.mute()
+      log('  not silent while playing: stopping')
+      break
+    }
     await hook.setEnabled(false, false) // the saved choice back to off
     await back()
 

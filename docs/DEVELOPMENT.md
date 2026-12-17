@@ -853,7 +853,7 @@ precondition with exit 11, visibly, and never passes), and a Debug build
 installed under its own bundle id (`IOS_BUNDLE_ID`, built with
 `PRODUCT_BUNDLE_IDENTIFIER=<id>`; it refuses SingZ's own id, so the installed
 app is never replaced), with Metro from this worktree on `METRO_PORT` reachable
-from the phone. A fresh install needs a person to tap Allow on the Local Network
+from the phone, and the phone unlocked and awake for the whole run. A fresh install needs a person to tap Allow on the Local Network
 prompt, then on the microphone prompt (both exit 12; run again after each). The
 runs are silent: song master 0, monitor at its minimum, and the voice peak is read
 before gain. The hooks they use (`__test.voiceMonitor`) exist in Debug bundles
