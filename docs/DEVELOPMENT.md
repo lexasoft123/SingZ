@@ -842,6 +842,24 @@ npm test
 These generators use the root build dependencies and write ignored outputs in
 this worktree; installing the mobile app dependencies is not required.
 
+The iOS "Hear my voice" drivers (ADR 0020) are not part of any of these; they
+need a simulator or a phone. `mobile/tests/voice-monitor-ios-sim.cjs` needs a
+simulator you booted yourself (`SIM_UDID`) and Metro from this worktree on a free
+port (`METRO_PORT`); it drives the hidden, speaker-refused and legacy-song rows
+and never opens a capture (a simulator has no input).
+`mobile/tests/voice-monitor-ios-device.cjs` needs one dedicated test iPhone
+(`IOS_DEVICE`), **a wired headset plugged in** (without one it stops at its
+precondition with exit 11, visibly, and never passes), and a Debug build
+installed under its own bundle id (`IOS_BUNDLE_ID`, built with
+`PRODUCT_BUNDLE_IDENTIFIER=<id>`; it refuses SingZ's own id, so the installed
+app is never replaced), with Metro from this worktree on `METRO_PORT` reachable
+from the phone. A fresh install needs a person to tap Allow on the Local Network
+prompt, then on the microphone prompt (both exit 12; run again after each). The
+runs are silent: song master 0, monitor at its minimum, and the voice peak is read
+before gain. The hooks they use (`__test.voiceMonitor`) exist in Debug bundles
+only; the shipping flags stay off. Exit codes: 10 phone locked, 11 no wired
+headset, 12 waiting for Allow.
+
 The three-language agreement fixtures under `tests/shared/` are read by more
 than one of these at once — `native-playback-bridge-manifest.json` by jest,
 vitest and ctest; `native-playback-agreement-cases.json` and
