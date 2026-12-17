@@ -55,6 +55,7 @@ static NSDictionary* lastEvent;
 
 @interface VoiceMonitor : RCTEventEmitter
 - (void)startObserving;
+- (void)routeFacts:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject;
 - (void)setMonitorLease:(BOOL)held resolver:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject;
 - (void)begin:(NSNumber*)gainDb generation:(NSNumber*)generation
      resolver:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject;
@@ -283,6 +284,59 @@ void testLease() {
   });
 }
 
+void testInvalidateLease() {
+  dispatch_sync(SingzPlaybackControlQueue(), ^{
+    auto* monitor = [[VoiceMonitor alloc] init];
+    setHeld(monitor, YES);
+    CHECK(SingzPlaybackMonitorLeaseHeld());
+    [monitor invalidate];
+    CHECK(!SingzPlaybackMonitorLeaseHeld());
+  });
+}
+
+void testPortMapping() {
+  dispatch_sync(SingzPlaybackControlQueue(), ^{
+    setSession(false);
+    auto* monitor = [[VoiceMonitor alloc] init];
+    const auto checkRefusal = [&](NSString* label, NSString* expected) {
+      __block NSDictionary* facts;
+      [monitor routeFacts:^(id value) { facts = value; } rejecter:unexpectedReject()];
+      NSString* refusal = facts[@"refusal"];
+      if (![refusal isEqualToString:expected]) {
+        std::fprintf(stderr, "%s: expected refusal '%s', got '%s'\n",
+                     label.UTF8String, expected.UTF8String, refusal.UTF8String ?: "<missing>");
+        std::exit(1);
+      }
+    };
+
+    const struct { AVAudioSessionPort port; NSString* refusal; } cases[] = {
+        {AVAudioSessionPortHeadphones, @""},
+        {AVAudioSessionPortHeadsetMic, @""},
+        {AVAudioSessionPortLineOut, @""},
+        {AVAudioSessionPortUSBAudio, @""},
+        {AVAudioSessionPortBuiltInSpeaker, @"route-speaker"},
+        {AVAudioSessionPortBuiltInReceiver, @"route-speaker"},
+        {AVAudioSessionPortBluetoothA2DP, @"route-bluetooth"},
+        {AVAudioSessionPortBluetoothHFP, @"route-bluetooth"},
+        {AVAudioSessionPortBluetoothLE, @"route-bluetooth"},
+        {AVAudioSessionPortAirPlay, @"route-wireless"},
+        {AVAudioSessionPortCarAudio, @"route-car"},
+        {AVAudioSessionPortHDMI, @"route-unknown"},
+        {@"UnrecognizedPort", @"route-unknown"},
+    };
+    for (const auto& test : cases) {
+      setRoute(test.port, @"output");
+      checkRefusal(test.port, test.refusal);
+    }
+
+    setRoute(AVAudioSessionPortHeadphones, @"wired");
+    auto* route = AVAudioSession.sharedInstance.currentRoute;
+    route.outputs = [route.outputs arrayByAddingObject:port(AVAudioSessionPortUSBAudio, @"usb")];
+    checkRefusal(@"two outputs", @"route-unknown");
+    [monitor invalidate];
+  });
+}
+
 void testRoute(FakeOutput& output) {
   auto& capture = sharedVoiceMonitorCapture();
   auto& service = sharedAudioService();
@@ -358,6 +412,8 @@ int main(int argc, char** argv) {
     run("playback", testPlayback);
     run("monitor", testMonitor);
     run("lease", testLease);
+    run("invalidate", testInvalidateLease);
+    run("ports", testPortMapping);
     run("route", [&] { testRoute(*output); });
     sharedAudioService().shutdown();
   }

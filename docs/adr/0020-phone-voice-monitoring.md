@@ -238,13 +238,13 @@ Published figures (none is ours; all need a device to confirm):
    issued. Engage: release the song's native generation and park the shared
    output; the coordinator sets the session and takes the lease; inside the
    coordinator's capture step, after the lease
-   (`mobile/src/ios-audio-input-session.ts:435-457`), the service inventory is
+   (`mobile/src/ios-audio-input-session.ts:386-406`), the service inventory is
    refreshed (iOS lists an input only once one is active,
    `audio_host_ios.mm:314`; precedent `NativePlaybackBridgeSupport.mm:1254-1257`)
    and the monitor begins; the song is prepared again at the same position
    and plays if it was playing. Release mirrors it: release the generation and
    park; end the monitor first; then release the lease and restore the
-   playback session; prepare again. The existing moved-route retry does not cover this
+   playback session (`ios-audio-input-session.ts:435-457`); prepare again. The existing moved-route retry does not cover this
    (facts), so the playback coordinator gains one small explicit entry,
    "reopen around a session change", built from the release and prepare steps
    it already has. It is the only edit to `mobile/src/playback/native.ts` and
