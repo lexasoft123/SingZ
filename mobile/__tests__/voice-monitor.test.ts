@@ -7,6 +7,7 @@ import {
 import type { PlaybackBackend } from '../src/playback/backend'
 import {
   VOICE_MONITOR_IDLE_POLL_MS,
+  VOICE_MONITOR_INFLIGHT_WAIT_MS,
   VOICE_MONITOR_LEVEL_INTERVAL_MS,
   VOICE_MONITOR_STATUS_POLL_MS,
   VoiceMonitorController,
@@ -1114,6 +1115,30 @@ describe('VoiceMonitorController: the status poll and the session changes', () =
     expect(r.since(mark)).not.toContain('host:release-generation')
     r.module.statusGate = null
     inFlight.open()
+    await releasing
+    await settle()
+    expect(r.since(mark)).toContain('host:release-generation')
+    expect(r.leaseHeld()).toBe(false)
+    expect(r.host.statusWhileParked).toBe(0)
+  })
+
+  it('a read that never settles holds the release back only for the bound, then lets it run', async () => {
+    const r = await trackedEngaged({ statusPollMs: 25 })
+    r.controller.subscribe(() => undefined)
+    // A dropped bridge promise: this read never comes back.
+    r.module.statusGate = new Promise<void>(() => undefined)
+    jest.advanceTimersByTime(25)
+    await settle()
+    expect(statusReads(r)).toBeGreaterThan(0)
+    r.module.statusGate = null
+    const mark = r.calls.length
+    const releasing = r.controller.setEnabled(false, true)
+    await settle()
+    jest.advanceTimersByTime(VOICE_MONITOR_INFLIGHT_WAIT_MS - 1)
+    await settle()
+    expect(r.since(mark)).not.toContain('host:release-generation')
+    jest.advanceTimersByTime(1)
+    await settle()
     await releasing
     await settle()
     expect(r.since(mark)).toContain('host:release-generation')

@@ -51,6 +51,10 @@ export const VOICE_MONITOR_STATUS_POLL_MS = 25
 /** With no listener (the sheet is closed) nobody watches the meter: the poll that
  * still notices a monitor the module ended runs at about 1 Hz. */
 export const VOICE_MONITOR_IDLE_POLL_MS = 1000
+/** How long a session change waits for a status read already in flight. A read
+ * that never comes back (a dropped bridge promise) must not wedge the queue, and
+ * Play and the Training mic with it; no new read starts during the change. */
+export const VOICE_MONITOR_INFLIGHT_WAIT_MS = 500
 
 /** What the controller needs of the song it monitors beside. */
 export interface VoiceMonitorSong {
@@ -469,7 +473,7 @@ export class VoiceMonitorController implements VoiceMonitorUi, VoiceMonitorPlaye
     if (this.gainTimer !== null) this.gainPendingAfterReopen = true
     this.stopPolling()
     try {
-      await this.pollInflight
+      await this.settleInflightRead()
       await reopen.call(song!.backend, change)
     } finally {
       this.reopening--
@@ -740,6 +744,27 @@ export class VoiceMonitorController implements VoiceMonitorUi, VoiceMonitorPlaye
     this.pollTimer = null
     if (this.gainTimer !== null) clearTimeout(this.gainTimer)
     this.gainTimer = null
+  }
+
+  /** Waits for a read in flight, at most VOICE_MONITOR_INFLIGHT_WAIT_MS. One that
+   * never settles is abandoned: its late answer is dropped by the generation check,
+   * and the meter is free to read again. */
+  private async settleInflightRead(): Promise<void> {
+    const inflight = this.pollInflight
+    if (inflight === null) return
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const settled = await Promise.race([
+      inflight.then(() => true),
+      new Promise<boolean>(resolve => {
+        timer = setTimeout(() => resolve(false), VOICE_MONITOR_INFLIGHT_WAIT_MS)
+      }),
+    ])
+    if (timer !== null) clearTimeout(timer)
+    if (!settled && this.pollInflight === inflight) {
+      log('voice-monitor', 'status read did not settle; going on without it', 'warn')
+      this.pollInflight = null
+      this.polling = false
+    }
   }
 
   private pollOnce(): Promise<void> {
