@@ -25,7 +25,16 @@ struct SingzPlaybackAudioSessionIntent {
   std::vector<uint32_t> outputChannels;
   double sampleRate{0.0};
   uint32_t maximumFrames{0};
+  bool monitor{false};
 };
+
+// Exact capture options from zCore's iOS lease policy, also used by the
+// Foundation-only verification runner.
+inline constexpr uint64_t kSingzMonitorCaptureOptions = 108;
+
+dispatch_queue_t SingzPlaybackControlQueue();
+bool SingzPlaybackMonitorLeaseHeld() noexcept;
+void SingzSetPlaybackMonitorLease(bool held) noexcept;
 
 // Small value snapshot used by the Foundation-only policy runner. The iOS
 // adapter fills it after category activation; tests never need a live device.
@@ -66,9 +75,9 @@ SingzPlaybackAudioSessionResult SingzVerifyPlaybackAudioSession(
     const SingzPlaybackAudioSessionIntent& intent,
     SingzPlaybackAudioSessionSnapshot snapshot);
 
-// iOS-only adapter: preflights the exact prepared generation, applies
-// playback/default/options=0, activates AVAudioSession, then verifies the
-// active route against the captured prepare intent. It never opens RemoteIO.
+// iOS-only adapter: preflights the exact prepared generation and verifies the
+// active route. The playback intent first applies and activates the playback
+// session. With the monitor lease held, the capture session is verify-only.
 SingzPlaybackAudioSessionResult SingzConfigurePlaybackAudioSession(
     uint64_t requestedGeneration, uint64_t currentGeneration,
     uint64_t cancelledThrough, singz::NativePlaybackState state,

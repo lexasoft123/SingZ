@@ -150,6 +150,9 @@ jobs:
       - name: Test native playback bridge schemas
         run: node scripts/with-native-build-lock.mjs --owner ios-canary-schema -- bash mobile/scripts/test-native-playback-bridge-schema.sh
 
+      - name: Test voice monitor session policy
+        run: node scripts/with-native-build-lock.mjs --owner ios-canary-voice-monitor -- bash mobile/scripts/test-voice-monitor-session-policy.sh
+
       - name: Compile component for device arm64
         working-directory: mobile/ios
         run: |
