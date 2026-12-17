@@ -67,7 +67,8 @@ Shared code:
 - The take writer is `native/electron/take_writer.{h,cpp}` (not
   `native/playback/`), so it is desktop-addon code today.
 
-Duplex on the song's own host is blocked outside zCore:
+Duplex on the song's own host is blocked outside zCore (and on iOS also
+inside it, by the duplex format check: see "Gate result"):
 
 - The song open requires `opened.format.inputChannels == 0`
   (`native/playback/native_playback_session.cpp:7346`).
@@ -103,7 +104,7 @@ iOS:
   to start when the current snapshot differs (`:600-602`, `:622-624`,
   `:637-639`, `:816-822`). The comparison covers category, mode, options, the
   input route **and the input lease** (active, token, route generations,
-  `audio_host_ios_helpers.cpp:322-341`). So any category change and any lease
+  `audio_host_ios_helpers.cpp:322-347`). So any category change and any lease
   acquire or release after the host opened makes its next start fail, whatever
   the rate or device. A route-change notification is also terminal for a
   running host (`audio_host_ios_helpers.cpp:107-108`; observer at
@@ -157,12 +158,12 @@ Android:
 
 Published figures (none is ours; all need a device to confirm):
 
-- Wired Lightning earphones, mic to ear: 16 ms; first-generation AirPods over
-  HFP: 192 ms ([Hearing Review, 2017](https://hearingreview.com/2017/09/can-apple-airpods-used-hearing-aids/), vendor test).
-- Android, 20 most popular phones, wired round trip: 39 ms average
+- EarPods, mic to ear: 16 ms; AirPods using their own mic: 192 ms
+  ([Hearing Review, 2017](https://hearingreview.com/2017/09/can-apple-airpods-used-hearing-aids/)).
+- Android round-trip latency, 20 most popular phones: 39 ms average
   ([Android Developers Blog, 2021](https://android-developers.googleblog.com/2021/03/an-update-on-androids-audio-latency.html)).
-- Bluetooth output alone: 155-215 ms on iOS
-  ([Apple forum thread 679274](https://developer.apple.com/forums/thread/679274)),
+- Bluetooth output alone: 155-220 ms for one pair of AirPods 2 on an iPhone 12
+  mini ([Apple forum thread 679274](https://developer.apple.com/forums/thread/679274));
   244-484 ms on four Android phones
   ([SoundGuys, 2021](https://www.soundguys.com/android-bluetooth-latency-22732/)).
 
@@ -170,7 +171,7 @@ Published figures (none is ours; all need a device to confirm):
 
 | Option | For | Against |
 |---|---|---|
-| (A) Duplex on the song host (RemoteIO bus 1, Oboe matched input) | One clock, lowest delay | Edits `native_playback_session.cpp:7346`, the service route and a new leaf: three files this work must not disturb (open PRs #183, #190; desktop semantics). The mic opens with every song. **Rejected for now; kept as gated package 8** |
+| (A) Duplex on the song host (RemoteIO bus 1, Oboe matched input) | One clock, lowest delay | Edits `native_playback_session.cpp:7346`, the service route and a new leaf: three files this work must not disturb (open PRs #183, #190; desktop semantics). The mic opens with every song. On iOS zCore's duplex format check also refuses the open ("Gate result"). **Rejected for now; kept as gated package 8** |
 | (B) Separate input stream into `VoiceMonitorCapture`, mixed by `CommonVoiceMonitor` | The desktop mechanism; no edit to the session, the service or zCore; both phones stamp input and output on one clock (facts above); drift correction is tested on fake clocks | Adds the queue floor: about 16-21 ms at a 256-frame period before converter delay. **Chosen** |
 | (C) App-owned RemoteIO input injected through the backend factory | Frees the iOS session options from zCore's lease check | A second real-time capture implementation beside zCore's 490 lines. **Rejected** |
 | (S1) iOS session = today's capture set, exactly | The only set zCore's lease accepts; already shipped for training; brings the 5 ms buffer and its restore | Keeps HFP, A2DP, AirPlay and `defaultToSpeaker` enabled while monitoring. **Chosen**, with the route gate below |
@@ -234,12 +235,16 @@ Published figures (none is ours; all need a device to confirm):
    This holds even when rate and device are unchanged, because the host
    refuses to start against a different session snapshot (facts). The step is
    serialized and runs before Play or after a pause the controller itself
-   issued: release the song's native generation and park the shared output;
-   change the session and lease through the coordinator; refresh the service
-   inventory (iOS lists an input only once one is active,
-   `audio_host_ios.mm:314`; precedent `NativePlaybackBridgeSupport.mm:1254-1257`);
-   start or end the monitor; prepare the song again at the same position;
-   play if it was playing. The existing moved-route retry does not cover this
+   issued. Engage: release the song's native generation and park the shared
+   output; the coordinator sets the session and takes the lease; inside the
+   coordinator's capture step, after the lease
+   (`mobile/src/ios-audio-input-session.ts:435-457`), the service inventory is
+   refreshed (iOS lists an input only once one is active,
+   `audio_host_ios.mm:314`; precedent `NativePlaybackBridgeSupport.mm:1254-1257`)
+   and the monitor begins; the song is prepared again at the same position
+   and plays if it was playing. Release mirrors it: release the generation and
+   park; end the monitor first; then release the lease and restore the
+   playback session; prepare again. The existing moved-route retry does not cover this
    (facts), so the playback coordinator gains one small explicit entry,
    "reopen around a session change", built from the release and prepare steps
    it already has. It is the only edit to `mobile/src/playback/native.ts` and
@@ -348,9 +353,8 @@ unexplained, one RemoteIO for both directions (the song host opened with the
 leased input, voice copied from `block.input` in the same callback) was drafted
 as the fallback. On the device it does not open: zCore's duplex path rejects
 the input format before initializing. That is a zCore check, not a proven
-hardware limit, but lifting it is a zCore change (a submodule commit this
-session's review gate cannot cover, a push to the zCore repository and a pin
-conflict with the unpushed cover-art pin), and it would also need edits to the
+hardware limit, but lifting it is a zCore change (a submodule change, then a
+zCore release and a pin bump here), and it would also need edits to the
 service and the session core. Duplex stays what option A says: a later, gated
 package, now known to need zCore work first.
 
@@ -367,7 +371,7 @@ only the UI states and the route refusal (see "Tests" and "Merge evidence").
   available.
 - **Later, separate record:** takes on phones.
 
-Packages (details in the work plan handed to the workers):
+Packages:
 
 | # | Content | PR |
 |---|---|---|
@@ -376,7 +380,7 @@ Packages (details in the work plan handed to the workers):
 | 2 | iOS bridge and session intent (two units; its gate passed on a device) | 1 |
 | 3 | Controller, preference, lease-only entry, reopen around a session change | 1 |
 | 4 | UI, strings in 15 locales, purpose strings | 1 |
-| 5 | Device driver on a test iPhone, simulator UI driver, assisted checks, flag on | 1 |
+| 5 | Device driver on a test iPhone, simulator UI driver, assisted checks; the flag turns on in a follow-up commit after those checks | 1 |
 | 6 | Android bridge | 2 |
 | 7 | Android controller wiring | 2 |
 | 8 | Direct path on the song host, only if the delay gate fails; on iOS it needs package 9-style zCore work first | gated |
@@ -424,7 +428,8 @@ of the song output and 0017 holds as written.
   buffer. Song level, tone or CPU may differ from the off state; M3 and the
   device check measure it. With the switch off nothing differs.
 - Toggling mid-song on iOS costs one audible gap the length of a song prepare.
-- The iOS mic indicator is lit only while the monitor is engaged.
+- The iOS mic indicator should be lit only while the monitor is engaged
+  (unverified, risk 7).
 - The desktop classifier marks wired phone routes "delayed" and adds a
   virtual-route warning (`voice_monitor_client.cpp:170-172`, `:206-210`). The
   phone UI ignores both and shows its own route line and the ms figure.
@@ -440,7 +445,8 @@ of the song output and 0017 holds as written.
    but the device check must show the song stays in the headset. If not: package 9.
 3. **Measurement mode may lower the song level.** Device check; a level trim
    under monitoring is the fix, not a mode change (the lease forbids it).
-4. **Queue delay.** If M2 fails, package 8 edits the files this record avoided.
+4. **Queue delay.** If M2 fails, package 8 edits the files this record avoided,
+   and on iOS it first needs zCore's duplex format check changed ("Gate result").
 5. **Android is unrun.** Silent VoicePerformance on some devices (research,
    Honor and MediaTek) is unhandled until a device run.
 6. **Lightning.** The iPhone available for the device run is USB-C. The
@@ -451,12 +457,14 @@ of the song output and 0017 holds as written.
 
 ## Tests
 
-Each has a negative control named in the package plan.
+Each has a negative control: a deliberate reversal that makes it fail.
 
 - Route policy table: every port kind to its reason (`ctest`, host).
-- Re-admission: on a fake backend, a reopen onto a built-in output with the
-  veto set renders zero voice frames and reports the reason; the same test
-  without the veto shows today's `admit` letting the voice through.
+- Re-admission: on a fake backend whose inventory still lists the previous
+  output UID (otherwise the service's lost-output guard fires first), a reopen
+  onto a built-in output with the veto set renders zero voice frames and
+  reports the reason; the same test without the veto shows today's `admit`
+  letting the voice through.
 - Desktop unchanged: `voice_monitor_client_tests`, `voice_monitor_source_tests`,
   `voice_monitor_client_clock_tests`, `voice_monitor_waveform_tests` and
   `tests/tooling/voice-monitor-rt-include.test.cjs` pass with no existing case
