@@ -819,8 +819,9 @@ on-screen clock remains compact.
 
 | command | covers |
 |---|---|
-| `npm test` | vitest: the desktop unit suites **and** `tests/roundtrip/` — the real `gdriveSync` writing to a fake Drive and the real phone code reading it back out of the same store |
+| `npm test` | tooling tests, then vitest: the desktop unit suites **and** `tests/roundtrip/` — the real `gdriveSync` writing to a fake Drive and the real phone code reading it back out of the same store |
 | `npm run typecheck` | node + web configs, plus `tsconfig.tests.json` over `tests/shared/` (the harness both roots import — vitest transpiles without typechecking, so nothing else checks it) |
+| `scripts/ci/linux-package.sh` (`installed-test` stage) | Box package launch, audio host, CEC, retained recovery, smoke, customer journey, lyrics, catalog metadata and microphone persistence drivers; Linux-only drivers retain their platform guards |
 | `node tests/e2e/capture-artifact-rebuild.cjs` | corrupts the ignored current capture artifact, proves the builder detects/repairs it, and restores the original bytes if repair fails |
 | `cd mobile && npx jest` | the phone's Drive protocol, offline fallbacks, ✓ rule and log |
 | `cd mobile/android && ./gradlew :app:testDebugUnitTest` | Kotlin's half of the shared cache-currency table |
@@ -980,6 +981,8 @@ Rules learned the hard way:
 | `SINGZ_SYNC_DEBOUNCE_MS` | shrink the 4 s coalescing window so a driver need not wait for it |
 | `SINGZ_GDRIVE_CONFIG` | JSON OAuth config — point the app at a fake Drive (`tests/shared/fake-drive-http.ts`) |
 | `SINGZ_USERDATA_DIR` | isolate userData and sessionData (drivers sharing the default SingZ profile crash each other); bypass profile migration |
+| `SINGZ_E2E_PRIVATE_DISPLAY=1` | confirms the Box package identity driver's screenshot runs on a private virtual display; it briefly shows the otherwise hidden test window for capture |
+| `SINGZ_BOX_E2E_DRIVERLESS=1` | lets Linux Box playback drivers check advancing native producer frames when no output presentation clock exists; physical-output qualification still requires the audible clock |
 | `SINGZ_MODELS_DIR` | relocate the shared model cache |
 | `SINGZ_PACK_DIR` | relocate the GPU pack install dir |
 | `SINGZ_GPU_PACK_URL` | pack download URL (point at a local http server) |
