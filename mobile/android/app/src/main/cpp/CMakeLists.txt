@@ -195,6 +195,7 @@ target_link_options(singzcore PRIVATE "LINKER:--exclude-libs,ALL")
 target_compile_definitions(singzcore PRIVATE _FILE_OFFSET_BITS=64)
 target_link_libraries(singzcore PRIVATE
     SingZ::native_playback_session
+    singz_voice_monitor_client
     SingZ::zdsp_runtime
     SingZ::zdsp_analysis
     SingZ::zcore_ml

@@ -893,6 +893,11 @@ if(SINGZ_CORE_TESTS)
   target_link_libraries(microphone_mix_tests PRIVATE singz_microphone_mix Threads::Threads)
   add_test(NAME microphone_mix_tests COMMAND microphone_mix_tests)
 
+  add_executable(phone_monitor_policy_tests tests/native/phone_monitor_policy_tests.cpp)
+  target_compile_features(phone_monitor_policy_tests PRIVATE cxx_std_20)
+  target_include_directories(phone_monitor_policy_tests PRIVATE "${SINGZ_REPO_ROOT}")
+  add_test(NAME phone_monitor_policy_tests COMMAND phone_monitor_policy_tests)
+
   add_executable(voice_monitor_client_tests tests/native/voice_monitor_client_tests.cpp native/playback/shared_audio_service.cpp
     "${ZCORE_ROOT}/zdsp/tests/allocation_trap.cpp")
   target_compile_features(voice_monitor_client_tests PRIVATE cxx_std_20)

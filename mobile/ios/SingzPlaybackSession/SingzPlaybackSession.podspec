@@ -8,16 +8,19 @@ Pod::Spec.new do |s|
   s.platforms    = { :ios => '15.1' }
   s.source       = { :path => '.' }
 
-  # Exact generated copy of CMake's singz_native_playback_session target plus
-  # its one callback declaration. The callback definition remains owned by
-  # SingzDspRuntime, so the final app has one definition of every symbol.
+  # Generated playback session and monitor sources, with routing supplied by
+  # SingzCore and the playback callback definition supplied by SingzDspRuntime.
   s.source_files = 'native/playback/*.{h,cpp}'
   s.public_header_files = 'native/playback/native_playback_session.h',
                           'native/playback/native_playback_graph_document.h',
                           'native/playback/playback_cue_plan.h',
                           'native/playback/shared_audio_service.h',
+                          'native/playback/output_callback_diagnostics.h',
                           'native/playback/training_pcm_mixer.h',
-                          'native/playback/preview_click_mixer.h'
+                          'native/playback/preview_click_mixer.h',
+                          'native/playback/phone_monitor_policy.h',
+                          'native/playback/voice_monitor_client.h',
+                          'native/playback/voice_monitor_source.h'
   s.header_mappings_dir = 'native/playback'
   s.preserve_paths = 'signalsmith/**/*'
   s.resource_bundles = {
