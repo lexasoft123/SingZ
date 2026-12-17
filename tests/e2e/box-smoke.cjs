@@ -6,6 +6,7 @@ const path = require('node:path')
 const crypto = require('node:crypto')
 const { pathToFileURL } = require('node:url')
 const { _electron } = require('playwright-core')
+const { playbackAdvanced } = require('../shared/box-playback-progress.cjs')
 
 const root = path.resolve(__dirname, '../..')
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'singz-box-smoke-'))
@@ -17,7 +18,9 @@ for (const dir of [userData, library, models, pack]) fs.mkdirSync(dir, { recursi
 fs.writeFileSync(path.join(userData, 'settings.json'), JSON.stringify({ projectsRoot: library, language: 'en' }, null, 2), { mode: 0o600 })
 fs.writeFileSync(path.join(userData, 'box-state.json'), JSON.stringify({ version: 1, preferences: { setupComplete: true, safeAreaPercent: 0, language: 'en' }, queue: [] }), { mode: 0o600 })
 
-function silentWav(seconds = 30) {
+// Software-rendered 4K CI can spend longer than 30 seconds in the mixer
+// journey; keep playback alive until the subsequent idle-controls check.
+function silentWav(seconds = 180) {
   const rate = 48000
   const frames = seconds * rate
   const bytes = Buffer.alloc(44 + frames * 4)
@@ -116,8 +119,8 @@ let app = null
   if (process.env.BOX_SHOT_DIR) await page.screenshot({ path: path.join(process.env.BOX_SHOT_DIR, 'songs.png') })
   check(headers.slice(0, 6).join('|') === 'Artist|Song|Key|BPM|Vocal range|Time', 'catalog keeps artist-first compact columns')
   check(await page.locator('.box-song-row').count() === 2, 'real isolated catalog lists both projects')
-  await page.waitForFunction(() => Array.from(document.querySelectorAll('.box-song-row .box-time')).every(cell => cell.textContent === '0:30'), null, { timeout: 30000 })
-  check(true, 'catalog shows each song time (30 s fixture) from the stem headers before any song is opened')
+  await page.waitForFunction(() => Array.from(document.querySelectorAll('.box-song-row .box-time')).every(cell => cell.textContent === '3:00'), null, { timeout: 30000 })
+  check(true, 'catalog shows each song time (180 s fixture) from the stem headers before any song is opened')
 
   await watchdog.run('catalog Settings returns without opening a song', 60, async () => {
     await page.getByRole('button', { name: 'Settings', exact: true }).click()
@@ -182,7 +185,6 @@ let app = null
     check(before.state === 'running' && before.transportState === 'playing', 'Settings journey starts with playing, running playback')
     check(typeof before.generation === 'string' && before.generation.length > 0, 'playback status exposes a generation string')
     check(typeof before.audibleProjectFrame === 'string' && before.audibleProjectFrame.length > 0, 'playback status exposes an audible project frame string')
-    const audibleBefore = BigInt(before.audibleProjectFrame)
 
     if (await page.locator('.box-player').getAttribute('data-controls') === 'hidden') {
       await page.keyboard.press('ArrowDown')
@@ -222,7 +224,8 @@ let app = null
     const after = await page.evaluate(() => window.singz.desktopPlaybackStatus())
     check(after.state === 'running' && after.transportState === 'playing', 'Settings leaves playback playing and running')
     check(after.generation === before.generation, 'Settings preserves the playback generation')
-    check(typeof after.audibleProjectFrame === 'string' && BigInt(after.audibleProjectFrame) > audibleBefore, 'audible project frames advance while Settings is open')
+    const advanced = playbackAdvanced(before, after)
+    check(advanced, `native playback advances while Settings is open (${after.audibleProjectionQuality} audible projection)`)
 
     await page.locator('[data-settings-back]').click()
     await page.waitForSelector('[data-settings-back]', { state: 'hidden' })
@@ -341,6 +344,8 @@ let app = null
     await page.waitForSelector('.box-player[data-playing="true"]')
     await page.waitForSelector('.box-player[data-controls="hidden"]', { timeout: 15000 })
     check(await page.locator('.player-header .box-logo').isVisible() && await page.locator('.player-header .box-song-pill strong').isVisible(), 'logo and song pill stay visible while controls are hidden')
+    await page.locator('.player-header .box-nav-group').waitFor({ state: 'hidden' })
+    await page.locator('.player-header .box-utilities').waitFor({ state: 'hidden' })
     check(!await page.locator('.player-header .box-nav-group').isVisible() && !await page.locator('.player-header .box-utilities').isVisible(), 'top bar tabs and utilities hide with the controls')
     const geometry = () => page.evaluate(() => ({
       rows: [...document.querySelectorAll('.player-lyric-scale')].map(el => { const r = el.getBoundingClientRect(); return [r.left, r.top, r.width, r.height, getComputedStyle(el).opacity].join(',') }),
@@ -372,7 +377,12 @@ let app = null
     check(Math.abs(count.left - count.textLeft) < 1.5 && count.bottom <= count.textTop + 1 && count.aboveBottom <= count.bottom - 0, 'count-in sits above the target line, left-aligned with its text, clear of the line above')
     if (process.env.BOX_SHOT_DIR) await page.screenshot({ path: path.join(process.env.BOX_SHOT_DIR, 'countdown.png') })
     check(await page.locator('.box-player').getAttribute('data-playing') === 'true', 'the waking click does not pause or seek')
-    await page.locator('[data-control="play"]').click()
+    // The countdown may outlast the idle timer on a software-rendered host.
+    // A fresh remote press wakes the controls or refreshes their idle deadline.
+    await page.keyboard.press('ArrowUp')
+    await page.waitForSelector('.box-player[data-controls="visible"]')
+    await page.locator('[data-control="play"]').focus()
+    await page.keyboard.press('Enter')
     await page.waitForSelector('.box-player[data-playing="false"]')
   })
 

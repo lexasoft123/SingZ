@@ -69,13 +69,25 @@ OS service or a physical hardware route.
 Unit and service tests cover navigation, stale-result suppression, initial
 preferences/focus, native-startup policy, accepted controls, cache safety,
 Unix-socket mutation locks, authorization and localization. The existing
-Electron drivers exercise actual app and mobile-browser behavior:
+The Linux package CI job runs these Box drivers; app drivers use isolated
+profiles, and network journeys use a fake provider. The lyrics driver mounts
+the production component and CSS in a headless browser.
 
 - `tests/e2e/box-smoke.cjs`: prepared stems-only playback, lyrics, native frame
   continuity, mixer/queue, remote wake, 4K scaling and close/restart persistence.
 - `tests/e2e/box-cjm-smoke.cjs`: setup, mock-provider Drive approval and verified
   download, phone approval/control/revocation, offline playback after sign-out
   and restart, and safe cache removal.
+- `tests/e2e/box-lyrics.cjs`: six-slot lyric geometry, advance and seek motion,
+  long-line fit and clipping, countdown, edge cases and shaped-word painting.
+- `tests/e2e/box-catalog-metadata.cjs`: artist/title order, duration, row states
+  and remote letter-rail navigation.
+- `tests/e2e/box-microphone-persistence.cjs`: Linux host microphone intent,
+  revision checks and continuity across UI and host restarts.
+- `tests/e2e/box-package-launch-smoke.cjs`: packaged Desktop and Box identities,
+  separate default profiles, keyboard navigation and persisted preferences.
+- `tests/e2e/box-cec-input-smoke.cjs`: synthetic CEC keyboard mapping and repeats
+  in an Electron window; no physical adapter is used.
 - `tests/e2e/box-audio-host-smoke.cjs`: independent headless native host/socket
   controls, reconnect identity and shutdown. Alone it does not cover renderer
   close/restore.
@@ -95,6 +107,9 @@ Electron drivers exercise actual app and mobile-browser behavior:
 The mock provider supplies deterministic network outcomes; it is not evidence
 of a live provider authorization. Physical USB/HDMI stream telemetry verifies
 routing and native frame progression, but cannot establish speaker audibility.
+On explicitly driverless Linux CI, playback checks require advancing rendered
+frames when the audible output projection is unavailable; they do not claim a
+physical output clock. Where the projection exists, they require audible progress.
 Short playback checks do not establish professional latency or long-run stability.
 Microphone monitoring currently uses the external mixer. The retained-recovery
 driver does not qualify FLOW 8 routing, physical microphones, CEC or audible

@@ -136,6 +136,9 @@ exec "$@"`)
   writeExecutable(path.join(root, 'node_modules/.bin/electron'), `#!/bin/sh
 printf 'ELECTRON|mute=%s|nosync=%s|args=%s\\n' "$SINGZ_MUTE" "$SINGZ_NO_SYNC" "$*" >> "$CI_TEST_LOG"
 `)
+  writeExecutable(path.join(root, 'node_modules/.bin/playwright-core'), `#!/bin/sh
+printf 'PLAYWRIGHT|%s\\n' "$*" >> "$CI_TEST_LOG"
+`)
   fs.writeFileSync(path.join(root, 'package-lock.json'), JSON.stringify({ packages: { 'node_modules/electron': { version: 'fixture-version' } } }))
   fs.mkdirSync(path.join(root, 'node_modules/electron'), { recursive: true })
   fs.writeFileSync(path.join(root, 'node_modules/electron/package.json'), JSON.stringify({ version: 'fixture-version' }))
@@ -265,6 +268,11 @@ function assertInstalled(f, result) {
   const recovery = nodes.find(line => line.includes('tests/e2e/box-retained-recovery.cjs'))
   assert.ok(recovery?.includes(`e2e=${path.join(f.boxRoot, 'singz-box')}`), 'installed Box retained recovery must use the installed UI executable')
   assert.ok(recovery?.includes(`boxhost=${path.join(f.boxRoot, 'singz-box')}`), 'installed Box retained recovery must use the installed host executable')
+  assert.ok(result.calls.includes('PLAYWRIGHT|install --only-shell chromium'), 'headless browser must be installed')
+  for (const driver of ['box-smoke', 'box-cjm-smoke', 'box-lyrics', 'box-catalog-metadata', 'box-microphone-persistence']) {
+    const line = nodes.find(entry => entry.includes(`tests/e2e/${driver}.cjs`))
+    assert.ok(line?.includes(`e2e=${path.join(f.boxRoot, 'singz-box')}`), `${driver} must run in Box CI`)
+  }
   assert.ok(result.calls.indexOf('tests/e2e/box-retained-recovery.cjs') > result.calls.indexOf('tests/e2e/box-cec-input-smoke.cjs'),
     'retained recovery qualification must run after the existing CEC step')
   for (const line of [audio, box, recovery]) {
@@ -391,7 +399,7 @@ test('shadow negative controls reject deleted Box dist, launch, audio-host, CEC 
   const audioFixture = fixture(t, withoutAudio)
   assert.throws(() => assertInstalled(audioFixture, audioFixture.run('installed-test')), /audio-host smoke/)
 
-  const cecStart = source.indexOf('  xvfb-run', source.indexOf('node tests/e2e/box-package-launch-smoke.cjs'))
+  const cecStart = source.indexOf('  SINGZ_E2E_HIDDEN=1 xvfb-run', source.indexOf('node tests/e2e/box-package-launch-smoke.cjs'))
   const withoutCec = withoutStatement(source, cecStart, '2>&1 | tee "$report/box-cec-input-smoke.log"')
   const cecFixture = fixture(t, withoutCec)
   assert.throws(() => assertInstalled(cecFixture, cecFixture.run('installed-test')), /CEC smoke/)
@@ -407,6 +415,13 @@ test('shadow negative controls reject deleted Box dist, launch, audio-host, CEC 
   assert.notEqual(withoutProvision, source)
   const provisionFixture = fixture(t, withoutProvision)
   assert.throws(() => assertInstalled(provisionFixture, provisionFixture.run('installed-test')), /Electron sandbox provision/)
+
+  for (const driver of ['box-smoke', 'box-cjm-smoke', 'box-lyrics', 'box-catalog-metadata', 'box-microphone-persistence']) {
+    const withoutDriver = source.replace(new RegExp(` ${driver}(?=[ ;])`), '')
+    assert.notEqual(withoutDriver, source)
+    const driverFixture = fixture(t, withoutDriver)
+    assert.throws(() => assertInstalled(driverFixture, driverFixture.run('installed-test')), new RegExp(`${driver} must run in Box CI`))
+  }
 })
 
 test('workflow uploads both package sets without inventing Box update metadata', () => {
@@ -475,10 +490,8 @@ async function assertLaunchEnvironment(f) {
   assert.equal(options.executablePath, process.execPath)
   assert.deepEqual(Array.from(options.args), [])
   const env = options.env
-  assert.equal(env.SINGZ_E2E_HIDDEN, undefined,
-    'SINGZ_E2E_HIDDEN must be absent from the visible Box package launch')
-  assert.equal(Object.hasOwn(env, 'SINGZ_E2E_HIDDEN'), false)
-  for (const key of f.inheritedOverrides) assert.equal(env[key], undefined, key)
+  assert.equal(env.SINGZ_E2E_HIDDEN, '1', 'Box package launch must stay hidden')
+  for (const key of f.inheritedOverrides) if (key !== 'SINGZ_E2E_HIDDEN') assert.equal(env[key], undefined, key)
   assert.equal(env.SINGZ_LANG, undefined)
   for (const [key, directory] of [
     ['HOME', 'home'],
@@ -495,72 +508,53 @@ async function assertLaunchEnvironment(f) {
   assert.equal(env.SINGZ_NO_SYSTEM_ENGINES, '1')
 }
 
-async function assertVisibilityGuard(text, visible) {
+async function assertVisibilityGuard(text, { initialVisible = false, privateDisplay = '1', screenshotFails = false } = {}) {
   const start = text.indexOf('    const window = await app.browserWindow(page)')
-  const screenshotStatement =
-    "    await page.screenshot({ path: path.join(evidence, 'box-settings-remote-focus.png') })"
-  const end = text.indexOf(screenshotStatement, start)
-  assert.ok(start >= 0 && end >= 0, 'the actual current-page visibility guard and screenshot must be present')
-  const page = { screenshot: async () => { screenshotCount++ } }
-  const browserWindow = { isVisible: () => { visibilityChecks++; return visible } }
-  const app = {
-    browserWindow: async value => {
-      selectedPage = value
-      return { evaluate: async callback => callback(browserWindow) }
-    }
+  const last = '    } finally { await window.evaluate(browserWindow => browserWindow.hide()) }'
+  const end = text.indexOf(last, start)
+  assert.ok(start >= 0 && end >= 0, 'current-page screenshot guard must exist')
+  let visible = initialVisible, selectedPage, screenshotCount = 0, hideCount = 0, failure
+  const page = { screenshot: async () => { screenshotCount++; if (screenshotFails) throw new Error('capture failed') } }
+  const browserWindow = {
+    isVisible: () => visible,
+    showInactive: () => { visible = true },
+    hide: () => { visible = false; hideCount++ }
   }
-  let selectedPage
-  let visibilityChecks = 0
-  let screenshotCount = 0
-  let failure
+  const app = { browserWindow: async value => { selectedPage = value; return { evaluate: async callback => callback(browserWindow) } } }
   try {
-    await vm.runInNewContext(`(async () => {\n${text.slice(start, end + screenshotStatement.length)}\n})()`, {
-      app, page, assert, path, evidence: '/tmp/box-visibility-evidence'
+    await vm.runInNewContext(`(async () => {\n${text.slice(start, end + last.length)}\n})()`, {
+      app, page, assert, path, evidence: '/tmp/box-visibility-evidence',
+      process: { env: { SINGZ_E2E_PRIVATE_DISPLAY: privateDisplay } }
     })
-  } catch (error) {
-    failure = error
-  }
-  assert.equal(selectedPage, page, 'the guard must resolve the BrowserWindow for the current page')
-  assert.equal(visibilityChecks, 1, 'the guard must evaluate isVisible on that BrowserWindow')
-  if (visible) {
-    assert.ifError(failure)
-    assert.equal(screenshotCount, 1)
+  } catch (error) { failure = error }
+  assert.equal(selectedPage, page, 'guard resolves the BrowserWindow for the current page')
+  if (initialVisible || privateDisplay !== '1') {
+    assert.ok(failure, 'unsafe visibility or display must fail before capture')
+    assert.equal(screenshotCount, 0)
   } else {
-    assert.ok(failure instanceof assert.AssertionError)
-    assert.equal(failure.actual, false)
-    assert.equal(failure.expected, true)
-    assert.equal(screenshotCount, 0, 'a hidden current window must fail before screenshot')
+    if (screenshotFails) assert.match(failure?.message || '', /capture failed/)
+    else assert.ifError(failure)
+    assert.equal(screenshotCount, 1)
+    assert.equal(hideCount, 1, 'window is hidden again even when capture fails')
+    assert.equal(visible, false)
   }
 }
 
-test('Box launch executes with sanitized hidden mode, private roots and no arguments', posixLaunch, async t => {
+test('Box launch preserves hidden mode, private roots and no arguments', posixLaunch, async t => {
   await assertLaunchEnvironment(loadLaunchFixture(t))
 })
 
-test('Box launch negative control rejects in-memory restored forced HIDDEN', posixLaunch, async t => {
+test('Box launch negative control rejects removing hidden mode', posixLaunch, async t => {
   const source = readLaunchSmoke()
-  const withoutHiddenOverride = source.replace(
-    "  'E2E_PACKAGED', 'SINGZ_E2E_PACKAGED', 'SINGZ_E2E_HIDDEN'\n]",
-    "  'E2E_PACKAGED', 'SINGZ_E2E_PACKAGED'\n]"
-  )
-  assert.notEqual(withoutHiddenOverride, source, 'old source must not sanitize inherited HIDDEN')
-  const restoredHidden = withoutHiddenOverride.replace(
-    "    SINGZ_NO_SYSTEM_ENGINES: '1'\n",
-    "    SINGZ_NO_SYSTEM_ENGINES: '1',\n    SINGZ_E2E_HIDDEN: '1'\n"
-  )
-  assert.notEqual(restoredHidden, withoutHiddenOverride, 'old source must force HIDDEN')
-  await assert.rejects(assertLaunchEnvironment(loadLaunchFixture(t, restoredHidden)), error => {
-    assert.equal(error.code, 'ERR_ASSERTION')
-    assert.equal(error.actual, '1')
-    assert.equal(error.expected, undefined)
-    assert.match(error.message, /SINGZ_E2E_HIDDEN must be absent/)
-    console.log(`Negative control rejected restored forced HIDDEN: ${error.message}`)
-    return true
-  })
+  const withoutHidden = source.replace("  env.SINGZ_E2E_HIDDEN = '1'\n", '')
+  assert.notEqual(withoutHidden, source)
+  await assert.rejects(assertLaunchEnvironment(loadLaunchFixture(t, withoutHidden)), /Box package launch must stay hidden/)
 })
 
-test('Box screenshot guard checks the current page BrowserWindow and rejects hidden windows', async () => {
-  const text = fs.readFileSync(launchSmokePath, 'utf8')
-  await assertVisibilityGuard(text, true)
-  await assertVisibilityGuard(text, false)
+test('Box screenshot uses the current hidden window on a private display and restores it', async () => {
+  const text = readLaunchSmoke()
+  await assertVisibilityGuard(text)
+  await assertVisibilityGuard(text, { screenshotFails: true })
+  await assertVisibilityGuard(text, { initialVisible: true })
+  await assertVisibilityGuard(text, { privateDisplay: '0' })
 })

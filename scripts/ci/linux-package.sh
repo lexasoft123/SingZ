@@ -119,6 +119,7 @@ if [[ $stage == installed-test || $stage == all ]]; then
   # Exercise the installed Box native song producer and LoopZ histories without
   # opening a physical output; the driver uses normal headless sandboxing.
   SINGZ_BOX_AUDIO_HOST_EXECUTABLE=${SINGZ_BOX_AUDIO_HOST_EXECUTABLE:-/opt/singz-box/singz-box} \
+    SINGZ_E2E_HIDDEN=1 \
     node tests/e2e/box-audio-host-smoke.cjs 2>&1 | tee "$report/installed-box-audio-host-smoke.log"
   # Private software sink gives Chromium a running clock on hardware-free CI.
   # Do not redirect a real user's PulseAudio daemon or expose a network socket.
@@ -167,6 +168,7 @@ EOF
   # The packaged Box fixture checks its normal entry, default identity and
   # Settings navigation without songs or playback. CEC uses a synthetic helper.
   E2E_PACKAGED=/opt/singz-box/singz-box \
+    SINGZ_E2E_PRIVATE_DISPLAY=1 \
     SINGZ_E2E_RESULTS="$PWD/build/native/linux-package-e2e-$target_arch/box" \
     xvfb-run -a -s '-screen 0 1920x1080x24' \
     dbus-run-session -- node tests/e2e/box-package-launch-smoke.cjs \
@@ -200,7 +202,20 @@ NODE
   electron_sandbox="$PWD/node_modules/electron/dist/chrome-sandbox"
   sudo chown root:root "$electron_sandbox"
   sudo chmod 4755 "$electron_sandbox"
-  xvfb-run -a -s '-screen 0 1920x1080x24' \
+  # The lyrics and phone-controller fixtures use Playwright's matching headless
+  # Chromium; playwright-core deliberately does not download browsers at npm ci.
+  node_modules/.bin/playwright-core install --only-shell chromium \
+    2>&1 | tee "$report/box-chromium-install.log"
+  for driver in box-smoke box-cjm-smoke box-lyrics box-catalog-metadata box-microphone-persistence; do
+    E2E_PACKAGED=/opt/singz-box/singz-box \
+      SINGZ_BOX_E2E_DRIVERLESS=1 \
+      SINGZ_E2E_HIDDEN=1 \
+      SINGZ_BOX_AUDIO_HOST_EXECUTABLE=${SINGZ_BOX_AUDIO_HOST_EXECUTABLE:-/opt/singz-box/singz-box} \
+      xvfb-run -a -s '-screen 0 1920x1080x24' \
+      dbus-run-session -- node "tests/e2e/$driver.cjs" \
+      2>&1 | tee "$report/$driver-e2e.log"
+  done
+  SINGZ_E2E_HIDDEN=1 xvfb-run -a -s '-screen 0 1920x1080x24' \
     dbus-run-session -- node_modules/.bin/electron tests/e2e/box-cec-input-smoke.cjs \
     2>&1 | tee "$report/box-cec-input-smoke.log"
   E2E_PACKAGED=/opt/singz-box/singz-box \

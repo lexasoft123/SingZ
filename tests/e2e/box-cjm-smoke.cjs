@@ -8,6 +8,7 @@ const os = require('node:os')
 const path = require('node:path')
 const { _electron, chromium } = require('playwright-core')
 const { stemProject, driveServer, md5 } = require('./linux/fixtures.cjs')
+const { playbackAdvanced } = require('../shared/box-playback-progress.cjs')
 
 const root = path.resolve(__dirname, '../..')
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'singz-box-cjm-'))
@@ -181,8 +182,9 @@ async function requestPhonePair(invite) {
     return client
   }
   browser = await chromium.launch({
-    executablePath: process.env.E2E_CHROME || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    executablePath: process.env.E2E_CHROME || (process.platform === 'darwin' ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : undefined),
     headless: true,
+    chromiumSandbox: true,
     args: ['--no-first-run', '--no-proxy-server', '--disable-background-networking', '--disable-sync']
   })
   const context = await browser.newContext({ viewport: { width: 390, height: 844 } })
@@ -268,7 +270,8 @@ async function phoneJourney() {
     const before = await page.evaluate(() => window.singz.desktopPlaybackStatus())
     await page.waitForTimeout(300)
     const after = await page.evaluate(() => window.singz.desktopPlaybackStatus())
-    check(after.generation === before.generation && BigInt(after.audibleProjectFrame) > BigInt(before.audibleProjectFrame), 'native playback continues while the TV browses phone settings')
+    const advanced = playbackAdvanced(before, after)
+    check(advanced, `native playback continues while the TV browses phone settings (${after.audibleProjectionQuality} audible projection)`)
     if (client.phonePage) {
       await client.phonePage.getByRole('button', { name: 'Pause', exact: true }).click()
       await client.phonePage.waitForFunction(() => !busy && snapshot?.transport.playing === false)
@@ -458,8 +461,7 @@ async function cloudJourney(localProject, cloudProject) {
     const offlineAfter = await page.evaluate(() => window.singz.desktopPlaybackStatus())
     check(offlineBefore?.state === 'running' && offlineBefore.transportState === 'playing' &&
       offlineAfter?.state === 'running' && offlineAfter.transportState === 'playing' &&
-      offlineAfter.generation === offlineBefore.generation &&
-      BigInt(offlineAfter.audibleProjectFrame) > BigInt(offlineBefore.audibleProjectFrame), 'offline stems-only native playback advances in the same generation')
+      playbackAdvanced(offlineBefore, offlineAfter), `offline stems-only native playback advances in the same generation (${offlineAfter.audibleProjectionQuality} audible projection)`)
     await tvEnter('[data-control="play"]')
     await page.waitForSelector('.box-player[data-playing="false"]')
     await app.close()
@@ -525,6 +527,10 @@ async function cloudJourney(localProject, cloudProject) {
     await waitForBoxState(state => state.preferences.safeAreaPercent === 3, '3% safe area')
     let state = unwrap(await boxCall('getState'), 'box.getState after 3% safe area')
     check(state.preferences.safeAreaPercent === 3, 'setup applies the 3% safe area through the real API')
+    await page.waitForFunction(() => {
+      const buttons = document.querySelectorAll('[data-setup-stage="remote"] .journey-actions button')
+      return buttons[1]?.getAttribute('aria-pressed') === 'true' && !buttons[3]?.disabled
+    })
     await tvEnter(page.locator('[data-setup-stage="remote"] .journey-actions button').nth(3))
     await waitForBoxState(state => state.preferences.safeAreaPercent === 0, 'restored safe area')
     state = unwrap(await boxCall('getState'), 'box.getState after restoring safe area')
