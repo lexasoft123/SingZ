@@ -143,7 +143,7 @@ impl Transport {
                 s.bpm_cancel_blur = false;
                 s.bpm_input.update(cx, |input, cx| input.select_all(w, cx));
             }
-            InputEvent::Blur => s.finish_bpm_blur(cx),
+            InputEvent::Blur if !crate::text_context_menu::owns_edit_focus(s.bpm_input.read(cx), w, cx) => s.finish_bpm_blur(cx),
             InputEvent::PressEnter { .. } => {
                 // Raw Enter capture and Input's native action can both report
                 // the key. Only the still-focused path closes/emits once.
@@ -422,7 +422,7 @@ impl Transport {
             self.bpm_cancel_blur = true;
             window.blur(cx);
         }
-        let focused = self.bpm_focused(window, cx);
+        let focused = self.bpm_input.read(cx).has_selection_focus(window, cx);
         if self.bpm_last_focused && !focused {
             self.finish_bpm_blur(cx);
         } else if !self.bpm_last_focused && focused {

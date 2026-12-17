@@ -405,11 +405,17 @@ impl TrainingScreen {
     fn history_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
         self.history.error().map(|error| {
             training_banner()
+                .relative()
                 .mb(px(18.))
                 .flex()
                 .items_center()
                 .gap(px(12.))
                 .child(Self::text(error.to_string(), 14., DIM).flex_1())
+                .child(crate::a11y::live_region(
+                    "live-training-save-error",
+                    Some(error.to_owned().into()),
+                    true,
+                ))
                 .child(
                     self.probe(
                         "training-save-retry",

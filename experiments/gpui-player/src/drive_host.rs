@@ -26,7 +26,7 @@ impl Player {
         }
         if let Some(service) = &self.drive_service {
             if let Err(error) = service.action(action) {
-                self.notice = Some(error.to_string());
+                self.notice = Some(Notice::error(error.to_string()));
             }
         }
         cx.notify();

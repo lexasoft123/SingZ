@@ -21,6 +21,10 @@ with tempfile.TemporaryDirectory(prefix='singz-native-title-') as temp, lyrics_m
   audio.setparams((2,2,44100,0,'NONE','not compressed'));audio.writeframes(b''.join(struct.pack('<hh',int(6000*math.sin(i*math.tau*220/44100)),int(6000*math.sin(i*math.tau*330/44100))) for i in range(44100*3)))
  shutil.copyfile(source,project/'song.wav');original=sha(source)
  (project/'project.json').write_text(json.dumps({'version':2,'name':'Original','songFile':'song.wav','settings':{},'foreign':{'keep':True}}));(project/'notes.txt').write_text('keep notes')
+ # This journey verifies that rename preserves focus on the mounted catalog search.
+ for index in range(7):
+  card=root/'library'/f'Search fixture {index}';card.mkdir(parents=True)
+  (card/'project.json').write_text(json.dumps({'version':2,'settings':{'nativeEmptyTracks':True,'custom':[]}}))
  for name in ['cache','tmp']:(root/name).mkdir()
  catalog=root/'catalog.json';catalog.write_text(json.dumps({'flavor':'linux','entries':[]}))
  env={k:v for k,v in os.environ.items() if not k.startswith('SINGZ_')}

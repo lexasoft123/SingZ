@@ -351,6 +351,10 @@ const NATIVE_ONLY_KEYS: &[&str] = &[
     "a11y.announce.modelInstalling",
     "a11y.announce.modelInstalled",
     "a11y.announce.modelFailed",
+    "app.edit.cut",
+    "app.edit.paste",
+    "app.drop.release",
+    "library.logPanel.copy",
 ];
 /// English is a deliberate answer for these (the word is the same in that language).
 const SAME_AS_ENGLISH: &[(&str, &str)] = &[("fil", "main.menu.window")];

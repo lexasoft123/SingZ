@@ -612,7 +612,7 @@ fn notice_replaced_by_source_over_settings(view: &Entity<Player>, window: &mut W
     draw(window, cx);
     let held = view.read(cx).settings.read(cx).focused_control(window, cx);
     anyhow::ensure!(held.is_some(), "notice-to-source: Settings has no focused control to start from");
-    view.update(cx, |p, cx| { p.notice = Some("Focus fixture".into()); cx.notify(); });
+    view.update(cx, |p, cx| { p.notice = Some(Notice::error("Focus fixture")); cx.notify(); });
     draw(window, cx);
     view.update(cx, |p, cx| { p.notice = None; p.source_job = Some(u64::MAX); p.source_saving = true; cx.notify(); });
     draw(window, cx);
@@ -676,7 +676,7 @@ fn settings_mounts_with_scrim(view: &Entity<Player>, window: &mut Window, cx: &m
 fn quick_start_hidden_under_notice(view: &Entity<Player>, window: &mut Window, cx: &mut App) -> anyhow::Result<()> {
     view.update(cx, |p, cx| { p.screen = Screen::Player; p.focus_player = true; cx.notify(); });
     draw(window, cx);
-    view.update(cx, |p, cx| { p.open_quick_start(false, cx); p.notice = Some("Focus fixture".into()); cx.notify(); });
+    view.update(cx, |p, cx| { p.open_quick_start(false, cx); p.notice = Some(Notice::error("Focus fixture")); cx.notify(); });
     for _ in 0..3 { draw(window, cx); }
     window.blur(cx);
     for _ in 0..3 { draw(window, cx); }
@@ -699,7 +699,7 @@ fn busy_delete_under_notice(view: &Entity<Player>, window: &mut Window, cx: &mut
     dialog.update(cx, |d, cx| d.set_busy(true, cx));
     for _ in 0..3 { draw(window, cx); }
     anyhow::ensure!(dialog.read(cx).state(window, cx)["focusInside"] == true, "busy-delete: the busy dialog does not hold focus before the notice");
-    view.update(cx, |p, cx| { p.notice = Some("Async notice fixture".into()); cx.notify(); });
+    view.update(cx, |p, cx| { p.notice = Some(Notice::error("Async notice fixture")); cx.notify(); });
     let mut lost = Vec::new();
     for frame in 0..5 {
         draw_once(window, cx);
@@ -769,7 +769,7 @@ fn quick_start_resumes_after_notice(view: &Entity<Player>, window: &mut Window, 
     for _ in 0..4 { draw(window, cx); }
     let quick_start = view.read(cx).quick_start.clone();
     anyhow::ensure!(quick_start.read(cx).heading_focused(window), "quick-start-resume: the guide did not take focus when it opened");
-    view.update(cx, |p, cx| { p.notice = Some("Async notice fixture".into()); cx.notify(); });
+    view.update(cx, |p, cx| { p.notice = Some(Notice::error("Async notice fixture")); cx.notify(); });
     for _ in 0..3 { draw(window, cx); }
     view.update(cx, |p, cx| { p.notice = None; cx.notify(); });
     for _ in 0..4 { draw(window, cx); }
@@ -790,7 +790,7 @@ fn whats_new_resumes_after_notice(view: &Entity<Player>, window: &mut Window, cx
     let dialog = view.read(cx).whats_new.clone();
     anyhow::ensure!(dialog.read(cx).is_open(), "whats-new-resume: the fixture did not open What's New");
     anyhow::ensure!(dialog.read(cx).focus_inside(window, cx), "whats-new-resume: What's New did not hold focus once settled");
-    view.update(cx, |p, cx| { p.notice = Some("Async notice fixture".into()); cx.notify(); });
+    view.update(cx, |p, cx| { p.notice = Some(Notice::error("Async notice fixture")); cx.notify(); });
     for _ in 0..6 { draw(window, cx); }
     view.update(cx, |p, cx| { p.notice = None; cx.notify(); });
     for _ in 0..4 { draw(window, cx); }
@@ -871,7 +871,7 @@ fn walk_one(view: &Entity<Player>, window: &mut Window, cx: &mut App, case: Walk
     let settled = opened && walk_inside(view, case, window, cx);
     let (mut inside, mut root) = (false, false);
     if settled {
-        view.update(cx, |p, cx| { p.notice = Some("Async notice fixture".into()); cx.notify(); });
+        view.update(cx, |p, cx| { p.notice = Some(Notice::error("Async notice fixture")); cx.notify(); });
         for _ in 0..6 { draw(window, cx); }
         if invalidate {
             view.update(cx, |p, cx| { p.overlay_restore = Some((p.native_epoch, cx.focus_handle())); });
@@ -941,7 +941,7 @@ fn menu_over_settings_notice(view: &Entity<Player>, window: &mut Window, cx: &mu
     view.update(cx, |p, cx| p.language_menu.update(cx, |m, cx| m.open(state.language, state.locale, state.system_locale, Default::default(), None, window, cx)));
     for _ in 0..5 { draw(window, cx); }
     anyhow::ensure!(crate::overlay_gate::topmost() == Some(crate::overlay_gate::Layer::LanguageMenu), "menu-over-settings: the menu is not the topmost owner");
-    view.update(cx, |p, cx| { p.notice = Some("Async notice fixture".into()); cx.notify(); });
+    view.update(cx, |p, cx| { p.notice = Some(Notice::error("Async notice fixture")); cx.notify(); });
     for _ in 0..6 { draw(window, cx); }
     view.update(cx, |p, cx| { p.overlay_restore = Some((p.native_epoch, cx.focus_handle())); p.notice = None; cx.notify(); });
     let settings = view.read(cx).settings.clone();

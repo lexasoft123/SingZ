@@ -118,6 +118,11 @@ with tempfile.TemporaryDirectory(prefix='singz-native-graph-ui-') as tmp:
  graph=Path(__file__).resolve().parents[3]/'tests/shared/native-playback-graph.json';(project/'graph.json').write_bytes(graph.read_bytes());graph_hash={'format':1,'size':graph.stat().st_size,'md5':hashlib.md5(graph.read_bytes()).hexdigest(),'mtimeMs':0}
  original={'version':2,'name':'Native graph fixture','foreign':{'preserve':'opaque project data'},'graphHash':graph_hash,'settings':{'tracks':{'vocals':{'volume':.7,'muted':False}},'masterVolume':.6,'tempo':1,'transpose':0,'metronome':{'click':False,'countInBars':0,'volume':.7,'accent':True}}}
  (project/'project.json').write_text(json.dumps(original));source_hash=sha(source)
+ if a.catalog:
+  # Search remains available when the journey removes its external fixture.
+  for index in range(6):
+   card=project.parent/f'Search fixture {index}';card.mkdir()
+   (card/'project.json').write_text(json.dumps({'version':2,'settings':{'nativeEmptyTracks':True,'custom':[]}}))
  lyrics_hash=None
  if a.karaoke:
   # Valid local saved lyrics prevent this transport regression from using LRCLIB.

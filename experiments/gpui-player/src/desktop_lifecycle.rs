@@ -19,6 +19,18 @@ impl Global for DesktopWindow {}
 
 actions!(desktop, [DesktopSettings, DesktopClose, DesktopQuit]);
 
+fn desktop_key_bindings(target_os: &str) -> Vec<KeyBinding> {
+    if target_os == "macos" {
+        vec![
+            KeyBinding::new("cmd-q", DesktopQuit, None),
+            KeyBinding::new("cmd-w", DesktopClose, None),
+            KeyBinding::new("cmd-,", DesktopSettings, None),
+        ]
+    } else {
+        vec![KeyBinding::new("ctrl-,", DesktopSettings, None)]
+    }
+}
+
 pub(super) fn install_actions(cx: &mut App) {
     cx.set_global(DesktopWindow::default());
     cx.on_action(|_: &DesktopQuit, cx| cx.quit());
@@ -40,14 +52,22 @@ pub(super) fn install_actions(cx: &mut App) {
             });
         }
     });
-    #[cfg(target_os = "macos")]
-    {
-        cx.bind_keys([
-            KeyBinding::new("cmd-q", DesktopQuit, None),
-            KeyBinding::new("cmd-w", DesktopClose, None),
-            KeyBinding::new("cmd-,", DesktopSettings, None),
-        ]);
-        install_menus(cx);
+    cx.bind_keys(desktop_key_bindings(std::env::consts::OS));
+    install_menus(cx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DesktopSettings, KeyBinding, desktop_key_bindings};
+
+    #[test]
+    fn settings_is_in_each_desktop_platform_keymap() {
+        for (os, shortcut) in [("macos", "cmd-,"), ("windows", "ctrl-,"), ("linux", "ctrl-,")] {
+            let bindings = desktop_key_bindings(os);
+            let binding = bindings.iter().find(|binding| binding.action().as_any().is::<DesktopSettings>());
+            let expected = KeyBinding::new(shortcut, DesktopSettings, None);
+            assert_eq!(binding.map(KeyBinding::keystrokes), Some(expected.keystrokes()), "{os}");
+        }
     }
 }
 

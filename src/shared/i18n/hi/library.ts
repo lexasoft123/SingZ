@@ -110,7 +110,7 @@ export const library: Translation<typeof en> = {
   "library.logPanel.thisSession": "यह सत्र",
   "library.logPanel.linesTail": "{total} पंक्तियों में से अंतिम {shown}  फ़ाइल में सहेजें उन सभी है",
   "library.logPanel.linesCount": "{n} पंक्तियाँ",
-  "library.logPanel.copy": "प्रतिलिपि",
+  "library.logPanel.copy": "कॉपी करें",
   "library.logPanel.copied": "प्रतिलिपि ✓",
   "library.logPanel.saveToFile": "फ़ाइल के लिए सहेजें ...",
   "library.logPanel.loading": "लोड हो रहा है…",

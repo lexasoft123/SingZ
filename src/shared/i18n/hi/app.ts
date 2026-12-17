@@ -80,6 +80,8 @@ export const app: Translation<AppStrings> = {
   "app.training.unavailableBody": "आपके सहेजे गए प्रशिक्षण डेटा को नहीं बदला गया है. भंडारण उपलब्ध होने पर पुनः प्रयास करें.",
   "app.retry": "फिर कोशिश करें",
   "app.training.saveError": "प्रशिक्षण प्रोफ़ाइल या सत्र इतिहास नहीं सहेजा गया: {error}",
+  "app.edit.cut": "काटें",
+  "app.edit.paste": "पेस्ट करें",
   "app.drop.release": "लोड करने के लिए रिहाई",
   "app.analysis.readingMelody": "गीत पढ़ना",
   "app.analysis.findingBeat": "धड़कन का पता लगाना",

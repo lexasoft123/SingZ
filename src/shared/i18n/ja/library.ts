@@ -110,7 +110,7 @@ export const library: Translation<typeof en> = {
   "library.logPanel.thisSession": "このセッション",
   "library.logPanel.linesTail": "全{total}行のうち最後の{shown}行 — ファイルに保存すると全行を残せます",
   "library.logPanel.linesCount": "{n} 行",
-  "library.logPanel.copy": "複製",
+  "library.logPanel.copy": "コピー",
   "library.logPanel.copied": "複製 ✓",
   "library.logPanel.saveToFile": "保存して...",
   "library.logPanel.loading": "読み込み中…",

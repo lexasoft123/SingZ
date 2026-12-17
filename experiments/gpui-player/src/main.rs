@@ -10,7 +10,11 @@ macro_rules! gated_env {
 }
 mod gated_env;
 mod a11y;
+mod desktop_drop;
+mod notice;
+mod text_context_menu;
 use crate::a11y::DialogSurface as _;
+use notice::Notice;
 #[cfg(feature = "ui-tests")]
 #[used]
 static SINGZ_GPUI_UI_TESTS_BUILD_MARKER: &[u8] = b"SINGZ_GPUI_UI_TESTS_BUILD_MARKER";
@@ -279,6 +283,8 @@ mod ui_quick_start;
 mod ui_accessibility;
 #[cfg(all(feature = "ui-tests", any(target_os = "macos", target_os = "windows")))]
 mod ui_accessibility_routes;
+#[cfg(all(feature = "ui-tests", target_os = "macos"))]
+mod ui_shell_parity;
 #[cfg(feature = "ui-tests")]
 mod ui_review;
 #[cfg(feature = "ui-tests")]
@@ -629,7 +635,7 @@ struct Player {
     #[cfg(feature = "ui-tests")]
     text_phase_check: bool,
     loaded_song: bool,
-    notice: Option<String>,
+    notice: Option<Notice>,
     previous_screen: Screen,
     songs_catalog: bool,
     header: Entity<header::Header>,
@@ -813,12 +819,19 @@ impl Player {
             service
         });
         let track_name_input=cx.new(|cx|gpui_kit::component::input::InputState::new(window,cx));
-        let track_name_subscription=cx.subscribe_in(&track_name_input,window,|this,_,event,_,cx|{
-            if matches!(event,gpui_kit::component::input::InputEvent::PressEnter{..}|gpui_kit::component::input::InputEvent::Blur){this.commit_track_name(cx);}
+        let track_name_subscription = cx.subscribe_in(&track_name_input, window, |this, input, event, window, cx| {
+            use gpui_kit::component::input::InputEvent;
+            match event {
+                InputEvent::PressEnter { .. } => this.commit_track_name(cx),
+                InputEvent::Blur if !text_context_menu::owns_edit_focus(input.read(cx), window, cx) => {
+                    this.commit_track_name(cx);
+                }
+                _ => {}
+            }
         });
         let language_menu=cx.new(|cx|language_menu::LanguageMenu::new(window,cx));
         let language_subscription=cx.subscribe_in(&language_menu,window,|this,_,event,_,cx|{
-            if let language_menu::Event::Pick(language)=event {if let Err(error)=this.locale_service.pick(*language){this.notice=Some(error.to_string());}}
+            if let language_menu::Event::Pick(language)=event {if let Err(error)=this.locale_service.pick(*language){this.notice=Some(Notice::error(error.to_string()));}}
             cx.notify();
         });
         let quick_start = cx.new(|cx| quick_start::QuickStart::new(window, cx));
@@ -1083,7 +1096,7 @@ impl Player {
                     if let Err(error) =
                         backend.control(this.native_epoch, format!("cue-gain {generation} {gain}"))
                     {
-                        this.notice = Some(error.to_string());
+                        this.notice = Some(Notice::error(error.to_string()));
                     }
                 }
             }
@@ -1145,11 +1158,11 @@ impl Player {
                 cx.notify();
             }
             library::LibraryEvent::Browse if this.backend.is_some() => this.browse(cx),
-            library::LibraryEvent::Browse => { this.notice = Some("Choose a catalog card to preview the player. File loading is not connected in this prototype.".into()); cx.notify(); }
+            library::LibraryEvent::Browse => { this.notice = Some(Notice::information("Choose a catalog card to preview the player. File loading is not connected in this prototype.")); cx.notify(); }
             library::LibraryEvent::ManageStorage if this.backend.is_some() => this.open_project_picker(cx),
-            library::LibraryEvent::ManageStorage => { this.notice = Some("Projects are shown from the review fixture. Storage changes are not connected in this prototype.".into()); cx.notify(); }
+            library::LibraryEvent::ManageStorage => { this.notice = Some(Notice::information("Projects are shown from the review fixture. Storage changes are not connected in this prototype.")); cx.notify(); }
             library::LibraryEvent::DeleteProject(dir) => this.begin_project_delete(dir.clone(),cx),
-            library::LibraryEvent::DeleteSong { title } => { this.notice = Some(format!("{title} is a review fixture. No project has been deleted.")); cx.notify(); }
+            library::LibraryEvent::DeleteSong { title } => { this.notice = Some(Notice::information(format!("{title} is a review fixture. No project has been deleted."))); cx.notify(); }
         });
         let settings_subscription = cx.subscribe(&settings, |this, _, event, cx| {
             match event {
@@ -1176,7 +1189,7 @@ impl Player {
                     });
                     if let Some(backend) = &this.backend {
                         if let Err(error) = backend.input_prefs(this.mic_pref_seq, prefs) {
-                            this.notice = Some(error.to_string());
+                            this.notice = Some(Notice::error(error.to_string()));
                         }
                     }
                 }
@@ -1259,11 +1272,11 @@ impl Player {
                 header::HeaderEvent::WhatsNew=>this.open_release_highlights(cx),
                 header::HeaderEvent::Update=>this.activate_update(cx),
                 header::HeaderEvent::Save if this.backend.is_some() => this.save_project(cx),
-                header::HeaderEvent::Save => this.notice=Some("Mix changes remain local to this prototype.".into()),
+                header::HeaderEvent::Save => this.notice=Some(Notice::information("Mix changes remain local to this prototype.")),
                 header::HeaderEvent::AddToLibrary if this.backend.is_some()=>this.open_library_import(cx),
-                header::HeaderEvent::AddToLibrary => this.notice=Some("The review fixture stays in place. Library import is not connected in this prototype.".into()),
+                header::HeaderEvent::AddToLibrary => this.notice=Some(Notice::information("The review fixture stays in place. Library import is not connected in this prototype.")),
                 header::HeaderEvent::Projects if this.backend.is_some() => this.open_project_picker(cx),
-                header::HeaderEvent::Projects => this.notice=Some("Open a song from the catalog to preview it.".into()),
+                header::HeaderEvent::Projects => this.notice=Some(Notice::information("Open a song from the catalog to preview it.")),
             }
             if this.screen!=Screen::Training{this.pause_practice(cx);}
             this.last=Instant::now(); cx.notify();
@@ -1316,16 +1329,16 @@ impl Player {
                 Metronome | BpmClosed => unreachable!(),
                 CarryLine => {
                     this.notice =
-                        Some("Line continuation is not connected in this prototype.".into())
+                        Some(Notice::information("Line continuation is not connected in this prototype."))
                 }
                 StemFiles => {
-                    this.notice = Some("Stem files are supplied by the review fixture.".into())
+                    this.notice = Some(Notice::information("Stem files are supplied by the review fixture."))
                 }
                 CancelSplit => {}
                 Split(_) => {
-                    this.notice = Some(
-                        "Model inference is available in the native app, outside demo mode.".into(),
-                    )
+                    this.notice = Some(Notice::information(
+                        "Model inference is available in the native app, outside demo mode."
+                    ))
                 }
             }
             cx.notify();
@@ -1863,7 +1876,7 @@ impl Player {
                         ..Default::default()
                     });
                 }
-                Err(e) => self.notice = Some(e.to_string()),
+                Err(e) => self.notice = Some(Notice::error(e.to_string())),
             }
         }
         cx.notify();
@@ -1930,7 +1943,7 @@ impl Player {
         if self.source_job.is_some(){diagnostics::event("projects","Project operation cancelled.",diagnostics::Level::Warn);}
         if self.metronome_flight.metronome_save_waiting && self.source_job.is_some() {
             self.metronome_flight.metronome_save_waiting = false;
-            self.notice = Some("Queued Save was cancelled before it completed.".into());
+            self.notice = Some(Notice::information("Queued Save was cancelled before it completed."));
         }
         if let Some(service) = &self.source_service {
             service.cancel();
@@ -1985,9 +1998,9 @@ impl Player {
             || self.transport_flight.counting_in
         {
             if continuation { return; }
-            self.notice = Some(
-                "Wait for count-in and the pending metronome changes or Save to finish.".into(),
-            );
+            self.notice = Some(Notice::information(
+                "Wait for count-in and the pending metronome changes or Save to finish."
+            ));
             cx.notify();
             return;
         }
@@ -2001,7 +2014,7 @@ impl Player {
         let raw = match project_store::update_mix(project.raw.clone(), &self.current_mix(project)) {
             Ok(raw) => raw,
             Err(e) => {
-                self.notice = Some(e.to_string());
+                self.notice = Some(Notice::error(e.to_string()));
                 return;
             }
         };
@@ -2191,14 +2204,14 @@ impl Player {
             } else if let Some(error) = &snapshot.error {
                 if self.metronome_flight.metronome_save_waiting {
                     self.metronome_flight.metronome_save_waiting = false;
-                    self.notice = Some(format!("Queued Save failed: {error}"));
+                    self.notice = Some(Notice::error(format!("Queued Save failed: {error}")));
                 } else if error.contains("AI models") || (was_splitting&&!snapshot.engine_status.ok&&snapshot.engine_status.needs_models) {
                     self.open_models(models::Origin::Manual, cx);
                     self.models.update(cx, |m, cx| m.failure(error.clone(), cx));
                 } else if was_splitting&&!snapshot.engine_status.ok&&!snapshot.engine_status.needs_models {
                     self.open_engine_setup(cx);
                 } else {
-                    self.notice = Some(error.clone());
+                    self.notice = Some(Notice::error(error.clone()));
                 }
                 if accepted_stems {
                     let notice = self.notice.clone();
@@ -2327,7 +2340,7 @@ impl Player {
             if let Some(backend)=&self.backend {
                 match backend.restore_seek(self.native_epoch,self.playhead.position()) {
                     Ok(())=>{seek_queued=true;self.playhead.seek_queued(Instant::now());},
-                    Err(error)=>self.notice=Some(error.to_string()),
+                    Err(error)=>self.notice=Some(Notice::error(error.to_string())),
                 }
             }
         }
@@ -2369,7 +2382,7 @@ impl Player {
         let name = match source_jobs::typed_title(&name) {
             Ok(trimmed) => trimmed,
             Err(error) => {
-                self.notice = Some(error.to_string());
+                self.notice = Some(Notice::error(error.to_string()));
                 cx.notify();
                 return;
             }
@@ -2437,7 +2450,7 @@ impl Player {
                     target,
                 })
             }
-            Err(error) => self.notice = Some(error.to_string()),
+            Err(error) => self.notice = Some(Notice::error(error.to_string())),
         }
         cx.notify();
     }
@@ -2467,7 +2480,7 @@ impl Player {
             ||self.transport_flight.counting_in||self.project_library_pending.is_some(){
             Some("Wait for the current project operation to finish before adding it to your library.")
         }else{None};
-        if let Some(error)=error {self.library_import_open=false;self.library_import.update(cx,|s,cx|s.set_busy(false,cx));self.notice=Some(error.into());cx.notify();return;}
+        if let Some(error)=error {self.library_import_open=false;self.library_import.update(cx,|s,cx|s.set_busy(false,cx));self.notice=Some(Notice::error(error));cx.notify();return;}
         if self.lyrics_flight.lyrics_sidebar.is_some(){self.cancel_sidebar_lyrics(cx);self.lyrics_sidebar_import_after=Some(mode);self.library_import.update(cx,|s,cx|s.set_busy(true,cx));cx.notify();return;}
         self.cancel_sidebar_lyrics(cx);self.lyrics_flight.lyrics_search_pending.cancel();
         if let Some(backend)=&self.backend{backend.cancel_lyrics_search();}
@@ -2479,7 +2492,7 @@ impl Player {
                 self.library_import.update(cx,|s,cx|s.set_busy(true,cx));
                 if mode==project_import::Mode::Move{self.playing=false;self.playhead.stop_projection();}
             },
-            Err(error)=>{self.library_import_open=false;self.library_import.update(cx,|s,cx|s.set_busy(false,cx));self.notice=Some(error.to_string());},
+            Err(error)=>{self.library_import_open=false;self.library_import.update(cx,|s,cx|s.set_busy(false,cx));self.notice=Some(Notice::error(error.to_string()));},
         }
         cx.notify();
     }
@@ -2574,7 +2587,7 @@ impl Player {
                     // that same root invalidates account actions and creates a
                     // sync -> refresh -> sync loop. Resume its storage fence
                     // only after an actual move, or adopt a genuinely new root.
-                    if moved||root_changed {if let Some(service)=&self.drive_service {if let Err(error)=service.set_root(self.catalog_root.clone()){self.notice=Some(error.to_string());}}}
+                    if moved||root_changed {if let Some(service)=&self.drive_service {if let Err(error)=service.set_root(self.catalog_root.clone()){self.notice=Some(Notice::error(error.to_string()));}}}
                     self.project_library_snapshot=Some(change.snapshot.clone());
                     self.project_picker.update(cx,|s,cx|{s.update(change.snapshot,cx);s.set_moving(false,cx);if moved{s.storage_result(change.copied,None,cx);}if self.project_picker_prompt.is_some(){s.set_moving(true,cx);}});
                     if let Some(backend)=&self.backend{backend.catalog();}
@@ -2606,7 +2619,7 @@ impl Player {
             }
             Ok(Err(error)) => {
                 let _ = this.update(cx, |this, cx| {
-                    this.notice = Some(error.to_string());
+                    this.notice = Some(Notice::error(error.to_string()));
                     cx.notify();
                 });
             }
@@ -2628,7 +2641,7 @@ impl Player {
         if self.monitor_flight.monitor_actions.len() < 128 {
             self.monitor_flight.monitor_actions.push_back(action);
         } else {
-            self.notice = Some("Native handoff command queue is full".into());
+            self.notice = Some(Notice::error("Native handoff command queue is full"));
         }
         cx.notify();
         true
@@ -2739,7 +2752,7 @@ impl Player {
                     source_jobs::OpenAttempt::Issued
                 }
                 Err(error) => {
-                    self.notice = Some(error.to_string());
+                    self.notice = Some(Notice::error(error.to_string()));
                     source_jobs::OpenAttempt::Failed
                 }
             };
@@ -3000,7 +3013,7 @@ impl Player {
                 }
                 integration::Event::KaraokePrefSaved(sequence,error) => {
                     if let Some(error)=error {
-                        if sequence==self.karaoke_pref_seq {self.notice=Some(error);}
+                        if sequence==self.karaoke_pref_seq {self.notice=Some(Notice::error(error));}
                     } else {self.karaoke_pref_saved_seq=self.karaoke_pref_saved_seq.max(sequence);}
                 }
                 integration::Event::AudioPrefs(uid, error) => self
@@ -3057,7 +3070,7 @@ impl Player {
                                 });
                             }
                         }
-                        Err(e) => self.notice = Some(e),
+                        Err(e) => self.notice = Some(Notice::error(e)),
                     }
                 }
                 integration::Event::MetronomePrefsSaved(epoch, serial, error)
@@ -3065,7 +3078,7 @@ impl Player {
                         && (serial == 0 || serial == self.metronome_flight.metronome_accepted) =>
                 {
                     if let Some(e) = error {
-                        self.notice = Some(e);
+                        self.notice = Some(Notice::error(e));
                     }
                 }
                 integration::Event::DeleteInspected(serial,result) => self.inspected_project_delete(serial,result,cx),
@@ -3082,7 +3095,7 @@ impl Player {
                     Ok(config)=>if self.project.is_none(){self.carry.config=config;},
                     Err(error)=>diagnostics::event("carry",error,diagnostics::Level::Warn),
                 },
-                integration::Event::CarryPrefsSaved(epoch,_,error)=>if epoch==self.native_epoch{if let Some(error)=error{self.notice=Some(error);cx.notify();}},
+                integration::Event::CarryPrefsSaved(epoch,_,error)=>if epoch==self.native_epoch{if let Some(error)=error{self.notice=Some(Notice::error(error));cx.notify();}},
                 integration::Event::LanesReplaced(epoch,serial,result)=>self.replaced_custom_lanes(epoch,serial,result,cx),
                 integration::Event::Opened(epoch, project, status, peaks)
                     if epoch == self.native_epoch =>
@@ -3163,7 +3176,7 @@ impl Player {
                             // Audio already accepted this project. A preference
                             // queue/storage warning must not roll that audio back.
                             self.notice =
-                                Some(format!("Could not retain metronome preferences: {error}"));
+                                Some(Notice::error(format!("Could not retain metronome preferences: {error}")));
                         }
                     }
                     self.beats = project.beat.clone();
@@ -3293,7 +3306,7 @@ impl Player {
                             self.beats = beat;
                             self.paint_beats = self.beats.as_ref().map(|g| Rc::new(g.clone()));
                         }
-                        Err(e) if latest => self.notice = Some(e),
+                        Err(e) if latest => self.notice = Some(Notice::error(e)),
                         _ => {}
                     }
                     // Older successes are still the engine's accepted state. Only
@@ -3326,7 +3339,7 @@ impl Player {
                             }
                             self.open_source_output(source_jobs::Output{publication_hash:None,path:outcome.dir.clone(),working:false,target:None},Some(pending.resume),cx);
                         }
-                        if let Some(warning)=outcome.warning {self.notice=Some(warning);}
+                        if let Some(warning)=outcome.warning {self.notice=Some(Notice::information(warning));}
                         else if outcome.imported {
                             let message=if outcome.moved {format!("Moved into your library — the project now lives in {}",outcome.dir.display())}
                                 else {format!("Copied into your library — {}. The original folder is untouched.",outcome.dir.display())};
@@ -3376,7 +3389,7 @@ impl Player {
                             Some(pending.resume),
                             cx,
                         );
-                        self.notice = warning;
+                        self.notice = warning.map(Notice::information);
                         if let Some(backend) = &self.backend {
                             backend.catalog();
                         }
@@ -3426,7 +3439,7 @@ impl Player {
                         Ok(saved)=>{
                             let document=saved.document;let fingerprint=saved.fingerprint;
                             if let Some(project)=&mut self.project{project.lyrics_raw=Some(saved.raw);project.has_lyrics=true;}
-                            for warning in saved.warnings{eprintln!("Lyrics: {warning}");self.notice=Some(warning);}
+                            for warning in saved.warnings{eprintln!("Lyrics: {warning}");self.notice=Some(Notice::information(warning));}
                             self.beat_mutation+=1;self.beat_job=None;self.beat_result=None;
                             if let Some(backend)=&self.backend{backend.cancel_beat_detection();}
                             if let Some(project)=&mut self.project {project.lyrics=Some(document.clone());project.lyrics_error=None;project.lyrics_fingerprint=fingerprint;}
@@ -3473,7 +3486,7 @@ impl Player {
                             }
                         }
                     }
-                    if !warnings.is_empty(){self.notice=Some(warnings.join("\n"));}
+                    if !warnings.is_empty(){self.notice=Some(Notice::information(warnings.join("\n")));}
                 }
                 integration::Event::Playback(epoch, serial, status) if epoch == self.native_epoch => {
                     if self.transport_flight.native_play.is_current(serial) {
@@ -3502,7 +3515,7 @@ impl Player {
                             Ok(output) => self.beat_result = Some(output),
                             Err(error) => {
                                 self.beat_job = None;
-                                self.notice = Some(format!("Beat detection failed: {error}"));
+                                self.notice = Some(Notice::error(format!("Beat detection failed: {error}")));
                             }
                         }
                     }
@@ -3513,12 +3526,12 @@ impl Player {
                 integration::Event::SaveFailed(epoch, error) if epoch == self.native_epoch => {
                     diagnostics::event("projects",format!("Save failed: {error}"),diagnostics::Level::Error);
                     self.saving = false;
-                    self.notice = Some(if self.metronome_flight.metronome_save_waiting {
+                    self.notice = Some(Notice::error(if self.metronome_flight.metronome_save_waiting {
                         self.metronome_flight.metronome_save_waiting = false;
                         format!("Queued Save failed: {error}")
                     } else {
                         error
-                    });
+                    }));
                 }
                 integration::Event::Error(epoch, error, severity) if epoch == self.native_epoch => {
                     if let integration::Severity::Refused(command) = &severity {
@@ -3526,14 +3539,14 @@ impl Player {
                             self.playhead.seek_rejected(*target);
                         }
                         diagnostics::event("audio", error.clone(), diagnostics::Level::Error);
-                        self.notice = Some(error);
+                        self.notice = Some(Notice::error(error));
                         cx.notify();
                         continue;
                     }
                     if self.source_split_handoff.as_ref().is_some_and(|handoff| handoff.epoch == epoch && !handoff.cancelling) {
                         diagnostics::event("audio", error.clone(), diagnostics::Level::Error);
                         self.cancel_source(cx);
-                        self.notice = Some(error);
+                        self.notice = Some(Notice::error(error));
                         cx.notify();
                         continue;
                     }
@@ -3602,7 +3615,7 @@ impl Player {
                     *self.layout_cache.borrow_mut() = None;
                     self.lyric_hits.borrow_mut().clear();
                     self.enter_desktop_catalog(cx);
-                    self.notice = Some(error);
+                    self.notice = Some(Notice::error(error));
                 }
                 _ => {}
             }
@@ -3871,7 +3884,7 @@ impl Player {
                 equalized.prefs.gain = next.prefs.gain;
                 if equalized == *next && previous.prefs.gain != next.prefs.gain {
                     if let Err(error) = service.gain(next.prefs.gain) {
-                        self.notice = Some(error.to_string());
+                        self.notice = Some(Notice::error(error.to_string()));
                     } else {
                         self.mic_intent = intent.clone();
                     }
@@ -3892,7 +3905,7 @@ impl Player {
                         self.monitor_flight.monitor_actions.clear();
                         cleanup_error = Some(error.to_string());
                     } else {
-                        self.notice = Some(error.to_string());
+                        self.notice = Some(Notice::error(error.to_string()));
                     }
                 }
             }
@@ -4031,7 +4044,7 @@ impl Player {
                     }
                 }
                 Err(error) => {
-                    self.notice = Some(error.to_string());
+                    self.notice = Some(Notice::error(error.to_string()));
                     cx.notify();
                 }
             }
@@ -4299,7 +4312,7 @@ impl Player {
         if let Some(generation) = self.training_test.take() {
             if let Some(backend) = &self.backend {
                 if let Err(error) = backend.cancel_training(self.native_epoch, generation) {
-                    self.notice = Some(error.to_string());
+                    self.notice = Some(Notice::error(error.to_string()));
                 }
             }
             self.training
@@ -4337,7 +4350,7 @@ impl Player {
         let lines=if let Some(raw)=project.lyrics_raw.as_ref() {
             match project_lyrics::editor_lines(raw) {
                 Ok(lines)=>lines,
-                Err(error)=>{self.notice=Some(format!("Could not open saved lyrics: {error}"));cx.notify();return;}
+                Err(error)=>{self.notice=Some(Notice::error(format!("Could not open saved lyrics: {error}")));cx.notify();return;}
             }
         } else {
             self.lyric_document.lines.iter().map(|l|lyrics_edit::Line{start:l.start as f64,end:l.end as f64,text:l.text.clone(),words:l.words.iter().map(|w|lyrics_edit::Word{w:w.text.clone(),s:w.start as f64,e:w.end as f64}).collect()}).collect()
@@ -4427,7 +4440,7 @@ impl Player {
             let serial = self.beat_job_serial;
             match backend.detect_beats(self.native_epoch, serial, project) {
                 Ok(()) => {self.beat_job = Some((serial, self.beat_mutation, explicit));self.beat_result = None;self.beat_progress = 0.02;}
-                Err(e) => self.notice = Some(format!("Cannot start beat detection: {e}")),
+                Err(e) => self.notice = Some(Notice::error(format!("Cannot start beat detection: {e}"))),
             }
         }
         cx.notify();
@@ -4451,7 +4464,7 @@ impl Player {
                         grid.user_bars = self.beats.as_ref().and_then(|g|g.user_bars.clone());
                         grid = grid.apply_user_bars();
                         self.apply_beat_grid(grid, !explicit, cx);
-                    } else if explicit {self.notice = Some("No steady beat found in the drums.".into());}
+                    } else if explicit {self.notice = Some(Notice::information("No steady beat found in the drums."));}
                 }
             }
         }
@@ -4475,7 +4488,7 @@ impl Player {
                 || self.project.is_none())
         {
             self.notice =
-                Some("Metronome audio cannot change while the current audio owner is busy.".into());
+                Some(Notice::information("Metronome audio cannot change while the current audio owner is busy."));
             self.restore_metronome_widget(cx);
             return;
         }
@@ -4490,7 +4503,7 @@ impl Player {
                     self.metronome_flight.metronome_requested = Some((serial, met, beats));
                     self.restore_metronome_widget(cx);
                 }
-                Err(e) => {self.notice = Some(e.to_string());self.restore_metronome_widget(cx);}
+                Err(e) => {self.notice = Some(Notice::error(e.to_string()));self.restore_metronome_widget(cx);}
             }
         } else {
             self.metronome = met;
@@ -4521,9 +4534,9 @@ impl Player {
             }
             if self.backend.is_none() || self.project.is_none() {
                 self.metronome_flight.metronome_save_requested = false;
-                self.notice = Some(
-                    "Queued Save could not run because its project is no longer available.".into(),
-                );
+                self.notice = Some(Notice::error(
+                    "Queued Save could not run because its project is no longer available."
+                ));
                 cx.notify();
                 return;
             }
@@ -4537,8 +4550,9 @@ impl Player {
                 let error = self
                     .notice
                     .take()
+                    .map(|notice| notice.to_string())
                     .unwrap_or_else(|| "The Save could not be started.".into());
-                self.notice = Some(format!("Queued Save failed: {error}"));
+                self.notice = Some(Notice::error(format!("Queued Save failed: {error}")));
             }
             cx.notify();
         }
@@ -4571,7 +4585,7 @@ impl Player {
         if self.drive_capture_busy(){self.metronome_flight.metronome_save_requested=true;cx.notify();return;}
         if self.rate_busy(){self.transport_flight.native_rate_save_requested=true;cx.notify();return;}
         if self.carry_flight.carry.is_some(){self.carry_flight.carry_save_requested=true;cx.notify();return;}
-        if self.tracks_flight.tracks_pending.is_some(){self.notice=Some("Wait for the track changes before saving.".into());cx.notify();return;}
+        if self.tracks_flight.tracks_pending.is_some(){self.notice=Some(Notice::information("Wait for the track changes before saving."));cx.notify();return;}
         if self.project_delete.read(cx).is_open() || self.delete_flight.delete.is_some() { return; }
         // Only an otherwise valid Save can become a deferred intent. A click
         // during an existing load/Save/source operation must not save a later song.
@@ -4610,13 +4624,13 @@ impl Player {
                         },
                         cx,
                     ),
-                    Err(e) => self.notice = Some(e.to_string()),
+                    Err(e) => self.notice = Some(Notice::error(e.to_string())),
                 }
                 return;
             }
             match backend.save(self.native_epoch, self.edit_seq, project, mix) {
                 Ok(()) => self.saving = true,
-                Err(error) => self.notice = Some(error.to_string()),
+                Err(error) => self.notice = Some(Notice::error(error.to_string())),
             }
             cx.notify();
         }
@@ -4644,7 +4658,7 @@ impl Player {
                 }
                 Err(error) => {
                     self.playhead.seek_refused();
-                    self.notice = Some(error.to_string());
+                    self.notice = Some(Notice::error(error.to_string()));
                 }
             }
         } else {
@@ -4689,7 +4703,7 @@ impl Player {
             // native graph admits them, as with the ordinary mixer controls.
         } else if let Some(backend) = &self.backend {
             if let Err(error) = backend.control(self.native_epoch, command) {
-                self.notice = Some(error.to_string());
+                self.notice = Some(Notice::error(error.to_string()));
                 return false;
             }
             self.edit_seq += 1;
@@ -4776,7 +4790,7 @@ impl Player {
                     .update(cx, |transport, cx| transport.set_karaoke(self.karaoke, cx));
             }
             Transpose(_) | Tempo(_) => unreachable!(),
-            _ => self.notice = Some("This control is not available in this version yet.".into()),
+            _ => self.notice = Some(Notice::information("This control is not available in this version yet.")),
         }
         cx.notify();
     }
@@ -6105,7 +6119,7 @@ impl Render for Player {
                             .child(div().flex().gap(px(8.)).children([i18n::t("lyrics.panel.precise.label"),i18n::t("lyrics.panel.edit.label"),i18n::t("lyrics.panel.change.label")].into_iter().enumerate().map(|(i,label)| {
                                 let bounds=self.lyrics_edit_bounds.clone();
                                 singz_uikit::lyrics_action(("lyric-action",i),label).on_click(cx.listener(move|this,_,w,cx| {
-                                    if i==1 {this.open_lyrics_editor(w,cx);}else{this.notice=Some("This lyrics action is not connected yet.".into());cx.notify();}
+                                    if i==1 {this.open_lyrics_editor(w,cx);}else{this.notice=Some(Notice::information("This lyrics action is not connected yet."));cx.notify();}
                                 })).when(i==1,|d|d.relative().child(canvas(move|b,_,_|{bounds.set(Some(b));b},|_,_,_,_|{}).absolute().inset_0()))
                             })))))
                         .when(self.backend.is_some(),|sidebar|sidebar.child(self.lyrics_sidebar.clone()))
@@ -6241,10 +6255,12 @@ impl Render for Player {
                     return;
                 }
                 if this.backend.is_some() && command && event.keystroke.key == "f" {
-                    this.enter_desktop_catalog(cx);
-                    this.library
-                        .update(cx, |library, cx| library.focus_search(window, cx));
-                    cx.notify();
+                    if this.library.read(cx).search_visible() {
+                        this.enter_desktop_catalog(cx);
+                        this.library
+                            .update(cx, |library, cx| library.focus_search(window, cx));
+                        cx.notify();
+                    }
                     cx.stop_propagation();
                     return;
                 }
@@ -6432,9 +6448,16 @@ impl Render for Player {
         let root = root.when(self.screen == Screen::Log || self.engine_setup.read(cx).is_open(), |root| {
             root.child(gpui_kit::base::TextSelectionLayer)
         });
-        let root = root.when_some(self.notice.clone(), |root, text| {
+        let root = root.when_some(self.notice.as_ref(), |root, notice| {
+                let text = SharedString::from(notice.to_string());
+                let scrim = singz_uikit::modal_scrim().id("notice-scrim");
+                let scrim = if notice.is_error() {
+                    scrim.a11y_alert_dialog(text.clone())
+                } else {
+                    scrim.a11y_dialog(text.clone())
+                };
                 root.child(
-                    singz_uikit::modal_scrim().id("notice-scrim").a11y_alert_dialog(text.clone())
+                    scrim
                         .key_context("SingZNotice").on_action(cx.listener(|_, _: &a11y::TrapFocus, _, cx| cx.stop_propagation())).child(
                         singz_uikit::modal_card()
                             .w(px(480.))
@@ -6444,6 +6467,9 @@ impl Render for Player {
                     ),
                 )
             });
+        let root = root.when(cx.active_drag_is::<ExternalPaths>(), |root| {
+            root.child(desktop_drop::overlay())
+        });
         let root = root.when(
                 cfg!(any(target_os = "windows", target_os = "linux")),
                 |root| root.child(singz_uikit::window_buttons(window.is_maximized())),
@@ -6504,6 +6530,7 @@ fn main() {
     application.on_reopen(desktop_lifecycle::reopen);
     application.run(|cx| {
         gpui_kit::init(cx);
+        text_context_menu::install(cx);
         quick_start::init(cx);
         singz_uikit::init(cx);
         #[cfg(target_os = "linux")]
@@ -6538,13 +6565,13 @@ fn main() {
                 if let Some(sink) = sink {
                     startup_pending.set(false);
                     if diagnostics::report_crashes(&previous_crashes, &sink) {
-                        view.update(cx, |player, cx| { player.notice = Some(i18n::t("app.crash.previous")); cx.notify(); });
+                        view.update(cx, |player, cx| { player.notice = Some(Notice::error(i18n::t("app.crash.previous"))); cx.notify(); });
                         return;
                     }
                 }
             }
             if diagnostics::take_background_panic() {
-                view.update(cx, |player, cx| { player.notice = Some(i18n::t("app.crash.internal")); cx.notify(); });
+                view.update(cx, |player, cx| { player.notice = Some(Notice::error(i18n::t("app.crash.internal"))); cx.notify(); });
             }
         });
         let on_player_change = deliver_crash.clone();
@@ -6585,6 +6612,11 @@ fn main() {
         }
         #[cfg(all(feature = "ui-tests", any(target_os = "macos", target_os = "windows")))]
         if let Some(directory) = std::env::var_os("SINGZ_GPUI_ACCESSIBILITY_ROUTES_TEST") { assert!(background && std::env::var_os("SINGZ_MUTE").is_some()); ui_accessibility_routes::run(window_handle, view.clone(), directory.into(), cx); }
+        #[cfg(all(feature = "ui-tests", target_os = "macos"))]
+        if let Some(directory) = gated_env!("SINGZ_GPUI_SHELL_PARITY_TEST") {
+            assert!(background && std::env::var("SINGZ_MUTE").as_deref() == Ok("1"));
+            ui_shell_parity::run(window_handle, view.clone(), directory.into(), cx);
+        }
         #[cfg(feature = "ui-tests")]
         if let Some(directory) = std::env::var_os("SINGZ_GPUI_GUIDE_TEST") {
             assert!(background && std::env::var_os("SINGZ_MUTE").is_some());
