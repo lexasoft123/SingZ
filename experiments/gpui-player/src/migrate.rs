@@ -4,6 +4,9 @@
 mod plan;
 #[path = "migrate_source.rs"]
 mod source;
+#[cfg(target_os = "macos")]
+#[path = "migrate_downloads.rs"]
+mod downloads;
 use anyhow::{Context, Result, ensure};
 use plan::{Entry, Outcome};
 use serde::{Deserialize, Serialize};
@@ -21,6 +24,8 @@ use std::{
 static SUMMARY: AtomicUsize = AtomicUsize::new(0);
 static DEFERRED_AUDIO: OnceLock<(PathBuf, Vec<PathBuf>)> = OnceLock::new();
 static AUDIO_STARTED: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "macos")]
+static DOWNLOADS_STARTED: AtomicBool = AtomicBool::new(false);
 static SERIAL: AtomicU64 = AtomicU64::new(0);
 const ITEMS: &[&str] = &[
     "library",
@@ -791,6 +796,17 @@ pub(crate) fn after_first_frame() {
     let Some((config, profiles)) = DEFERRED_AUDIO.get().cloned() else {
         return;
     };
+    #[cfg(target_os = "macos")]
+    if !DOWNLOADS_STARTED.swap(true, Ordering::AcqRel) {
+        let (config, profiles) = (config.clone(), profiles.clone());
+        let _ = std::thread::Builder::new()
+            .name("migration-downloads".into())
+            .spawn(move || {
+                if downloads::run(&config, &profiles).is_err() {
+                    log::warn!("Downloads handover did not complete");
+                }
+            });
+    }
     if AUDIO_STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
