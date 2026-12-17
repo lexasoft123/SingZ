@@ -3,6 +3,7 @@ import { GuideTarget, useGuideAnchor, useQuickStart } from './QuickStart'
 import { tabModalListeners } from './tab-modal-dismissal'
 import { ScreenScrim } from './ScreenBackground'
 import { SongOutputMonitor, SongOutputMeterButton, SongOutputControls } from './SongOutput'
+import type { VoiceMonitorUi } from '../playback/voice-monitor-view'
 import { mobileSongVolumePersistence } from '../playback/song-volume-persistence'
 import { sanitizeSongVolume } from '../../../src/shared/song-volume'
 import { useMobileLayout } from './uiKit'
@@ -238,7 +239,8 @@ export default function PlayerScreen({
   onTrim,
   onBack,
   onFallback,
-  onTrainingFacts
+  onTrainingFacts,
+  voiceMonitor
 }: {
   active?: boolean
   engine: MultitrackEngine
@@ -249,6 +251,8 @@ export default function PlayerScreen({
   onBack: () => void
   onFallback?: (project: LoadedProject) => void
   onTrainingFacts?: (facts: { keyInfo: NonNullable<NonNullable<ProjectDoc['settings']>['key']> | null; transpose: number }) => void
+  /** The "Hear my voice" controller, handed to the Song output sheet only. */
+  voiceMonitor?: VoiceMonitorUi
 }): React.JSX.Element {
   const engine = useMemo(
     () => createPlaybackBackend(legacyEngine, project),
@@ -1743,7 +1747,8 @@ export default function PlayerScreen({
 
   const songOutputControls = (
     <SongOutputControls monitor={outputMonitor} gain={songGain}
-      onGain={gain => changeSongGain(gain)} onCommit={gain => changeSongGain(gain, true)} saveState={volumeSaveState} />
+      onGain={gain => changeSongGain(gain)} onCommit={gain => changeSongGain(gain, true)} saveState={volumeSaveState}
+      voiceMonitor={voiceMonitor} />
   )
 
   const mixerControls = (

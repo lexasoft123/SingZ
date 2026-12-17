@@ -1,6 +1,11 @@
-import React, { useRef, useSyncExternalStore } from 'react'
-import { AppState, Pressable, StyleSheet, Text, View } from 'react-native'
+import React, { useCallback, useRef, useState, useSyncExternalStore } from 'react'
+import { AppState, Platform, Pressable, StyleSheet, Switch, Text, View } from 'react-native'
 import type { PlaybackBackend } from '../playback/backend'
+import { voiceMonitorShown } from '../playback/voice-monitor-availability'
+import {
+  VOICE_MONITOR_GAIN_MAX_DB, VOICE_MONITOR_GAIN_MIN_DB, type VoiceMonitorUi, type VoiceMonitorView
+} from '../playback/voice-monitor-view'
+import { log } from '../log'
 import { formatSongVolume, songVolumeFromDb, songVolumeToDb } from '../../../src/shared/song-volume'
 import { Bar, C, SpeakerGlyph } from './bits'
 import { KIT } from './tokens'
@@ -65,9 +70,11 @@ export function SongOutputMeterButton({ monitor, gain, onPress }: { monitor: Son
     <PeakMeter db={reading.available ? reading.peakDb : -Infinity} peakDb={reading.available ? reading.peakDb : -Infinity} mini clipped={reading.clipped} identity={monitor} enabled={monitor.active} testID="song-output-mini-meter" />
   </Pressable>
 }
-export function SongOutputControls({ monitor, gain, onGain, onCommit, saveState }: {
+export function SongOutputControls({ monitor, gain, onGain, onCommit, saveState, voiceMonitor }: {
   monitor: SongOutputMonitor; gain: number; onGain: (gain: number) => void; onCommit: (gain: number) => void
   saveState: 'saved' | 'saving' | 'failed'
+  /** The "Hear my voice" controller. The row appears only with one AND when the platform's release flag is on. */
+  voiceMonitor?: VoiceMonitorUi
 }): React.JSX.Element {
   const reading = useReading(monitor)
   const previous = useRef(1)
@@ -100,6 +107,83 @@ export function SongOutputControls({ monitor, gain, onGain, onCommit, saveState 
     </View>
     {reading.clipped && <Text style={s.hint}>{t('phone.player.output.clippedHint')}</Text>}
     <Text testID="song-output-save-state" style={[s.saved, saveState === 'failed' && { color: KIT.danger }]}>{saveState === 'saving' ? t('phone.player.output.saving') : saveState === 'failed' ? t('phone.player.output.saveFailed') : `✓  ${t('phone.player.output.saved')}`}</Text>
+    {voiceMonitor && voiceMonitorShown(Platform.OS) && <VoiceMonitorRow ui={voiceMonitor} />}
+  </View>
+}
+
+/** What the state line says, and whether it carries the Settings link. Engaged
+ *  wins; then the reason (decision 10). The `never` check makes a new reason in
+ *  the view type a compile error here until it has a line. */
+function voiceMonitorLine(view: VoiceMonitorView): { text: string; settings: boolean } {
+  if (view.engaged) {
+    return { settings: false, text: view.queueMs !== null && view.queueMs > 0
+      ? t('phone.player.monitor.lineEngaged', { ms: Math.round(view.queueMs) })
+      : t('phone.player.monitor.lineEngagedNoDelay') }
+  }
+  const reason = view.reason
+  switch (reason) {
+    case '': return { settings: false, text: t(view.enabled ? 'phone.player.monitor.lineReady' : 'phone.player.monitor.lineOff') }
+    case 'route-speaker':
+    case 'device-lost': return { settings: false, text: t('phone.player.monitor.lineSpeaker') }
+    case 'route-bluetooth':
+    case 'route-wireless': return { settings: false, text: t('phone.player.monitor.lineWireless') }
+    case 'route-car': return { settings: false, text: t('phone.player.monitor.lineCar') }
+    case 'route-latency': return { settings: false, text: t('phone.player.monitor.lineLatency') }
+    case 'background': return { settings: false, text: t('phone.player.monitor.lineReady') }
+    case 'route-unknown': return { settings: false, text: t('phone.player.monitor.lineUnknown') }
+    case 'no-input': return { settings: false, text: t('phone.player.monitor.lineNoInput') }
+    case 'permission': return { settings: true, text: t('phone.player.monitor.linePermission') }
+    case 'legacy-song': return { settings: false, text: t('phone.player.monitor.lineLegacySong') }
+    case 'busy': return { settings: false, text: t('phone.player.monitor.lineBusy') }
+    case 'error': return { settings: false, text: t('phone.player.monitor.lineError') }
+    default: { const unhandled: never = reason; return unhandled }
+  }
+}
+const formatVoiceDb = (db: number): string => `${db > 0 ? '+' : db < 0 ? '-' : ''}${Math.abs(db).toFixed(1)}`
+const voiceDbFromFraction = (fraction: number): number => Math.max(VOICE_MONITOR_GAIN_MIN_DB, Math.min(VOICE_MONITOR_GAIN_MAX_DB,
+  Math.round((VOICE_MONITOR_GAIN_MIN_DB + fraction * (VOICE_MONITOR_GAIN_MAX_DB - VOICE_MONITOR_GAIN_MIN_DB)) * 2) / 2))
+function VoiceMonitorRow({ ui }: { ui: VoiceMonitorUi }): React.JSX.Element {
+  // Call through `ui` so a controller written with ordinary methods keeps its `this`.
+  const subscribe = useCallback((listener: () => void) => ui.subscribe(listener), [ui])
+  const snapshot = useCallback(() => ui.snapshot(), [ui])
+  const view = useSyncExternalStore(subscribe, snapshot, snapshot)
+  /* While the finger is down the controller may not publish until release, so
+     the knob follows the drag; the dragged value stands only as long as the
+     published gain it was dragged from. */
+  const [drag, setDrag] = useState<{ db: number; base: number } | null>(null)
+  const db = drag && drag.base === view.gainDb ? drag.db : view.gainDb
+  const line = voiceMonitorLine(view)
+  const voicePeakDb = view.level !== null && view.level > 0 ? songVolumeToDb(view.level) : -Infinity
+  const span = VOICE_MONITOR_GAIN_MAX_DB - VOICE_MONITOR_GAIN_MIN_DB
+  return <View testID="voice-monitor-row" style={s.voice}>
+    <View style={s.voiceHead}>
+      <View style={s.voiceCopy}>
+        <Text style={s.voiceTitle}>{t('phone.player.monitor.title')}</Text>
+        <Text testID="voice-monitor-line" style={s.voiceLine}>{line.text}</Text>
+        {line.settings && <Pressable testID="voice-monitor-settings" accessibilityRole="link" onPress={() => ui.openSettings()} style={s.voiceLink}>
+          <Text style={s.voiceLinkText}>{t('phone.player.monitor.openSettings')}</Text>
+        </Pressable>}
+      </View>
+      <Switch testID="voice-monitor-switch" value={view.enabled} disabled={!view.available}
+        onValueChange={next => { void ui.setEnabled(next, true).catch(error => log('voice-monitor', String(error), 'error')) }}
+        trackColor={{ false: '#4a4339', true: '#7c511d' }} thumbColor={view.enabled ? C.amber : '#b5aa98'}
+        accessibilityLabel={t('phone.player.monitor.switchA11y')} />
+    </View>
+    {/* The voice as it leaves the microphone, before the level below: only while it is running. */}
+    {view.engaged && <View testID="voice-monitor-meter-row" style={s.voiceMeter}>
+      <PeakMeter db={voicePeakDb} peakDb={voicePeakDb} mini identity={ui} enabled testID="voice-monitor-meter" />
+    </View>}
+    {/* The level is a saved setting: it stays live with the switch off or the route refusing, so it can be set first. */}
+    <View style={s.voiceLevelHead}>
+      <Text style={s.label}>{t('phone.player.monitor.levelLabel')}</Text>
+      <Text testID="voice-monitor-gain" style={s.peakValue}>{formatVoiceDb(db)}<Text style={s.peakUnit}> dB</Text></Text>
+    </View>
+    <Bar value={(db - VOICE_MONITOR_GAIN_MIN_DB) / span} color={C.amber} height={44} label={t('phone.player.monitor.levelLabel')}
+      valueText={v => `${formatVoiceDb(voiceDbFromFraction(v))} dB`}
+      onChange={v => { const next = voiceDbFromFraction(v); setDrag({ db: next, base: view.gainDb }); ui.setGain(next, false) }}
+      onCommit={v => { const next = voiceDbFromFraction(v); setDrag({ db: next, base: view.gainDb }); ui.setGain(next, true) }} />
+    <View style={s.gainScale}>{['−36', '0', '+24'].map((label, i) => <Text key={label} style={[s.tick,
+      { left: `${[0, 60, 100][i]}%`, transform: [{ translateX: i === 0 ? 0 : i === 2 ? -24 : -4 }] }]}>{label}</Text>)}</View>
   </View>
 }
 const s = StyleSheet.create({
@@ -116,5 +200,10 @@ const s = StyleSheet.create({
   peakValue: { marginLeft: 'auto', color: C.text, fontSize: 12, fontVariant: ['tabular-nums'] }, peakUnit: { color: C.dim, fontSize: 11 },
   clip: { minHeight: 44, minWidth: 49, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 5 }, clipText: { color: C.dim, fontSize: 11 },
   meterScale: { position: 'relative', height: 14, marginTop: 8 }, scaleText: { position: 'absolute', color: C.dim, fontSize: 11 },
-  hint: { color: KIT.danger, fontSize: 12, lineHeight: 18, marginTop: 8 }, saved: { color: C.dim, fontSize: 11, marginTop: 8 }
+  hint: { color: KIT.danger, fontSize: 12, lineHeight: 18, marginTop: 8 }, saved: { color: C.dim, fontSize: 11, marginTop: 8 },
+  voice: { marginTop: 14, paddingTop: 14, borderTopWidth: 1, borderTopColor: C.hairline },
+  voiceHead: { flexDirection: 'row', alignItems: 'center', gap: 12 }, voiceCopy: { flex: 1 },
+  voiceTitle: { color: C.text, fontSize: 13, fontWeight: '600' }, voiceLine: { color: C.dim, fontSize: 12, lineHeight: 18, marginTop: 2 },
+  voiceLink: { minHeight: 44, justifyContent: 'center', alignSelf: 'flex-start' }, voiceLinkText: { color: C.amber, fontSize: 13 },
+  voiceMeter: { marginTop: 8 }, voiceLevelHead: { flexDirection: 'row', alignItems: 'center', marginTop: 6 }
 })

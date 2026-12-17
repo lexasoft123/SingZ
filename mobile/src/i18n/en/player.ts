@@ -13,6 +13,26 @@ export const player = {
   'phone.player.output.resetClip': "Reset clipping warning",
   'phone.player.output.mute': "Mute or unmute song",
 
+  // ── "Hear my voice" (phone voice monitoring, ADR 0020) ──
+  'phone.player.monitor.title': "Hear my voice",
+  'phone.player.monitor.switchA11y': "Hear my voice while the song plays",
+  'phone.player.monitor.levelLabel': "Voice level",
+  'phone.player.monitor.lineOff': "Hear yourself in wired headphones while you sing",
+  'phone.player.monitor.lineReady': "On. You will hear yourself when the song plays",
+  'phone.player.monitor.lineEngaged': "Your voice is on, delay about {ms} ms",
+  'phone.player.monitor.lineEngagedNoDelay': "Your voice is on in your headphones",
+  'phone.player.monitor.lineSpeaker': "Plug in wired headphones to hear yourself",
+  'phone.player.monitor.lineWireless': "Not available on wireless headphones: the delay is too long",
+  'phone.player.monitor.lineCar': "Not available through the car's audio",
+  'phone.player.monitor.lineLatency': "The delay on this output is too long to hear yourself",
+  'phone.player.monitor.lineUnknown': "Not available on this audio output: plug in wired headphones",
+  'phone.player.monitor.lineNoInput': "No microphone is available on this connection",
+  'phone.player.monitor.lineLegacySong': "Not available for this song",
+  'phone.player.monitor.linePermission': "Microphone access is off",
+  'phone.player.monitor.openSettings': "Open Settings",
+  'phone.player.monitor.lineBusy': "The microphone is in use right now",
+  'phone.player.monitor.lineError': "Could not start: turn it off and on to try again",
+
   // ── "not available in native playback yet" alert ──
   'phone.player.unsupported.title': 'Not available in native playback yet',
   'phone.player.unsupported.message': '{operation} stays disabled until its native DSP control is connected.',
