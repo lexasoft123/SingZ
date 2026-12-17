@@ -12,13 +12,14 @@ import os
 from pathlib import Path
 import platform
 import re
-import signal
 import struct
 import subprocess
 import sys
 import tempfile
 import time
 import wave
+
+from native_test_process import kill_tree, process_alive as alive
 
 
 def main():
@@ -35,13 +36,6 @@ def main():
     quit_ms, helper_ms, owned = [], [], set()
     app_child = None
     active_group = None
-
-    def alive(pid):
-        try:
-            os.kill(pid, 0)
-            return True
-        except ProcessLookupError:
-            return False
 
     def remaining(seconds):
         value = min(seconds, total_deadline - time.monotonic())
@@ -145,10 +139,7 @@ def main():
             if active_group is not None:
                 # Retain only the current failed cycle's private session; settled
                 # group IDs are discarded immediately to avoid later PID reuse.
-                try:
-                    os.killpg(active_group, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                kill_tree(active_group)
 
 
 if __name__ == '__main__':

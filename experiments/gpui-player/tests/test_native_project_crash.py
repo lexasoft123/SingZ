@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""External SIGKILL: one replacement, automatic paused recovery, no orphan.
+"""External helper termination: automatic paused recovery and no orphan.
 
 Usage: test_native_project_crash.py UI_TEST_RELEASE_APP OUTPUT [--repeat-crashes]
 The repeat mode exhausts three automatic retries, then clicks Settings Retry.
@@ -10,7 +10,6 @@ import json
 import math
 import os
 from pathlib import Path
-import signal
 import shutil
 import struct
 import subprocess
@@ -19,13 +18,7 @@ import tempfile
 import time
 import wave
 
-
-def alive(pid):
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
+from native_test_process import kill_now, kill_tree, process_alive as alive
 
 
 def main():
@@ -65,27 +58,31 @@ def main():
         child=None
         try:
             with (out/'app.log').open('w') as log:
-                child=subprocess.Popen([str(app)],env=environment,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
+                child=subprocess.Popen([str(app)],env=environment,stdout=log,stderr=subprocess.STDOUT,start_new_session=os.name!='nt')
                 deadline=time.monotonic()+60
                 def wait_receipt(name, max_launches=None):
-                    while not (scenario/name).is_file():
+                    receipt=scenario/name
+                    while True:
+                        try:
+                            return json.loads(receipt.read_text())
+                        except (FileNotFoundError,json.JSONDecodeError):
+                            pass  # The app can create the receipt before the write completes.
                         assert child.poll() is None, (scenario/'failure.txt').read_text() if (scenario/'failure.txt').exists() else (out/'app.log').read_text()
                         assert time.monotonic()<deadline, f'crash receipt deadline: {name}'
                         if max_launches is not None:
                             assert len(launches.read_text().splitlines())<=max_launches, 'fourth automatic recovery launched a fifth helper'
                         time.sleep(.005)
-                    return json.loads((scenario/name).read_text())
+                first_marker='killed-1' if args.repeat_crashes else 'killed'
                 before=wait_receipt('ready.json')
                 assert before['playing'] and alive(before['pid'])
+                kill_now(before['pid'])
+                (scenario/first_marker).touch()
                 if args.repeat_crashes:
-                    current=before
                     for attempt in range(1,4):
-                        os.kill(current['pid'],signal.SIGKILL)
-                        (scenario/f'killed-{attempt}').touch()
                         current=wait_receipt(f'recovered-{attempt}.json',attempt+1)
                         assert current['paused'] and alive(current['pid'])
-                    os.kill(current['pid'],signal.SIGKILL)
-                    (scenario/'killed-4').touch()
+                        kill_now(current['pid'])
+                        (scenario/f'killed-{attempt+1}').touch()
                     exhausted=wait_receipt('exhausted.json',4)
                     pids=[json.loads(line)['pid'] for line in launches.read_text().splitlines()]
                     assert len(pids)==4 and pids==exhausted['automaticPids'], pids
@@ -96,9 +93,6 @@ def main():
                     # The notice is user copy, never a raw OS error (a kill during a write is a broken pipe).
                     assert 'stopped responding' in exhausted['failureState']['notice'] and 'os error' not in exhausted['failureState']['notice'], exhausted['failureState']
                     (scenario/'retry').touch()
-                else:
-                    os.kill(before['pid'],signal.SIGKILL)
-                    (scenario/'killed').touch()
                 child.wait(timeout=max(.001,deadline-time.monotonic()))
                 assert child.returncode==0 and (scenario/'result.json').is_file(), (scenario/'failure.txt').read_text() if (scenario/'failure.txt').exists() else (out/'app.log').read_text()
                 result=json.loads((scenario/'result.json').read_text())
@@ -115,7 +109,7 @@ def main():
                 print(json.dumps(result,indent=2))
         finally:
             if child is not None and child.poll() is None:
-                os.killpg(child.pid,signal.SIGKILL)
+                kill_tree(child.pid)
                 child.wait(timeout=5)
             for path in scenario.iterdir():
                 if path.suffix in ('.json','.png','.txt'):
