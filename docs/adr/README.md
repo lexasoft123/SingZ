@@ -26,6 +26,10 @@ Later decisions:
   the second monitor host and the monitor-output picker are removed.
 
 - [0018: Box song clock domain](0018-box-song-clock-domain.md). The eligible song-only route renders on the physical device callback; other routes retain history reads.
+- [0020: Voice monitoring on iPhone and Android](0020-phone-voice-monitoring.md)
+  (proposed). The phone mic feeds the 0017 history monitor on a separate input
+  stream; wired and USB routes only, never the speaker or Bluetooth. 0019 is
+  reserved by the native-only phone playback record.
 
 Any incompatible interface or persistence change supersedes the relevant ADR rather
 than silently changing version 1.
