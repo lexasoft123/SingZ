@@ -1,0 +1,148 @@
+{
+  "config": {
+    "key": {
+      "tonicPc": 0,
+      "mode": "major"
+    },
+    "range": {
+      "lowMidi": 48,
+      "highMidi": 72
+    },
+    "exercise": "melody",
+    "taskMode": "imitate",
+    "seed": "Melody 🎵 01a",
+    "length": 1,
+    "melodyLength": 7,
+    "melodyLevel": "chromatic"
+  },
+  "response": [
+    {
+      "targetIndex": 0,
+      "classification": "on-target",
+      "metrics": {
+        "medianCentsError": 0,
+        "stableHoldRatio": 1,
+        "voicedCoverage": 1,
+        "detectedMidi": 55
+      }
+    },
+    {
+      "targetIndex": 1,
+      "classification": "wrong-note",
+      "metrics": {
+        "medianCentsError": 200,
+        "stableHoldRatio": 1,
+        "voicedCoverage": 1,
+        "detectedMidi": 56
+      }
+    },
+    {
+      "targetIndex": 2,
+      "classification": "on-target",
+      "metrics": {
+        "medianCentsError": 0,
+        "stableHoldRatio": 1,
+        "voicedCoverage": 1,
+        "detectedMidi": 55
+      }
+    },
+    {
+      "targetIndex": 3,
+      "classification": "on-target",
+      "metrics": {
+        "medianCentsError": 0,
+        "stableHoldRatio": 1,
+        "voicedCoverage": 1,
+        "detectedMidi": 57
+      }
+    },
+    {
+      "targetIndex": 4,
+      "classification": "on-target",
+      "metrics": {
+        "medianCentsError": 0,
+        "stableHoldRatio": 1,
+        "voicedCoverage": 1,
+        "detectedMidi": 55
+      }
+    },
+    {
+      "targetIndex": 5,
+      "classification": "on-target",
+      "metrics": {
+        "medianCentsError": 0,
+        "stableHoldRatio": 1,
+        "voicedCoverage": 1,
+        "detectedMidi": 57
+      }
+    },
+    {
+      "targetIndex": 6,
+      "classification": "on-target",
+      "metrics": {
+        "medianCentsError": 0,
+        "stableHoldRatio": 1,
+        "voicedCoverage": 1,
+        "detectedMidi": 60
+      }
+    }
+  ],
+  "receipt": {
+    "formatVersion": 1,
+    "sessionId": "training-c86eda1fe717589c0cc7f6595731265d",
+    "completedAt": 9500,
+    "key": {
+      "tonicPc": 0,
+      "mode": "major"
+    },
+    "exercise": "melody",
+    "taskMode": "imitate",
+    "aggregate": {
+      "sessions": 1,
+      "attempts": 1,
+      "onTarget": 0,
+      "close": 0,
+      "centeredCentsSum": 0,
+      "centeredCentsCount": 6,
+      "stableRatioSum": 7,
+      "stableRatioCount": 7,
+      "voicedRatioSum": 7,
+      "voicedRatioCount": 7,
+      "scaleDegreeOccurrences": 3,
+      "scaleDegreeOnTargetOccurrences": 3,
+      "scaleDegreeCloseOccurrences": 0,
+      "intervalOccurrences": 0,
+      "intervalOnTargetOccurrences": 0,
+      "intervalCloseOccurrences": 0,
+      "chordRoleOccurrences": 0,
+      "chordRoleOnTargetOccurrences": 0,
+      "chordRoleCloseOccurrences": 0,
+      "byExercise": {
+        "melody": {
+          "attempts": 1,
+          "onTarget": 0,
+          "close": 0
+        }
+      },
+      "byScaleDegree": {
+        "1": {
+          "attempts": 1,
+          "onTarget": 1,
+          "close": 0
+        },
+        "5": {
+          "attempts": 1,
+          "onTarget": 1,
+          "close": 0
+        },
+        "6": {
+          "attempts": 1,
+          "onTarget": 1,
+          "close": 0
+        }
+      },
+      "byInterval": {},
+      "byChordRole": {}
+    }
+  }
+}

@@ -32,7 +32,15 @@ impl Default for LockView {
     }
 }
 pub const HOLD_MS: f64 = 1500.;
+pub const MELODY_HOLD_MS: f64 = 350.;
 pub const MIN_CONFIDENCE: f64 = 0.75;
+pub fn target_hold_ms(kind: super::training_domain::Kind) -> f64 {
+    if kind == super::training_domain::Kind::Melody {
+        MELODY_HOLD_MS
+    } else {
+        HOLD_MS
+    }
+}
 pub fn pitch_window(value: f64) -> f64 {
     if !value.is_finite() {
         return 10.;
@@ -83,11 +91,25 @@ impl Lock {
         target: f64,
         min_confidence: f64,
     ) -> Result<LockView> {
+        self.update_with_hold(now, midi, confidence, target, min_confidence, HOLD_MS)
+    }
+
+    pub fn update_with_hold(
+        &mut self,
+        now: f64,
+        midi: Option<f64>,
+        confidence: f64,
+        target: f64,
+        min_confidence: f64,
+        hold_ms: f64,
+    ) -> Result<LockView> {
         ensure!(
             now.is_finite()
                 && target.is_finite()
                 && min_confidence.is_finite()
-                && (0.0..=1.).contains(&min_confidence),
+                && (0.0..=1.).contains(&min_confidence)
+                && hold_ms.is_finite()
+                && hold_ms > 0.,
             "Invalid pitch lock clock/target/confidence threshold"
         );
         let elapsed = self
@@ -135,14 +157,14 @@ impl Lock {
             && median.is_some_and(|median| median.abs() <= self.window);
         if centered {
             self.outside_since = None;
-            self.progress = (self.progress + elapsed).min(HOLD_MS);
+            self.progress = (self.progress + elapsed).min(hold_ms);
         } else {
             let outside = *self.outside_since.get_or_insert(now);
             if now - outside > 420. {
                 self.progress = (self.progress - elapsed * 0.25).max(0.);
             }
         }
-        let locked = centered && self.progress >= HOLD_MS;
+        let locked = centered && self.progress >= hold_ms;
         Ok(LockView {
             state: if locked {
                 State::Locked
@@ -153,7 +175,7 @@ impl Lock {
             } else {
                 State::Waiting
             },
-            progress: self.progress / HOLD_MS,
+            progress: self.progress / hold_ms,
             progress_ms: self.progress,
             centered,
             locked,

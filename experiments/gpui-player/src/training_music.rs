@@ -16,6 +16,11 @@ const SHARPS: [&str; 12] = [
 pub fn note_name(midi: i32, tonic: usize, minor: bool) -> String {
     note_name_form(midi, tonic, minor, false)
 }
+pub fn spelled_note_name(midi: i32, letter: &str, accidental: i32) -> String {
+    let symbol = if accidental < 0 { "♭" } else { "♯" };
+    let signs = symbol.repeat(accidental.unsigned_abs() as usize);
+    format!("{letter}{signs}{}", (midi - accidental).div_euclid(12) - 1)
+}
 pub fn note_name_form(midi: i32, tonic: usize, minor: bool, harmonic: bool) -> String {
     // Setup selectors guarantee a pitch class; external saved-state parsing must
     // validate the same domain before constructing a setup.

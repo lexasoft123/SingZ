@@ -130,7 +130,7 @@ pub(super) fn instruction(prompt: &Prompt) -> String {
                 .trim_end_matches(|c: char| c.is_ascii_digit() || c == '-'),
             direction(prompt.direction)
         ),
-        Kind::Mixed => String::new(),
+        Kind::Melody | Kind::Mixed => String::new(),
     }
 }
 /// The current native snapshot serializes these result statuses as strings.
@@ -189,7 +189,7 @@ fn identify_answer_reveal_in(prompt: &Prompt, locale: crate::i18n::Locale) -> Op
         },
         Kind::Chord => text("training.identify.answerChordTone",&[("role",word(match prompt.role.unwrap_or(Role::Root){Role::Root=>"training.word.root",Role::Third=>"training.word.third",Role::Fifth=>"training.word.fifth"})),("chord",chord())]),
         Kind::Arpeggio => text("training.identify.answerArpeggio",&[("degree",prompt.chord.as_ref()?.degree.to_string()),("chord",chord())]),
-        Kind::Scale|Kind::Mixed => return None,
+        Kind::Scale|Kind::Melody|Kind::Mixed => return None,
     })
 }
 

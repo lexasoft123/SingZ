@@ -140,6 +140,9 @@ pub struct TrainingScreen {
     history: std::sync::Arc<crate::training_store::Snapshot>,
     notation: String,
     guided_scale: bool,
+    melody_length: Option<u8>,
+    melody_level: Option<crate::training_domain::MelodyLevel>,
+    deferred_melody: bool,
     program_started: Option<u64>,
     song: Option<crate::training_preparation::Song>,
     preparation: Option<crate::training_preparation::Context>,
@@ -153,6 +156,7 @@ impl TrainingScreen {
     pub fn practice_fixture(&mut self, identify: bool, cx: &mut Context<Self>) {
         self.route = Route::Setup;
         self.exercise = Exercise::Note;
+        self.deferred_melody = false;
         self.low = 57.;
         self.high = 58.;
         self.length = 1;
@@ -233,6 +237,9 @@ impl TrainingScreen {
             history: Default::default(),
             notation: "note-names".into(),
             guided_scale: true,
+            melody_length: None,
+            melody_level: None,
+            deferred_melody: false,
             program_started: None,
             song: None,
             preparation: None,
@@ -295,6 +302,8 @@ impl TrainingScreen {
                 .filter_map(|(i, on)| on.then_some(i as u8 + 1))
                 .collect(),
             guided_scale: self.guided_scale,
+            melody_length: self.melody_length,
+            melody_level: self.melody_level,
             mixed_kinds: self
                 .mixed_kinds
                 .clone()
@@ -314,7 +323,13 @@ impl TrainingScreen {
                 format_version: 2,
                 tonic_pc: config.tonic,
                 key_mode: if config.minor { "minor" } else { "major" }.into(),
-                exercise: config.kind,
+                // Preserve an imported selection through the periodic profile
+                // save until the user chooses one of the mounted exercises.
+                exercise: if self.deferred_melody {
+                    crate::training_domain::Kind::Melody
+                } else {
+                    config.kind
+                },
                 length: self.length,
                 range: crate::training_progress::Range {
                     low_midi: config.low,
@@ -325,6 +340,8 @@ impl TrainingScreen {
                 direction: config.direction,
                 interval_sizes: config.intervals,
                 chord_degrees: config.chord_degrees,
+                melody_length: config.melody_length,
+                melody_level: config.melody_level,
                 scale_presentation: Some(
                     if self.guided_scale {
                         "guided"
@@ -356,8 +373,11 @@ impl TrainingScreen {
         use crate::training_domain::{DirectionChoice, Kind, Task};
         self.tonic = p.tonic_pc as usize;
         self.minor = p.key_mode == "minor";
+        self.deferred_melody = p.exercise == Kind::Melody;
+        self.melody_length = p.melody_length;
+        self.melody_level = p.melody_level;
         self.exercise = match p.exercise {
-            Kind::Note => Exercise::Note,
+            Kind::Note | Kind::Melody => Exercise::Note,
             Kind::Degree => Exercise::Degree,
             Kind::Interval => Exercise::Interval,
             Kind::Chord => Exercise::Chord,
@@ -588,6 +608,7 @@ impl TrainingScreen {
         self.review = true;
         self.level = None;
         self.exercise = Exercise::Note;
+        self.deferred_melody = false;
         self.navigate(route, cx);
     }
     #[cfg(feature = "ui-tests")]
@@ -710,6 +731,7 @@ impl TrainingScreen {
             return;
         }
         if let Some(index)=id.strip_prefix("training-exercise-").and_then(|v|v.parse::<usize>().ok()).filter(|i|*i<EXERCISES.len()){
+            self.deferred_melody = false;
             self.preparation=None;self.preparation_notice=None;self.mixed_kinds=None;self.exercise=EXERCISES[index];if matches!(self.exercise,Exercise::Note|Exercise::Scale){self.task=0;}self.navigate(Route::Setup,cx);return;
         }
         if let Some(index)=id.strip_prefix("training-level-").and_then(|v|v.parse::<usize>().ok()).filter(|i|*i<3){self.level=Some(index);self.program_started.get_or_insert_with(crate::training_store::now);}
@@ -788,6 +810,7 @@ impl TrainingScreen {
                         crate::training_domain::Kind::Arpeggio => Exercise::Arpeggio,
                         crate::training_domain::Kind::Scale => Exercise::Scale,
                         crate::training_domain::Kind::Mixed => Exercise::Mixed,
+                        crate::training_domain::Kind::Melody => unreachable!("Melody is outside the curriculum"),
                     },
                     if l.task == crate::training_domain::Task::Imitate {
                         0

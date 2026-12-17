@@ -329,6 +329,7 @@ impl TrainingScreen {
                         name
                     }
                 }
+                Kind::Melody => String::new(),
                 Kind::Mixed => unreachable!(),
             }
         };

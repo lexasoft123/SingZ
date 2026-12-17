@@ -2,6 +2,12 @@
 //! Candidate order, seeded UTF-16 RNG and balanced rounds are intentional:
 //! changing any of them changes the reproducible lesson.
 use super::training_audio::{Cue, Purpose};
+#[path = "training_melody.rs"]
+mod melody;
+pub use melody::MelodyGrid;
+#[cfg(test)]
+#[path = "training_melody_tests.rs"]
+pub(crate) mod melody_tests;
 #[cfg(test)]
 #[path = "training_domain_tests.rs"]
 mod tests;
@@ -20,8 +26,32 @@ pub enum Kind {
     Chord,
     Arpeggio,
     Scale,
+    Melody,
     Mixed,
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MelodyLevel {
+    #[default]
+    FirstPhrases,
+    FiveNotes,
+    Motifs,
+    Wide,
+    Chromatic,
+}
+impl MelodyLevel {
+    pub const ALL: [Self; 5] = [
+        Self::FirstPhrases,
+        Self::FiveNotes,
+        Self::Motifs,
+        Self::Wide,
+        Self::Chromatic,
+    ];
+}
+pub const MELODY_LENGTHS: [u8; 3] = [3, 5, 7];
+pub const DEFAULT_MELODY_LENGTH: u8 = 5;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Task {
@@ -59,6 +89,7 @@ pub struct Target {
     pub midi: u8,
     pub degree: u8,
     pub note_name: String,
+    pub alteration: Option<i8>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Chord {
@@ -97,6 +128,8 @@ pub struct Config {
     pub chord_degrees: Vec<u8>,
     pub mixed_kinds: Vec<Kind>,
     pub guided_scale: bool,
+    pub melody_length: Option<u8>,
+    pub melody_level: Option<MelodyLevel>,
 }
 const MIXED: [Kind; 5] = [
     Kind::Note,
@@ -124,10 +157,21 @@ impl Default for Config {
             chord_degrees: (1..=7).collect(),
             mixed_kinds: MIXED.to_vec(),
             guided_scale: true,
+            melody_length: None,
+            melody_level: None,
         }
     }
 }
 impl Config {
+    /// Apply the same task coercion as selecting Melody in the desktop setup.
+    pub fn select_melody(mut self, mic_available: bool) -> Result<Self> {
+        ensure!(mic_available, "The microphone is unavailable.");
+        self.kind = Kind::Melody;
+        self.task = Task::Imitate;
+        self.validate()?;
+        Ok(self)
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.tonic < 12 && self.low <= self.high && self.high <= 127,
@@ -137,6 +181,15 @@ impl Config {
         ensure!(
             self.kind != Kind::Scale || self.task == Task::Imitate,
             "Scales require singing"
+        );
+        ensure!(
+            self.kind != Kind::Melody || self.task == Task::Imitate,
+            "This exercise requires singing."
+        );
+        ensure!(
+            self.melody_length
+                .is_none_or(|length| MELODY_LENGTHS.contains(&length)),
+            "Invalid melody length"
         );
         ensure!(
             self.interval_semitones
@@ -192,6 +245,7 @@ impl Config {
         Target {
             midi: midi as u8,
             degree,
+            alteration: None,
             note_name: super::training_music::note_name_form(
                 midi,
                 self.tonic as usize,
@@ -438,6 +492,16 @@ impl Config {
                     }
                 }
             }
+            Kind::Melody => {
+                let context = self.context();
+                for targets in melody::candidates(self) {
+                    let notes = targets.iter().map(|t| t.midi).collect();
+                    output.push(base(
+                        targets,
+                        vec![context.clone(), cue(Purpose::Answer, false, notes)],
+                    ));
+                }
+            }
             Kind::Mixed => unreachable!("Mixed is a recipe, not a prompt"),
         }
         output
@@ -552,12 +616,34 @@ impl Prompt {
                     .note_name
                     .trim_end_matches(|c: char| c.is_ascii_digit() || c == '-')
             ),
+            Kind::Melody => String::new(),
             Kind::Mixed => unreachable!("Mixed is not a prompt"),
         }
     }
     /// Port of shared/training-reference.ts. Guided imitation presents the
     /// next target separately; it must not play the whole answer in advance.
     pub fn references(&self, guided_scale: bool) -> Vec<Reference> {
+        if self.kind == Kind::Melody {
+            let phrase = Reference {
+                cue: cue(
+                    Purpose::Answer,
+                    false,
+                    self.targets.iter().map(|t| t.midi).collect(),
+                ),
+                duration_seconds: 0.65,
+            };
+            return self
+                .cues
+                .iter()
+                .filter(|cue| cue.purpose == Purpose::Context)
+                .cloned()
+                .map(|cue| Reference {
+                    cue,
+                    duration_seconds: 0.7,
+                })
+                .chain([phrase.clone(), phrase])
+                .collect();
+        }
         let purpose = if self.task == Task::Imitate {
             Purpose::Answer
         } else {
@@ -602,6 +688,20 @@ impl Prompt {
     pub fn needs_target_reference(&self, guided_scale: bool) -> bool {
         self.task == Task::Imitate
             && (self.kind == Kind::Interval || self.kind == Kind::Scale && guided_scale)
+    }
+    /// Maps the native reference status's cue/note indices to melody dots.
+    pub fn melody_reference_targets(&self) -> impl Iterator<Item = Option<usize>> {
+        self.references(false).into_iter().flat_map(|reference| {
+            let context = reference.cue.purpose == Purpose::Context;
+            (0..reference.cue.notes.len()).map(move |index| (!context).then_some(index))
+        })
+    }
+    pub fn melody_grid(&self, config: &Config) -> Option<MelodyGrid> {
+        if self.kind == Kind::Melody {
+            melody::grid(self, config)
+        } else {
+            None
+        }
     }
     fn signature(&self) -> (Kind, Vec<u8>) {
         (self.kind, self.targets.iter().map(|t| t.midi).collect())
