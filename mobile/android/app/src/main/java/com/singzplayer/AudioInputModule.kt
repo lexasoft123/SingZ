@@ -116,7 +116,8 @@ class AudioInputModule(private val ctx: ReactApplicationContext) :
     try {
       control.execute {
         try {
-          if (held != null) ownership.releaseAfterTeardown(held) { bestEffortStopNative() }
+          val released = held?.let { ownership.releaseAfterTeardown(it) { bestEffortStopNative() } }
+          if (released == null) bestEffortStopNative()
         } finally {
           stopped.countDown()
         }

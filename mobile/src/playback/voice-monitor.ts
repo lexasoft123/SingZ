@@ -2,8 +2,7 @@ import { Platform } from 'react-native'
 import {
   acquireIosVoiceMonitorSession,
   retryIosAudioInputSessionRelease,
-  type AcquireIosVoiceMonitorOptions,
-  type IosAudioInputLease
+  type AcquireIosVoiceMonitorOptions
 } from '../ios-audio-input-session'
 import { log } from '../log'
 import type { PlaybackBackend } from './backend'
@@ -40,6 +39,17 @@ import type { VoiceMonitorReason, VoiceMonitorUi, VoiceMonitorView } from './voi
  * the same on both iOS mechanisms: the lease-only acquire's `start` is
  * `setMonitorLease(true)` then `begin`, its `stop` is `end` then
  * `setMonitorLease(false)`.
+ *
+ * Android has no session to change: the monitor's input is its own stream beside
+ * the song's output (ADR 0017 holds there). Its controller is given the
+ * session-less acquire and `changesSession: false`, so engaging and releasing
+ * never pause the song, never go through `reopenAroundSessionChange` and never
+ * reach the iOS coordinator; `begin` and `end` are all that happens.
+ *
+ * Android also has no output host before Play: the song opens it inside Play, and
+ * a Play that reopens it ends a running monitor (ADR 0020, Android amendment). So
+ * there the controller follows the song and engages on each playing edge, `begin`
+ * is issued only while the song plays, and `beforePlay` does nothing.
  */
 
 /** The voice level is published at most this often (20 Hz). */
@@ -58,7 +68,7 @@ export const VOICE_MONITOR_INFLIGHT_WAIT_MS = 500
 
 /** What the controller needs of the song it monitors beside. */
 export interface VoiceMonitorSong {
-  readonly backend: Pick<PlaybackBackend, 'kind' | 'playing' | 'pause' | 'reopenAroundSessionChange'>
+  readonly backend: Pick<PlaybackBackend, 'kind' | 'playing' | 'pause' | 'subscribe' | 'reopenAroundSessionChange'>
   /** Plays again after the controller paused the song for a change. The screen
    * owns the outcome (a native song that fell back), so it does the playing. */
   resume(): void
@@ -84,12 +94,20 @@ export interface VoiceMonitorPlayerHooks {
 
 export type VoiceMonitorForPlayer = VoiceMonitorUi & VoiceMonitorPlayerHooks
 
+/** What the controller holds while the monitor is engaged: only the way back. */
+export interface VoiceMonitorLease {
+  release(): Promise<void>
+}
+
 export interface VoiceMonitorDeps {
   native: VoiceMonitorNative
   system: VoiceMonitorSystem
   preferences: Pick<VoiceMonitorPreferenceStore, 'load' | 'save'>
-  /** The lease-only coordinator entry. */
-  acquire(options: AcquireIosVoiceMonitorOptions): Promise<IosAudioInputLease>
+  /** The lease-only coordinator entry (iOS), or the session-less one (Android). */
+  acquire(options: AcquireIosVoiceMonitorOptions): Promise<VoiceMonitorLease>
+  /** False where engaging and releasing change no audio session (Android): the song
+   * is never paused or reopened for them. Absent means true, as on iOS. */
+  changesSession?: boolean
   /** Retries a coordinator restore that failed earlier. */
   retryRelease?(): Promise<void>
   now?(): number
@@ -147,7 +165,7 @@ export class VoiceMonitorController implements VoiceMonitorUi, VoiceMonitorPlaye
   /** The last attempt's failure, kept until the next attempt starts. */
   private failure: VoiceMonitorReason = ''
 
-  private lease: IosAudioInputLease | null = null
+  private lease: VoiceMonitorLease | null = null
   private engaged = false
   /** The monitor ended for the background; the lease is still ours. */
   private backgroundEnded = false
@@ -259,13 +277,18 @@ export class VoiceMonitorController implements VoiceMonitorUi, VoiceMonitorPlaye
     this.publish()
     if (this.deps.native.present)
       void this.enqueue(() => this.refreshRoute()).catch(() => undefined)
+    const unfollow = this.androidFollowsSong ? this.followSong(song) : null
     return () => {
+      unfollow?.()
       void this.detach(song)
     }
   }
 
   async beforePlay(): Promise<void> {
     await this.ready
+    // Android has no host to monitor beside before Play opens it: the playing edge
+    // engages (see `followSong`), so there is nothing to read or begin here.
+    if (this.androidFollowsSong) return
     // Off and nothing held: not a single module call, nothing awaited further.
     if (!this.pref.enabled && this.lease === null) return
     if (!this.foreground) {
@@ -467,7 +490,7 @@ export class VoiceMonitorController implements VoiceMonitorUi, VoiceMonitorPlaye
    * starts and none is made until it is over.
    */
   private async reopen(change: () => Promise<void>, song: VoiceMonitorSong | null = this.song): Promise<void> {
-    const reopen = song?.backend.reopenAroundSessionChange
+    const reopen = this.deps.changesSession === false ? undefined : song?.backend.reopenAroundSessionChange
     if (!reopen) return change()
     this.reopening++
     if (this.gainTimer !== null) this.gainPendingAfterReopen = true
@@ -492,10 +515,17 @@ export class VoiceMonitorController implements VoiceMonitorUi, VoiceMonitorPlaye
     const held = this.lease !== null
     if (!want && !held) return
     if (want && held && this.engaged) return
+    // Android begins only while the song plays, the one time its output host is
+    // open: a tap or a return to the front before Play saves the choice and waits
+    // for the playing edge. Decided here, after the checks above, and not in
+    // `evaluate`, so a tap still asks for the microphone.
+    const begin = want && !(this.androidFollowsSong && !this.song?.backend.playing)
+    if (!begin && !held) return
     // Back from the background with the lease still ours: begin again in place.
-    if (want && held && this.backgroundEnded && (await this.rebegin())) return
+    if (begin && held && this.backgroundEnded && (await this.rebegin())) return
     const song = this.song
-    const wasPlaying = song !== null && song.backend.playing
+    // Android changes no session, so the song plays through the change.
+    const wasPlaying = this.deps.changesSession !== false && song !== null && song.backend.playing
     // Paused before the reopen is queued, never inside it: the backend queue
     // would otherwise wait on itself.
     if (wasPlaying) song.backend.pause()
@@ -504,7 +534,7 @@ export class VoiceMonitorController implements VoiceMonitorUi, VoiceMonitorPlaye
       await this.reopen(async () => {
         ran = true
         if (this.lease !== null) await this.releaseLeaseNow()
-        if (want) await this.acquireNow()
+        if (begin) await this.acquireNow()
       })
     } catch (error) {
       // The song is left stopped with its error by the reopen; the line says why.
@@ -543,7 +573,7 @@ export class VoiceMonitorController implements VoiceMonitorUi, VoiceMonitorPlaye
     const token = ++this.attempt
     let beginReason: VoiceMonitorReason | null = null
     let queueMs: number | null = null
-    let lease: IosAudioInputLease
+    let lease: VoiceMonitorLease
     try {
       lease = await this.deps.acquire({
         requestPermission: false,
@@ -645,7 +675,9 @@ export class VoiceMonitorController implements VoiceMonitorUi, VoiceMonitorPlaye
       if (this.listeners.size > 0) await this.refreshRoute()
       return
     }
-    if (this.lease !== null && this.backgroundEnded && this.shown) await this.rebegin()
+    // Android returns to a paused song without a begin: the playing edge does it.
+    if (this.lease !== null && this.backgroundEnded && this.shown && !this.androidWaitsForPlay)
+      await this.rebegin()
     if (this.lease !== null && (!this.engaged || !this.shown) && !this.song?.backend.playing)
       await this.releaseOnly()
   }
@@ -718,8 +750,71 @@ export class VoiceMonitorController implements VoiceMonitorUi, VoiceMonitorPlaye
     this.stopPolling()
     this.queueMs = null
     this.level = null
-    this.failure = toReason(reason, 'device-lost')
+    // Android's module ends itself with the activity (`onHostPause`) and says so,
+    // which can land before the Player's own `setForeground(false)`: that is the
+    // background end, whichever arrives first, so coming back begins again in place.
+    if (reason === 'background') this.backgroundEnded = true
+    else if (this.androidWaitsForPlay) {
+      // Ended while the song is not playing (a Play that reopened the output host):
+      // no line, the route line says what is true and the playing edge begins again.
+      void this.enqueue(() => this.refreshRoute()).catch(() => undefined)
+    } else this.failure = toReason(reason, 'device-lost')
     this.publish()
+  }
+
+  /** The end of a monitor the module no longer runs, with nothing to report. */
+  private endQuietly(): void {
+    this.engaged = false
+    this.stopPolling()
+    this.queueMs = null
+    this.level = null
+    this.publish()
+  }
+
+  // --- Android: engage on the playing edge -----------------------------------
+
+  /** Android's controller (no session to change) follows the song's playing edge. */
+  private get androidFollowsSong(): boolean {
+    return this.deps.changesSession === false
+  }
+
+  /** Android with the song not playing: no output host to monitor beside. */
+  private get androidWaitsForPlay(): boolean {
+    return this.androidFollowsSong && !this.song?.backend.playing
+  }
+
+  /** Subscribes to the song and queues one step for each time it starts playing,
+   * and one now in case it already is. The returned function unsubscribes. */
+  private followSong(song: VoiceMonitorSong): () => void {
+    let wasPlaying = false
+    const onChange = (): void => {
+      const playing = song.backend.playing
+      const edge = playing && !wasPlaying
+      wasPlaying = playing
+      if (edge) void this.guarded('playing edge', () => this.enqueue(() => this.onPlayingEdge(song)))
+    }
+    const unsubscribe = song.backend.subscribe(onChange)
+    onChange()
+    return unsubscribe
+  }
+
+  /** The song has started playing, so its output host is open now. A running
+   * monitor is asked first: a Play that reopened the host ended it, and the
+   * module's answer is the truth whichever of its event and this edge came first.
+   * One it ended is dropped without a line, then evaluate and begin as at any Play. */
+  private async onPlayingEdge(song: VoiceMonitorSong): Promise<void> {
+    await this.ready
+    // Off and nothing held: not a single module call.
+    if (!this.pref.enabled && this.lease === null) return
+    if (this.song !== song || !song.backend.playing) return
+    // Behind the home screen the lease the background kept stays for the return.
+    if (!this.foreground) return
+    if (this.engaged) {
+      const status = await this.deps.native.status().catch(() => undefined)
+      if (this.song !== song || !song.backend.playing) return
+      if (this.engaged && status !== undefined && !status.running) this.endQuietly()
+    }
+    await this.applyWanted(await this.evaluate(false), { resume: false })
   }
 
   private pollPeriod(): number {
@@ -824,6 +919,27 @@ export class VoiceMonitorController implements VoiceMonitorUi, VoiceMonitorPlaye
   }
 }
 
+/**
+ * The session-less acquire (Android): no coordinator, no lease to take and no
+ * session to restore. `start` runs once, `stop` runs on release and again after a
+ * failed one. A failed `start` is the caller's to clean up, as in the iOS entry.
+ */
+export async function acquireWithoutSession(
+  options: AcquireIosVoiceMonitorOptions
+): Promise<VoiceMonitorLease> {
+  if (options.shouldContinue?.() === false) throw new Error('The voice monitor acquisition was cancelled')
+  const started = await options.start('')
+  if (!started.ok) throw new Error(started.error ?? 'The voice monitor did not start')
+  let released = false
+  return {
+    release: async () => {
+      if (released) return
+      await options.stop()
+      released = true
+    }
+  }
+}
+
 let shared: VoiceMonitorController | null = null
 
 /**
@@ -838,8 +954,9 @@ export function sharedVoiceMonitor(platform: string = Platform.OS): VoiceMonitor
       native: createVoiceMonitorNative(platform),
       system: createVoiceMonitorSystem(platform),
       preferences: voiceMonitorPreference,
-      acquire: acquireIosVoiceMonitorSession,
-      retryRelease: retryIosAudioInputSessionRelease
+      ...(platform === 'android'
+        ? { acquire: acquireWithoutSession, changesSession: false }
+        : { acquire: acquireIosVoiceMonitorSession, retryRelease: retryIosAudioInputSessionRelease })
     })
   return shared
 }

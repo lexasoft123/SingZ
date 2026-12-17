@@ -1436,7 +1436,9 @@ describe('the VoiceMonitor module binding', () => {
     await expect(native.routeFacts()).resolves.toMatchObject({ refusal: 'route-unknown' })
     await expect(native.setMonitorLease(true)).resolves.toBeUndefined()
     expect(native.subscribeState(() => undefined)).toEqual(expect.any(Function))
-    expect(createVoiceMonitorNative('android', { VoiceMonitor: {} }).present).toBe(false)
+    // Android binds the module too (its cases are in voice-monitor-android.test.ts);
+    // a platform with neither phone's module stays inert even when one is installed.
+    expect(createVoiceMonitorNative('web', { VoiceMonitor: {} }).present).toBe(false)
   })
 
   it('passes the pinned arguments through and parses what the module answers', async () => {

@@ -17,6 +17,62 @@ import org.junit.Test
 
 class VoiceMonitorTest {
   @Test
+  fun `idle refusal prefers any monitor-capable sink over Bluetooth or speaker`() {
+    val cases = listOf(
+      Triple(listOf(2), true, "route-speaker"),
+      Triple(listOf(2, 8), true, "route-bluetooth"),
+      Triple(listOf(2, 4), true, ""),
+      Triple(listOf(2, 4, 8), true, ""),
+      Triple(listOf(4), false, "no-input")
+    )
+    for ((types, hasInput, refusal) in cases) {
+      assertEquals("sinks $types, input $hasInput", refusal, VoiceMonitorRoutePolicy.idleRefusal(types, hasInput))
+    }
+  }
+
+  @Test
+  fun `begin checks the opened route independently of idle availability`() {
+    val android = source("mobile/android/app/src/main/java/com/singzplayer/VoiceMonitorModule.kt")
+    val begin = android.between("fun begin(", "fun setGain(")
+    assertTrue(begin.contains("val route = readRoute()"))
+    assertFalse(begin.contains("idleRefusal"))
+  }
+
+  @Test
+  fun `monitor observers are activated once by a route query or begin`() {
+    val android = source("mobile/android/app/src/main/java/com/singzplayer/VoiceMonitorModule.kt")
+    assertFalse(android.contains("override fun initialize()"))
+    assertEquals(3, Regex("""\bensureObservers\(\)""").findAll(android).count())
+    assertTrue(android.between("fun routeFacts(", "fun setMonitorLease(").contains("ensureObservers()"))
+    assertTrue(android.between("fun begin(", "fun setGain(").contains("ensureObservers()"))
+    val registration = android.between("private fun ensureObservers(", "private fun unregisterObservers(")
+    assertTrue(registration.contains("if (observersRegistered) return@synchronized true"))
+    assertTrue(registration.contains("if (invalidated) return@synchronized false"))
+    assertTrue(registration.contains("addLifecycleEventListener("))
+    assertTrue(registration.contains("registerAudioDeviceCallback("))
+    assertTrue(registration.contains("ContextCompat.registerReceiver("))
+    assertTrue(android.between("override fun invalidate(", "fun routeFacts(")
+      .contains("if (observersRegistered) unregisterObservers()"))
+  }
+
+  @Test
+  fun `invalidate attempts native Training stop even when it has no lease to release`() {
+    val input = source("mobile/android/app/src/main/java/com/singzplayer/AudioInputModule.kt")
+    val invalidate = input.between("override fun invalidate(", "fun listInputs(")
+    assertTrue(invalidate.contains("held?.let { ownership.releaseAfterTeardown(it) { bestEffortStopNative() } }"))
+    assertTrue(invalidate.contains("if (released == null) bestEffortStopNative()"))
+  }
+
+  @Test
+  fun `native route and permission refusals keep the bridge reason labels`() {
+    val reason = VoiceMonitorModule.NativeReason
+    assertEquals("route-bluetooth", reason.label(7.0))
+    assertEquals("route-wireless", reason.label(8.0))
+    assertEquals("permission", reason.label(9.0))
+    assertEquals("route-unknown", reason.label(10.0))
+  }
+
+  @Test
   fun `all routed Android types map to the phone policy with and without a mic`() {
     // Numbers independently pin the Android SDK's inlined constants.
     val cases = listOf(

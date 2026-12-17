@@ -108,11 +108,14 @@ const nativeDependencies: TrainingMicDependencies = {
   androidCore:
     Platform.OS === 'android'
       ? {
-          acquire: () =>
-            acquireAndroidAudioInputSession({
+          // "Hear my voice" holds the one Android capture owner; it lets go first.
+          acquire: async () => {
+            await releaseVoiceMonitorForMic()
+            return acquireAndroidAudioInputSession({
               owner: 'vocal-training',
               requestPermission: true
-            }),
+            })
+          },
           subscribeFrames: subscribeAndroidAudioInputFrames,
           subscribeState: subscribeAndroidAudioInputState,
           stats: androidAudioInputStats,

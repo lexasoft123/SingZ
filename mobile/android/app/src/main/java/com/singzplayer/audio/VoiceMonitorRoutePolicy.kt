@@ -24,6 +24,18 @@ internal object VoiceMonitorRoutePolicy {
       routeRefusal.ifEmpty { if (hasInput) "" else "no-input" }
   }
 
+  /** Connected sinks tell the idle UI which monitor routes are possible. */
+  fun idleRefusal(connectedSinkTypes: Iterable<Int>, hasInput: Boolean): String {
+    var bluetoothConnected = false
+    for (type in connectedSinkTypes) {
+      when (port(type).refusal(true)) {
+        "" -> return if (hasInput) "" else "no-input"
+        "route-bluetooth" -> bluetoothConnected = true
+      }
+    }
+    return if (bluetoothConnected) "route-bluetooth" else "route-speaker"
+  }
+
   fun port(routedType: Int?): PhoneMonitorPort = when (routedType) {
     AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> PhoneMonitorPort.BuiltInReceiver
     AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, AudioDeviceInfo.TYPE_BUILTIN_SPEAKER_SAFE ->

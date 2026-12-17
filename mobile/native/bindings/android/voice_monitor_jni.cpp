@@ -43,6 +43,15 @@ uint64_t monotonicNs() noexcept {
 
 enum class InputFailure : int32_t { None, SilentVoicePerformance, Stream };
 
+void drainInputCallbacks(const AudioInputCallbackGate& gate) {
+  const auto deadline = std::chrono::steady_clock::now() + 2s;
+  while (gate.inFlight() && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::sleep_for(1ms);
+  if (gate.inFlight())
+    __android_log_assert("callback-drain-timeout", "SingZVoiceMonitor",
+                         "Oboe monitor callbacks did not quiesce within 2 seconds");
+}
+
 // Oboe retains this object even if an error callback races stream teardown.
 // The gate protects its borrowed VoiceMonitorCapture tap until data has joined.
 class InputCallbacks final : public oboe::AudioStreamDataCallback,
@@ -174,14 +183,15 @@ class MonitorInput final : public AudioInputBackend {
     if (callbacks_) callbacks_->gate.beginClose();
     stopSampler_.store(true, std::memory_order_release);
     if (sampler_.joinable()) sampler_.join();
+    if (stream_) (void)stream_->requestStop();
+    // The tap belongs to VoiceMonitorCapture. A timed-out callback still
+    // borrows it, so abort before either close or the caller can free it.
+    if (callbacks_) drainInputCallbacks(callbacks_->gate);
     if (stream_) {
       (void)stream_->close();
       stream_.reset();
     }
-    if (callbacks_) {
-      while (callbacks_->gate.inFlight()) std::this_thread::sleep_for(1ms);
-      callbacks_.reset();
-    }
+    callbacks_.reset();
   }
 
   bool takeFailure(std::string& error) override {
@@ -223,14 +233,19 @@ std::unique_ptr<AudioInputBackend> voiceRecognition() {
 }
 
 // Values shared with VoiceMonitorModule.NativeReason.
-enum class NativeReason : int32_t { Running = 0, Off = 1, Busy = 2, Error = 3,
-                                    DeviceLost = 4, RouteLatency = 5, NoInput = 6 };
+enum class NativeReason : int32_t {
+  Running = 0, Off = 1, Busy = 2, Error = 3, DeviceLost = 4, RouteLatency = 5, NoInput = 6,
+  RouteBluetooth = 7, RouteWireless = 8, Permission = 9, RouteUnknown = 10
+};
 
 NativeReason reasonFor(std::string_view reason) noexcept {
-  if (reason == "route" || reason == "device-lost" || reason == "route-feedback")
-    return NativeReason::DeviceLost;
+  if (reason == "route" || reason == "device-lost") return NativeReason::DeviceLost;
   if (reason == "route-latency") return NativeReason::RouteLatency;
   if (reason == "no-input") return NativeReason::NoInput;
+  if (reason == "route-bluetooth") return NativeReason::RouteBluetooth;
+  if (reason == "route-wireless") return NativeReason::RouteWireless;
+  if (reason == "permission") return NativeReason::Permission;
+  if (reason == "route-feedback") return NativeReason::RouteUnknown;
   return NativeReason::Error;
 }
 

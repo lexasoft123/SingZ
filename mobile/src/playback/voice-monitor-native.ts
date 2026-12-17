@@ -1,14 +1,18 @@
 import { Linking, NativeEventEmitter, NativeModules } from 'react-native'
 import { AudioManager } from 'react-native-audio-api'
+import {
+  androidMicrophonePermission,
+  type AndroidMicrophonePermission
+} from '../android-audio-input-session'
 
 /**
  * The `VoiceMonitor` React Native module as ADR 0020 pins it (same names and
  * arity on both phones), plus the two system facts the controller needs and the
  * module does not own: the microphone permission and the Settings page.
  *
- * Only iOS has the module for now. Anywhere it is absent (another platform, a
- * build that predates it, a jest host) this binding is an inert stub that
- * answers `present: false`, so building the controller can never crash.
+ * Both phones have the module. Anywhere it is absent (another platform, a build
+ * that predates it, a jest host) this binding is an inert stub that answers
+ * `present: false`, so building the controller can never crash.
  */
 
 export type MicPermission = 'Undetermined' | 'Denied' | 'Granted'
@@ -52,7 +56,8 @@ export interface VoiceMonitorNative {
   setGain(gainDb: number): Promise<boolean>
   status(): Promise<VoiceMonitorStatus>
   end(generation: number): Promise<{ ok: boolean }>
-  /** iOS only: the song's output configure is verify-only while this is true. */
+  /** iOS only: the song's output configure is verify-only while this is true.
+   * Android has no session lease: the binding answers without calling the module. */
   setMonitorLease(held: boolean): Promise<void>
   subscribeState(listener: (event: VoiceMonitorStateEvent) => void): () => void
 }
@@ -128,7 +133,7 @@ export function createVoiceMonitorNative(
   platform: string,
   modules: Record<string, unknown> = NativeModules
 ): VoiceMonitorNative {
-  if (platform !== 'ios') return stub
+  if (platform !== 'ios' && platform !== 'android') return stub
   const raw = (): RawModule | undefined => modules.VoiceMonitor as RawModule | undefined
   if (!raw()) return stub
   const module = (): RawModule => {
@@ -143,9 +148,12 @@ export function createVoiceMonitorNative(
     setGain: async gainDb => (await module().setGain(gainDb)) === true,
     status: async () => parseStatus(await module().status()),
     end: async generation => ({ ok: record(await module().end(generation)).ok === true }),
-    setMonitorLease: async held => {
-      await module().setMonitorLease?.(held)
-    },
+    setMonitorLease:
+      platform === 'ios'
+        ? async held => {
+            await module().setMonitorLease?.(held)
+          }
+        : async () => undefined,
     subscribeState: listener => {
       // RCTEventEmitter listener accounting drives startObserving/stopObserving,
       // so the emitter is built over the module, as the capture bridge does.
@@ -157,13 +165,50 @@ export function createVoiceMonitorNative(
   }
 }
 
-/** The iOS system calls; Android's permission request is P7's. */
-export function createVoiceMonitorSystem(platform: string): VoiceMonitorSystem {
+/**
+ * The platform's microphone permission and the Settings page. iOS asks through
+ * react-native-audio-api. Android asks through `androidMicrophonePermission`, the
+ * path Training uses, which only answers granted or not: a refusal reads as
+ * `Undetermined` until a request of ours was refused, so the controller's rule
+ * (ask only from the switch's own tap, and only when undetermined) holds, and once
+ * refused it reads `Denied` for this run (no second prompt, ADR 0020 decision 11)
+ * until the system reports the permission granted, as it does after Settings.
+ */
+export function createVoiceMonitorSystem(
+  platform: string,
+  androidPermission: AndroidMicrophonePermission = androidMicrophonePermission
+): VoiceMonitorSystem {
+  let androidRefused = false
+  const android = {
+    check: async (): Promise<MicPermission> => {
+      if (await androidPermission.check()) {
+        androidRefused = false
+        return 'Granted'
+      }
+      return androidRefused ? 'Denied' : 'Undetermined'
+    },
+    request: async (): Promise<MicPermission> => {
+      if (await androidPermission.request()) {
+        androidRefused = false
+        return 'Granted'
+      }
+      androidRefused = true
+      return 'Denied'
+    }
+  }
   return {
     checkPermission: async () =>
-      platform === 'ios' ? AudioManager.checkRecordingPermissions() : 'Denied',
+      platform === 'ios'
+        ? AudioManager.checkRecordingPermissions()
+        : platform === 'android'
+        ? android.check()
+        : 'Denied',
     requestPermission: async () =>
-      platform === 'ios' ? AudioManager.requestRecordingPermissions() : 'Denied',
+      platform === 'ios'
+        ? AudioManager.requestRecordingPermissions()
+        : platform === 'android'
+        ? android.request()
+        : 'Denied',
     openSettings: () => {
       void Linking.openSettings().catch(() => undefined)
     }

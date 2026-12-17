@@ -363,6 +363,71 @@ package, now known to need zCore work first.
 The automated driver therefore runs on a physical iPhone; the simulator covers
 only the UI states and the route refusal (see "Tests" and "Merge evidence").
 
+## Android amendment (2026-12-17): engage after the song starts
+
+Nothing here has run on a device; both release flags stay off.
+
+Facts. The Android monitor needs the song's output host open: no routed
+output is reported unless the host is Open or Running
+(`mobile/native/bindings/android/voice_monitor_jni.cpp:242-252`), a missing
+output reads as `route-unknown`
+(`VoiceMonitorModule.kt:207-220`, `audio/VoiceMonitorRoutePolicy.kt:43`) and
+`nativeBegin` refuses it (`voice_monitor_jni.cpp:339-343`). Android opens the
+host inside Play (`mobile/src/playback/native.ts:4065`, `:4089`), after the
+controller's `beforePlay` (`mobile/src/ui/PlayerScreen.tsx:297`, `:303`). A
+reopened or parked output gets a new generation
+(`native/playback/shared_audio_service.cpp:468`, `:988`), which ends a running
+monitor (`voice_monitor_jni.cpp:276-282`, `:370-373`). iOS prepares the host
+before Play and is not changed by this amendment.
+
+Decision, Android only (the controller's `changesSession === false`):
+
+1. **Engage on the playing edge.** The controller follows the song backend
+   (`backend.subscribe`, `mobile/src/playback/backend.ts:209`) and, each time
+   `playing` turns true, runs one queued step: if it believes the monitor is
+   engaged it first asks the module (`status`) and drops a monitor the reopen
+   ended, without a line; then it evaluates and begins. `beforePlay` returns
+   without a module call. `begin` is issued only while the song is playing:
+   a tap before Play, or a return from the background to a paused song, saves
+   the choice and waits for the edge. A monitor that is running stays through
+   a pause, as before.
+2. **No re-engage from an end event.** A monitor the module ends while the
+   song plays (unplug, a route change) stays ended until the next Play, as in
+   decision 6. An end while the song is not playing shows no `device-lost`
+   line: the route line says what is true, and the next Play engages again.
+   This does not depend on which Plays reopen the host.
+3. **Route facts with no output open.** `routeFacts` may then only say what
+   cannot work: with no wired or USB sink connected it answers
+   `route-bluetooth` (a Bluetooth sink is connected) or `route-speaker`;
+   otherwise it answers no refusal (or `no-input`). It never promises a route:
+   `begin` and its route check keep reading only the opened host
+   (`VoiceMonitorModule.kt:144`, `:162`), so with wired and Bluetooth both
+   connected the switch is usable and the refusal appears after Play. Same
+   keys and reasons as today; no new string.
+4. **Audio.** The voice joins a playing song one bridge round trip and one
+   input-stream open after it starts (expected a few hundred ms, unmeasured);
+   accepted. `begin` on a running host does not reopen it
+   (`native/playback/voice_monitor_client.cpp:110`,
+   `shared_audio_service.cpp:444-454`) and the voice ramps from zero over 128
+   frames (`voice_monitor_client.h:57`, `:91-103`), so no click is expected.
+   Whether opening the input stream disturbs a running output on a given
+   phone is for the device run.
+
+Changes: `mobile/src/playback/voice-monitor.ts` (the edge step, the
+`beforePlay` return, the playing condition on `begin`, the quiet end);
+`VoiceMonitorRoutePolicy.kt` gains a pure `idleRefusal` and
+`VoiceMonitorModule.routeFacts` uses it when no output is open. No JNI
+change.
+
+Tests, each with its reversal: jest on a module fake that refuses the route
+and `begin` while no host is open (first Play engages after the edge and
+`beforePlay` reaches no module method; a tap before Play prompts, saves and
+begins nothing; a reopen that ends the monitor is engaged again at the edge
+in both orders of event and edge; pause and resume issue no `end` or `begin`;
+an unplug mid-song is not begun again; the switch off reaches no module
+method at the edge; iOS never subscribes). JVM: the `idleRefusal` table, and
+`begin` not reading it.
+
 ## Slices
 
 - **PR 1: iPhone.** Shared policy and build membership, iOS bridge and session

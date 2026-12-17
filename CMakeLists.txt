@@ -898,6 +898,18 @@ if(SINGZ_CORE_TESTS)
   target_include_directories(phone_monitor_policy_tests PRIVATE "${SINGZ_REPO_ROOT}")
   add_test(NAME phone_monitor_policy_tests COMMAND phone_monitor_policy_tests)
 
+  if(UNIX AND NOT CMAKE_CROSSCOMPILING)
+    add_executable(android_voice_monitor_tests
+      tests/native/android_voice_monitor_tests.cpp native/playback/shared_audio_service.cpp)
+    target_compile_features(android_voice_monitor_tests PRIVATE cxx_std_20)
+    target_include_directories(android_voice_monitor_tests PRIVATE
+      "${SINGZ_REPO_ROOT}" "${SINGZ_REPO_ROOT}/native/playback"
+      "${SINGZ_REPO_ROOT}/tests/native/android_voice_monitor_host")
+    target_link_libraries(android_voice_monitor_tests PRIVATE singz_voice_monitor_client Threads::Threads)
+    add_test(NAME android_voice_monitor_tests COMMAND android_voice_monitor_tests)
+    set_tests_properties(android_voice_monitor_tests PROPERTIES TIMEOUT 15)
+  endif()
+
   add_executable(voice_monitor_client_tests tests/native/voice_monitor_client_tests.cpp native/playback/shared_audio_service.cpp
     "${ZCORE_ROOT}/zdsp/tests/allocation_trap.cpp")
   target_compile_features(voice_monitor_client_tests PRIVATE cxx_std_20)

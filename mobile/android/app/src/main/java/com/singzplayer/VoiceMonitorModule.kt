@@ -46,7 +46,8 @@ class VoiceMonitorModule(private val ctx: ReactApplicationContext) :
   private val control = Executors.newSingleThreadScheduledExecutor { runnable ->
     Thread(runnable, "singz-voice-monitor-control")
   }
-  private val handler = Handler(Looper.getMainLooper())
+  private val observerLock = Any()
+  private var observersRegistered = false
   private var watching: ScheduledFuture<*>? = null
   private var stopReason = ""
   @Volatile private var invalidated = false
@@ -86,34 +87,49 @@ class VoiceMonitorModule(private val ctx: ReactApplicationContext) :
     }
   }
 
-  override fun initialize() {
-    super.initialize()
-    foreground = ctx.lifecycleState == LifecycleState.RESUMED
-    ctx.addLifecycleEventListener(this)
-    audioManager.registerAudioDeviceCallback(deviceCallback, handler)
-    // ACTION_HEADSET_PLUG is a protected, dynamically delivered system broadcast.
-    ContextCompat.registerReceiver(
-      ctx, headsetReceiver, IntentFilter(AudioManager.ACTION_HEADSET_PLUG),
-      ContextCompat.RECEIVER_EXPORTED
-    )
+  private fun ensureObservers(): Boolean = synchronized(observerLock) {
+    if (invalidated) return@synchronized false
+    if (observersRegistered) return@synchronized true
+    try {
+      ctx.addLifecycleEventListener(this)
+      foreground = ctx.lifecycleState == LifecycleState.RESUMED
+      audioManager.registerAudioDeviceCallback(deviceCallback, Handler(Looper.getMainLooper()))
+      // ACTION_HEADSET_PLUG is a protected, dynamically delivered system broadcast.
+      ContextCompat.registerReceiver(
+        ctx, headsetReceiver, IntentFilter(AudioManager.ACTION_HEADSET_PLUG),
+        ContextCompat.RECEIVER_EXPORTED
+      )
+      observersRegistered = true
+      true
+    } catch (failure: Exception) {
+      unregisterObservers()
+      throw failure
+    }
+  }
+
+  private fun unregisterObservers() {
+    ctx.removeLifecycleEventListener(this)
+    runCatching { audioManager.unregisterAudioDeviceCallback(deviceCallback) }
+    runCatching { ctx.unregisterReceiver(headsetReceiver) }
+    observersRegistered = false
   }
 
   override fun onHostResume() {
-    foreground = true
+    synchronized(observerLock) { foreground = true }
   }
 
   override fun onHostPause() {
-    foreground = false
+    synchronized(observerLock) { foreground = false }
     active?.let { interrupt(it, "background") }
   }
 
   override fun onHostDestroy() = onHostPause()
 
   override fun invalidate() {
-    invalidated = true
-    ctx.removeLifecycleEventListener(this)
-    audioManager.unregisterAudioDeviceCallback(deviceCallback)
-    runCatching { ctx.unregisterReceiver(headsetReceiver) }
+    synchronized(observerLock) {
+      invalidated = true
+      if (observersRegistered) unregisterObservers()
+    }
     post { active?.let { finish(it, "", emit = false) } }
     control.shutdown()
     super.invalidate()
@@ -121,11 +137,19 @@ class VoiceMonitorModule(private val ctx: ReactApplicationContext) :
 
   @ReactMethod
   fun routeFacts(promise: Promise) = request(promise) {
+    check(ensureObservers())
     val route = readRoute()
+    val refusal = if (route.outputId <= 0) {
+      val sinkTypes = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+        .filter { it.isSink }.map { it.type }
+      VoiceMonitorRoutePolicy.idleRefusal(sinkTypes, route.inputId > 0)
+    } else {
+      route.refusal
+    }
     Arguments.createMap().apply {
       putString("output", route.port.output)
       putString("inputUid", route.inputUid)
-      putString("refusal", route.refusal)
+      putString("refusal", refusal)
     }
   }
 
@@ -139,7 +163,7 @@ class VoiceMonitorModule(private val ctx: ReactApplicationContext) :
   fun begin(gainDb: Double, generation: Double, promise: Promise) = request(promise) {
     val token = generationToken(generation)
     if (token == null || !gainDb.isFinite()) return@request beginResult(false, "error")
-    if (!foreground || invalidated) return@request beginResult(false, "background")
+    if (!ensureObservers() || !foreground || invalidated) return@request beginResult(false, "background")
     if (active != null) return@request beginResult(false, "busy")
     val route = readRoute()
     if (route.refusal.isNotEmpty()) return@request beginResult(false, route.refusal)
@@ -306,13 +330,17 @@ class VoiceMonitorModule(private val ctx: ReactApplicationContext) :
     false
   }
 
-  private object NativeReason {
+  internal object NativeReason {
     fun label(value: Double): String = when (value) {
       1.0 -> ""
       2.0 -> "busy"
       4.0 -> "device-lost"
       5.0 -> "route-latency"
       6.0 -> "no-input"
+      7.0 -> "route-bluetooth"
+      8.0 -> "route-wireless"
+      9.0 -> "permission"
+      10.0 -> "route-unknown"
       else -> "error"
     }
   }
