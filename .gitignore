@@ -3,6 +3,8 @@ out/
 dist/
 /build/native/
 /build/capture-*/
+# Local clone of the shared UI kit repo for the GPUI migration branch (see experiments/gpui-player/vendor-patches/README.md)
+/build/singz-ui/
 /build/contract/
 vendor
 .engines-src/

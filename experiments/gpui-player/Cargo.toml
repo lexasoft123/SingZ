@@ -9,9 +9,9 @@ ui-tests = ["dep:gpui_linux_capture"]
 test-hooks = []
 
 [dependencies]
-gpui-kit = "=0.9.0"
+gpui-kit = "=1.0.0"
 # Enable native offscreen rendering without gpui-kit optional fast-backend features.
-gpui-test-platform = { package = "gpui-pre-platform", version = "=0.3.11", features = ["test-support"] }
+gpui-test-platform = { package = "gpui_platform", version = "=0.3.0", features = ["test-support"] }
 singz-uikit = { git = "https://github.com/lexasoft123/singz-ui.git", rev = "2a2ec962099857e6b27fcf3722cd519ec50e8a6a" }
 anyhow = "1"
 async-channel = "=2.5.0"
@@ -71,16 +71,26 @@ inherits = "release"
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSDictionary", "NSObject", "NSString", "NSUserDefaults", "NSValue"] }
 core-foundation-sys = "=0.8.7"
-gpui_apple = { package = "gpui-pre-apple", version = "=0.3.11", features = ["runtime_shaders"] }
+gpui_apple = { package = "gpui_platform_apple", version = "=0.3.0", features = ["runtime_shaders"] }
 
+# GPUI migration branch (codex/gpui-upstream): the official crates, vendored from their registry
+# archives by scripts/gpui-vendor.py. Every crate is "patch pending" until its SingZ patch is
+# ported, and plain `gpui-vendor.py --check` plus release builds refuse that state.
 [patch.crates-io]
-gpui-pre-apple = { path = "vendor/gpui-pre-apple" }
-gpui-pre = { path = "vendor/gpui-pre" }
-gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
-
+gpui = { path = "vendor/gpui" }
+gpui_platform_apple = { path = "vendor/gpui_platform_apple" }
+gpui_platform_linux = { path = "vendor/gpui_platform_linux" }
+gpui_platform_windows = { path = "vendor/gpui_platform_windows" }
+gpui_renderer_wgpu = { path = "vendor/gpui_renderer_wgpu" }
 gpui-component = { path = "vendor/gpui-component" }
-gpui-pre-linux = { path = "vendor/gpui-pre-linux" }
-gpui-pre-wgpu = { path = "vendor/gpui-pre-wgpu" }
+
+# Migration branch only: the shared UIKit change for the official GPUI exists as a local commit
+# on codex/gpui-upstream in a private clone of lexasoft123/singz-ui (see
+# vendor-patches/README.md, "UIKit local override"). It is not pushed, so there is no git
+# revision to pin yet. build.rs refuses release builds while this override is active; delete this
+# section and pin the real revision on the singz-uikit line above once the kit change is published.
+[patch."https://github.com/lexasoft123/singz-ui.git"]
+singz-uikit = { path = "../../build/singz-ui/gpui" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-gpui_linux_capture = { package = "gpui-pre-linux", version = "=0.3.11", optional = true, features = ["test-support"] }
+gpui_linux_capture = { package = "gpui_platform_linux", version = "=0.3.0", optional = true, features = ["test-support"] }

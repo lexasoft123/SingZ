@@ -2,6 +2,7 @@
 //! This is application configuration, never access/refresh tokens or account data.
 use std::{env, fs, path::PathBuf};
 mod build_config;
+mod build_graph;
 mod build_i18n;
 
 fn main() {
@@ -20,7 +21,10 @@ fn main() {
     let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../..");
     generate_detector_versions(&root);
     embed_analyzer_source_hash(&root);
-    embed_uikit_source();
+    // `PROFILE` is "release" for release and for profiles inheriting it (qualify).
+    let release = env::var("PROFILE").as_deref() == Ok("release");
+    embed_uikit_source(release);
+    refuse_unported_vendor(release);
     for directive in build_config::rerun_directives(&root) {
         println!("{directive}");
     }
@@ -103,16 +107,33 @@ fn embed_analyzer_source_hash(root: &std::path::Path) {
 }
 
 // The accessibility receipt names the shared UIKit actually compiled: the locked git source, not a sibling checkout.
-fn embed_uikit_source() {
+// The GPUI migration branch builds against a local UIKit path override; that is labelled as such and refused in release.
+fn embed_uikit_source(release: bool) {
     println!("cargo:rerun-if-changed=Cargo.lock");
     let lock = fs::read_to_string("Cargo.lock").expect("Cargo.lock must be readable");
-    let mut packages = lock.split("[[package]]");
-    let source = packages
-        .find(|package| package.lines().any(|line| line == "name = \"singz-uikit\""))
-        .and_then(|package| package.lines().find_map(|line| line.strip_prefix("source = \"")))
-        .and_then(|line| line.strip_suffix('"'))
-        .expect("Cargo.lock must pin singz-uikit to a git source");
+    let source = build_graph::uikit_source(&lock, release).unwrap_or_else(|message| panic!("{message}"));
     println!("cargo:rustc-env=SINGZ_UIKIT_SOURCE={source}");
+}
+
+// Vendored GPUI crates still "patch pending" (scripts/gpui-vendor.py) lack SingZ behavior: no release build.
+fn refuse_unported_vendor(release: bool) {
+    let vendor = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("vendor");
+    println!("cargo:rerun-if-changed=vendor-patches/vendor.lock");
+    for name in build_graph::pending_vendor_crates(&vendor) {
+        println!("cargo:warning=vendored GPUI crate {name} is patch pending (unpatched upstream sources)");
+    }
+    if let Ok(entries) = fs::read_dir(&vendor) {
+        for entry in entries.flatten() {
+            // Only real stamps: a path that does not exist makes Cargo rerun this script on every build.
+            let stamp = entry.path().join(".singz-vendor-stamp");
+            if stamp.is_file() {
+                println!("cargo:rerun-if-changed={}", stamp.display());
+            }
+        }
+    }
+    if let Err(message) = build_graph::refuse_pending_vendor(&vendor, release) {
+        panic!("{message}");
+    }
 }
 
 // Detector stamps belong to the native implementation, not to this port.

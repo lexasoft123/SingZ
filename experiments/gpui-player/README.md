@@ -29,7 +29,8 @@ titles and physical microphone/audible monitoring still need qualification.
 
 Requires Rust 1.100.0 (the toolchain CI pins in `.github/workflows/checks.yml`) and GPUI Kit's native
 platform prerequisites (macOS 15+ for this Mac setup).
-Cargo fetches `singz-uikit` at the revision pinned in `Cargo.toml`. The patched GPUI crates
+Cargo fetches `singz-uikit` at the revision pinned in `Cargo.toml` (on the official-GPUI migration branch a
+local path override replaces it; see `vendor-patches/README.md`). The patched GPUI crates
 are not committed: `scripts/worktree-setup.sh` materializes them into `vendor/`, or run
 `scripts/gpui-vendor.py` yourself (see `vendor-patches/README.md`).
 

@@ -62,6 +62,9 @@ mod native_build_info;
 #[cfg(test)]
 #[path="../build_config.rs"]
 mod build_config;
+#[cfg(test)]
+#[path="../build_graph.rs"]
+mod build_graph;
 mod audio_devices;
 mod audio_provider_host;
 mod audio_tags;
