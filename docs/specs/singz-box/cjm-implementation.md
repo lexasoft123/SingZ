@@ -68,7 +68,7 @@ OS service or a physical hardware route.
 
 Unit and service tests cover navigation, stale-result suppression, initial
 preferences/focus, native-startup policy, accepted controls, cache safety,
-Unix-socket mutation locks, authorization and localization. The existing
+Unix-socket mutation locks, authorization and localization.
 The Linux package CI job runs these Box drivers; app drivers use isolated
 profiles, and network journeys use a fake provider. The lyrics driver mounts
 the production component and CSS in a headless browser.

@@ -104,7 +104,6 @@ async function run() {
     assert.equal(await page.locator('.current').getAttribute('data-line'), '0')
     const countdown = await page.locator('.player-singing-countdown').evaluate(el => { const a = el.getBoundingClientRect(), b = el.closest('.player-lyric-scale').querySelector('p').getBoundingClientRect(); return { bottom: a.bottom, top: b.top, left: a.left, textLeft: b.left } })
     assert.ok(countdown.bottom <= countdown.top && Math.abs(countdown.left - countdown.textLeft) < 1, JSON.stringify(countdown))
-    assert.deepEqual(errors, [])
     console.log('PASS empty and single-line viewport and countdown above its target')
   })
   await watchdog.run('shaped word highlighting', 30, async () => {
@@ -124,5 +123,68 @@ async function run() {
     assert.ok(await word.evaluate(el => parseFloat(el.style.getPropertyValue('--lyric-pen'))) > later, 'closing modal resumes at the current position')
     console.log('PASS shaped glyph masks advance and lyrics remain accessible')
   })
+  await watchdog.run('wrapped word fallback', 30, async () => {
+    await page.evaluate(() => {
+      window.lyrics.render(26.1, false)
+      const style = document.createElement('style')
+      style.id = 'wrap-test'
+      style.textContent = '.player-shaped-word { white-space: normal; width: 120px; overflow-wrap: anywhere }'
+      document.head.appendChild(style)
+      window.dispatchEvent(new Event('resize'))
+    })
+    await settle()
+    const word = page.locator('.current [data-lyric-word]').first()
+    assert.equal(await word.getAttribute('data-multiline'), 'true')
+    assert.equal(await word.locator('.lyric-ink-core').evaluate(el => getComputedStyle(el).display), 'none')
+    assert.equal(await word.getAttribute('data-singing'), 'false')
+    await page.evaluate(() => { document.getElementById('wrap-test').remove(); window.dispatchEvent(new Event('resize')) })
+    await settle()
+    console.log('PASS wrapped word disables single-run highlight geometry')
+  })
+  await watchdog.run('occluded deferred tail measurement', 30, async () => {
+    for (const occlusion of ['modal', 'hidden']) {
+      await page.evaluate(() => window.lyrics.render(13.7, false))
+      await settle()
+      await page.evaluate(occlusion => {
+        window.lyrics.render(13.86, false)
+        if (occlusion === 'modal') document.body.classList.add('modal-open')
+        else { Object.defineProperty(document, 'hidden', { configurable: true, value: true }); document.dispatchEvent(new Event('visibilitychange')) }
+        window.lyrics.step(33); window.lyrics.step(33)
+      }, occlusion)
+      const tail = page.locator('[data-lyric-line="5"]')
+      assert.equal(await tail.count(), 1)
+      assert.equal(await tail.locator('.player-lyric-scale').evaluate(el => el.style.transform), '', `${occlusion}: tail is not measured while occluded`)
+      assert.equal(await tail.locator('[data-lyric-word]').first().getAttribute('data-multiline'), null, `${occlusion}: word geometry is deferred`)
+      await page.evaluate(occlusion => {
+        if (occlusion === 'modal') document.body.classList.remove('modal-open')
+        else { delete document.hidden; document.dispatchEvent(new Event('visibilitychange')) }
+      }, occlusion)
+      await page.waitForTimeout(20)
+      await settle()
+      assert.notEqual(await tail.locator('.player-lyric-scale').evaluate(el => el.style.transform), '', `${occlusion}: tail is positioned on resume`)
+      assert.equal(await tail.locator('[data-lyric-word]').first().getAttribute('data-multiline'), 'false')
+    }
+    console.log('PASS modal and hidden tails are measured after resume')
+  })
+  await watchdog.run('replaced row receives cached emphasis', 30, async () => {
+    await page.evaluate(() => window.lyrics.render(26.1, false))
+    await settle()
+    const result = await page.evaluate(() => {
+      const old = document.querySelector('.current').closest('[data-lyric-line]')
+      const oldVisual = old.querySelector('.player-lyric-scale')
+      const expected = { transform: oldVisual.style.transform, opacity: oldVisual.style.opacity }
+      window.lyrics.lines[4].start += .01
+      window.lyrics.render(26.1, false)
+      window.dispatchEvent(new Event('resize'))
+      window.lyrics.step(33); window.lyrics.step(33)
+      const replacement = document.querySelector('.current').closest('[data-lyric-line]')
+      const visual = replacement.querySelector('.player-lyric-scale')
+      return { replaced: old !== replacement, expected, actual: { transform: visual.style.transform, opacity: visual.style.opacity } }
+    })
+    assert.equal(result.replaced, true)
+    assert.deepEqual(result.actual, result.expected)
+    console.log('PASS replacement row receives its cached emphasis')
+  })
+  assert.deepEqual(errors, [])
 }
 run().catch(error => { console.error(error); process.exitCode = 1 }).finally(async () => { if (browser) await browser.close(); fs.rmSync(scratch, { recursive: true, force: true }) })

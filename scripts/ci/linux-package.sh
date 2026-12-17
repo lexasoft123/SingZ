@@ -206,6 +206,8 @@ NODE
   # Chromium; playwright-core deliberately does not download browsers at npm ci.
   node_modules/.bin/playwright-core install --only-shell chromium \
     2>&1 | tee "$report/box-chromium-install.log"
+  # Ubuntu AppArmor restricts Chromium's user namespaces; relax it only on the ephemeral hosted runner.
+  if [[ ${GITHUB_ACTIONS:-} == true && -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]; then sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0; fi
   for driver in box-smoke box-cjm-smoke box-lyrics box-catalog-metadata box-microphone-persistence; do
     E2E_PACKAGED=/opt/singz-box/singz-box \
       SINGZ_BOX_E2E_DRIVERLESS=1 \

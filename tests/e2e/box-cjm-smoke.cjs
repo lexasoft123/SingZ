@@ -461,7 +461,7 @@ async function cloudJourney(localProject, cloudProject) {
     const offlineAfter = await page.evaluate(() => window.singz.desktopPlaybackStatus())
     check(offlineBefore?.state === 'running' && offlineBefore.transportState === 'playing' &&
       offlineAfter?.state === 'running' && offlineAfter.transportState === 'playing' &&
-      playbackAdvanced(offlineBefore, offlineAfter), `offline stems-only native playback advances in the same generation (${offlineAfter.audibleProjectionQuality} audible projection)`)
+      playbackAdvanced(offlineBefore, offlineAfter), `offline stems-only native playback advances in the same generation (${offlineAfter?.audibleProjectionQuality} audible projection)`)
     await tvEnter('[data-control="play"]')
     await page.waitForSelector('.box-player[data-playing="false"]')
     await app.close()

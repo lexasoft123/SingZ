@@ -52,7 +52,10 @@ function fixture(t, text = source) {
   fs.mkdirSync(path.join(root, 'scripts/ci'), { recursive: true })
   fs.mkdirSync(path.join(root, 'tmp'), { recursive: true })
   assert.ok(text.includes('/opt/SingZ') && text.includes('/opt/singz-box'), 'production install identities must remain explicit')
+  const procFile = path.join(root, 'apparmor_restrict_unprivileged_userns')
+  fs.writeFileSync(procFile, '1\n')
   const relocated = text.replaceAll('/opt/singz-box', boxRoot).replaceAll('/opt/SingZ', desktopRoot)
+    .replaceAll('/proc/sys/kernel/apparmor_restrict_unprivileged_userns', procFile)
   const script = path.join(root, 'scripts/ci/linux-package.sh')
   fs.writeFileSync(script, relocated)
 
@@ -62,9 +65,9 @@ function fixture(t, text = source) {
   stub('clang++-21', 'echo "Debian clang version 21.0.0"')
   for (const name of ['npm', 'cmake', 'ctest']) stub(name, `printf '${name.toUpperCase()}|%s\\n' "$*" >> "$CI_TEST_LOG"`)
   stub('node', `
-printf 'NODE|stage=%s|capture=%s|boxhost=%s|e2e=%s|ozone=%s|mute=%s|nosync=%s|args=%s\\n' \\
+printf 'NODE|stage=%s|capture=%s|boxhost=%s|e2e=%s|ozone=%s|mute=%s|nosync=%s|hidden=%s|driverless=%s|args=%s\\n' \\
   "$SINGZ_CI_STAGE" "$SINGZ_CAPTURE_BUILD_DIR" "$SINGZ_BOX_AUDIO_HOST_EXECUTABLE" \\
-  "$E2E_PACKAGED" "$SINGZ_E2E_OZONE" "$SINGZ_MUTE" "$SINGZ_NO_SYNC" "$*" >> "$CI_TEST_LOG"
+  "$E2E_PACKAGED" "$SINGZ_E2E_OZONE" "$SINGZ_MUTE" "$SINGZ_NO_SYNC" "$SINGZ_E2E_HIDDEN" "$SINGZ_BOX_E2E_DRIVERLESS" "$*" >> "$CI_TEST_LOG"
 if [[ " $* " == *" node_modules/electron/install.js "* ]]; then
   mkdir -p node_modules/electron/dist
   printf 'fixture-version\n' > node_modules/electron/dist/version
@@ -84,6 +87,7 @@ fi`)
 printf 'SHA256|%s\\n' "$*" >> "$CI_TEST_LOG"
 for file do printf 'fixture-sha256  %s\\n' "$file"; done`)
   stub('sudo', 'printf \'SUDO|%s\\n\' "$*" >> "$CI_TEST_LOG"\nexec "$@"')
+  stub('sysctl', `printf 'SYSCTL|%s\\n' "$*" >> "$CI_TEST_LOG"`)
   stub('apt-get', 'printf \'APT|%s\\n\' "$*" >> "$CI_TEST_LOG"')
   stub('dpkg-deb', `
 printf 'DPKG_DEB|%s\\n' "$*" >> "$CI_TEST_LOG"
@@ -205,12 +209,13 @@ echo '${product} ${tool} fixture'
     }
     delete env.E2E_PACKAGED
     delete env.SINGZ_BOX_AUDIO_HOST_EXECUTABLE
+    if (!Object.hasOwn(extraEnv, 'GITHUB_ACTIONS')) delete env.GITHUB_ACTIONS
     const result = spawnSync(bash(), [script], {
       cwd: root, env, encoding: 'utf8', timeout: 15000
     })
     return { ...result, calls: fs.existsSync(log) ? fs.readFileSync(log, 'utf8') : '' }
   }
-  return { root, desktopRoot, boxRoot, log, run }
+  return { root, desktopRoot, boxRoot, procFile, log, run }
 }
 
 function output(result) {
@@ -271,7 +276,10 @@ function assertInstalled(f, result) {
   assert.ok(result.calls.includes('PLAYWRIGHT|install --only-shell chromium'), 'headless browser must be installed')
   for (const driver of ['box-smoke', 'box-cjm-smoke', 'box-lyrics', 'box-catalog-metadata', 'box-microphone-persistence']) {
     const line = nodes.find(entry => entry.includes(`tests/e2e/${driver}.cjs`))
-    assert.ok(line?.includes(`e2e=${path.join(f.boxRoot, 'singz-box')}`), `${driver} must run in Box CI`)
+    assert.ok(line, `${driver} must run in Box CI`)
+    assert.ok(line.includes('hidden=1') && line.includes('driverless=1'), `${driver} needs hidden driverless mode`)
+    if (driver !== 'box-catalog-metadata') assert.ok(line.includes(`e2e=${path.join(f.boxRoot, 'singz-box')}`), `${driver} must use the Box package`)
+    assert.ok(result.calls.indexOf('PLAYWRIGHT|install --only-shell chromium') < result.calls.indexOf(`tests/e2e/${driver}.cjs`), 'browser install precedes drivers')
   }
   assert.ok(result.calls.indexOf('tests/e2e/box-retained-recovery.cjs') > result.calls.indexOf('tests/e2e/box-cec-input-smoke.cjs'),
     'retained recovery qualification must run after the existing CEC step')
@@ -305,6 +313,31 @@ test('build stage packages Desktop and Box from one captured native directory', 
 test('installed stage co-installs and qualifies both products and normal Box launch', posixOnly, t => {
   const f = fixture(t)
   assertInstalled(f, f.run('installed-test'))
+})
+
+test('hosted Ubuntu relaxes AppArmor userns restriction only when its sysctl exists', posixOnly, t => {
+  const f = fixture(t)
+  const hosted = f.run('installed-test', { GITHUB_ACTIONS: 'true' })
+  assert.equal(hosted.status, 0, output(hosted))
+  assert.deepEqual(hosted.calls.split('\n').filter(line => line.startsWith('SYSCTL|')),
+    ['SYSCTL|-w kernel.apparmor_restrict_unprivileged_userns=0'])
+  fs.writeFileSync(f.log, '')
+  const local = f.run('installed-test')
+  assert.equal(local.status, 0, output(local))
+  assert.doesNotMatch(local.calls, /^SYSCTL\|/m)
+  fs.writeFileSync(f.log, '')
+  fs.unlinkSync(f.procFile)
+  const absent = f.run('installed-test', { GITHUB_ACTIONS: 'true' })
+  assert.equal(absent.status, 0, output(absent))
+  assert.doesNotMatch(absent.calls, /^SYSCTL\|/m)
+})
+
+test('negative control rejects a missing hosted-runner sysctl guard', posixOnly, t => {
+  const guard = '  if [[ ${GITHUB_ACTIONS:-} == true && -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]; then sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0; fi\n'
+  const withoutGuard = source.replace(guard, '')
+  assert.notEqual(withoutGuard, source)
+  const result = fixture(t, withoutGuard).run('installed-test', { GITHUB_ACTIONS: 'true' })
+  assert.throws(() => assert.match(result.calls, /^SYSCTL\|-w kernel\.apparmor_restrict_unprivileged_userns=0$/m))
 })
 
 test('installed stage strictly rejects duplicate Box installers before apt', posixOnly, t => {
