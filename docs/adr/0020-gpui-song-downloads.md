@@ -170,15 +170,18 @@ captcha or Cloudflare challenge is solved by the user in that page.
 - Everything the helper returns is untrusted: Rust re-validates release ids, counts, sizes and
   string lengths, caps a search reply at 1 MiB and metadata at 16 MiB, and the engine validates
   the metadata again.
-- Storage: the session lives only in the webview's cookie store under the user's account.
-  SingZ holds no password and no cookie copy, so there is nothing to put in a keychain. This is
+- Storage: the session lives only in WebKit's managed cookie store under the user's account.
+  SingZ persists a stable profile UUID in the GPUI downloads root and opens it with
+  `WKWebsiteDataStore.dataStoreForIdentifier` (macOS 14 or later). Sign-out closes the views and
+  removes that profile with `removeDataStoreForIdentifier`. SingZ holds no password and no cookie
+  copy, so there is nothing to put in a keychain. This is
   file-permission protection, the same level as GPUI's Drive session file; Electron's Chromium
   store adds OS-key encryption on macOS and Windows (owner question 3).
 - Never in logs, argv, environment, project files, the queue or crash reports: cookie names
   with values, page HTML, form fields, response bodies. GPUI logs the operation, outcome and
   counts, and not the query text or release titles, because the Log view is meant to be copied
   and shared. This is deliberately stricter than Electron.
-- Gate: package DL0 proves on a signed, notarized bundle that the helper shows a page, keeps
+- Gate: package DL0 proves with hardened runtime and ad hoc signing that the helper shows a page, keeps
   cookies across restarts and evaluates a script in a hidden view. It also settles the minimum
   macOS for a named data store, that no second Dock icon appears, and that the sign-in window
   takes keyboard focus. If it fails, stop and return
@@ -296,7 +299,7 @@ in `main.rs`; it touches `Cargo.toml` and `Cargo.lock` only. The app passes in i
 
 | Id | Deliverable | Files | Needs | Contested |
 |---|---|---|---|---|
-| DL0 | Spike: signed, notarized macOS `singz-gpui-site` skeleton shows a loopback page, keeps cookies, evaluates a hidden script (1 d) | `native/torrent/gpui/site_macos.mm` (new), scratch packaging | — | no |
+| DL0 | Spike: hardened, ad hoc signed macOS `singz-gpui-site` skeleton shows a loopback page, keeps cookies, evaluates a hidden script (1 d) | `native/torrent/gpui/site_macos.mm` (new), scratch packaging | — | no |
 | DL1 | Engine helper, protocol v1, root lock, measured shutdown bound, helper tests (2 d) | `native/torrent/gpui/torrent_helper.cpp` (new), `native/torrent/CMakeLists.txt`, `experiments/gpui-player/tests/test_native_torrent_helper.py` (new) | — | no |
 | DL2 | Producer script, Windows CRT decision, notices, tooling tests (1 d) | `scripts/build-gpui-torrent.py` (new), `scripts/vendor-torrent.py`, `tests/tooling/` | DL1 | no |
 | DL3 | Rust engine client: own helper owner, codec, deadlines, respawn (1.5 d) | `crates/downloads-core/` (new), `Cargo.toml`, `Cargo.lock` | DL1 | no; must not reuse `integration_helper.rs` |
