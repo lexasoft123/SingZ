@@ -424,7 +424,8 @@ jobs:
           # object, the hand-written three did not, and the gate failed for
           # being out of date rather than for anything wrong with the build.
           node -e "const m = require('./../scripts/native-component-sources.js');
-            const objects = [...m.nativePlaybackSessionFiles, ...m.signalsmithTimePitchFiles]
+            const objects = [...m.nativePlaybackSessionFiles, ...m.nativePlaybackMonitorFiles,
+              ...m.signalsmithTimePitchFiles]
               .filter((file) => file.endsWith('.cpp'))
               .map((file) => file.split('/').pop().replace(/\.cpp$/, '.o'));
             console.log(objects.join('\n'))" | \
