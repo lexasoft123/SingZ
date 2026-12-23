@@ -1,0 +1,309 @@
+const assert = require('node:assert/strict')
+const { createHash } = require('node:crypto')
+const { spawnSync } = require('node:child_process')
+const fs = require('node:fs')
+const os = require('node:os')
+const path = require('node:path')
+const { test } = require('node:test')
+
+const root = path.join(__dirname, '../..')
+const tools = path.join(root, 'tools/box-image')
+const manifestFile = 'singz-box-app.json'
+const releaseBoard = 'orangepi5plus'
+const posixOnly = { skip: process.platform === 'win32' ? 'Box image shell fixtures require POSIX' : false }
+
+function scratch(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'box-image-test-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  return dir
+}
+
+function run(cmd, args, options = {}) {
+  const result = spawnSync(cmd, args, { encoding: 'utf8', timeout: 10000, ...options })
+  assert.ifError(result.error)
+  assert.equal(result.signal, null)
+  return result
+}
+
+function succeeds(result) {
+  assert.equal(result.status, 0, result.stderr)
+  return result.stdout
+}
+
+function rejects(result, error) {
+  assert.equal(result.status, 1, result.stdout)
+  assert.match(result.stderr, error)
+}
+
+function writeJson(file, value) {
+  fs.writeFileSync(file, JSON.stringify(value))
+}
+
+function fixture(dir, version, arch = 'arm64') {
+  const board = arch === 'arm64' ? releaseBoard : 'rehearsal-amd64'
+  const archive = {
+    name: `singz-box-app-${version}-${board}-${arch}.tar.zst`,
+    format: 'oci-archive+zstd',
+    sizeBytes: 3,
+    sha256: createHash('sha256').update('oci').digest('hex'),
+  }
+  fs.writeFileSync(path.join(dir, archive.name), 'oci')
+  return {
+    version,
+    arch,
+    image: { name: `localhost/singz-box:${version}`, id: 'sha256:' + 'a'.repeat(64), sizeBytes: 500 },
+    archive,
+    levels: { hostLevel: 1, contractMin: 1, contractMax: 2, stateSchema: 1 },
+    source: {
+      commit: 'b'.repeat(40),
+      debName: `SingZ-Box-${version}-linux-${arch}.deb`,
+      debSha256: 'c'.repeat(64),
+    },
+    labels: {
+      'io.singz.box.version': version,
+      'io.singz.box.host-level': '1',
+      'io.singz.box.contract-min': '1',
+      'io.singz.box.contract-max': '2',
+      'io.singz.box.state-schema': '1',
+      'io.singz.box.deb-sha256': 'c'.repeat(64),
+      'org.opencontainers.image.revision': 'b'.repeat(40),
+      'org.opencontainers.image.created': '2026-12-17T00:00:00Z',
+    },
+  }
+}
+
+function generate(dir, facts, channel, board) {
+  const factsFile = path.join(dir, 'image-facts.json')
+  const manifest = path.join(dir, manifestFile)
+  fs.rmSync(manifest, { force: true })
+  writeJson(factsFile, facts)
+  return run(process.execPath, [path.join(tools, 'manifest.cjs'), '--facts', factsFile, '--channel', channel,
+    '--board', board, '--out', manifest])
+}
+
+test('produces the dev, stable and test manifests from matching facts and labels', t => {
+  const dir = scratch(t)
+  for (const [version, arch, channel, board] of [
+    ['0.27.0', 'arm64', 'stable', releaseBoard],
+    ['0.27.1-test1', 'arm64', 'test', releaseBoard],
+    ['0.27.1-test1', 'amd64', 'dev', 'rehearsal-amd64'],
+  ]) {
+    const facts = fixture(dir, version, arch)
+    succeeds(generate(dir, facts, channel, board))
+    const manifest = JSON.parse(fs.readFileSync(path.join(dir, manifestFile), 'utf8'))
+    assert.deepEqual(manifest, {
+      schema: 1, kind: 'app', version, channel, target: { arch, board }, image: facts.image,
+      archive: facts.archive, requires: { hostLevel: 1 }, app: { contractMin: 1, contractMax: 2, stateSchema: 1 },
+      source: facts.source, createdAt: manifest.createdAt,
+    })
+    assert.match(manifest.createdAt, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/)
+    facts.labels['io.singz.box.deb-sha256'] = 'd'.repeat(64)
+    rejects(generate(dir, facts, channel, board), /image-labels.*deb-sha256/)
+    assert.equal(fs.existsSync(path.join(dir, manifestFile)), false)
+  }
+  rejects(generate(dir, fixture(dir, '0.27.1-test1'), 'stable', releaseBoard), /manifest-invalid: channel/)
+  rejects(generate(dir, fixture(dir, '0.27.1', 'amd64'), 'stable', 'rehearsal-amd64'), /wrong-target: architecture/)
+})
+
+test('accepts the exact signed manifest data and rejects wrong target, comment, sizes and hash', t => {
+  const dir = scratch(t)
+  const facts = fixture(dir, '0.27.0')
+  succeeds(generate(dir, facts, 'dev', releaseBoard))
+  const manifestPath = path.join(dir, manifestFile)
+  const manifest = JSON.parse(fs.readFileSync(manifestPath))
+  const comment = 'singz-box-update schema=1 kind=app version=0.27.0'
+  const verify = (board = releaseBoard, trusted = comment) => run(process.execPath, [
+    path.join(tools, 'artifact.cjs'), 'verify', manifestPath, dir, board, trusted,
+  ])
+  assert.equal(succeeds(verify()).trim(), `${facts.archive.name} ${facts.image.name} ${facts.image.id}`)
+  // Podman can account for the same layers differently after loading an OCI archive.
+  const inspectPath = path.join(dir, 'loaded.json')
+  const loaded = { Id: facts.image.id, Size: 450, Os: 'linux', Architecture: facts.arch, Config: { Labels: facts.labels } }
+  writeJson(inspectPath, [loaded])
+  const verifyLoaded = () => run(process.execPath, [
+    path.join(tools, 'artifact.cjs'), 'loaded', manifestPath, inspectPath,
+  ])
+  succeeds(verifyLoaded())
+  writeJson(inspectPath, [{ ...loaded, Id: 'sha256:' + 'd'.repeat(64) }])
+  rejects(verifyLoaded(), /image-id/)
+  rejects(verify('rehearsal-amd64'), /wrong-target/)
+  rejects(verify(releaseBoard, comment + '-test1'), /signature-invalid: trusted comment/)
+  fs.writeFileSync(path.join(dir, facts.archive.name), 'oci!')
+  rejects(verify(), /archive-size/)
+  fs.writeFileSync(path.join(dir, facts.archive.name), 'bad')
+  rejects(verify(), /archive-hash/)
+  manifest.image.sizeBytes = 4 * 1024 ** 3 + 1
+  writeJson(manifestPath, manifest)
+  rejects(verify(), /image-size/)
+  manifest.image.sizeBytes = 4 * 1024 ** 3
+  manifest.archive.sizeBytes = 2040109466
+  writeJson(manifestPath, manifest)
+  rejects(verify(), /archive-size/)
+})
+
+
+test('image facts inventory records the bundled model and GPU splitter sizes', t => {
+  const dir = scratch(t)
+  const facts = fixture(dir, '0.27.0')
+  const inspectPath = path.join(dir, 'inspect.json')
+  const levels = path.join(dir, 'levels.json')
+  const bundledPath = path.join(dir, 'bundled.json')
+  writeJson(inspectPath, [{
+    Architecture: facts.arch, Id: facts.image.id, Size: facts.image.sizeBytes,
+    Config: { Labels: facts.labels }, RootFS: { Layers: [] },
+  }])
+  writeJson(levels, facts.levels)
+  const measure = () => run(process.execPath, [
+    path.join(tools, 'artifact.cjs'), 'facts', inspectPath, path.join(dir, facts.archive.name),
+    facts.source.debName, facts.version, facts.source.commit, facts.source.debSha256, levels, bundledPath,
+  ])
+  const bundled = { pitchModelBytes: 10, gpuSplitterPackBytes: 200 }
+  writeJson(bundledPath, bundled)
+  assert.deepEqual(JSON.parse(succeeds(measure())).bundled, bundled)
+  writeJson(bundledPath, { ...bundled, pitchModelBytes: 0 })
+  rejects(measure(), /image-inventory: invalid bundled asset sizes/)
+})
+
+test('normalizes Debian test versions and rejects alternate forms and inconsistent release inputs', posixOnly, t => {
+  const dir = scratch(t)
+  const normalize = value => run('bash', ['-ec', 'source "$1"; app_version_from_deb "$2"',
+    'box-image-test', path.join(tools, 'image-common.sh'), value])
+  assert.equal(succeeds(normalize('0.27.0')).trim(), '0.27.0')
+  assert.equal(succeeds(normalize('0.27.0~test1')).trim(), '0.27.0-test1')
+  for (const value of ['0.27.0~rc1', '0.27.0-test1', '0.27.0~test01']) {
+    rejects(normalize(value), /Invalid Debian Version/)
+  }
+  fs.writeFileSync(path.join(dir, 'dpkg-deb'), `#!/bin/bash
+case "$3" in
+  Package) echo singz-box ;;
+  Architecture) echo arm64 ;;
+  Version) echo "$DEBIAN_VERSION" ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o755 })
+  const sourceCommit = run('git', ['rev-parse', 'HEAD'], { cwd: root })
+  const commit = sourceCommit.status === 0 ? sourceCommit.stdout.trim() : 'a'.repeat(40)
+  const build = (file, debianVersion, tag) => {
+    fs.writeFileSync(path.join(dir, file), 'installer fixture')
+    return run('bash', [path.join(tools, 'build.sh'), '--deb', path.join(dir, file), '--out', dir, '--version-check'], {
+      env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, BOX_USER: 'boxtest', BOX_UID: '1000',
+        GITHUB_REF: `refs/tags/v${tag}`, DEBIAN_VERSION: debianVersion,
+        SOURCE_COMMIT: commit, SOURCE_DATE_EPOCH: '1' },
+    })
+  }
+  rejects(build('SingZ-Box-0.27.0-test2-linux-arm64.deb', '0.27.0~test1', '0.27.0-test1'), /Expected installer named/)
+  rejects(build('SingZ-Box-0.27.0-test1-linux-arm64.deb', '0.27.0~test1', '0.27.0-test2'), /Release tag and Box .deb version differ/)
+  rejects(build('SingZ-Box-0.27.0-test9999-linux-arm64.deb', '0.27.0~test9999', '0.27.0-test9999'),
+    /App package.json and Box .deb version differ/)
+})
+
+test('collects each inventory through container stdin and refuses empty outputs', posixOnly, t => {
+  const dir = scratch(t)
+  const script = `
+podman() {
+    [[ " $* " == *" --interactive "* ]] || return 41
+    [[ -n $(cat) ]] || return 42
+    if [[ $* == *" -- files" && $EMPTY_FILES == 1 ]]; then return 0; fi
+    printf '%s\n' "$*"
+}
+source "$1"
+record_image_inventory "$2" sha256:fixture 1000 "$3/packages" "$3/hashes" "$3/files"
+`
+  const collect = empty => run('bash', ['-ec', script, 'inventory-fixture',
+    path.join(tools, 'image-common.sh'), path.join(tools, 'inventory.sh'), dir],
+  { env: { ...process.env, EMPTY_FILES: empty } })
+  succeeds(collect('0'))
+  assert.match(fs.readFileSync(path.join(dir, 'packages'), 'utf8'), /--interactive .* -s -- inventory 1000/)
+  assert.match(fs.readFileSync(path.join(dir, 'hashes'), 'utf8'), /--user 0:0 .* -s -- hashes/)
+  assert.match(fs.readFileSync(path.join(dir, 'files'), 'utf8'), /--user 0:0 .* -s -- files/)
+  rejects(collect('1'), /image-inventory: a required inventory is empty/)
+})
+
+test('classifies kept, deliberately dropped, and open inventory differences', posixOnly, t => {
+  const dir = scratch(t)
+  const oldPackages = path.join(dir, 'old-packages')
+  const oldFiles = path.join(dir, 'old-files')
+  fs.writeFileSync(oldPackages, 'bash\t1\nsingz\t1\nunknown\t1\n')
+  fs.writeFileSync(oldFiles, '/etc/alternatives/singz\n/etc/apt/sources.list.d/debian.sources\n/opt/SingZ/singz\n/usr/local/bin/keep\n/usr/local/bin/unknown\n')
+  writeJson(path.join(dir, 'image-facts.json'), { version: '0.27.0' })
+  fs.writeFileSync(path.join(dir, 'singz-box-app-0.27.0-packages.txt'), 'bash\t2\n')
+  fs.writeFileSync(path.join(dir, 'files.txt'), '/etc/apt/sources.list\n/usr/local/bin/keep\n')
+  const args = [path.join(tools, 'compare-inventory.sh'), oldPackages, oldFiles, dir]
+  const rows = succeeds(run('bash', args)).trimEnd().split('\n').slice(1)
+  assert.deepEqual(rows.map(row => row.trimEnd()), [
+    'kept\tpackage\tbash\t1\t2',
+    'dropped on purpose\tpackage\tsingz\t1',
+    'open\tpackage\tunknown\t1',
+    'dropped on purpose\tfile\t/etc/alternatives/singz',
+    'dropped on purpose\tfile\t/etc/apt/sources.list.d/debian.sources',
+    'dropped on purpose\tfile\t/opt/SingZ/singz',
+    'kept\tfile\t/usr/local/bin/keep',
+    'open\tfile\t/usr/local/bin/unknown',
+  ])
+  fs.writeFileSync(path.join(dir, 'files.txt'), '')
+  rejects(run('bash', args), /New image file inventory is empty/)
+})
+
+const workflow = fs.readFileSync(path.join(root, '.github/workflows/linux.yml'), 'utf8')
+const publish = workflow.split(/^  box-image-publish:\n/m)[1]
+
+function stepScript(job, name) {
+  const index = job.indexOf(`      - name: ${name}\n`)
+  assert.notEqual(index, -1, `missing workflow step ${name}`)
+  const step = job.slice(index).split(/\n      - /)[0]
+  const body = step.split('\n        run: |\n')[1]
+  assert.ok(body, 'workflow skipped the shell step')
+  return body.replace(/^ {10}/gm, '')
+}
+
+test('publish job requires a tag push, opt-in and protected environment and checks committed keys', posixOnly, t => {
+  assert.match(publish, /^    if: \$\{\{ github\.event_name == 'push' && startsWith\(github\.ref, 'refs\/tags\/v'\) && vars\.BOX_UPDATE_PUBLISH == '1' \}\}$/m)
+  assert.match(publish, /^    environment: box-release$/m)
+  assert.match(publish, /^    needs: box-image$/m)
+  assert.match(publish, /^    permissions:\n      contents: write$/m)
+  assert.doesNotMatch(publish, /\bgh release (?:create|upload[^\n]*--clobber)/)
+  const build = workflow.split(/^  box-image:\n/m)[1].split(/^  box-image-publish:\n/m)[0]
+  assert.match(build, /^    permissions:\n      contents: read$/m)
+  assert.match(build, /name: SingZ-Box-image-arm64/)
+  assert.match(build, /minisign -G -W .*\/dev-key\.pub/)
+  assert.match(build, /verify\.sh .* --load/)
+  assert.doesNotMatch(build, /secrets\.|gh release/)
+  const dir = scratch(t)
+  const keysDir = path.join(dir, 'tools/box-image/keys')
+  fs.mkdirSync(keysDir, { recursive: true })
+  const checkKeys = () => run('bash', ['-e', '-c', stepScript(publish, 'Require production public keys')], { cwd: dir })
+  fs.writeFileSync(path.join(keysDir, 'README.md'), 'public keys go here\n')
+  rejects(checkKeys(), /No production Box update public keys/)
+  fs.writeFileSync(path.join(keysDir, 'DEADBEEF01234567.pub'), 'presence fixture only\n')
+  succeeds(checkKeys())
+})
+
+test('publishes the manifest last and stops on a prior upload failure', posixOnly, t => {
+  const dir = scratch(t)
+  const script = stepScript(publish, 'Wait for the release and upload Box assets')
+  fs.writeFileSync(path.join(dir, 'timeout'), '#!/bin/sh\nshift\nexec "$@"\n', { mode: 0o755 })
+  fs.writeFileSync(path.join(dir, 'gh'), `#!/bin/bash
+if [[ $2 == view ]]; then
+    echo false
+    exit 0
+fi
+printf '%s\n' "${'$'}{4##*/}" >> "$UPLOADS"
+if [[ ${'$'}{4##*/} == "$FAIL_ASSET" ]]; then exit 23; fi
+`, { mode: 0o755 })
+  const log = path.join(dir, 'uploads')
+  const upload = fail => run('bash', ['-eo', 'pipefail', '-c', script], {
+    env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, RELEASE_DIR: dir,
+      GITHUB_REF: 'refs/tags/v0.27.0-test1', UPLOADS: log, FAIL_ASSET: fail },
+  })
+  const assets = [
+    'singz-box-app-0.27.0-test1-orangepi5plus-arm64.tar.zst',
+    'singz-box-app-0.27.0-test1-packages.txt',
+    'singz-box-app.json.minisig',
+    'singz-box-app.json',
+  ]
+  succeeds(upload(''))
+  assert.deepEqual(fs.readFileSync(log, 'utf8').trim().split('\n'), assets)
+  fs.unlinkSync(log)
+  assert.equal(upload(assets[2]).status, 23)
+  assert.deepEqual(fs.readFileSync(log, 'utf8').trim().split('\n'), assets.slice(0, 3))
+})
