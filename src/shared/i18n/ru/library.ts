@@ -149,7 +149,7 @@ export const library: Translation<typeof en> = {
   // {shown}/{total}: line counts
   'library.logPanel.linesTail': 'последние {shown} из {total} строк — в файле будут все',
   'library.logPanel.linesCount': '{n} строк',
-  'library.logPanel.copy': 'Копия',
+  'library.logPanel.copy': 'Копировать',
   'library.logPanel.copied': 'Готово ✓',
   'library.logPanel.saveToFile': 'Сохранить…',
   'library.logPanel.loading': 'Ждите…',

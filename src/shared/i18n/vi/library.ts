@@ -110,7 +110,7 @@ export const library: Translation<typeof en> = {
   "library.logPanel.thisSession": "Trò chơi này",
   "library.logPanel.linesTail": "{shown} cuối cùng của {total} dòng  Save to file có tất cả chúng",
   "library.logPanel.linesCount": "{n} dòng",
-  "library.logPanel.copy": "Tải lại",
+  "library.logPanel.copy": "Sao chép",
   "library.logPanel.copied": "Tác giả ✓",
   "library.logPanel.saveToFile": "- Cứ lưu để ghi lại...",
   "library.logPanel.loading": "Đang tải…",

@@ -235,7 +235,8 @@ fn latest_status() -> Option<SharedString> {
 
 impl Player {
     /// The text and live regions that exist only for assistive technology: the
-    /// screen's heading, the notice (assertive), the toast and status (polite).
+    /// screen's heading, the notice, the toast and status. Errors interrupt
+    /// speech. Informational messages wait their turn.
     pub(crate) fn a11y_semantics(&self, cx: &App) -> impl IntoElement {
         use crate::i18n::t;
         let heading = match self.screen {
@@ -252,7 +253,11 @@ impl Player {
             .absolute()
             .size(px(1.))
             .child(self::heading("route-heading", heading, 1))
-            .child(live_region("live-notice", self.notice.as_ref().map(|n| n.clone().into()), true))
+            .child(live_region(
+                "live-notice",
+                self.notice.as_ref().map(|notice| notice.to_string().into()),
+                self.notice.as_ref().is_some_and(crate::Notice::is_error),
+            ))
             .child(live_region("live-toast", toast.text.map(|text| announcement_text(&text, toast.sequence)), false))
             .child(live_region("live-status", latest_status(), false))
     }

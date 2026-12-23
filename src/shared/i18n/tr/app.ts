@@ -80,6 +80,8 @@ export const app: Translation<AppStrings> = {
   "app.training.unavailableBody": "Kayıtlı çalışma verileriniz değiştirilmedi. Depolama alanı kullanılabilir olduğunda tekrar deneyin.",
   "app.retry": "Tekrar dene",
   "app.training.saveError": "Çalışma profili veya geçmişi kaydedilemedi: {error}",
+  "app.edit.cut": "Kes",
+  "app.edit.paste": "Yapıştır",
   "app.drop.release": "Yüklemek için bırakın",
   "app.analysis.readingMelody": "Melodi analiz ediliyor",
   "app.analysis.findingBeat": "Ritim bulunuyor",

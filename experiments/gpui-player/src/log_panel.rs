@@ -440,6 +440,7 @@ impl LogPanel {
                     .child(
                         div()
                             .id("log-body")
+                            .on_mouse_down(MouseButton::Right, crate::text_context_menu::open_selection_menu)
                             .size_full()
                             .overflow_y_scroll()
                             .track_scroll(&self.scroll)
@@ -995,6 +996,7 @@ impl LogPanel {
             })
             .collect::<Vec<_>>();
         let body = ui::log_body(&self.scroll, row_height)
+            .on_mouse_down(MouseButton::Right, crate::text_context_menu::open_selection_menu)
             .when(row_count == 0, |d| {
                 d.child(ui::log_empty_label(t(if self.selected_id.is_some() {
                     "library.logPanel.loading"

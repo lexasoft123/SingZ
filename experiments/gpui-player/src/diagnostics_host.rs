@@ -109,7 +109,7 @@ impl Player {
     }
     pub(super) fn save_diagnostics(&mut self, selected: Option<String>, cx: &mut Context<Self>) {
         if self.diagnostics.is_none() {
-            self.notice = Some(crate::i18n::t("diagnostics.notice.savePrototype"));
+            self.notice = Some(Notice::information(crate::i18n::t("diagnostics.notice.savePrototype")));
             cx.notify();
             return;
         }

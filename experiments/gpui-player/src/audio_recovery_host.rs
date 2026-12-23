@@ -4,7 +4,7 @@ use super::*;
 pub(super) struct PendingRecovery {
     epoch: u64,
     serial: u64,
-    notice: Option<String>,
+    notice: Option<Notice>,
 }
 pub(super) struct PendingPublication {
     epoch: u64,
@@ -92,7 +92,7 @@ impl Player {
             self.settings
                 .update(cx, |s, cx| s.route_failed(message.clone(), cx));
         }
-        self.notice = Some(message);
+        self.notice = Some(Notice::error(message));
         cx.notify();
     }
 
@@ -240,16 +240,16 @@ impl Player {
                     self.last_playback_status = Some(status);
                 }
                 if self.notice == pending.notice {
-                    self.notice = recovered.preference_error;
+                    self.notice = recovered.preference_error.map(Notice::error);
                 }
             }
             Err(error) => {
                 self.settings
                     .update(cx, |s, cx| s.set_route(uid, None, Some(error.clone()), cx));
                 if epoch == self.native_epoch && !self.loading && self.tracks_audio_failed {
-                    self.notice = Some(format!(
+                    self.notice = Some(Notice::error(format!(
                         "Output recovery failed: {error}. Your project and edits are retained."
-                    ));
+                    )));
                 }
             }
         }
@@ -420,7 +420,7 @@ impl Player {
                     .update(cx, |s, cx| s.route_failed(message.clone(), cx));
                 pending.route = None;
                 self.source_publication = Some(pending);
-                self.notice = Some(message);
+                self.notice = Some(Notice::error(message));
             }
         }
         cx.notify();

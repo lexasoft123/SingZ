@@ -9,7 +9,7 @@ impl Player {
             if let Err(error)=backend.karaoke_pref(self.karaoke_pref_seq,enabled) {
                 // Like desktop localStorage, a failed durable write must not
                 // undo the user's choice in this running application.
-                self.notice=Some(format!("Karaoke mode changed, but its preference could not be saved: {error:#}"));
+                self.notice=Some(Notice::error(format!("Karaoke mode changed, but its preference could not be saved: {error:#}")));
             }
         }
         cx.notify();

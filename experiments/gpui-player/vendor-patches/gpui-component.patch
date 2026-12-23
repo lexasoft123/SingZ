@@ -19,6 +19,40 @@ index 0000000..2258029
 +controls and dialogs. No component theme, text rasterization or other control
 +behavior changes. The native Linux backend still removes server decorations;
 +this setting controls only the component root's extra client frame.
+diff --git a/src/input/input.rs b/src/input/input.rs
+index 359019d..aa7f18b 100644
+--- a/src/input/input.rs
++++ b/src/input/input.rs
+@@ -23,6 +23,20 @@ use super::state::{TextInputState, sync_focused_input_registry};
+ use super::{InputContentType, InputState, sync_native_content_type};
+ use crate::ThemeStyled as _;
+ 
++pub use gpui_base::input::InputContextMenuCapabilities;
++
++struct DefaultInputContextMenu(fn(InputContextMenuCapabilities, &mut App) -> NativeMenu);
++impl Global for DefaultInputContextMenu {}
++
++/// Sets the application-wide right-click menu for inputs without a custom
++/// menu builder. Capabilities are calculated by the input at the press.
++pub fn set_default_input_context_menu(
++    builder: fn(InputContextMenuCapabilities, &mut App) -> NativeMenu,
++    cx: &mut App,
++) {
++    cx.set_global(DefaultInputContextMenu(builder));
++}
++
+ /// Set when the platform draws the touch selection UI of a focused input.
+ #[derive(Default)]
+ struct NativeTouchSelection(bool);
+@@ -619,6 +633,8 @@ impl RenderOnce for Input {
+             Rc::new(move |_, capabilities, position, window, cx| {
+                 let menu = if let Some(custom) = custom.as_ref() {
+                     custom(NativeMenu::new(), window, cx)
++                } else if let Some(builder) = cx.try_global::<DefaultInputContextMenu>().map(|builder| builder.0) {
++                    builder(capabilities, cx)
+                 } else {
+                     let enabled = !capabilities.is_disabled();
+                     // A read-only input can still navigate the code, it only
 diff --git a/src/lib.rs b/src/lib.rs
 index 6e935d6..b520a98 100644
 --- a/src/lib.rs

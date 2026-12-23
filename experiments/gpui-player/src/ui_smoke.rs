@@ -94,7 +94,7 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, directory: PathBuf, cx
                 window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent {position:point(px(121.),px(133.)),pressed_button:Some(MouseButton::Left),modifiers:Modifiers::default()}),cx);
                 anyhow::ensure!(view.read(cx).gain[0] == original_gain, "Slider accepted a drag begun elsewhere");
                 window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent {position:point(px(121.),px(133.)),button:MouseButton::Left,click_count:1,..Default::default()}),cx);
-                view.update(cx,|this,cx|{this.playing=true;this.notice=Some("Modal pause check".into());cx.notify();});
+                view.update(cx,|this,cx|{this.playing=true;this.notice=Some(Notice::error("Modal pause check"));cx.notify();});
                 let _=window.draw(cx);
                 let paused=view.read(cx).playhead.position();
                 view.update(cx,|this,cx|{this.last=Instant::now()-Duration::from_secs(10);cx.notify();});

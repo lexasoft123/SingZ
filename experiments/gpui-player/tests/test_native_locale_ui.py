@@ -164,6 +164,10 @@ with tempfile.TemporaryDirectory(prefix='singz-locale-ui-') as temporary:
             'melody': {'detVersion': 4, 'hopSec': .01, 'f0': ' '.join(['2400']*12000)},
             'metronome': {'click': False, 'countInBars': 0, 'volume': .3, 'accent': True, 'grid': False}}}
     (project/'project.json').write_text(json.dumps(original))
+    for index in range(6):
+        card = project.parent / f'Search fixture {index}'
+        card.mkdir()
+        (card/'project.json').write_text(json.dumps({'version': 2, 'settings': {'nativeEmptyTracks': True, 'custom': []}}))
     (project/'foreign.txt').write_text('Locale selection must never rewrite project files.')
     initial = inventory(project)
     preferences = root/'prefs'
