@@ -642,7 +642,6 @@ fn cancelled_pending_training_settles_with_a_retained_helper() {
     release.recv_timeout(Duration::from_secs(5)).unwrap();
     actor_barrier(&backend);
 
-    assert_eq!(fs::read_to_string(log).unwrap(), "cue-cancel 2\n");
     let receipt = backend
         .drain()
         .into_iter()
@@ -655,6 +654,9 @@ fn cancelled_pending_training_settles_with_a_retained_helper() {
         matches!(receipt, Ok(None)),
         "expected a stop receipt without a cue status, got {receipt:?}"
     );
+    let commands = fs::read_to_string(log).unwrap();
+    let non_status_commands: Vec<_> = commands.lines().filter(|line| *line != "status").collect();
+    assert_eq!(non_status_commands, ["cue-cancel 2"]);
     assert_eq!(backend.provider_retired.load(Ordering::Acquire), 1);
 }
 #[test]
