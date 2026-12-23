@@ -56,6 +56,16 @@ fn remove(entries: &mut Vec<Entry>, id: u32) {
         let _ = entry;
     }
 }
+impl downloads_core::ChildRegistration for Registration {
+    fn try_wait(&mut self, child: &mut Child) -> std::io::Result<Option<ExitStatus>> {
+        Self::try_wait(self, child)
+    }
+
+    fn wait(&mut self, child: &mut Child) -> std::io::Result<ExitStatus> {
+        Self::wait(self, child)
+    }
+}
+
 impl Drop for Registration {
     fn drop(&mut self) {
         remove(

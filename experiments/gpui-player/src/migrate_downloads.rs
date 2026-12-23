@@ -1,7 +1,7 @@
 //! One-time, read-only adoption of the Electron download queue. The engine is
 //! the sole queue reader and validates a private staged copy before publication.
 use anyhow::{Context, Result, ensure};
-use downloads_core::{ChildRegistration, DownloadState, EngineClient};
+use downloads_core::{DownloadState, EngineClient};
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::{CStr, CString, OsStr},
@@ -15,7 +15,6 @@ use std::{
         },
     },
     path::{Path, PathBuf},
-    process::{Child, ExitStatus},
 };
 
 const QUEUE: &str = "queue.bencode";
@@ -215,16 +214,6 @@ fn copy_member(source: &Path, stage: &Path, member: &Member) -> Result<()> {
     );
     output.sync_all()?;
     Ok(())
-}
-
-impl ChildRegistration for crate::process_registry::Registration {
-    fn try_wait(&mut self, child: &mut Child) -> io::Result<Option<ExitStatus>> {
-        Self::try_wait(self, child)
-    }
-
-    fn wait(&mut self, child: &mut Child) -> io::Result<ExitStatus> {
-        Self::wait(self, child)
-    }
 }
 
 fn private_work(parent: &Path) -> Result<(PathBuf, crate::file_lease::Lease)> {

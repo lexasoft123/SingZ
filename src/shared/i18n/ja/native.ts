@@ -154,4 +154,13 @@ export const native: Translation<typeof en> = {
   "player.dspGraph.transport.playing": "遊び",
   "player.dspGraph.transport.paused": "休憩",
   "player.dspGraph.transport.completed": "完成した",
+  "downloads.finishing": "「{name}」のダウンロードを完了しています",
+  "downloads.error.rootBusy": "ダウンロードは別の SingZ ウィンドウで開いています。",
+  "downloads.error.invalidSearch": "文字数の上限内で有効な検索語を入力してください。",
+  "downloads.error.searchStalled": "RuTracker で次のページを開けませんでした。時間をおいてお試しください。",
+  "downloads.error.restarted": "ダウンロードヘルパーが再起動しました。準備ができたらキューを再開してください。",
+  "downloads.error.helperTimeout": "ダウンロードヘルパーが時間内に応答しませんでした。再試行してください。",
+  "downloads.error.unknown": "ダウンロードの準備中に問題が発生しました。",
+  "downloads.error.handover": "既存のダウンロードをコピーできませんでした。SingZ を再起動して再試行してください。",
+  "downloads.error.unsupported": "このプラットフォームでは曲のダウンロードに対応していません。",
 }

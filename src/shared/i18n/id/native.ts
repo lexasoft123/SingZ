@@ -154,4 +154,13 @@ export const native: Translation<typeof en> = {
   "player.dspGraph.transport.playing": "bermain",
   "player.dspGraph.transport.paused": "beristirahat",
   "player.dspGraph.transport.completed": "selesai",
+  "downloads.finishing": "Menyelesaikan unduhan {name}",
+  "downloads.error.rootBusy": "Unduhan terbuka di jendela SingZ lain.",
+  "downloads.error.invalidSearch": "Masukkan kata pencarian yang valid sesuai batas karakter.",
+  "downloads.error.searchStalled": "RuTracker tidak membuka halaman berikutnya. Coba lagi nanti.",
+  "downloads.error.restarted": "Layanan unduhan dimulai ulang. Lanjutkan antrean saat siap.",
+  "downloads.error.helperTimeout": "Layanan unduhan tidak merespons tepat waktu. Coba lagi.",
+  "downloads.error.unknown": "Terjadi masalah saat menyiapkan unduhan.",
+  "downloads.error.handover": "Unduhan yang ada tidak dapat disalin. Mulai ulang SingZ untuk mencoba lagi.",
+  "downloads.error.unsupported": "Unduhan lagu tidak didukung di platform ini.",
 }

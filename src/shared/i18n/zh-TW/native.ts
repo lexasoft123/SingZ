@@ -154,4 +154,13 @@ export const native: Translation<typeof en> = {
   "player.dspGraph.transport.playing": "播放中",
   "player.dspGraph.transport.paused": "已暫停",
   "player.dspGraph.transport.completed": "已結束",
+  "downloads.finishing": "正在完成 {name} 的下載",
+  "downloads.error.rootBusy": "下載已在另一個 SingZ 視窗中開啟。",
+  "downloads.error.invalidSearch": "請輸入符合字數限制的有效搜尋內容。",
+  "downloads.error.searchStalled": "RuTracker 未能開啟下一頁，請稍後再試。",
+  "downloads.error.restarted": "下載小幫手已重新啟動。準備好後即可繼續下載佇列。",
+  "downloads.error.helperTimeout": "下載小幫手未及時回應，請再試一次。",
+  "downloads.error.unknown": "準備下載時發生問題。",
+  "downloads.error.handover": "無法複製現有下載。請重新啟動 SingZ 後再試。",
+  "downloads.error.unsupported": "此平台不支援歌曲下載。",
 }

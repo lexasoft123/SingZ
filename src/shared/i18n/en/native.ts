@@ -154,4 +154,13 @@ export const native = {
   'player.dspGraph.transport.playing': 'playing',
   'player.dspGraph.transport.paused': 'paused',
   'player.dspGraph.transport.completed': 'completed',
+  "downloads.finishing": "Finishing {name}",
+  "downloads.error.rootBusy": "Downloads are open in another SingZ window.",
+  "downloads.error.invalidSearch": "Enter a valid search within the character limit.",
+  "downloads.error.searchStalled": "RuTracker did not advance to the next page. Try again later.",
+  "downloads.error.restarted": "The download helper restarted. Resume the queue when you are ready.",
+  "downloads.error.helperTimeout": "The download helper did not answer in time. Try again.",
+  "downloads.error.unknown": "Something went wrong while preparing your download.",
+  "downloads.error.handover": "Existing downloads could not be copied. Restart SingZ to try again.",
+  "downloads.error.unsupported": "Song downloads are not supported on this platform.",
 }

@@ -66,6 +66,7 @@ mod audio_devices;
 mod audio_provider_host;
 mod audio_tags;
 mod diagnostics;
+mod downloads_view;
 mod process_registry;
 #[cfg(feature="ui-tests")]
 mod ui_crash;

@@ -154,4 +154,13 @@ export const native: Translation<typeof en> = {
   "player.dspGraph.transport.playing": "bermain",
   "player.dspGraph.transport.paused": "berhenti",
   "player.dspGraph.transport.completed": "selesai",
+  "downloads.finishing": "Menyelesaikan muat turun {name}",
+  "downloads.error.rootBusy": "Muat turun dibuka dalam tetingkap SingZ yang lain.",
+  "downloads.error.invalidSearch": "Masukkan carian yang sah dalam had aksara.",
+  "downloads.error.searchStalled": "RuTracker tidak dapat membuka halaman seterusnya. Cuba lagi nanti.",
+  "downloads.error.restarted": "Pembantu muat turun dimulakan semula. Sambung baris gilir apabila anda bersedia.",
+  "downloads.error.helperTimeout": "Pembantu muat turun tidak menjawab dalam masa ditetapkan. Cuba lagi.",
+  "downloads.error.unknown": "Masalah berlaku semasa menyediakan muat turun.",
+  "downloads.error.handover": "Muat turun sedia ada tidak dapat disalin. Mulakan semula SingZ untuk mencuba lagi.",
+  "downloads.error.unsupported": "Muat turun lagu tidak disokong pada platform ini.",
 }

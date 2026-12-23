@@ -1,0 +1,219 @@
+//! The downloads worker owns both child clients and the flow. No helper lock,
+//! filesystem call, pipe or encoded metadata crosses onto the GPUI thread.
+use downloads_core::flow::{Action, Helpers, Issue, State, TorrentFlow};
+use downloads_core::site::{Cancellation, SiteClient};
+use downloads_core::{DownloadState, EngineClient, Queue, ReadyFile};
+use std::{
+    path::PathBuf,
+    sync::mpsc::{self, RecvTimeoutError},
+    time::{Duration, Instant},
+};
+
+pub(super) enum Request {
+    Probe,
+    Open {
+        id: u64,
+        downloads: bool,
+        cancel: Cancellation,
+    },
+    Action {
+        id: u64,
+        action: Action,
+        cancel: Cancellation,
+    },
+    Close,
+}
+
+pub(super) enum Update {
+    Progress(u64, State),
+    ActionDone(u64, State, Option<ReadyFile>),
+    PollStarted(u64, String),
+    PollDone(u64, State),
+}
+
+pub(super) fn spawn(
+    config: PathBuf,
+    update: async_channel::Sender<Update>,
+) -> std::io::Result<mpsc::Sender<Request>> {
+    let (sender, incoming) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("downloads".into())
+        .spawn(move || run(config, incoming, update))?;
+    Ok(sender)
+}
+
+fn error(key: &'static str) -> Issue {
+    Issue {
+        key,
+        detail: String::new(),
+    }
+}
+
+fn helpers(config: &std::path::Path) -> Result<TorrentFlow<Helpers>, Issue> {
+    if !cfg!(target_os = "macos") {
+        return Err(error("unsupported"));
+    }
+    let executable = std::env::current_exe().map_err(|_| error("engineMissing"))?;
+    let engine = executable.with_file_name("singz-gpui-torrent");
+    let site = executable.with_file_name("singz-gpui-site");
+    if !engine.is_file() || !site.is_file() {
+        return Err(error("engineMissing"));
+    }
+    #[cfg(target_os = "macos")]
+    if !crate::migrate::await_download_handover() {
+        return Err(error("handover"));
+    }
+    let root = config.join("torrent-downloads");
+    let engine = EngineClient::new(engine, root.clone()).with_registration(register);
+    let site = SiteClient::new(site, root).with_registration(register);
+    Ok(TorrentFlow::new(Helpers { engine, site }))
+}
+
+fn register(
+    child: &std::process::Child,
+) -> std::io::Result<Box<dyn downloads_core::ChildRegistration>> {
+    Ok(Box::new(crate::process_registry::Registration::new(child)?))
+}
+
+pub(super) fn transferring(state: DownloadState) -> bool {
+    matches!(state, DownloadState::Downloading | DownloadState::Verifying)
+}
+
+fn active(queue: &Queue) -> bool {
+    !queue.paused
+        && (queue.downloads.iter().any(|job| transferring(job.state))
+            || queue
+                .downloads
+                .iter()
+                .find(|job| job.state != DownloadState::Complete)
+                .is_some_and(|job| job.state == DownloadState::Queued))
+}
+
+fn run(config: PathBuf, incoming: mpsc::Receiver<Request>, update: async_channel::Sender<Update>) {
+    let flow = helpers(&config);
+    let mut flow = match flow {
+        Ok(flow) => flow,
+        Err(issue) => {
+            for request in incoming {
+                if let Request::Open { id, .. } = request {
+                    let state = State {
+                        error: Some(issue.clone()),
+                        ..State::default()
+                    };
+                    if update
+                        .send_blocking(Update::ActionDone(id, state, None))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+            return;
+        }
+    };
+    let mut visible = false;
+    let mut poll_id = 0;
+    let mut next_poll = Instant::now();
+    loop {
+        let should_poll = visible || active(&flow.state.queue);
+        let wait = if should_poll {
+            next_poll.saturating_duration_since(Instant::now())
+        } else {
+            Duration::from_secs(1)
+        };
+        match incoming.recv_timeout(wait) {
+            Ok(Request::Open {
+                id,
+                downloads,
+                cancel,
+            }) => {
+                if cancel.cancelled() {
+                    continue;
+                }
+                visible = true;
+                action(
+                    &mut flow,
+                    &update,
+                    id,
+                    Action::Initialize { downloads },
+                    &cancel,
+                );
+                next_poll = Instant::now() + Duration::from_secs(1);
+            }
+            Ok(Request::Action {
+                id,
+                action: operation,
+                cancel,
+            }) => {
+                if cancel.cancelled() {
+                    continue;
+                }
+                action(&mut flow, &update, id, operation, &cancel);
+                next_poll = Instant::now() + Duration::from_secs(1);
+            }
+            Ok(Request::Close) => {
+                visible = false;
+                if flow.state.queue.downloads.is_empty() {
+                    flow.transport.engine.shutdown();
+                }
+                next_poll = Instant::now() + Duration::from_millis(1500);
+            }
+            Ok(Request::Probe) => {
+                if visible || !config.join("torrent-downloads/queue.bencode").is_file() {
+                    continue;
+                }
+                poll_id += 1;
+                poll(&mut flow, &update, poll_id);
+                if flow.state.queue.downloads.is_empty() {
+                    flow.transport.engine.shutdown();
+                }
+                next_poll = Instant::now() + Duration::from_millis(1500);
+            }
+            Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Timeout) => {
+                flow.transport.site.retire_if_idle();
+                if !should_poll {
+                    continue;
+                }
+                poll_id += 1;
+                poll(&mut flow, &update, poll_id);
+                if !visible && flow.state.queue.downloads.is_empty() {
+                    flow.transport.engine.shutdown();
+                }
+                next_poll = Instant::now()
+                    + if visible {
+                        Duration::from_secs(1)
+                    } else {
+                        Duration::from_millis(1500)
+                    };
+            }
+        }
+    }
+}
+
+fn action(
+    flow: &mut TorrentFlow<Helpers>,
+    update: &async_channel::Sender<Update>,
+    id: u64,
+    operation: Action,
+    cancel: &Cancellation,
+) {
+    let file = flow.dispatch(operation, cancel, |state| {
+        let _ = update.send_blocking(Update::Progress(id, state.clone()));
+    });
+    let _ = update.send_blocking(Update::ActionDone(id, flow.state.clone(), file));
+}
+
+fn poll(flow: &mut TorrentFlow<Helpers>, update: &async_channel::Sender<Update>, id: u64) {
+    if let Some(job) = flow
+        .state
+        .queue
+        .downloads
+        .iter()
+        .find(|job| transferring(job.state))
+    {
+        let _ = update.send_blocking(Update::PollStarted(id, job.name.clone()));
+    }
+    flow.dispatch(Action::Poll, &Cancellation::default(), |_| {});
+    let _ = update.send_blocking(Update::PollDone(id, flow.state.clone()));
+}

@@ -155,4 +155,13 @@ export const native: Translation<typeof en> = {
   'player.dspGraph.transport.playing': 'играет',
   'player.dspGraph.transport.paused': 'пауза',
   'player.dspGraph.transport.completed': 'завершён',
+  "downloads.finishing": "Завершение загрузки «{name}»",
+  "downloads.error.rootBusy": "Загрузки открыты в другом окне SingZ.",
+  "downloads.error.invalidSearch": "Проверьте запрос и ограничение длины.",
+  "downloads.error.searchStalled": "RuTracker не открыл следующую страницу. Попробуйте позже.",
+  "downloads.error.restarted": "Модуль загрузки перезапустился. Возобновите очередь, когда будете готовы.",
+  "downloads.error.helperTimeout": "Модуль загрузки не ответил вовремя. Попробуйте ещё раз.",
+  "downloads.error.unknown": "Не удалось подготовить загрузку.",
+  "downloads.error.handover": "Не удалось скопировать существующие загрузки. Перезапустите SingZ и попробуйте снова.",
+  "downloads.error.unsupported": "Загрузка песен на этой платформе не поддерживается.",
 }
