@@ -350,9 +350,14 @@ pub(super) fn run(
                 let result = (|| -> Result<Option<Status>> {
                     if let Some(child) = connection.as_mut().filter(|c| c.epoch == epoch) {
                         let status = child.command(&format!("cue-cancel {generation}"))?;
+                        // A skipped Training request never replaces the helper's
+                        // previous cue generation. A different generation means
+                        // there is no cue for this cancel to report.
+                        if status.cue.generation != generation {
+                            return Ok(None);
+                        }
                         if status.training_only
                             && training_intent.load(Ordering::Acquire) == 0
-                            && status.cue.generation == generation
                             && !status.cue.active
                             && status.cue.start_host_ns == 0
                         {

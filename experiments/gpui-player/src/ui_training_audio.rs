@@ -1,6 +1,6 @@
 //! Real hidden GPUI Test C4 -> Rust worker -> native shared audio lifecycle.
-use super::*;
 use super::ui_training_run::header_control;
+use super::*;
 use std::{path::PathBuf, time::Duration};
 fn draw(window: &mut Window, cx: &mut App) {
     for _ in 0..3 {
@@ -19,6 +19,9 @@ fn click(window: &mut Window, cx: &mut App, position: Point<Pixels>) {
         cx,
     );
     draw(window, cx);
+    click_at(window, cx, position);
+}
+fn click_at(window: &mut Window, cx: &mut App, position: Point<Pixels>) {
     window.dispatch_event(
         PlatformInput::MouseDown(MouseDownEvent {
             position,
@@ -89,7 +92,18 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
   loop{cx.background_executor().timer(Duration::from_millis(20)).await;if handle.update(cx,|_,_,cx|{let p=view.read(cx);p.screen==Screen::Library&&p.training_test.is_none()&&p.training_stopped>=p.training_serial})?{break;}anyhow::ensure!(Instant::now()<deadline,"Leaving Training did not cancel pending cue");}
   handle.update(cx,|_,window,cx|header_control(&view,window,cx,"training"))??;
   cx.background_executor().timer(Duration::from_millis(40)).await;
-  handle.update(cx,|_,window,cx|->anyhow::Result<()>{test_button(&view,window,cx)?;header_control(&view,window,cx,"songs")})??;
+  handle.update(cx, |_, window, cx| -> anyhow::Result<()> {
+      let songs = view.read(cx).header.read(cx).guides.get("songs")
+          .ok_or_else(|| anyhow::anyhow!("Songs tab is not measured"))?;
+      let viewport = window.viewport_size();
+      anyhow::ensure!(songs.left() >= px(0.) && songs.top() >= px(0.)
+          && songs.right() <= viewport.width && songs.bottom() <= viewport.height,
+          "Songs tab is outside the viewport: {songs:?}");
+      test_button(&view, window, cx)?;
+      // Leave before drawing another frame after the Test click.
+      click_at(window, cx, songs.center());
+      Ok(())
+  })??;
   let deadline=Instant::now()+Duration::from_secs(5);
   loop{cx.background_executor().timer(Duration::from_millis(20)).await;if handle.update(cx,|_,_,cx|{let p=view.read(cx);p.screen==Screen::Library&&p.training_test.is_none()&&p.training_stopped>=p.training_serial})?{break;}anyhow::ensure!(Instant::now()<deadline,"Leaving during pending Test failed");}
   // A fresh no-project Test can be replaced by loading an actual song.
@@ -100,7 +114,13 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
   handle.update(cx,|_,_,cx|view.update(cx,|p,cx|p.open_project(project,cx)))?;
   let deadline=Instant::now()+Duration::from_secs(30);
   loop{cx.background_executor().timer(Duration::from_millis(25)).await;let ready=handle.update(cx,|_,_,cx|->anyhow::Result<bool>{let p=view.read(cx);anyhow::ensure!(p.notice.is_none(),"{:?}",p.notice);Ok(p.project.is_some()&&!p.loading)})??;if ready{break;}anyhow::ensure!(Instant::now()<deadline,"Loading song after training timed out");}
-  handle.update(cx,|_,window,cx|{draw(window,cx);click(window,cx,point(px(96.),px(718.)));})?;
+  handle.update(cx, |_, window, cx| -> anyhow::Result<()> {
+      draw(window, cx);
+      let play = view.read(cx).transport.read(cx).bounds("transport-play")
+          .ok_or_else(|| anyhow::anyhow!("Play button is not measured"))?;
+      click(window, cx, play.center());
+      Ok(())
+  })??;
   let deadline=Instant::now()+Duration::from_secs(5);
   loop{cx.background_executor().timer(Duration::from_millis(20)).await;if handle.update(cx,|_,_,cx|view.read(cx).playing)?{break;}anyhow::ensure!(Instant::now()<deadline,"Play before training failed");}
   handle.update(cx,|_,window,cx|header_control(&view,window,cx,"training"))??;

@@ -58,6 +58,7 @@ fn fixture_connection_mode(backend: &Backend, log: Option<&Path>, mode: &str) ->
 v={"loadId":1,"protocol":1,"provider":"coreaudio","backendProvider":"fake","fixture":True,"ok":True,"state":3,"duration":600,"position":2,"playing":False,"graphGeneration":1,"laneSetRevision":1,"carryRevision":1,"transportGeneration":1,"transportCommandsQueued":0,"transportCommandsApplied":0,"cueGeneration":0,"cueStartHostNs":"0","cueEndHostNs":"0","cueNowHostNs":"0","cueActive":False,"cueOutputLatencyMs":0,"cueNotes":[]}
 v['provider']=sys.argv[1]
 mode=sys.argv[3] if len(sys.argv)>3 else ''
+if mode=='retained-training':v.update(state=0,duration=0,position=0,trainingOnly=True,cueGeneration=1)
 for line in sys.stdin:
  c=line.strip()
  if len(sys.argv)>2 and sys.argv[2]!='-':
@@ -70,7 +71,7 @@ for line in sys.stdin:
    v['playing']=c=='play';v['transportCommandsQueued']+=1;v['transportCommandsApplied']=v['transportCommandsQueued']
   if c.startswith('seek '):v['position']=float(c.split()[1]);v['seekCount']=v.get('seekCount',0)+1
  reply=v.copy()
- if mode and mode!='stall-status' and (c.startswith(('seek ','cue ','cue-timed ')) or c in ('play','met-apply') or (mode=='met-first' and c.startswith('met-begin '))):
+ if mode not in ('','stall-status','retained-training') and (c.startswith(('seek ','cue ','cue-timed ')) or c in ('play','met-apply') or (mode=='met-first' and c.startswith('met-begin '))):
   reply['ok']=False;reply['error']='scripted command refusal'
   if c=='met-apply':reply['error']='Metronome count-in exceeds the cue event limit'
   if c.startswith(('cue ','cue-timed ')):reply['error']='Native training cue capacity exceeded'
@@ -603,6 +604,60 @@ fn actor_barrier(backend: &Backend) {
     let (tx, rx) = mpsc::sync_channel(1);
     backend.requests.send(Request::ActorBarrier(tx)).unwrap();
     rx.recv_timeout(Duration::from_secs(5)).unwrap();
+}
+#[test]
+fn cancelled_pending_training_settles_with_a_retained_helper() {
+    let Some(root) = isolated("cancelled_pending_training_settles_with_a_retained_helper") else {
+        return;
+    };
+    let cx = gpui_kit::TestAppContext::build(gpui_kit::TestDispatcher::new(419), None);
+    let backend = Backend::new(cx.text_system().clone());
+    backend.epoch.store(1, Ordering::Release);
+    let log = root.join("helper.log");
+    let child = fixture_connection_mode(&backend, Some(&log), "retained-training");
+    let (installed, ready) = mpsc::sync_channel(1);
+    backend
+        .requests
+        .send(Request::InstallTestConnection(child, installed))
+        .unwrap();
+    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // Queue both UI requests behind a fence, so the actor sees the revoked
+    // intent before it can admit the phrase to the helper.
+    let (fence, release) = mpsc::sync_channel(0);
+    backend.requests.send(Request::ActorBarrier(fence)).unwrap();
+    let phrase = crate::training_audio::Phrase {
+        generation: 2,
+        instrument: crate::training_audio::Instrument::Piano,
+        gain: 0.,
+        timing: None,
+        cues: vec![crate::training_audio::Cue {
+            purpose: crate::training_audio::Purpose::Question,
+            together: false,
+            notes: vec![60],
+        }],
+    };
+    backend.training_phrase(1, &phrase).unwrap();
+    backend.cancel_training(1, 2).unwrap();
+    release.recv_timeout(Duration::from_secs(5)).unwrap();
+    actor_barrier(&backend);
+
+    let receipt = backend
+        .drain()
+        .into_iter()
+        .find_map(|event| match event {
+            Event::Training(1, 2, result) => Some(result),
+            _ => None,
+        })
+        .expect("missing stop receipt for the cancelled generation");
+    assert!(
+        matches!(receipt, Ok(None)),
+        "expected a stop receipt without a cue status, got {receipt:?}"
+    );
+    let commands = fs::read_to_string(log).unwrap();
+    let non_status_commands: Vec<_> = commands.lines().filter(|line| *line != "status").collect();
+    assert_eq!(non_status_commands, ["cue-cancel 2"]);
+    assert_eq!(backend.provider_retired.load(Ordering::Acquire), 1);
 }
 #[test]
 fn idle_transport_has_zero_timer_wakeups_without_a_helper() {
