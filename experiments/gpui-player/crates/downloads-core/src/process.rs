@@ -58,7 +58,7 @@ struct RemoteError {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Hello {
+pub(super) struct Hello {
     protocol: u64,
     source_stamp: String,
     commands: Vec<String>,
@@ -81,47 +81,8 @@ impl Session {
         register: &mut Register,
         timeout: Duration,
     ) -> Result<Self> {
-        if !Path::new(command.get_program()).is_absolute() {
-            return Err(Error::Unavailable);
-        }
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .env_clear();
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            command.creation_flags(CREATE_NO_WINDOW);
-            if let Some(system_root) = std::env::var_os("SystemRoot") {
-                command.env("SystemRoot", system_root);
-            }
-        }
-        let mut child = command.spawn().map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                Error::Unavailable
-            } else {
-                Error::Transport(error)
-            }
-        })?;
-        let registration = match register(&child) {
-            Ok(registration) => registration,
-            Err(error) => {
-                ChildOwner {
-                    child,
-                    registration: Box::new(Unregistered),
-                }
-                .terminate();
-                return Err(Error::Transport(error));
-            }
-        };
-        let stdin = child.stdin.take().expect("piped helper input");
-        let stdout = child.stdout.take().expect("piped helper output");
-        let child = ChildOwner {
-            child,
-            registration,
-        };
+        command.env_clear();
+        let (child, stdin, stdout) = ChildOwner::launch(command, register)?;
         let (exchanges, jobs) = mpsc::channel::<Exchange>();
         if let Err(error) = thread::Builder::new()
             .name("torrent-helper-pipes".into())
@@ -146,7 +107,14 @@ impl Session {
             next_id: 1,
         };
         match session.exchange::<Hello>(Operation::Hello, timeout) {
-            Ok(hello) if supported(&hello) => Ok(session),
+            Ok(hello)
+                if hello.supports(&[
+                    "hello", "queue", "status", "inspect", "start", "pause", "resume", "cancel",
+                    "remove", "consume", "shutdown",
+                ]) =>
+            {
+                Ok(session)
+            }
             result => {
                 session.terminate();
                 match result {
@@ -206,23 +174,21 @@ impl Session {
     }
 }
 
-fn supported(hello: &Hello) -> bool {
-    const REQUIRED: &[&str] = &[
-        "hello", "queue", "status", "inspect", "start", "pause", "resume", "cancel", "remove",
-        "consume", "shutdown",
-    ];
-    hello.protocol == VERSION
-        && hello.source_stamp.len() == 64
-        && hello
-            .source_stamp
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-        && REQUIRED
-            .iter()
-            .all(|required| hello.commands.iter().any(|entry| entry == required))
+impl Hello {
+    pub(super) fn supports(&self, required: &[&str]) -> bool {
+        self.protocol == VERSION
+            && self.source_stamp.len() == 64
+            && self
+                .source_stamp
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            && required
+                .iter()
+                .all(|required| self.commands.iter().any(|entry| entry == required))
+    }
 }
 
-fn disconnected() -> Error {
+pub(super) fn disconnected() -> Error {
     Error::Transport(std::io::ErrorKind::BrokenPipe.into())
 }
 
@@ -233,9 +199,13 @@ fn exchange_frame(
 ) -> Result<Vec<u8>> {
     stdin.write_all(request).map_err(Error::Transport)?;
     stdin.flush().map_err(Error::Transport)?;
+    read_frame(stdout, REPLY_LIMIT)
+}
+
+pub(super) fn read_frame(stdout: &mut impl BufRead, limit: usize) -> Result<Vec<u8>> {
     let mut line = Vec::new();
     stdout
-        .take((REPLY_LIMIT + 1) as u64)
+        .take((limit + 1) as u64)
         .read_until(b'\n', &mut line)
         .map_err(Error::Transport)?;
     if line.is_empty() {
@@ -247,7 +217,7 @@ fn exchange_frame(
     Ok(line)
 }
 
-fn decode_reply<T: DeserializeOwned>(line: &[u8], id: u64) -> Result<T> {
+pub(super) fn decode_reply<T: DeserializeOwned>(line: &[u8], id: u64) -> Result<T> {
     let reply: Reply = serde_json::from_slice(line).map_err(|_| Error::Protocol)?;
     match reply {
         Reply::Success(reply) if reply.v != VERSION => Err(Error::Unavailable),
@@ -263,12 +233,61 @@ fn decode_reply<T: DeserializeOwned>(line: &[u8], id: u64) -> Result<T> {
     }
 }
 
-struct ChildOwner {
+pub(super) struct ChildOwner {
     child: Child,
     registration: Box<dyn ChildRegistration>,
 }
 
 impl ChildOwner {
+    pub(super) fn launch(
+        mut command: Command,
+        register: &mut Register,
+    ) -> Result<(Self, ChildStdin, ChildStdout)> {
+        if !Path::new(command.get_program()).is_absolute() {
+            return Err(Error::Unavailable);
+        }
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+            if let Some(system_root) = std::env::var_os("SystemRoot") {
+                command.env("SystemRoot", system_root);
+            }
+        }
+        let mut child = command.spawn().map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                Error::Unavailable
+            } else {
+                Error::Transport(error)
+            }
+        })?;
+        let registration = match register(&child) {
+            Ok(registration) => registration,
+            Err(error) => {
+                Self {
+                    child,
+                    registration: Box::new(Unregistered),
+                }
+                .terminate();
+                return Err(Error::Transport(error));
+            }
+        };
+        let stdin = child.stdin.take().expect("piped helper input");
+        let stdout = child.stdout.take().expect("piped helper output");
+        Ok((
+            Self {
+                child,
+                registration,
+            },
+            stdin,
+            stdout,
+        ))
+    }
     fn wait_until(&mut self, deadline: Instant) -> bool {
         loop {
             match self.registration.try_wait(&mut self.child) {
@@ -284,13 +303,13 @@ impl ChildOwner {
         }
     }
 
-    fn finish(mut self, deadline: Instant) {
+    pub(super) fn finish(mut self, deadline: Instant) {
         if !self.wait_until(deadline) {
             self.terminate();
         }
     }
 
-    fn terminate(mut self) {
+    pub(super) fn terminate(mut self) {
         let _ = self.child.kill();
         if !self.wait_until(Instant::now() + REAP_GRACE) {
             // A stuck kernel I/O operation can delay even a killed process.

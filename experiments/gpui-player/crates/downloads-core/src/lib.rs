@@ -1,7 +1,9 @@
 //! Blocking client for the standalone torrent helper. Drive it from a worker
 //! thread so process I/O, metadata encoding, and shutdown stay off the UI.
 
+pub mod flow;
 mod process;
+pub mod site;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
@@ -73,14 +75,14 @@ impl Metadata {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 pub struct Inspection {
     pub name: String,
     pub total: u64,
     pub files: Vec<TorrentFile>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 pub struct TorrentFile {
     pub index: u16,
     pub name: String,
@@ -99,7 +101,7 @@ pub enum DownloadState {
     Error,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 pub struct Download {
     pub release: String,
     pub index: u16,
@@ -111,13 +113,13 @@ pub struct Download {
     pub error: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
 pub struct Queue {
     pub paused: bool,
     pub downloads: Vec<Download>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ReadyFile {
     pub path: PathBuf,
     pub name: String,
