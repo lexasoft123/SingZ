@@ -176,7 +176,11 @@ Rotation procedure (documented, not automated): sign the next release by hand wi
 
 ### C.1 Persistent, on `/data`
 
-`/data` is bind-mounted read-write into both containers. So `/data` itself and `/data/singz-updater` must be `root:root` and not writable by group or others; the updater refuses to run otherwise (`unsafe-state-dir`). The containers run as `<UID>` and can then read nothing and change nothing below.
+`/data` is bind-mounted read-write into both containers. `/data` itself and `/data/singz-updater` must be `root:root` and writable only by root. The containers run as `<UID>` and cannot read or change the updater's private state.
+
+The updater checks that every directory strictly between `/data` and either profile leaf (`SINGZ_USERDATA_DIR` or `SINGZ_BOX_AUDIO_DATA_DIR`) is `root:root` and writable only by root. Provisioning uses mode 0755 for these directories, checks that they are executable by others, and keeps the profile leaves appliance-owned. It also creates in advance the directories the app would create under `/data/box` or `/data/cache`.
+
+If the updater's directory checks fail, it starts and reports `unavailable` with root reason `unsafe-state-dir`. While unsafe, every command except `snapshot` is refused with `invalid-state`. The updater installer and `adopt` refuse and identify the offending path.
 
 | Path | Mode | Content |
 | --- | --- | --- |
@@ -213,7 +217,7 @@ Rotation procedure (documented, not automated): sign the next release by hand wi
 | `failed` | array, at most 16, of `{version, imageId, reason, at, attempts, inconclusive}` | Versions that must not be tried automatically again |
 | `lastCheck` | `{at, result, code?}` or `null` | `result`: `"update"` \| `"none"` \| `"error"` |
 | `lastRollback` | `{failedVersion, restoredVersion, reason, at, automatic, stateRestored, acknowledged}` or `null` | Feeds S25 |
-| `lastError` | `{code, at, version?}` or `null` | Last staging error |
+| `lastError` | `{code, at, version?}`, `{code, at, version, preSwitch: true}`, or `null` | Last staging error or pre-stop failure (C.3e). `preSwitch` stays in `state.json` and is never on the wire |
 | `installPolicy` | `"auto"` \| `"confirm"` | Default `"auto"` |
 | `postponedUntil` | integer ms or `null` | Set by `update-postpone` |
 
@@ -246,7 +250,8 @@ Version record: `{version, imageId, imageName, hostLevel, contractMin, contractM
 | `readyByBoottimeMs` | integer or `null` | `CLOCK_BOOTTIME` deadline, set at step 7 |
 | `readyAtBoottimeMs`, `stableByBoottimeMs` | integer or `null` | Set when `ready` is accepted |
 | `instance` | string or `null` | App instance that sent the accepted `ready` |
-| `restartsAtStart` | integer | `NRestarts` of `singz-runtime` at step 7 |
+| `restartsAtStart` | integer | `NRestarts` of `singz-runtime` at step 7. Before `ready`, fast fail when `NRestarts >= restartsAtStart + 3` |
+| `restartsAtReady` | integer or `null` | `null` until `ready` is accepted, then `NRestarts` of `singz-runtime` as the stable-window baseline |
 | `audioInvocation` | string or `null` | Invocation ID of `singz-box-audio` after step 6 |
 | `reason` | string or `null` | Rollback reason once `phase` is `rolling-back` |
 
@@ -282,8 +287,9 @@ First matching row wins.
 ### C.3e Contract rulings (2026-12-23)
 
 - A newer version that a check finds but that will not be staged (host-level, contract-level) is not a staging error: wire state `available`, `version` = that version, `blocked` {version, reason}, `lastCheck.result` "update", and no `error`. `error` with host-level or contract-level is set only when a staging attempt itself discovers the mismatch.
-- Request refusal codes (not-idle, app-not-ready, invalid-request and the like) appear only in the command response `code`, never in `update.error`.
+- A command refusal (not-idle, app-not-ready, invalid-request and the like) reports its code only in the command response `code`. The refusal does not set `update.error`.
 - The `error` text in a command refusal is diagnostic English from the host; the app shows its own text for `code`.
+- If an accepted install or manual rollback fails before either unit stops (disk precheck, state copy too large, kept image missing, or a store error), the updater sets `update.error` to `{code, at, version}`. The state returns to `staged` for install. For manual rollback it returns to the previous state, `staged` if a version is staged and otherwise `idle` or `available`. The app does not send another automatic install for that version until a newer successful check or an owner action. The app hides the error while the state is `installing`, `trial` or `rollback`.
 - The `rollback` wire state carries no `version`.
 - After an automatic or manual rollback the wire state is `staged` with `version`, `blocked.reason` "failed-version" and the `rollback` block (as C.3d).
 - The updater's contract fixtures are canonical; the app keeps byte-identical copies in tests/fixtures/box-platform and a check that they parse.
@@ -303,9 +309,10 @@ Read rule: if `state.json` is missing or invalid, use `state.json.prev`. If both
 | Budget | Pinned |
 | --- | --- |
 | Precheck before staging | `free(/data) - (archive.sizeBytes + 2 x image.sizeBytes + 1 GiB) >= 10 GiB`, else `low-disk`. The terms are the download, Podman's temporary copy, the loaded image and a margin |
+| Pre-stop disk check | `free(/data) >= state bytes + 1 MiB`, else a pre-stop failure with `update.error.code` set to `low-disk` (C.3e) |
 | While staging | At most archive + 2 x image + 1 GiB of new data (about 9 GiB at the hard limits; replaces the earlier "2 x artifact + 1 GiB") |
 | Steady state | At most 16 GiB under updater control: current and previous image with their archives, one snapshot, plus at most one staged version (failed or waiting) |
-| Snapshot | At most 512 MiB; larger means the install is refused (`snapshot-too-large`) |
+| Snapshot | At most 512 MiB. A larger state copy fails the accepted install before either unit stops, with `update.error.code` set to `snapshot-too-large` (C.3e) |
 | Pruning | After a version is confirmed: remove staging leftovers, then images, archives and snapshots that are neither current nor previous. Only images recorded in `state.json` are ever removed. Removal failure (image in use) is logged and retried at the next check |
 | Failed staging | Its `staging/<version>/` is deleted. A loaded but unverified image is removed |
 
@@ -389,7 +396,7 @@ Root keys are unchanged: `available`, `capabilities`, `connectivity`, `network`,
 | `deferred` | no | `{reason, until?}` | `reason`: `"postponed"` (user chose Later), `"confirm"` (policy waits for the owner), `"busy"` (a busy lease is live), `"window"` (outside install hours) |
 | `blocked` | no | `{version, reason}` | A newer version exists but will not be staged. `reason`: `"failed-version"` \| `"host-level"` \| `"contract-level"` |
 | `lastCheck` | no | `{at, result}` | `result`: `"update"` \| `"none"` \| `"error"` |
-| `error` | no | `{code, at, version?}` | Last staging error (D.7). Object, not text, at level 2 |
+| `error` | no | `{code, at, version?}` | Last staging error or pre-stop failure (D.7, C.3e). An object at level 2 |
 | `trial` | no | `{version, readyBy, stableBy?, ready}` | Present exactly in state `trial` |
 | `rollback` | no | `{failedVersion, restoredVersion, reason, at, automatic, stateRestored, acknowledged}` | Last rollback. Drives S25 until acknowledged |
 
@@ -422,7 +429,7 @@ Reports (`type: "report"`). `instance` is a UUID the app main process creates on
 
 ### D.7 Codes
 
-Request errors (`code` in a failed response):
+The table lists request errors (`code` in a failed response). The four recorded pre-stop failure codes below may also appear when the updater refuses an automatic install.
 
 | Code | Meaning |
 | --- | --- |
@@ -436,15 +443,17 @@ Request errors (`code` in a failed response):
 | `postponed` | Automatic install before `postponedUntil` or outside install hours |
 | `failed-version` | Automatic install of a version marked failed |
 | `no-previous` | Rollback without a kept previous version |
-| `low-disk` | Disk precheck failed |
-| `snapshot-too-large` | State copy would exceed 512 MiB |
-| `internal` | Unexpected updater fault |
+| `load-failed` | A kept image for install or rollback is missing. The updater reloads it from its archive |
 
-Staging errors (`update.error.code`): `network`, `manifest-invalid`, `unsupported-schema`, `signature-invalid`, `wrong-target`, `wrong-channel`, `downgrade`, `version-conflict`, `host-level`, `contract-level`, `archive-size`, `archive-hash`, `low-disk`, `load-failed`, `image-id-mismatch`.
+An automatic `update-install` for a version whose pre-stop failure is still recorded (C.3e) is refused with that failure's code (`low-disk`, `snapshot-too-large`, `load-failed` or `internal`). A user install is not refused for this.
+
+Staging and pre-stop errors (`update.error.code`): `network`, `manifest-invalid`, `unsupported-schema`, `signature-invalid`, `wrong-target`, `wrong-channel`, `downgrade`, `version-conflict`, `host-level`, `contract-level`, `archive-size`, `archive-hash`, `low-disk`, `load-failed`, `image-id-mismatch`, `snapshot-too-large`, `internal`.
 
 Rollback reasons (`update.rollback.reason`): `audio-start-failed`, `not-ready` (deadline), `wrong-version`, `app-restarts`, `heartbeat-lost`, `interrupted` (reboot or power loss during the trial), `updater-restarted` (updater lost the trial clock), `manual`, `stop-failed` (stopping the units failed), `snapshot-failed` (taking the state copy failed), `low-disk` (insufficient disk space to switch versions), `switch-failed` (writing the image selector failed).
 
 The updater reports the four switching failures as rollback reasons. The app shows a localised line for each.
+
+`low-disk` appears in `update.error.code` if staging or the pre-stop disk check fails, in the response `code` if a subsequent automatic install is refused because the pre-stop failure is still recorded, and in `update.rollback.reason` when free space runs out while switching (E.2 steps 3 to 5). The app keeps separate text per field. Like every automatic rollback, the four switching reasons mark the version failed. The updater does not retry it automatically. Try again on S25 clears the mark once the cause is fixed.
 
 The app has EN, RU and ZH text for every code in this section. Unknown codes fall back to one generic line plus the code.
 
@@ -464,7 +473,7 @@ The app has EN, RU and ZH text for every code in this section. Unknown codes fal
 
 | Step | Action | If the updater or the Box dies here |
 | --- | --- | --- |
-| 1 | Check preconditions (F.4, disk, `previous` slot). Write `trial.json` with `phase: "switching"` | Before the write: nothing happened |
+| 1 | Check preconditions (F.4 and the `previous` slot), state-copy size, free disk space, and the kept image (C.3e and C.5). Write `trial.json` with `phase: "switching"` | Before the write: neither unit stops. An accepted operation can record a pre-stop failure (C.3e) |
 | 2 | Create `/run/singz-box-platform/trial` | Marker present: boot or restart rolls back (E.3) |
 | 3 | `systemctl stop singz-runtime` (wait up to 25 s), then `singz-box-audio` (wait up to 55 s) | Same |
 | 4 | Copy app state to `snapshots/<from>-to-<to>/` (E.6). Set `snapshot: true` in `trial.json` | Same |
@@ -483,8 +492,8 @@ At boot the rollback needs only files. It does not call Podman or the network. A
 | Rule | Pinned |
 | --- | --- |
 | Ready deadline | 120 s after step 7. Covers several app restarts (2 s backoff growing to 30 s) and a slow first start after an image change |
-| Stable window | 60 s after an accepted `ready`. Needs: an `alive` at least every 20 s, `singz-box-audio` active with an unchanged invocation, and `NRestarts` of `singz-runtime` unchanged |
-| Fast fail | `NRestarts` of `singz-runtime` grows by 3 since step 7 (any exit code), or `ready` with a wrong version. No waiting for the deadline |
+| Stable window | 60 s after an accepted `ready`. Needs an `alive` at least every 20 s, `singz-box-audio` active with an unchanged invocation, and `NRestarts` of `singz-runtime` unchanged from `restartsAtReady` |
+| Fast fail | Before an accepted `ready`, fail when `NRestarts >= restartsAtStart + 3` (any exit code). A `ready` with a wrong version also fails immediately |
 | Poll | The updater reads unit state once per second during a trial |
 | Updater restart, same boot | Boot ID matches and the stored deadline is in the future: resume the trial. Deadline passed: roll back, reason `updater-restarted` |
 | Reboot or power loss | Boot ID differs: roll back before the app starts, reason `interrupted`. The hardware watchdog (60 s) turns a host hang into this case |
@@ -537,7 +546,7 @@ Change from the decision record: "rollback within 3 min" holds for the typical c
 | When | Step 4, with both containers stopped |
 | What | The directories named by `SINGZ_USERDATA_DIR` and `SINGZ_BOX_AUDIO_DATA_DIR` in `runtime.env` |
 | Excluded top-level names | `drive-projects`, `logs`, `Cache`, `Code Cache`, `GPUCache`, `DawnGraphiteCache`, `DawnWebGPUCache`, `GrShaderCache`, `ShaderCache`, `Crashpad`, `lane-measure-cache-v1`, `stems`, `models`, `gpu-splitter`, and anything matching `*.corrupt-*`. M2 confirms this list against a real Box profile before M3 |
-| Size | At most 512 MiB after exclusions, else the install is refused before step 1 |
+| Size | At most 512 MiB after exclusions. If the check finds a larger state copy, the accepted install fails before either unit stops (C.3e) |
 | How | `cp -a --reflink=auto` as root, then `fsync` |
 | Automatic rollback | Always restores. The replaced files move to `snapshots/<from>-to-<to>/replaced-<ms>/` and are deleted at the next confirmed update. Excluded names are left in place |
 | Manual rollback | If `previous.stateSchema >= current.stateSchema`: keep the state (`keepsState: true`). Otherwise restore the snapshot and tell the user that settings changed since the update are lost |
@@ -591,6 +600,7 @@ The host cannot see whether a song plays. The app's claim is therefore bounded:
 | `idleMs >= policy.idleMs` | yes | no |
 | Policy is `auto`, not postponed, inside install hours | yes | no |
 | Version not marked failed | yes | no (a user install after `update-retry` only) |
+| No recorded pre-stop failure for the version (C.3e) | yes | no |
 | `ready` received from this `instance`, and the app unit active for 10 min | yes | `ready` only |
 | At most one automatic install attempt per version | yes | no |
 
@@ -715,9 +725,10 @@ Part 1, offline in CI, with fake `podman`, `systemctl` and a local HTTP server; 
 | 1.8 | `update-install` refusals of F.4, one test per row. NC: with all conditions met the install starts |
 | 1.9 | Busy lease: `podman load` does not start while a lease is live; starts after `idle` or expiry |
 | 1.10 | Disk: precheck refuses below the C.5 formula; staging leftovers are removed after a failure; pruning keeps current and previous only |
-| 1.11 | `/data/singz-updater` writable by another user: the updater refuses to run |
+| 1.11 | Unsafe `/data` or `/data/singz-updater`: the updater starts, reports `unavailable` with root reason `unsafe-state-dir`, and refuses every command except `snapshot` with `invalid-state` |
 | 1.12 | Launchers: with the root-owned flag, `start-runtime.sh --stop` records nothing and `launch-display.sh` discards a request. NC: without the flag, or with a flag that is a symlink or not root-owned, the safety net behaves as before (existing tests stay green) |
 | 1.13 | `bash -n`, unit files pass `systemd-analyze verify`, existing offline checks pass |
+| 1.14 | Unsafe intermediate directory between `/data` and either profile leaf: the updater starts, reports `unavailable` with root reason `unsafe-state-dir`, and refuses every command except `snapshot` with `invalid-state`. NC: with safe intermediate directories and appliance-owned leaves, the profile check passes |
 
 Part 2, on an x86 Debian 13 rehearsal VM with real Podman and systemd. The arm64 Box image cannot run there, so the harness builds two small amd64 stub images (version N and N+1) with a stub app that speaks level 2, signs them with a throwaway key, and uses `board: "rehearsal-amd64"`:
 
@@ -805,7 +816,7 @@ Part 2, on an x86 Debian 13 rehearsal VM with real Podman and systemd. The arm64
 | Risk | Handling |
 | --- | --- |
 | Content of the hand-layered image is unknown | G.3 inventory before M0 closes |
-| `/data` may be owned by the appliance user today | Updater refuses to run; host install must make `/data` root-owned 0755. Check what creates top-level entries as that user first. Needs the owner's consent |
+| `/data` or an intermediate profile directory may be owned by the appliance user | The updater starts and reports `unavailable` with root reason `unsafe-state-dir`. It refuses every command except `snapshot` with `invalid-state`. Provisioning prepares `/data` and the profile ancestors as root-owned 0755 and keeps the profile leaves appliance-owned (C.1) |
 | Where Podman puts the temporary copy of a piped archive | Pinned to `TMPDIR`; confirm in 1.20. If Podman ignores it, the copy lands on the root filesystem |
 | Image store lock: a running `podman load` may delay an app restart after a crash | Measure in 1.21 and 3.7. If the delay exceeds 10 s, load into a separate store and move, or load only when no session is loaded |
 | Older build with a newer Chromium profile | Snapshot restore covers automatic rollback; manual rollback restores when `stateSchema` differs; M2 confirms the exclude list |
