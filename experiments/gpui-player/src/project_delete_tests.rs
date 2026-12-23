@@ -79,6 +79,29 @@ impl Drop for Fixture {
     }
 }
 #[test]
+fn delete_note_applies_only_to_the_open_project() {
+    use crate::project_delete_host::is_open_project;
+
+    let f = Fixture::new();
+    let open = f.target();
+    let other_dir = f.root.join("Another project folder");
+    fs::create_dir(&other_dir).unwrap();
+    fs::copy(f.project.join("project.json"), other_dir.join("project.json")).unwrap();
+    let other = inspect(&f.root, &other_dir).unwrap();
+    assert_eq!(open.name, other.name);
+    assert_ne!(open.dir, other.dir);
+
+    assert!(is_open_project(&open.dir, Some(&open.dir), None));
+    assert!(!is_open_project(&other.dir, Some(&open.dir), None));
+    assert!(!is_open_project(&open.dir, None, None));
+
+    // A project may also be open via its temporary working copy.
+    let working = f.home.join("working");
+    assert!(is_open_project(&open.dir, Some(&working), Some(&open.dir)));
+    assert!(!is_open_project(&other.dir, Some(&working), Some(&open.dir)));
+}
+
+#[test]
 fn confirmation_describes_actual_saved_folder_and_deletes_unknown_owned_members() {
     let f = Fixture::new();
     let target = f.target();

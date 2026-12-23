@@ -253,6 +253,7 @@ multiline`,
 /// Every string the native shell used to type in Rust. Each must resolve in all
 /// 15 locales; a missing key would come back as the key itself.
 const NATIVE_ONLY_KEYS: &[&str] = &[
+    "library.dropScreen.deleteOpenProjectNote",
     "main.menu.settings",
     "main.menu.quit",
     "main.menu.window",

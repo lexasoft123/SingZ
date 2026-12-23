@@ -1,6 +1,6 @@
 //! Thin state/event adapter for the production shared UIKit export dialog.
-use crate::i18n::t;
 use crate::a11y::DialogSurface;
+use crate::i18n::t;
 use crate::{
     stem_export::{Format, Mode},
     tracks::Lane,
@@ -101,8 +101,14 @@ impl Dialog {
         }
     }
     pub fn set_status(&mut self, status: String, cx: &mut Context<Self>) {
-        self.status = status;
-        cx.notify();
+        if self.status != status {
+            self.status = status;
+            cx.notify();
+        }
+    }
+    pub(crate) fn live_status(&self) -> crate::a11y::LiveRegion {
+        let text = (!self.status.is_empty()).then(|| self.status.clone().into());
+        crate::a11y::live_region("export-status", text, false)
     }
     pub fn set_animation_time(&mut self, seconds: Option<f32>, cx: &mut Context<Self>) {
         self.animation_time = seconds.map(|v| v.max(0.));
@@ -533,6 +539,8 @@ impl Render for Dialog {
                 cx.emit(Event::Close);
                 cx.stop_propagation();
             }))
+            // Keep the live node mounted and outside the scrolling content.
+            .child(self.live_status())
             .child(ui::project_picker_entrance(
                 self.probe(
                     "export-card",

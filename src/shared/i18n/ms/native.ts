@@ -19,6 +19,7 @@ export const native: Translation<typeof en> = {
   "library.drive.checking": "Menyemak Google Drive…",
   "library.drive.finishingSync": "Menyelesaikan penyegerakan Drive…",
   "library.picker.noPlayable": "Tiada projek yang boleh dimainkan dalam folder ini",
+  "library.dropScreen.deleteOpenProjectNote": "Lagu ini sedang dibuka. Memadamkan projeknya akan menghentikan main balik dan menutup lagu.",
   "library.folders.savedInPlace": "Folder projek · Disimpan di tempat",
   "library.recovery.renamedFolderWarning": "Folder yang sebenarnya dinamakan semula telah dipulihkan, tetapi metadata tersimpan yang lebih baharu dengan tajuk berbeza dikekalkan.",
   "drive.auth.callbackInvalid": "Panggilan balik log masuk tidak sah. Kembali ke SingZ dan cuba lagi.",

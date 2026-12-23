@@ -19,6 +19,7 @@ export const native: Translation<typeof en> = {
   "library.drive.checking": "Verificando o Google Drive…",
   "library.drive.finishingSync": "Concluindo a sincronização com o Drive…",
   "library.picker.noPlayable": "Não há projetos reproduzíveis nesta pasta",
+  "library.dropScreen.deleteOpenProjectNote": "Esta música está aberta. Excluir o projeto vai interromper a reprodução e fechar a música.",
   "library.folders.savedInPlace": "Pastas de projetos · Salvos no mesmo local",
   "library.recovery.renamedFolderWarning": "A pasta que de fato foi renomeada foi recuperada, mas os metadados salvos mais recentes, com outro título, foram mantidos.",
   "drive.auth.callbackInvalid": "O retorno de chamada do login é inválido. Volte ao SingZ e tente novamente.",
