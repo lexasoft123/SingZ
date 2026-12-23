@@ -8,6 +8,7 @@ macro_rules! gated_env {
         { None::<std::ffi::OsString> }
     }};
 }
+mod voice;
 mod gated_env;
 mod a11y;
 use crate::a11y::DialogSurface as _;
