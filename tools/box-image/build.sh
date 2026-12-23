@@ -9,12 +9,17 @@ source "$tool/image-common.sh"
 deb=
 out=
 version_check=false
+rehearsal_args=()
 while (($#)); do
     case "$1" in
         --deb) deb=${2:?Missing --deb value}; shift 2 ;;
         --out) out=${2:?Missing --out value}; shift 2 ;;
         --version-check) version_check=true; shift ;;
-        *) fail "usage: $0 --deb <file> --out <dir> [--version-check]" ;;
+        --allow-missing-levels)
+            [[ ${CI:-} != true ]] || fail 'The missing levels override is for local rehearsals'
+            rehearsal_args+=(--build-arg ALLOW_MISSING_LEVELS=1)
+            shift ;;
+        *) fail "usage: $0 --deb <file> --out <dir> [--version-check] [--allow-missing-levels]" ;;
     esac
 done
 [[ -f $deb && -n $out ]] || fail 'A Box .deb and output directory are required'
@@ -61,7 +66,7 @@ read -r host_level contract_min contract_max state_schema <<< "$levels"
 
 image_name=localhost/singz-box:$version
 podman build --quiet --no-cache --layers=false --platform "linux/$arch" --timestamp "$epoch" \
-    --build-arg BOX_USER --build-arg BOX_UID --tag "$image_name" --iidfile "$scratch/iid" \
+    --build-arg BOX_USER --build-arg BOX_UID "${rehearsal_args[@]}" --tag "$image_name" --iidfile "$scratch/iid" \
     --label "io.singz.box.version=$version" --label "io.singz.box.host-level=$host_level" \
     --label "io.singz.box.contract-min=$contract_min" --label "io.singz.box.contract-max=$contract_max" \
     --label "io.singz.box.state-schema=$state_schema" --label "io.singz.box.deb-sha256=$deb_sha" \

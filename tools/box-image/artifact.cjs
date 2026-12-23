@@ -215,12 +215,13 @@ async function main([command, ...args]) {
       break
     }
     case 'loaded': {
-      const [manifestFile, imageFile] = args
+      const [manifestFile, imageFile, user, uid] = args
       const manifest = readJson(manifestFile, limits.manifest)
       const image = inspect(imageFile)
       check(imageId(image.Id) === manifest.image.id, 'image-id: loaded image differs')
       check(image.Os === 'linux' && image.Architecture === manifest.target.arch, 'wrong-target: loaded image platform')
       validateLabels(manifest, image.Config.Labels)
+      if (user) checkConfig(image, manifest.target.arch, user, uid)
       break
     }
     default:

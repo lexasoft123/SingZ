@@ -28,7 +28,11 @@ minisign -S -s "$key_dir/dev-key" -m "$out/singz-box-app.json" \
 tools/box-image/verify.sh --dir "$out" --pubkey "$out/dev-key.pub" --board rehearsal-amd64 --load
 ```
 
-Use a new or empty output directory. The build obtains the architecture from
+Use a new or empty output directory. The installer must carry the matching
+`box-levels.json`. For a local rehearsal with an older installer that predates
+the file, pass `--allow-missing-levels` to set the Containerfile build argument
+`ALLOW_MISSING_LEVELS=1`. A present file must always match the checkout's copy.
+The build obtains the architecture from
 the Debian control field. It accepts `X.Y.Z` and maps Debian's `X.Y.Z~testN` to
 the app's `X.Y.Z-testN`. The app version must match the installer filename,
 the source commit's `package.json`, and the image version label. For a tag
@@ -68,16 +72,21 @@ base image.
 
 ## Publishing
 
-The `box-image` job uses `BOX_IMAGE_USER` and `BOX_IMAGE_UID` repository
-variables. It uploads the archive and the dev manifest signed with a key
-generated for that run. The job summary records build, load and size results.
+Set the `BOX_IMAGE_USER` and `BOX_IMAGE_UID` repository variables before the
+first version tag. Both are required on tags. On other runs the job uses any
+configured values and fills missing values with the synthetic test account
+`boxtest` and UID `1000`. It uploads the archive and a dev manifest signed
+with a key generated for that run. The job summary records build, load and
+size results.
 
 The publish job runs for a version tag push with `BOX_UPDATE_PUBLISH=1`.
-Configure the `box-release` environment with the owner as required reviewer,
-and set its `BOX_UPDATE_SIGNING_KEY` and `BOX_UPDATE_SIGNING_PASSWORD` secrets
-after adding the production public key. This approval authorizes automatic
-distribution of that app version to eligible appliances. The job uses the
-already-built archive from the same run and uploads the manifest last. GitHub
+Restrict the `box-release` environment to `v*` tags and require the owner as
+reviewer. Set its `BOX_UPDATE_SIGNING_KEY` and `BOX_UPDATE_SIGNING_PASSWORD`
+secrets after adding the production public key. This approval authorizes
+automatic distribution of that app version to eligible appliances. The job
+checks the account in the same run's verified image and uploads the manifest
+last. Uploads deliberately omit `--clobber`. After a partial upload, delete
+the partial assets or cut a new version. GitHub
 requires each release asset to be smaller than 2 GiB. See the [GitHub release
 documentation](https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases)
 and the [Box update contract](../../docs/specs/singz-box/updates.md).

@@ -2,6 +2,7 @@ FROM docker.io/library/debian:13-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30
 
 ARG BOX_USER
 ARG BOX_UID
+ARG ALLOW_MISSING_LEVELS=0
 
 # Build mounts keep the installer out of the image layers. APT verifies signed
 # Debian metadata and package hashes against the base image's archive keyring.
@@ -20,7 +21,11 @@ RUN --mount=type=bind,source=payload.deb,target=/tmp/box.deb \
         /tmp/box.deb wayvnc alsa-utils ca-certificates fonts-dejavu-core fonts-noto-cjk fontconfig dbus-bin \
         libegl1 libegl-mesa0 libgles2 libgbm1 libgl1-mesa-dri mesa-utils-bin mesa-vulkan-drivers python3 tini; \
     levels=/opt/singz-box/resources/box-audio/box-levels.json; \
-    if [ -e "$levels" ]; then cmp "$levels" /tmp/box-levels.json; fi; \
+    if [ -e "$levels" ]; then \
+        cmp "$levels" /tmp/box-levels.json; \
+    elif [ "$ALLOW_MISSING_LEVELS" != 1 ]; then \
+        echo 'Box installer lacks box-levels.json' >&2; exit 1; \
+    fi; \
     install -d /usr/local/share/singz-box-image; \
     install -m 0644 /tmp/box-levels.json /usr/local/share/singz-box-image/box-levels.json; \
     LC_ALL=C dpkg-query -W > /usr/local/share/singz-box-image/packages.txt; \

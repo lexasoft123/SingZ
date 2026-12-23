@@ -246,6 +246,7 @@ test('classifies kept, deliberately dropped, and open inventory differences', po
 
 const workflow = fs.readFileSync(path.join(root, '.github/workflows/linux.yml'), 'utf8')
 const publish = workflow.split(/^  box-image-publish:\n/m)[1]
+const imageJob = workflow.split(/^  box-image:\n/m)[1].split(/^  box-image-publish:\n/m)[0]
 
 function stepScript(job, name) {
   const index = job.indexOf(`      - name: ${name}\n`)
@@ -255,6 +256,129 @@ function stepScript(job, name) {
   assert.ok(body, 'workflow skipped the shell step')
   return body.replace(/^ {10}/gm, '')
 }
+
+test('tag builds require both Box account variables and PR builds fill only missing values', posixOnly, t => {
+  const dir = scratch(t)
+  const target = path.join(dir, 'env')
+  const script = stepScript(imageJob, 'Select Box image account')
+  const select = (ref, user, uid) => {
+    fs.rmSync(target, { force: true })
+    return run('bash', ['-e', '-c', script], {
+      env: { ...process.env, GITHUB_REF: ref, BOX_USER: user, BOX_UID: uid, GITHUB_ENV: target },
+    })
+  }
+  rejects(select('refs/tags/v0.27.0', '', '1000'), /BOX_IMAGE_USER is required on version tags/)
+  rejects(select('refs/tags/v0.27.0', 'boxfixture', ''), /BOX_IMAGE_UID is required on version tags/)
+  assert.equal(fs.existsSync(target), false)
+  assert.match(succeeds(select('refs/pull/29/merge', '', '')), /CI test Box image/)
+  assert.equal(fs.readFileSync(target, 'utf8'), 'BOX_USER=boxtest\nBOX_UID=1000\n')
+  succeeds(select('refs/pull/29/merge', 'boxfixture', ''))
+  assert.equal(fs.readFileSync(target, 'utf8'), 'BOX_USER=boxfixture\nBOX_UID=1000\n')
+  succeeds(select('refs/pull/29/merge', '', '1150'))
+  assert.equal(fs.readFileSync(target, 'utf8'), 'BOX_USER=boxtest\nBOX_UID=1150\n')
+  assert.doesNotMatch(succeeds(select('refs/tags/v0.27.0', 'boxfixture', '1150')), /CI test Box image/)
+  assert.equal(fs.readFileSync(target, 'utf8'), 'BOX_USER=boxfixture\nBOX_UID=1150\n')
+})
+
+test('publish binds the loaded image configuration to the release account and uid', posixOnly, t => {
+  const dir = scratch(t)
+  const bin = path.join(dir, 'bin')
+  const artifact = path.join(dir, 'artifact')
+  const release = path.join(dir, 'release')
+  fs.mkdirSync(bin)
+  fs.mkdirSync(artifact)
+  fs.mkdirSync(path.join(dir, 'tools'))
+  fs.symlinkSync(tools, path.join(dir, 'tools/box-image'))
+  const facts = fixture(artifact, '0.27.0')
+  succeeds(generate(artifact, facts, 'dev', releaseBoard))
+  fs.writeFileSync(path.join(artifact, 'dev-key.pub'), 'public key fixture')
+  fs.writeFileSync(path.join(artifact, 'singz-box-app.json.minisig'), 'signature fixture')
+  fs.writeFileSync(path.join(artifact, 'singz-box-app-0.27.0-packages.txt'), 'package fixture')
+  const inspectPath = path.join(dir, 'podman.json')
+  // Facts are unsigned. The publish check must use the image that actually loaded.
+  const image = {
+    Id: facts.image.id, Os: 'linux', Architecture: facts.arch, RootFS: { Layers: ['a', 'b'] },
+    Config: { User: 'boxfixture', WorkingDir: '/home/boxfixture', Labels: facts.labels,
+      Env: ['HOME=/home/boxfixture', 'XDG_RUNTIME_DIR=/run/user/1150', 'XDG_CACHE_HOME=/data/cache/singz'],
+      Entrypoint: ['/usr/bin/tini', '--', '/opt/singz-box/singz-box'],
+      Cmd: ['--ozone-platform=wayland', '--use-gl=angle', '--use-angle=gles'] },
+  }
+  writeJson(inspectPath, [image])
+  const stub = (name, body) => fs.writeFileSync(path.join(bin, name), '#!/bin/bash\n' + body, { mode: 0o755 })
+  stub('minisign', 'echo "singz-box-update schema=1 kind=app version=0.27.0"\n')
+  stub('zstd', 'cat "${!#}"\n')
+  stub('podman', `case "$1" in
+    load) cat >/dev/null; echo 'Loaded image: localhost/singz-box:0.27.0' ;;
+    image) cat "$INSPECT_PATH" ;;
+    *) exit 2 ;;
+  esac
+`)
+  stub('jq', `node -e 'const f=require(process.argv[2]); console.log(process.argv[1] === ".version" ? f.version : f.source.commit)' "$2" "$3"
+`)
+  const prepare = (user, uid) => run('bash', ['-eo', 'pipefail', '-c', stepScript(publish, 'Verify the build and prepare release assets')], {
+    cwd: dir,
+    env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, INSPECT_PATH: inspectPath,
+      ARTIFACT_DIR: artifact, RELEASE_DIR: release, BOX_USER: user, BOX_UID: uid,
+      GITHUB_REF: 'refs/tags/v0.27.0', GITHUB_SHA: facts.source.commit },
+  })
+  rejects(prepare('otheruser', '1150'), /image-config: wrong user or home/)
+  rejects(prepare('boxfixture', '1000'), /image-config: wrong environment/)
+  assert.equal(fs.existsSync(release), false)
+  assert.match(succeeds(prepare('boxfixture', '1150')), /Verified localhost/)
+  assert.equal(JSON.parse(fs.readFileSync(path.join(release, manifestFile))).channel, 'stable')
+})
+
+test('the Containerfile only allows a missing levels file with the explicit rehearsal argument', posixOnly, t => {
+  const dir = scratch(t)
+  const expected = path.join(dir, 'expected.json')
+  const installed = path.join(dir, 'installed.json')
+  const containerfile = fs.readFileSync(path.join(tools, 'Containerfile'), 'utf8')
+  assert.match(containerfile, /^ARG ALLOW_MISSING_LEVELS=0$/m)
+  const section = containerfile.match(/^    levels=.*?^    install -d /ms)?.[0]
+  assert.ok(section)
+  const check = section.slice(0, section.lastIndexOf('    install -d '))
+    .replace(/ \\\n/g, '\n')
+    .replace('/opt/singz-box/resources/box-audio/box-levels.json', '"$1"')
+    .replace('/tmp/box-levels.json', '$2')
+  const compare = allow => run('bash', ['-ec', check, 'levels-fixture', installed, expected], {
+    env: { ...process.env, ALLOW_MISSING_LEVELS: allow },
+  })
+  fs.writeFileSync(expected, '{"hostLevel":1}\n')
+  rejects(compare('0'), /Box installer lacks box-levels.json/)
+  succeeds(compare('1'))
+  fs.writeFileSync(installed, '{"hostLevel":2}\n')
+  assert.equal(compare('1').status, 1)
+  fs.copyFileSync(expected, installed)
+  succeeds(compare('0'))
+  rejects(run('bash', [path.join(tools, 'build.sh'), '--allow-missing-levels'], {
+    env: { ...process.env, CI: 'true' },
+  }), /for local rehearsals/)
+  assert.doesNotMatch(imageJob, /ALLOW_MISSING_LEVELS|--allow-missing-levels/)
+})
+
+test('production credentials are scoped to signing and removed from child environments', posixOnly, t => {
+  const secretSteps = publish.split(/^      - name: /m).filter(step => step.includes('secrets.'))
+  assert.equal(secretSteps.length, 1)
+  assert.match(secretSteps[0], /^Sign release manifest\n/)
+  assert.match(secretSteps[0], /^        run: tools\/box-image\/sign-release\.sh .*$/m)
+  assert.ok(publish.indexOf('Verify the build and prepare release assets') < publish.indexOf('Sign release manifest'))
+  assert.ok(publish.indexOf('Sign release manifest') < publish.indexOf('Verify the release signature'))
+  const dir = scratch(t)
+  const recorded = path.join(dir, 'recorded-key')
+  fs.writeFileSync(path.join(dir, 'minisign'), `#!/bin/bash
+set -eu
+[[ -z "${'$'}{BOX_UPDATE_SIGNING_KEY+set}${'$'}{BOX_UPDATE_SIGNING_PASSWORD+set}" ]] || exit 21
+[[ $1 == -S && $2 == -s && $(cat "$3") == fixture-key ]] || exit 22
+[[ $(cat) == fixture-password ]] || exit 23
+printf '%s\n' "$3" > "$RECORDED_KEY"
+`, { mode: 0o755 })
+  succeeds(run('bash', [path.join(tools, 'sign-release.sh'), path.join(dir, manifestFile), '0.27.0'], {
+    env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, RECORDED_KEY: recorded,
+      BOX_UPDATE_SIGNING_KEY: 'fixture-key', BOX_UPDATE_SIGNING_PASSWORD: 'fixture-password' },
+  }))
+  const key = fs.readFileSync(recorded, 'utf8').trim()
+  assert.equal(fs.existsSync(key), false)
+})
 
 test('publish job requires a tag push, opt-in and protected environment and checks committed keys', posixOnly, t => {
   assert.match(publish, /^    if: \$\{\{ github\.event_name == 'push' && startsWith\(github\.ref, 'refs\/tags\/v'\) && vars\.BOX_UPDATE_PUBLISH == '1' \}\}$/m)

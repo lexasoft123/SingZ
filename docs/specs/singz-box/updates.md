@@ -279,6 +279,14 @@ First matching row wins.
 | `update-retry` | Clears the mark. State is `staged` again and the normal install rules apply; a retried version gets a full new trial | Same |
 | Cleanup | A failed staged version is removed when a newer version is staged, or after 30 days | Same |
 
+### C.3e Contract rulings (2026-12-23)
+
+- A newer version that a check finds but that will not be staged (host-level, contract-level) is not a staging error: wire state `available`, `version` = that version, `blocked` {version, reason}, `lastCheck.result` "update", and no `error`. `error` with host-level or contract-level is set only when a staging attempt itself discovers the mismatch.
+- Request refusal codes (not-idle, app-not-ready, invalid-request and the like) appear only in the command response `code`, never in `update.error`.
+- The `rollback` wire state carries no `version`.
+- After an automatic or manual rollback the wire state is `staged` with `version`, `blocked.reason` "failed-version" and the `rollback` block (as C.3d).
+- The updater's contract fixtures are canonical; the app keeps byte-identical copies in tests/fixtures/box-platform and a check that they parse.
+
 ### C.4 Atomic write rule
 
 Applies to `state.json`, `image.env`, `trial.json`:
