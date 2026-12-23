@@ -283,6 +283,7 @@ First matching row wins.
 
 - A newer version that a check finds but that will not be staged (host-level, contract-level) is not a staging error: wire state `available`, `version` = that version, `blocked` {version, reason}, `lastCheck.result` "update", and no `error`. `error` with host-level or contract-level is set only when a staging attempt itself discovers the mismatch.
 - Request refusal codes (not-idle, app-not-ready, invalid-request and the like) appear only in the command response `code`, never in `update.error`.
+- The `error` text in a command refusal is diagnostic English from the host; the app shows its own text for `code`.
 - The `rollback` wire state carries no `version`.
 - After an automatic or manual rollback the wire state is `staged` with `version`, `blocked.reason` "failed-version" and the `rollback` block (as C.3d).
 - The updater's contract fixtures are canonical; the app keeps byte-identical copies in tests/fixtures/box-platform and a check that they parse.
@@ -441,7 +442,9 @@ Request errors (`code` in a failed response):
 
 Staging errors (`update.error.code`): `network`, `manifest-invalid`, `unsupported-schema`, `signature-invalid`, `wrong-target`, `wrong-channel`, `downgrade`, `version-conflict`, `host-level`, `contract-level`, `archive-size`, `archive-hash`, `low-disk`, `load-failed`, `image-id-mismatch`.
 
-Rollback reasons (`update.rollback.reason`): `audio-start-failed`, `not-ready` (deadline), `wrong-version`, `app-restarts`, `heartbeat-lost`, `interrupted` (reboot or power loss during the trial), `updater-restarted` (updater lost the trial clock), `manual`.
+Rollback reasons (`update.rollback.reason`): `audio-start-failed`, `not-ready` (deadline), `wrong-version`, `app-restarts`, `heartbeat-lost`, `interrupted` (reboot or power loss during the trial), `updater-restarted` (updater lost the trial clock), `manual`, `stop-failed` (stopping the units failed), `snapshot-failed` (taking the state copy failed), `low-disk` (insufficient disk space to switch versions), `switch-failed` (writing the image selector failed).
+
+The updater reports the four switching failures as rollback reasons. The app shows a localised line for each.
 
 The app has EN, RU and ZH text for every code in this section. Unknown codes fall back to one generic line plus the code.
 
@@ -610,9 +613,11 @@ Required follow-up in singz-box: its rules say that repository owns image and co
 | File | Role |
 | --- | --- |
 | `tools/box-image/Containerfile` | The recipe |
-| `tools/box-image/build.sh` | `--deb <file> --out <dir> [--version-check]`. Builds, saves, compresses, writes `image-facts.json` (image ID, sizes, labels, `.deb` hash) and the package inventory |
+| `tools/box-image/build.sh` | `--deb <file> --out <dir> [--version-check] [--allow-missing-levels]`. Builds, saves and compresses the image, then writes `image-facts.json` (image ID, sizes, labels, `.deb` hash) and the package inventory. The missing-levels override is for local rehearsals with older installers |
 | `tools/box-image/manifest.cjs` | `--facts <file> --channel <c> --board <b> --out <file>`. Writes the manifest; no other tool does |
-| `tools/box-image/verify.sh` | `--dir <dir> --pubkey <file>`. Checks signature, trusted comment, schema, size, hash; with `--load` also loads and compares the image ID |
+| `tools/box-image/verify.sh` | `--dir <dir> --pubkey <file> [--board <board>] [--load [--user <name> --uid <uid>]]`. Checks the signature, trusted comment, schema, size and hash. With `--load`, it also loads the archive and verifies the image ID. Pass `--user` and `--uid` together to check the loaded image configuration against the expected account |
+| `tools/box-image/verify-negative.sh` | `<verified artifact directory> <public key> <test signing key>`. Runs the six CI rejection controls and checks their exit status and refusal codes |
+| `tools/box-image/sign-release.sh` | `<manifest> <version>`. Signs the release manifest using the production signing key and password supplied to the signing step |
 | `tools/box-image/make-bad-image.sh` | `--from <archive> --mode crash\|hang\|exit --version <v> --out <dir>`. Derives a faulty image for check 3.4 (entrypoint replaced, version label changed) and a `dev` manifest for it |
 | `resources/linux/box-levels.json` | `{"hostLevel": 1, "contractMin": 1, "contractMax": 2, "stateSchema": 1}`. Single source for the labels and for the app's own constants. Ships in the `.deb` |
 
