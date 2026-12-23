@@ -331,11 +331,16 @@ let app = null
     await page.waitForSelector('.box-player[data-controls="visible"]')
     await page.keyboard.down('Enter')
     await page.keyboard.down('ArrowDown')
+    // Pause publishes only after the engine's pause receipt, so a wrongful pause
+    // could land after an immediate read; give it time to show up.
+    await page.waitForTimeout(1000)
     check(await page.locator('.box-player').getAttribute('data-playing') === 'true', 'held wake and repeats do not pause or navigate')
     await page.keyboard.up('ArrowDown')
     await page.keyboard.up('Enter')
     await page.keyboard.press('Enter')
-    check(await page.locator('.box-player').getAttribute('data-playing') === 'false', 'a later distinct OK press acts normally')
+    // Same receipt: wait for the published pause instead of reading at once.
+    const pausedByOk = await page.waitForSelector('.box-player[data-playing="false"]', { timeout: 5000 }).then(() => true, () => false)
+    check(pausedByOk, 'a later distinct OK press acts normally')
   })
 
   await watchdog.run('mouse click reveals controls; brand and song stay visible', 60, async () => {
