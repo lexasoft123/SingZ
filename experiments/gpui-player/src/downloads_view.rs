@@ -1,5 +1,8 @@
 //! GPUI downloads route and dialog contents. Worker messages carry snapshots;
 //! an unchanged poll never invalidates the view.
+#[cfg(all(feature = "ui-tests", target_os = "macos"))]
+#[path = "downloads_e2e.rs"]
+pub(crate) mod e2e;
 #[path = "downloads_host.rs"]
 mod host;
 #[path = "downloads_import.rs"]
@@ -24,7 +27,7 @@ use gpui_kit::{
 use host::{Request, Update};
 use singz_uikit as ui;
 use std::{collections::BTreeMap, path::PathBuf, sync::mpsc, time::Duration};
-use ui::tokens::{ACCENT, DIM, DISPLAY_400, DISPLAY_600, LINE, PANEL, TEXT};
+use ui::tokens::{ACCENT, BG, DIM, DISPLAY_400, DISPLAY_600, DISPLAY_700, LINE, TEXT};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Badge {
@@ -457,7 +460,7 @@ impl DownloadsView {
                         && self.state.queue.downloads.iter().any(|old| {
                             old.index == job.index
                                 && old.release == job.release
-                                && host::transferring(old.state)
+                                && old.state != DownloadState::Complete
                         })
                     {
                         cx.emit(Event::Finished(job.name.clone()));
@@ -555,7 +558,14 @@ impl DownloadsView {
             .entry(id.clone())
             .or_insert_with(|| cx.focus_handle())
             .clone();
-        let visible = ui::disabled_control(ui::pill(id, label, primary), enabled).flex_shrink_0();
+        let visible = if primary {
+            a11y::button(ui::training_primary(id, label.clone()), label)
+                .h(px(34.))
+                .px_4()
+        } else {
+            ui::ghost_pill(id, label).h(px(34.))
+        };
+        let visible = ui::disabled_control(visible, enabled).flex_shrink_0();
         self.bind_button(visible, focus, action, enabled, cx)
     }
 
@@ -824,14 +834,14 @@ impl DownloadsView {
         action: Action,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let button = self.button(
-            id,
-            text.clone(),
-            ButtonAction::Flow(action),
-            !self.busy(),
-            selected,
-            cx,
-        );
+        let enabled = !self.busy();
+        let focus = self
+            .bindings
+            .entry(id.into())
+            .or_insert_with(|| cx.focus_handle())
+            .clone();
+        let control = ui::disabled_control(ui::pill(id, text.clone(), selected), enabled);
+        let button = self.bind_button(control, focus, ButtonAction::Flow(action), enabled, cx);
         a11y::radio(button, text, selected)
     }
 
@@ -1349,7 +1359,8 @@ impl DownloadsView {
             {
                 let name = job.name.clone();
                 let finishing = job.state == DownloadState::Verifying
-                    || self.finishing.as_deref() == Some(job.name.as_str());
+                    || (job.state == DownloadState::Downloading
+                        && self.finishing.as_deref() == Some(job.name.as_str()));
                 let status = if finishing {
                     ending(&name)
                 } else {
@@ -1504,11 +1515,13 @@ impl Render for DownloadsView {
                         div()
                             .flex_1()
                             .min_w(px(180.))
-                            .child(line(copy("dialog.eyebrow")))
+                            .child(div().text_size(px(11.)).text_color(rgb(DIM)).child(
+                                ui::tracked_label(copy("dialog.eyebrow").to_uppercase(), 0.1),
+                            ))
                             .child(
                                 a11y::heading("downloads-heading", copy(title), 1)
-                                    .text_size(px(24.))
-                                    .font_family(DISPLAY_600)
+                                    .text_size(px(22.))
+                                    .font_family(DISPLAY_700)
                                     .child(copy(title)),
                             ),
                     )
@@ -1532,14 +1545,18 @@ impl Render for DownloadsView {
                         false,
                         cx,
                     ))
-                    .child(self.button(
-                        "downloads-close",
-                        t("library.common.close"),
-                        ButtonAction::Close,
-                        !self.pending.as_ref().is_some_and(|pending| pending.imports),
-                        false,
-                        cx,
-                    )),
+                    .child(
+                        self.button(
+                            "downloads-close",
+                            "×".into(),
+                            ButtonAction::Close,
+                            !self.pending.as_ref().is_some_and(|pending| pending.imports),
+                            false,
+                            cx,
+                        )
+                        .w(px(40.))
+                        .aria_label(t("library.common.close")),
+                    ),
             );
         if let Some(issue) = &self.state.error {
             let text = error_text(issue);
@@ -1644,7 +1661,7 @@ impl Render for DownloadsView {
             .max_h(window.viewport_size().height * 0.9)
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
-            .bg(rgb(PANEL))
+            .bg(rgb(BG))
             .text_color(rgb(TEXT))
             .font_family(DISPLAY_400)
             .border_1()
@@ -1690,7 +1707,9 @@ impl Render for DownloadsView {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::Badge;
+    use crate::i18n;
+    use downloads_core::{Download, DownloadState, Queue};
 
     fn job(state: DownloadState) -> Download {
         Download {

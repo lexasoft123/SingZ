@@ -66,6 +66,19 @@ fn helpers(config: &std::path::Path) -> Result<TorrentFlow<Helpers>, Issue> {
     let root = config.join("torrent-downloads");
     let engine = EngineClient::new(engine, root.clone()).with_registration(register);
     let site = SiteClient::new(site, root).with_registration(register);
+    #[cfg(all(feature = "ui-tests", target_os = "macos"))]
+    let site = if std::env::var_os("SINGZ_GPUI_DOWNLOADS_E2E").is_some() {
+        let origin =
+            std::env::var("SINGZ_GPUI_DOWNLOADS_SITE_ORIGIN").map_err(|_| error("unknown"))?;
+        let challenge = std::env::var("SINGZ_GPUI_DOWNLOADS_CHALLENGE_ORIGIN").ok();
+        let home = std::env::var_os("SINGZ_GPUI_DOWNLOADS_SITE_HOME")
+            .map(PathBuf::from)
+            .ok_or_else(|| error("unknown"))?;
+        let program = executable.with_file_name("singz-gpui-site");
+        site.with_test_origin(program, origin, challenge, home)
+    } else {
+        site
+    };
     Ok(TorrentFlow::new(Helpers { engine, site }))
 }
 
@@ -204,9 +217,24 @@ fn action(
     cancel: &Cancellation,
     copies: &mut super::imports::Copies,
 ) {
+    #[cfg(all(feature = "ui-tests", target_os = "macos"))]
+    let connect_fixture = matches!(
+        &operation,
+        Action::Resume | Action::AddSelected | Action::AddSong(_)
+    );
     let file = flow.dispatch(operation, cancel, |state| {
         let _ = update.send_blocking(Update::Progress(id, state.clone()));
     });
+    #[cfg(all(feature = "ui-tests", target_os = "macos"))]
+    if connect_fixture
+        && flow.state.error.is_none()
+        && std::env::var_os("SINGZ_GPUI_DOWNLOADS_E2E").is_some()
+        && let Ok(port) = std::env::var("SINGZ_GPUI_DOWNLOADS_PEER")
+        && let Ok(port) = port.parse()
+        && let Err(failure) = flow.transport.engine.test_connect(port)
+    {
+        flow.state.error = Some(Issue::from_error(failure));
+    }
     let file = file.and_then(|ready| match copies.copy(ready, cancel) {
         Ok(copy) => Some(copy),
         Err(_) if !cancel.cancelled() => {

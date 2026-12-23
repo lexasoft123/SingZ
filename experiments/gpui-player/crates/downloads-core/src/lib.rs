@@ -191,6 +191,10 @@ enum Operation<'a> {
         file: Selection<'a>,
     },
     Shutdown,
+    #[cfg(feature = "test-hooks")]
+    TestConnect {
+        port: u16,
+    },
 }
 
 impl Operation<'_> {
@@ -287,6 +291,16 @@ impl EngineClient {
 
     pub fn queue(&mut self) -> Result<Queue> {
         self.call(Operation::Queue)
+    }
+
+    /// The native test operation always connects to 127.0.0.1.
+    #[cfg(feature = "test-hooks")]
+    pub fn test_connect(&mut self, port: u16) -> Result<()> {
+        if port == 0 {
+            return Err(Error::InvalidSelection);
+        }
+        self.call::<serde_json::Value>(Operation::TestConnect { port })
+            .map(|_| ())
     }
 
     pub fn pause(&mut self) -> Result<Option<Download>> {

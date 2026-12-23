@@ -62,7 +62,7 @@ fn flag(receiver: Obj, method: &str) -> bool { responds(receiver, method) && sen
 /// which activates the real AccessKit macOS adapter. It neither enables
 /// VoiceOver nor needs a global accessibility permission, and activates nothing.
 #[cfg(target_os = "macos")]
-fn native_ax() -> Vec<serde_json::Value> {
+pub(super) fn native_ax() -> Vec<serde_json::Value> {
     let app = send!(Obj, unsafe { objc_getClass(c"NSApplication".as_ptr()) }, "sharedApplication");
     let windows = object(app, "windows");
     let mut pending = vec![];

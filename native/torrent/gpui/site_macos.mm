@@ -161,6 +161,9 @@ bool temporaryLibrary(NSURL *root) {
 @property NSUInteger generation;
 @property BOOL greeted;
 @property BOOL finished;
+#ifdef SINGZ_SITE_TEST_HOOKS
+@property BOOL testBackground;
+#endif
 - (void)request:(NSDictionary *)request;
 - (void)endInput;
 - (void)stop;
@@ -253,12 +256,18 @@ bool temporaryLibrary(NSURL *root) {
     self.window.title = @"Sign in to RuTracker";
     self.window.delegate = self;
     [self.window center];
+#ifdef SINGZ_SITE_TEST_HOOKS
+    if (!self.testBackground) {
+#endif
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     [NSApp activateIgnoringOtherApps:YES];
 #pragma clang diagnostic pop
     [self.window makeKeyAndOrderFront:nil];
     [self.window makeFirstResponder:self.visible];
+#ifdef SINGZ_SITE_TEST_HOOKS
+    }
+#endif
   } else if (!self.hidden) {
     self.hidden = [self createView];
   }
@@ -586,6 +595,9 @@ int main(int argc, char **argv) {
     NSURL *origin = [NSURL URLWithString:productionOrigin];
     NSURL *challenge = [NSURL URLWithString:productionChallenge];
 #ifdef SINGZ_SITE_TEST_HOOKS
+    bool testBackground = argc > 3 && !std::strcmp(argv[argc - 1], "--test-background");
+    if (testBackground)
+      --argc;
     if ((argc != 5 && argc != 7) || std::strcmp(argv[3], "--test-origin"))
       return 2;
     origin = [NSURL URLWithString:@(argv[4])];
@@ -622,6 +634,9 @@ int main(int argc, char **argv) {
     site.challenge = challenge;
     site.profile = profile;
     site.world = [WKContentWorld worldWithName:@"singz-site"];
+#ifdef SINGZ_SITE_TEST_HOOKS
+    site.testBackground = testBackground;
+#endif
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ readRequests(site); });
     [NSApp run];
     close(lock);

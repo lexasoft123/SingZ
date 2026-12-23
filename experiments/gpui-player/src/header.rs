@@ -334,7 +334,7 @@ impl Header {
             .aria_label(if self.downloads == Badge::Idle { label.clone() } else { title.clone() })
             .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(title.clone()).build(window, cx))
             .relative().gap_1().overflow_hidden()
-            .child("↓")
+            .child(svg().path("header-downloads").size(px(12.)).text_color(rgb(TEXT)))
             .when(!compact, |button| button.child(label))
             .when_some(detail, |button, detail| button.child(singz_uikit::badge(detail, true)))
             .when(self.downloads != Badge::Idle, |button| {
@@ -650,6 +650,7 @@ impl Render for Header {
                         }),
                 )
             })
+            .child(self.downloads_button(compact, cx))
             .when(self.loaded, |d| {
                 d.child(
                     div()
@@ -814,7 +815,6 @@ impl Render for Header {
                                 .child(crate::i18n::tv("app.update.downloading", &[("percent", percent.to_string())])),
                         ),
                     })
-                    .child(self.downloads_button(compact, cx))
                     .child(self.right_button(
                         "header-log",
                         t("app.titlebar.log"),

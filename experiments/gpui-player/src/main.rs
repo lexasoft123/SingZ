@@ -6524,6 +6524,7 @@ impl AssetSource for Assets {
             "header-logo-z" => include_bytes!("../assets/icons/header-logo-z.svg"),
             "header-gear" => include_bytes!("../assets/icons/header-gear.svg"),
             "header-catalog" => include_bytes!("../assets/icons/header-catalog.svg"),
+            "header-downloads" => include_bytes!("../assets/icons/header-downloads.svg"),
             "play" => include_bytes!("../assets/icons/play.svg"),
             "pause" => include_bytes!("../assets/icons/pause.svg"),
             "restart" => include_bytes!("../assets/icons/restart.svg"),
@@ -6658,6 +6659,12 @@ fn main() {
         if let Some(directory)=std::env::var_os("SINGZ_GPUI_LIBRARY_IMPORT_TEST"){
             assert!(background&&std::env::var_os("SINGZ_MUTE").is_some());
             ui_library_import::run(window_handle,view.clone(),directory.into(),cx);
+        }
+        #[cfg(all(feature = "ui-tests", target_os = "macos"))]
+        if let Some(directory) = std::env::var_os("SINGZ_GPUI_DOWNLOADS_E2E") {
+            assert!(background && std::env::var("SINGZ_MUTE").as_deref() == Ok("1"));
+            assert!(std::env::var_os("SINGZ_GPUI_CONFIG_DIR").is_some());
+            downloads_view::e2e::run(window_handle, view.clone(), directory.into(), cx);
         }
         #[cfg(feature="ui-tests")]
         if let Some(directory)=std::env::var_os("SINGZ_GPUI_PROJECT_PICKER_TEST"){

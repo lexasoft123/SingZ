@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 [features]
-ui-tests = ["dep:gpui_linux_capture"]
+ui-tests = ["dep:gpui_linux_capture", "downloads-core/test-hooks"]
 test-hooks = []
 
 [dependencies]

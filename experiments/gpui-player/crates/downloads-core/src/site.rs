@@ -321,7 +321,10 @@ impl SiteClient {
             if let Some(challenge) = &challenge {
                 child.arg("--test-challenge-origin").arg(challenge);
             }
-            child.env("CFFIXED_USER_HOME", &temporary_home);
+            child.arg("--test-background");
+            child
+                .env("SINGZ_SITE_TEST_HOME", &temporary_home)
+                .env("CFFIXED_USER_HOME", &temporary_home);
             child
         });
         self

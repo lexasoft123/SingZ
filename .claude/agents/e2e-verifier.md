@@ -278,6 +278,7 @@ drive_retirement 300 s, lyrics_live 1200 s, lyrics_real 3900 s, Qwen drivers 900
 | `test_native_default_route.py` | <helper> <out> | --check-real-guard | hidden | unmeasured |
 | `test_native_desktop_lifecycle_ui.py` | <app> <out> | - | hidden | unmeasured |
 | `test_native_diagnostics.py` | <app> <out> | - | hidden | unmeasured |
+| `test_native_downloads.py` | <app> <out> --engine <test torrent helper> --site <test site helper> --fixture <gpui_torrent_fixture> --audio <native helper dir> | --timeout --audio-budget --negative-control | hidden, loopback only | 180 s per launch |
 | `test_native_drive_adoption_ui.py` | <app> <out> | - | hidden | unmeasured |
 | `test_native_drive_restore.py` | <app> <out> | --timeout | hidden | 240 s |
 | `test_native_drive_retirement.py` | <app> <out> | --timeout --width | hidden | 300 s |
