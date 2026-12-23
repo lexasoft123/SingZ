@@ -11,6 +11,9 @@ pub(super) fn capitalize(value: String) -> String {
         first.to_uppercase().collect::<String>() + chars.as_str()
     })
 }
+pub(super) fn hold_seconds(kind: Kind) -> String {
+    (crate::training_lock::target_hold_ms(kind) / 1000.).to_string()
+}
 pub(super) fn key_label(value: &str) -> String {
     if let Some(tonic) = value.strip_suffix(" major") {
         tv("key.major", &[("tonic", tonic.into())])
@@ -130,7 +133,8 @@ pub(super) fn instruction(prompt: &Prompt) -> String {
                 .trim_end_matches(|c: char| c.is_ascii_digit() || c == '-'),
             direction(prompt.direction)
         ),
-        Kind::Melody | Kind::Mixed => String::new(),
+        Kind::Melody => t("training.melody.help"),
+        Kind::Mixed => String::new(),
     }
 }
 /// The current native snapshot serializes these result statuses as strings.

@@ -3,6 +3,9 @@
 use super::*;
 use std::{path::PathBuf, time::Duration};
 
+#[path = "ui_training_melody.rs"]
+mod melody;
+
 fn key(w: &mut Window, cx: &mut App, name: &str) {
     let stroke=if let Some(name)=["tab","shift-tab","enter","space","escape","up","down","left","right","home","end"].into_iter().find(|key|*key==name) {
         Keystroke::parse(name).unwrap()
@@ -83,6 +86,10 @@ fn capture(view:&Entity<Player>,w:&mut Window,cx:&mut App,out:&std::path::Path,n
 }
 
 pub fn run(handle:AnyWindowHandle,view:Entity<Player>,out:PathBuf,cx:&mut App) {
+    if let Ok(mode) = std::env::var("SINGZ_GPUI_TRAINING_MELODY_TEST") {
+        melody::run(handle, view, out, mode, cx);
+        return;
+    }
     cx.spawn(async move|cx|{
         let result:anyhow::Result<()>=async {
             anyhow::ensure!(std::env::var("SINGZ_MUTE").as_deref()==Ok("1")&&std::env::var_os("SINGZ_GPUI_BACKGROUND").is_some()

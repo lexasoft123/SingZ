@@ -3,17 +3,20 @@ use super::{Config, DEFAULT_MELODY_LENGTH, MelodyLevel, Prompt, Target};
 use crate::training_music;
 use std::collections::HashSet;
 
+#[derive(Clone, Debug, PartialEq)]
 pub struct MelodyGrid {
     pub rows: Vec<MelodyRow>,
     pub notes: Vec<MelodyDot>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
 pub struct MelodyRow {
     pub midi: i32,
     pub y: f64,
     pub label: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
 pub struct MelodyDot {
     pub x: f64,
     pub y: f64,

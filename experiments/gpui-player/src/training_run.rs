@@ -53,6 +53,7 @@ pub struct Snapshot {
     pub total: usize,
     pub target: usize,
     pub target_locked: bool,
+    pub melody_grid: Option<domain::MelodyGrid>,
     pub progress: f32,
     pub display_midi: Option<f64>,
     pub countdown: Option<u32>,
@@ -190,6 +191,7 @@ impl Run {
             total: self.session.prompts().len(),
             target: self.target,
             target_locked: self.live.locked,
+            melody_grid: self.displayed_prompt().melody_grid(config),
             progress: self.live.progress as f32,
             display_midi: self.live.display_midi,
             countdown: self.countdown(),
@@ -522,8 +524,9 @@ impl Run {
                 })
                 .sum();
             let melody = self.session.config().kind == domain::Kind::Melody;
-            // The helper accepts one duration per command. Keep every phrase
-            // note and the first phrase onset on the source schedule.
+            // cue-timed takes one note duration for the command. Use 650 ms
+            // and a 230 ms context gap to preserve Electron's phrase onset
+            // (700 ms + 180 ms). Matching the release needs a duration per cue.
             let (seconds, context_gap) = if melody {
                 let phrase = references[1].duration_seconds;
                 (phrase, REFERENCE_CUE_GAP_SECONDS + (references[0].duration_seconds - phrase))
