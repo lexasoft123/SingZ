@@ -165,4 +165,5 @@ export const native: Translation<typeof en> = {
   "downloads.error.unknown": "准备下载时出现问题。",
   "downloads.error.handover": "无法复制现有下载。请重启 SingZ 后重试。",
   "downloads.error.unsupported": "此平台不支持歌曲下载。",
+  "downloads.error.openSuperseded": "下载打开前播放器已切换歌曲。请重新打开该下载。",
 }

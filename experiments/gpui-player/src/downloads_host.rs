@@ -90,6 +90,7 @@ fn active(queue: &Queue) -> bool {
 }
 
 fn run(config: PathBuf, incoming: mpsc::Receiver<Request>, update: async_channel::Sender<Update>) {
+    let mut copies = super::imports::Copies::new(&config);
     let flow = helpers(&config);
     let mut flow = match flow {
         Ok(flow) => flow,
@@ -137,6 +138,7 @@ fn run(config: PathBuf, incoming: mpsc::Receiver<Request>, update: async_channel
                     id,
                     Action::Initialize { downloads },
                     &cancel,
+                    &mut copies,
                 );
                 next_poll = Instant::now() + Duration::from_secs(1);
             }
@@ -148,7 +150,7 @@ fn run(config: PathBuf, incoming: mpsc::Receiver<Request>, update: async_channel
                 if cancel.cancelled() {
                     continue;
                 }
-                action(&mut flow, &update, id, operation, &cancel);
+                action(&mut flow, &update, id, operation, &cancel, &mut copies);
                 next_poll = Instant::now() + Duration::from_secs(1);
             }
             Ok(Request::Close) => {
@@ -169,7 +171,10 @@ fn run(config: PathBuf, incoming: mpsc::Receiver<Request>, update: async_channel
                 }
                 next_poll = Instant::now() + Duration::from_millis(1500);
             }
-            Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Disconnected) => {
+                drop(copies);
+                return;
+            }
             Err(RecvTimeoutError::Timeout) => {
                 flow.transport.site.retire_if_idle();
                 if !should_poll {
@@ -197,9 +202,18 @@ fn action(
     id: u64,
     operation: Action,
     cancel: &Cancellation,
+    copies: &mut super::imports::Copies,
 ) {
     let file = flow.dispatch(operation, cancel, |state| {
         let _ = update.send_blocking(Update::Progress(id, state.clone()));
+    });
+    let file = file.and_then(|ready| match copies.copy(ready, cancel) {
+        Ok(copy) => Some(copy),
+        Err(_) if !cancel.cancelled() => {
+            flow.state.error = Some(error("unknown"));
+            None
+        }
+        Err(_) => None,
     });
     let _ = update.send_blocking(Update::ActionDone(id, flow.state.clone(), file));
 }

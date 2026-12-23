@@ -163,4 +163,5 @@ export const native: Translation<typeof en> = {
   "downloads.error.unknown": "İndirme hazırlanırken bir sorun oluştu.",
   "downloads.error.handover": "Mevcut indirmeler kopyalanamadı. Tekrar denemek için SingZ’yi yeniden başlatın.",
   "downloads.error.unsupported": "Bu platformda şarkı indirme desteklenmiyor.",
+  "downloads.error.openSuperseded": "İndirme açılmadan önce oynatıcıdaki şarkı değişti. Tekrar açmayı deneyin.",
 }

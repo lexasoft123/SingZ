@@ -163,4 +163,5 @@ export const native: Translation<typeof en> = {
   "downloads.error.unknown": "Đã xảy ra lỗi khi chuẩn bị tải xuống.",
   "downloads.error.handover": "Không thể sao chép các mục đã tải. Hãy khởi động lại SingZ để thử lại.",
   "downloads.error.unsupported": "Nền tảng này không hỗ trợ tải bài hát.",
+  "downloads.error.openSuperseded": "Trình phát đã đổi bài trước khi mở mục tải xuống. Hãy thử mở lại.",
 }

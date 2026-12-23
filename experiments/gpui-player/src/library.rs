@@ -45,6 +45,7 @@ pub enum LibraryEvent {
     },
     OpenProject(std::path::PathBuf),
     Browse,
+    Downloads,
     ManageStorage,
     Drive(crate::drive_state::Action),
     DriveBrowse,
@@ -168,6 +169,7 @@ pub struct LibraryScreen {
     revealed_drive_focus: Option<String>,
     card_focus: std::cell::RefCell<std::collections::HashMap<(std::path::PathBuf,bool),FocusHandle>>,
     search: Entity<InputState>,
+    downloads_focus: FocusHandle,
     query: String,
     open_song: Option<SharedString>,
     animation_epoch: Instant,
@@ -244,6 +246,7 @@ impl LibraryScreen {
         });
         Self {
             native_root: String::new(),
+            downloads_focus: cx.focus_handle().tab_stop(true),
             delete_error: None,
             drive: Default::default(),
             #[cfg(feature = "ui-tests")]
@@ -988,8 +991,8 @@ impl Render for LibraryScreen {
                             .mb(px(28.))
                             .child(singz_uikit::tracked_label(description, 0.).wrap()),
                     )
-                    .child(
-                        ghost_pill(
+                    .child(div().flex().flex_wrap().justify_center().gap_2()
+                        .child(ghost_pill(
                             "library-browse",
                             t("library.common.browseFiles"),
                         )
@@ -998,7 +1001,16 @@ impl Render for LibraryScreen {
                         .h(px(36.5))
                         .flex_shrink_0()
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(LibraryEvent::Browse)))
-                        .when(true, |d| self.guides.track_box(d, "browse", [1.; 4])),
+                        .when(true, |d| self.guides.track_box(d, "browse", [1.; 4])))
+                        .child({
+                            let weak = cx.weak_entity();
+                            singz_uikit::settings_control_with_focus(
+                                ghost_pill("library-downloads", t("library.dropScreen.getSongs"))
+                                    .text_size(px(14.)).h(px(36.5)),
+                                self.downloads_focus.clone(), true,
+                                move |_, cx| { let _ = weak.update(cx, |_, cx| cx.emit(LibraryEvent::Downloads)); },
+                            )
+                        })
                     )
                     .child(
                         div()

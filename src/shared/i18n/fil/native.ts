@@ -163,4 +163,5 @@ export const native: Translation<typeof en> = {
   "downloads.error.unknown": "Nagkaroon ng problema habang inihahanda ang download.",
   "downloads.error.handover": "Hindi nakopya ang mga kasalukuyang download. I-restart ang SingZ para subukan ulit.",
   "downloads.error.unsupported": "Hindi suportado ang pag-download ng kanta sa platform na ito.",
+  "downloads.error.openSuperseded": "Nagpalit ng kanta ang player bago nabuksan ang download. Subukang buksan ito ulit.",
 }

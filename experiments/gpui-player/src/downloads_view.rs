@@ -2,6 +2,8 @@
 //! an unchanged poll never invalidates the view.
 #[path = "downloads_host.rs"]
 mod host;
+#[path = "downloads_import.rs"]
+mod imports;
 
 use crate::{
     a11y::{self, DialogSurface},
@@ -93,6 +95,7 @@ impl Badge {
 
 pub enum Event {
     Close,
+    PreparingOpen,
     Open(ReadyFile),
     Finished(String),
     BadgeChanged(Badge),
@@ -300,6 +303,11 @@ impl DownloadsView {
         }
     }
 
+    pub fn shutdown(&mut self) {
+        self.cancel();
+        self.worker.take();
+    }
+
     fn busy(&self) -> bool {
         self.pending.is_some()
     }
@@ -360,6 +368,9 @@ impl DownloadsView {
             return;
         }
         let imports = matches!(action, Action::Open(_));
+        if imports {
+            cx.emit(Event::PreparingOpen);
+        }
         let search = matches!(action, Action::SongSearch { .. } | Action::MoreSongs);
         if matches!(action, Action::Choose(_)) {
             self.clear_filter = true;
@@ -1620,7 +1631,9 @@ impl Render for DownloadsView {
         }
         self.bindings
             .retain(|id, focus| id == "downloads-close" || self.tab_order.contains(focus));
-        if std::mem::take(&mut self.focus_requested) || !self.focus_inside(window, cx) {
+        if crate::overlay_gate::may_focus(crate::overlay_gate::Layer::Downloads)
+            && (std::mem::take(&mut self.focus_requested) || !self.focus_inside(window, cx))
+        {
             self.focus_default(window, cx);
         }
         let card = div()
@@ -1731,6 +1744,8 @@ mod tests {
                 "downloads.downloads.readyHint",
                 "downloads.error.handover",
                 "downloads.error.unsupported",
+                "downloads.error.engineMissing",
+                "downloads.error.openSuperseded",
             ] {
                 let text = i18n::lookup(locale, key, &[]);
                 assert_ne!(text, key, "{}", locale.as_str());

@@ -163,4 +163,5 @@ export const native: Translation<typeof en> = {
   "downloads.error.unknown": "Terjadi masalah saat menyiapkan unduhan.",
   "downloads.error.handover": "Unduhan yang ada tidak dapat disalin. Mulai ulang SingZ untuk mencoba lagi.",
   "downloads.error.unsupported": "Unduhan lagu tidak didukung di platform ini.",
+  "downloads.error.openSuperseded": "Lagu di pemutar berubah sebelum unduhan bisa dibuka. Coba buka kembali.",
 }

@@ -26,6 +26,7 @@ pub enum HeaderEvent {
     Save,
     Projects,
     AddToLibrary,
+    Downloads,
     Rename(String),
     TitleClosed,
 }
@@ -60,6 +61,7 @@ pub struct Header {
     title: SharedString,
     review_fixture: bool,
     import_available: bool,
+    downloads: crate::downloads_view::Badge,
     engine_ready: bool,
     editing: bool,
     rename_enabled: bool,
@@ -83,7 +85,7 @@ impl Header {
             guides: Default::default(),
             #[cfg(feature = "ui-tests")]
             pill_labels: Default::default(),
-            controls: ["header-language","header-help","header-settings","header-log","header-save","header-import","header-projects","header-catalog","header-songs","header-training","header-version","header-engine","header-rename","header-update"].into_iter().map(|id|(id,cx.focus_handle().tab_stop(true))).collect(),
+            controls: ["header-language","header-help","header-settings","header-log","header-save","header-import","header-projects","header-catalog","header-songs","header-training","header-version","header-engine","header-rename","header-update","header-downloads"].into_iter().map(|id|(id,cx.focus_handle().tab_stop(true))).collect(),
             output_label: "System default output".into(),
             monitor_label: None,
             monitor_stopping: false,
@@ -99,6 +101,7 @@ impl Header {
             title: "".into(),
             review_fixture: false,
             import_available: false,
+            downloads: Default::default(),
             engine_ready: false,
             editing: false,
             rename_enabled: true,
@@ -306,6 +309,39 @@ impl Header {
             self.import_available = available;
             cx.notify();
         }
+    }
+
+    pub fn set_downloads(&mut self, badge: crate::downloads_view::Badge, cx: &mut Context<Self>) {
+        if self.downloads != badge {
+            self.downloads = badge;
+            cx.notify();
+        }
+    }
+
+    fn downloads_button(&self, compact: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        use crate::downloads_view::Badge;
+        let label = t(if self.downloads == Badge::Idle { "app.titlebar.getSongs" } else { "app.titlebar.downloads" });
+        let title = self.downloads.text();
+        let detail = match &self.downloads {
+            Badge::Active { percent, .. } => Some(format!("{percent}%")),
+            Badge::Finishing(_) => Some("…".into()),
+            Badge::Paused => Some(t("app.titlebar.downloadsPaused")),
+            Badge::Ready(count) => Some(count.to_string()),
+            Badge::Attention => Some("!".into()),
+            Badge::Idle => None,
+        };
+        self.guides.track(self.button("header-downloads", "", HeaderEvent::Downloads, cx), "downloads")
+            .aria_label(if self.downloads == Badge::Idle { label.clone() } else { title.clone() })
+            .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(title.clone()).build(window, cx))
+            .relative().gap_1().overflow_hidden()
+            .child("↓")
+            .when(!compact, |button| button.child(label))
+            .when_some(detail, |button, detail| button.child(singz_uikit::badge(detail, true)))
+            .when(self.downloads != Badge::Idle, |button| {
+                if let Badge::Active { percent, .. } = self.downloads {
+                    button.child(div().absolute().bottom_0().left_0().h(px(2.)).w(relative(f32::from(percent) / 100.)).bg(rgb(ACCENT)))
+                } else { button }
+            })
     }
     pub fn set_review_fixture(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if self.review_fixture != enabled {
@@ -778,6 +814,7 @@ impl Render for Header {
                                 .child(crate::i18n::tv("app.update.downloading", &[("percent", percent.to_string())])),
                         ),
                     })
+                    .child(self.downloads_button(compact, cx))
                     .child(self.right_button(
                         "header-log",
                         t("app.titlebar.log"),

@@ -164,4 +164,5 @@ export const native: Translation<typeof en> = {
   "downloads.error.unknown": "Не удалось подготовить загрузку.",
   "downloads.error.handover": "Не удалось скопировать существующие загрузки. Перезапустите SingZ и попробуйте снова.",
   "downloads.error.unsupported": "Загрузка песен на этой платформе не поддерживается.",
+  "downloads.error.openSuperseded": "Песня в плеере сменилась до открытия загрузки. Попробуйте открыть её снова.",
 }

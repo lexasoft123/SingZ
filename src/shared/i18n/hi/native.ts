@@ -163,4 +163,5 @@ export const native: Translation<typeof en> = {
   "downloads.error.unknown": "डाउनलोड की तैयारी में समस्या हुई।",
   "downloads.error.handover": "मौजूदा डाउनलोड कॉपी नहीं हो सके। SingZ फिर से शुरू करके कोशिश करें।",
   "downloads.error.unsupported": "इस प्लेटफ़ॉर्म पर गाने डाउनलोड नहीं किए जा सकते।",
+  "downloads.error.openSuperseded": "डाउनलोड खुलने से पहले प्लेयर में गाना बदल गया। इसे फिर से खोलें।",
 }

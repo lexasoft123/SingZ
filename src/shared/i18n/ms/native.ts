@@ -163,4 +163,5 @@ export const native: Translation<typeof en> = {
   "downloads.error.unknown": "Masalah berlaku semasa menyediakan muat turun.",
   "downloads.error.handover": "Muat turun sedia ada tidak dapat disalin. Mulakan semula SingZ untuk mencuba lagi.",
   "downloads.error.unsupported": "Muat turun lagu tidak disokong pada platform ini.",
+  "downloads.error.openSuperseded": "Lagu dalam pemain berubah sebelum muat turun dibuka. Cuba buka semula.",
 }

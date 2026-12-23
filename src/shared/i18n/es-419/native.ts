@@ -163,4 +163,5 @@ export const native: Translation<typeof en> = {
   "downloads.error.unknown": "Ocurrió un problema al preparar la descarga.",
   "downloads.error.handover": "No se pudieron copiar las descargas existentes. Reinicia SingZ para volver a intentarlo.",
   "downloads.error.unsupported": "La descarga de canciones no está disponible en esta plataforma.",
+  "downloads.error.openSuperseded": "El reproductor cambió de canción antes de abrir la descarga. Intenta abrirla de nuevo.",
 }

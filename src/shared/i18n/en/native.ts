@@ -163,4 +163,5 @@ export const native = {
   "downloads.error.unknown": "Something went wrong while preparing your download.",
   "downloads.error.handover": "Existing downloads could not be copied. Restart SingZ to try again.",
   "downloads.error.unsupported": "Song downloads are not supported on this platform.",
+  "downloads.error.openSuperseded": "The player changed songs before the download could open. Try opening it again.",
 }
