@@ -2,11 +2,22 @@
 """A refused native project prepare must preserve an independently playing cue."""
 import json
 from pathlib import Path
+import signal
 import sys
 import tempfile
 import time
 from test_native_project_lifecycle import Helper, begin, tone
 
+# Nine 10 s reply windows plus timed cue holds, quit, cleanup, and margin.
+OVERALL_DEADLINE_SECONDS = 120
+
+
+def deadline_expired(_signal, _frame):
+    raise TimeoutError(f'cue failure driver exceeded {OVERALL_DEADLINE_SECONDS} s overall deadline')
+
+
+signal.signal(signal.SIGALRM, deadline_expired)
+signal.alarm(OVERALL_DEADLINE_SECONDS)
 helper = Helper(Path(sys.argv[1]).resolve(), fail_project_prepare=True)
 out = Path(sys.argv[2]); out.mkdir(parents=True, exist_ok=True)
 try:
@@ -33,3 +44,4 @@ try:
         print(json.dumps(result))
 finally:
     helper.close()
+    signal.alarm(0)

@@ -316,8 +316,11 @@ drive_retirement 300 s, lyrics_live 1200 s, lyrics_real 3900 s, Qwen drivers 900
 | `test_native_open_steps_ui.py` | <app> <out> | --sample | hidden | unmeasured |
 | `test_native_playback_graph.py` | <app> <out> | --timeout | hidden | 240 s |
 | `test_native_played_edge_ui.py` | <app> <out> | --sample | hidden | unmeasured |
+| `test_native_project_crash.py` | <app> <out> | --repeat-crashes | hidden | 60 s from app launch, plus up to 5 s for cleanup |
+| `test_native_project_cue_failure.py` | <helper> <out> | - | none (fake host) | 120 s overall |
 | `test_native_project_delete.py` | <app> <out> | - | hidden | unmeasured |
 | `test_native_project_key_ui.py` | <app> <out> | --tools-dir | hidden | unmeasured |
+| `test_native_project_lifecycle.py` | <helper> <out> | --baseline required, --cue-only, --no-stream-lanes | none (fake host) | 10 s per reply or `ps` call, 750 ms for quit, 5 s for cleanup |
 | `test_native_project_picker.py` | <app> <out> | - | hidden | unmeasured |
 | `test_native_project_soak.py` | <helper> <out> | both: --switches 200 (default streamed); --switches 200 --no-stream-lanes | hidden | unmeasured |
 | `test_native_quick_start.py` | <app> <out> | - | hidden | unmeasured |
@@ -325,6 +328,7 @@ drive_retirement 300 s, lyrics_live 1200 s, lyrics_real 3900 s, Qwen drivers 900
 | `test_native_recording_publication_recovery.py` | <app> <out> | --helper-stage | hidden | unmeasured |
 | `test_native_settings.py` | sys.argv, see the driver and NATIVE_INTEGRATION.md "Verification" | - | hidden | unmeasured |
 | `test_native_settings_relaunch_ui.py` | <app> <out> | - | hidden | unmeasured |
+| `test_native_shell_parity.py` | <app> <out> | - | hidden | 45 s app wait, plus up to 5 s for cleanup |
 | `test_native_source.py` | <app> <out> | --real --phase-parity --fresh-models | hidden | unmeasured |
 | `test_native_space_focus_ui.py` | <app> <out> | --sample | hidden | unmeasured |
 | `test_native_stem_export.py` | <helper> | --out | hidden | unmeasured |
@@ -336,6 +340,7 @@ drive_retirement 300 s, lyrics_live 1200 s, lyrics_real 3900 s, Qwen drivers 900
 | `test_native_training_feedback.py` | <app> <out> | --timeout | hidden | 300 s |
 | `test_native_training_input_recovery.py` | <app> <out> | --completing | hidden | unmeasured |
 | `test_native_training_keyboard.py` | <app> <out> | --timeout | hidden | 300 s |
+| `test_native_training_melody.py` | <app> <out> | - | hidden | 90 s for practice and 45 s each for the blocked and restore launches |
 | `test_native_training_only.py` | sys.argv, see the driver and NATIVE_INTEGRATION.md "Verification" | - | hidden | unmeasured |
 | `test_native_training_preparation.py` | sys.argv, see the driver and NATIVE_INTEGRATION.md "Verification" | - | hidden | unmeasured |
 | `test_native_training_progress.py` | sys.argv, see the driver and NATIVE_INTEGRATION.md "Verification" | - | hidden | unmeasured |
@@ -350,6 +355,7 @@ drive_retirement 300 s, lyrics_live 1200 s, lyrics_real 3900 s, Qwen drivers 900
 | `test_native_transport_legs_ui.py` | <app> <out> | - | hidden | unmeasured |
 | `test_native_transport_timing_ui.py` | <app> <out> | - | hidden | unmeasured |
 | `test_native_updater.py` | sys.argv, see the driver and NATIVE_INTEGRATION.md "Verification" | --binary --audio-helper --runtime-dir --engines-dir --uikit-dir --keep --work-dir --only | visible muted window (desktop session) | unmeasured |
+| `test_native_voice_helper.py` | <helper> <out> | --baseline-helper, --master-only | none (fake host) | 10 s per reply, 750 ms for quit, 5 s per cleanup wait |
 | `test_native_whats_new.py` | <app> <out> | - | hidden | unmeasured |
 
 Performance and presentation drivers (`tests/perf/`, repo root):
@@ -360,6 +366,7 @@ Performance and presentation drivers (`tests/perf/`, repo root):
 | `tests/perf/perf_harness.py` | `--app native --command <qualify ui-tests binary> --profile release+ui-tests --display hidden --machine <id> --commit <sha> --reference-json <staged.json> --control-dir <fresh> --package <installer> --out <dir>` | hidden | `--play 180 --burst 5 --pause 60 --cycles 20` by default (about 5 min); `--deadline` 120 s per action; `--run-kind smoke` for non-baseline |
 | `tests/perf/stage_fixture.cjs` | `node tests/perf/stage_fixture.cjs <fresh-dir>` | none | Stages the isolated two-project library the harness reads |
 | `tests/perf/make_reference.cjs` | `node tests/perf/make_reference.cjs <fresh-dir>` | none | Reference library, 300 s and 720 s songs; needs `ffprobe` |
+| `tests/perf/stage_reference_copy.py` | `python3 tests/perf/stage_reference_copy.py <template-dir> <fresh-dir>` | none | Offline fixture copy, duration depends on library size and storage |
 | `tests/perf/smoke_gate.py` | `python3 tests/perf/smoke_gate.py` (see `tests/perf/README.md`; CI job `gpui-perf-smoke` in `checks.yml`) | hidden, offscreen | Thresholds in `tests/perf/smoke_thresholds.json`; `SINGZ_PERF_INJECT_FRAME_SLEEP_MS` is the negative control |
 | `tests/perf/baseline_aggregate.py` | `python3 tests/perf/baseline_aggregate.py` over three `--run-kind baseline` reports per app (see `tests/perf/README.md`) | none | Offline; writes the Q-01/Q-02 baseline JSON and summary |
 | `tests/perf/electron_driver.cjs` | `--command 'node tests/perf/electron_driver.cjs'` with `--app electron` | hidden | Control run beside the native one; `SINGZ_USERDATA_DIR`, `SINGZ_PERF_SONGS` |
@@ -399,6 +406,7 @@ ceiling column is the driver's own deadline and the script deadline above bounds
 | `test_native_empty_drive.py` | <app> <out> | --timeout | hidden | 240 s |
 | `test_native_graph_ui.py` | <app> <out> | --karaoke --navigation --region --output --catalog --timeline --lyrics-countdown --keyboard --footer-keyboard | hidden | unmeasured |
 | `test_native_library_import.py` | <app> <out> | - | hidden | unmeasured |
+| `test_native_project_crash.py` | <app> <out> | --repeat-crashes | hidden | Not runnable on Windows yet: the driver writes a POSIX launch wrapper and names the helper without `.exe`. See the note below. |
 | `test_native_project_delete.py` | <app> <out> | - | hidden | unmeasured |
 | `test_native_project_key_ui.py` | <app> <out> | --tools-dir | hidden | unmeasured |
 | `test_native_recording_publication_recovery.py` | <app> <out> | --helper-stage | hidden | unmeasured |
@@ -413,10 +421,38 @@ ceiling column is the driver's own deadline and the script deadline above bounds
 interactive session (a one-off `schtasks /it` task) with a **debug** `ui-tests` build and a venv that has
 `comtypes` (no admin). It is the out-of-process UIA client and judge for the whole app, 28 states at both sizes.
 
-Other drivers are macOS-only or helper-level and are listed under native-mac only.
+`test_native_project_crash.py` uses a POSIX helper wrapper. A Windows field run needs a
+Windows launch adapter that does not exist in the repo yet, and would run outside `run_windows_ui.ps1`.
+Other drivers not listed in this lane are macOS-only or helper-level and are listed under native-mac only.
 `test_native_updater.py` also has a Windows leg (visible muted window; flags `--binary
 --audio-helper --runtime-dir --engines-dir --uikit-dir`) that `run_windows_ui.ps1` does not
 drive: run it by hand on the laptop when the updater changes.
+
+Performance and presentation drivers under `tests/perf/`.
+
+| Driver | How to run | Window | Notes |
+|---|---|---|---|
+| `tests/perf/frames_visible_windows.py` | `python3 tests/perf/frames_visible_windows.py --binary <app.exe> --scenario static\|idle --seconds 60 --out <file.json>` | visible, foreground, unoccluded | Native settle defaults to 25 s (120 s settle deadline). PresentMon sampler timeout is `--seconds` + 120 s. |
+| `tests/perf/stage_reference_copy.py` | `python3 tests/perf/stage_reference_copy.py <template-dir> <fresh-dir>` | none | Offline fixture copy, duration depends on library size and storage |
+| `tests/perf/windows_baseline_run.py` | `python3 tests/perf/windows_baseline_run.py --app native --run <n> --work <scratch> --template <reference> --runtime-dir <built-runtime> --package <installer> --package-profile <profile> --profile release+ui-tests --commit <sha> --machine <id> --out <file.json>` | hidden, logged-in desktop session | `perf_harness.py` allows 120 s plus configured duration per phase. The burst defaults to 60 s. |
+
+## Platform: native-linux (GPUI native app)
+
+Run these by hand on the Linux VM, following the private `singz-dev` Linux runbook; `run_linux_ui.py`
+does not include them. Evidence so far (WP1 field run, 2026-12-17): the crash driver passed both modes
+with an explicit loopback output route (the default route failed before ready), and `cue_failure` and
+`lifecycle --cue-only` passed. `test_native_voice_helper.py` has not run on Linux yet.
+
+| Driver | Positional args | Options | Window | Own ceiling |
+|---|---|---|---|---|
+| `test_native_project_crash.py` | <app> <out> | --repeat-crashes | hidden, working native audio route | 60 s from app launch, plus up to 5 s for cleanup |
+| `test_native_project_cue_failure.py` | <helper> <out> | - | none (fake host) | 120 s overall |
+| `test_native_project_lifecycle.py` | <helper> <out> | --cue-only --baseline <json> | none (fake host) | 10 s per reply, 750 ms for quit, 5 s for cleanup. Full lifecycle uses the macOS heap probe. |
+| `test_native_voice_helper.py` | <helper> <out> | --master-only | none (fake host) | 10 s per reply, 750 ms for quit, 5 s per cleanup wait. The optional RSS baseline uses macOS `ps` output. |
+
+| Driver | How to run | Window | Notes |
+|---|---|---|---|
+| `tests/perf/stage_reference_copy.py` | `python3 tests/perf/stage_reference_copy.py <template-dir> <fresh-dir>` | none | Offline fixture copy, duration depends on library size and storage |
 
 ## Platform: simulators (ios + android)
 

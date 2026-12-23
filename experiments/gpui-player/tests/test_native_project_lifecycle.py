@@ -81,7 +81,7 @@ def magnitude(samples, hz):
 
 
 def stats(pid):
-    rss, clock = subprocess.check_output(['ps', '-p', str(pid), '-o', 'rss=,time='], text=True).split()
+    rss, clock = subprocess.check_output(['ps', '-p', str(pid), '-o', 'rss=,time='], text=True, timeout=10).split()
     minutes, seconds = clock.split(':')
     return {'rssKiB': int(rss), 'cpuSeconds': int(minutes) * 60 + float(seconds)}
 
