@@ -724,7 +724,7 @@ impl SettingsScreen {
             {
                 options.push((
                     self.input_prefs.input.clone(),
-                    "Saved microphone · unavailable".into(),
+                    crate::i18n::t("settings.common.savedDeviceMissing"),
                 ));
             }
             if id == "settings-output" {

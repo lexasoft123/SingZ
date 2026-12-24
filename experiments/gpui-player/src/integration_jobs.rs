@@ -351,7 +351,11 @@ pub(super) fn run(
                 }
                 let (dir, warning) = match crate::project_rename::rename(&dir, &expected, &name) {
                     Ok(result) => (result.dir, result.warning),
-                    Err(error) => (dir, Some(format!("{error:#}"))),
+                    Err(error) => {
+                        let message = crate::i18n::error_copy(&error, "projects")
+                            .unwrap_or_else(|| format!("{error:#}"));
+                        (dir, Some(message))
+                    }
                 };
                 let identity = crate::project_store::read(&dir, "project.json")
                     .ok()
@@ -395,7 +399,7 @@ pub(super) fn run(
                         &crate::audio_devices::directory(),
                         &|| delete_cancelled(was_loaded, epoch, &latest, &alive),
                     )
-                    .map_err(|e| format!("{e:#}"));
+                    .map_err(|e| crate::i18n::error_copy(&e, "projects").unwrap_or_else(|| format!("{e:#}")));
                     let _ = events.send(Event::Deleted(serial, epoch, was_loaded, result));
                 }));
                 continue;
@@ -530,7 +534,7 @@ pub(super) fn run(
                         project.pitch.duration as f64,
                         tier,
                     )
-                    .map_err(|e| crate::lyrics_align::Failure::Error(format!("{e:#}")))
+                    .map_err(crate::lyrics_align::failure)
                     .and_then(|input| {
                         crate::lyrics_align::run(&input, &cancel, &|progress| {
                             let _ = events
@@ -691,7 +695,11 @@ pub(super) fn run(
                     let mut warnings=vec![];
                     if let Err(e)=marked {warnings.push(format!("Lyrics were saved, but the pending-sync mark could not be refreshed (the project is already marked): {e:#}"));}
                     Ok(ResolvedLyrics{document:Arc::new(document),fingerprint:saved.fingerprint,raw,check:None,written:true,cached:false,warnings})
-                })().map_err(|e|format!("{e:#}"));
+                })().map_err(|error| {
+                    crate::i18n::error_copy(&error, "lyrics").unwrap_or_else(|| {
+                        crate::i18n::operation_error("lyrics", "main.error.couldNotSaveLyrics", "message", format!("{error:#}"))
+                    })
+                });
                 let _ = events.send(Event::LyricsSaved(epoch, serial, result));
             }
             _ => unreachable!("helper request sent to jobs coordinator"),

@@ -131,7 +131,10 @@ fn existing_name_is_a_conflict_without_suffix_or_replacement() {
         let result = f.execute(&f.input(mode), false);
         assert!(!result.imported && !result.moved);
         assert_eq!(result.dir, f.source);
-        assert!(result.warning.unwrap().contains("already in the library"));
+        assert_eq!(result.warning, Some(crate::i18n::tv(
+            "main.error.projectNameAlreadyInLibrary",
+            &[("name", f.destination().file_name().unwrap().to_string_lossy().into_owned())],
+        )));
         assert_eq!(fs::read(f.destination().join("existing")).unwrap(), b"keep");
         assert!(!f.destination().join("song.wav").exists());
         assert!(!f.config.default_root.join("Singer Song (1)").exists());
@@ -260,7 +263,7 @@ fn already_in_library_and_busy_native_writer_are_refused_without_changes() {
     input.source = in_library.clone();
     let result = f.execute(&input, false);
     assert!(!result.imported);
-    assert!(result.warning.unwrap().contains("already in the library"));
+    assert_eq!(result.warning, Some(crate::i18n::t("main.error.projectAlreadyInLibrary")));
     assert!(in_library.join("song.wav").exists());
     let f = Fixture::new();
     let input = f.input(Mode::Move);

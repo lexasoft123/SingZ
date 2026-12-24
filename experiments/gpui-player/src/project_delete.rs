@@ -146,10 +146,10 @@ fn anchored(root: &Path, dir: &Path) -> Result<(PathBuf, PathBuf)> {
     let canonical_root = root.canonicalize()?;
     let relative = dir
         .strip_prefix(root)
-        .context("Project is outside the current library")?;
+        .context(crate::i18n::UserError::new("main.error.folderNotInLibrary", "Project is outside the current library"))?;
     ensure!(
         !relative.as_os_str().is_empty(),
-        "The library root cannot be deleted"
+        crate::i18n::UserError::new("main.error.folderNotInLibrary", "The library root cannot be deleted")
     );
     let mut current = root.to_owned();
     for part in relative.components() {
@@ -163,7 +163,7 @@ fn anchored(root: &Path, dir: &Path) -> Result<(PathBuf, PathBuf)> {
     let canonical = dir.canonicalize()?;
     ensure!(
         canonical != canonical_root && canonical.starts_with(&canonical_root),
-        "Project is outside the current library"
+        crate::i18n::UserError::new("main.error.folderNotInLibrary", "Project is outside the current library")
     );
     ensure!(
         !canonical
@@ -196,9 +196,16 @@ fn bounded_bytes(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 fn bounded_json(path: &Path) -> Result<(serde_json::Value, String)> {
-    let bytes = bounded_bytes(path)?;
-    let raw: serde_json::Value = serde_json::from_slice(&bytes)?;
-    ensure!(raw.is_object(), "Folder is not a saved project");
+    let invalid = || crate::i18n::UserError::new("main.error.folderNotSavedProject", "Folder is not a saved project");
+    let bytes = bounded_bytes(path).map_err(|error| {
+        if error.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+            error.context(invalid())
+        } else {
+            error
+        }
+    })?;
+    let raw: serde_json::Value = serde_json::from_slice(&bytes).with_context(invalid)?;
+    ensure!(raw.is_object(), invalid());
     Ok((raw, crate::project_store::fingerprint(&bytes)))
 }
 fn no_follow(options: &mut OpenOptions) {

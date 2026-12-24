@@ -1,5 +1,6 @@
 //! Add an external saved project to the selected native library. Moving is an
 //! explicit filesystem operation, not a copy relabelled as a move.
+use crate::i18n::{self, UserError};
 use anyhow::{Context, Result, ensure};
 use std::{
     fs::{self, File, OpenOptions},
@@ -32,7 +33,7 @@ fn check(cancel: &impl Fn() -> bool) -> Result<()> {
 }
 fn validate(input: &Input, source: &Path) -> Result<String> {
     let bytes = crate::project_store::member_bytes(source, "project.json")?
-        .context("Save the project before adding it to the library")?;
+        .context(UserError::new("main.error.songNotSavedYet", "Save the project before adding it to the library"))?;
     ensure!(
         crate::project_store::fingerprint(&bytes) == input.expected_project,
         "Project changed outside this app. Reopen it before adding it to the library."
@@ -195,7 +196,8 @@ fn execute_with_config(
         warning: None,
     };
     if let Err(error) = run(input, config, cancel, &mut outcome, force_copy) {
-        outcome.warning = Some(format!("{error:#}"));
+        outcome.warning = Some(i18n::error_copy(&error, "projects")
+            .unwrap_or_else(|| format!("{error:#}")));
     }
     outcome
 }
@@ -237,7 +239,7 @@ fn run(
     crate::project_publish::writable_filesystem(&root)?;
     ensure!(
         !source.starts_with(&root),
-        "This project is already in the library"
+        UserError::new("main.error.projectAlreadyInLibrary", "This project is already in the library")
     );
     ensure!(
         !root.starts_with(&source),
@@ -250,11 +252,15 @@ fn run(
     crate::project_publish::recover_locked(&source)?;
     let name = validate(input, &source)?;
     crate::source_jobs::validate_component(std::ffi::OsStr::new(&name))?;
-    let destination = root.join(name);
-    ensure!(
-        fs::symlink_metadata(&destination).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
-        "A project with this name is already in the library"
-    );
+    let destination = root.join(&name);
+    match fs::symlink_metadata(&destination) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(_) => anyhow::bail!(
+            UserError::new("main.error.projectNameAlreadyInLibrary", "A project with this name is already in the library")
+                .with_vars(vec![("name", name)])
+        ),
+        Err(error) => return Err(error.into()),
+    }
     check(cancel)?;
     let _sync_intent = ImportSync::new(
         crate::sync_dirty::Store::new(preferences.to_owned()),

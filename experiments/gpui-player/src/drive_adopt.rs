@@ -458,6 +458,40 @@ fn download_to(
 ) -> Result<Fingerprint> {
     check(cancel)?;
     let expected = listing_hash(file)?;
+    let download_copy = |detail| {
+        crate::i18n::tv(
+            "main.sync.downloadingFile",
+            &[
+                ("dir", dir.into()),
+                ("file", file.name.clone()),
+                ("index", index.to_string()),
+                ("count", count.to_string()),
+                ("detail", detail),
+            ],
+        )
+    };
+    let total = file
+        .size
+        .as_deref()
+        .and_then(|size| size.parse::<u64>().ok())
+        .unwrap_or(0);
+    let format_bytes = |n: f64| {
+        if n < 1024. * 1024. {
+            format!("{:.0} KB", (n / 1024.).round())
+        } else {
+            format!("{:.1} MB", n / (1024. * 1024.))
+        }
+    };
+    let download_bytes = |got, rate| {
+        crate::i18n::tv(
+            "main.sync.downloadBytes",
+            &[
+                ("got", format_bytes(got)),
+                ("total", format_bytes(total as f64)),
+                ("speed", format_bytes(rate)),
+            ],
+        )
+    };
     if file
         .size
         .as_deref()
@@ -482,7 +516,7 @@ fn download_to(
             let got = drive_snapshot::digest(out, cancel)?;
             if file.md5_checksum.as_deref() == Some(&got.md5) {
                 progress(
-                    format!("Checking {dir}/{} · verified {} bytes", file.name, got.size),
+                    download_copy(crate::i18n::t("main.sync.downloadCheck")),
                     0.02 + 0.4 * index as f32 / count.max(1) as f32,
                 );
                 return Ok(got);
@@ -494,10 +528,7 @@ fn download_to(
         let part = partial(out.parent().context("Download destination has no parent")?)?;
         let result = (|| -> Result<Fingerprint> {
             progress(
-                format!(
-                    "Downloading {dir}/{} ({index}/{count}) · attempt {attempt}",
-                    file.name
-                ),
+                download_copy(download_bytes(0., 0.)),
                 0.02 + 0.4 * (index.saturating_sub(1)) as f32 / count.max(1) as f32,
             );
             let started = Instant::now();
@@ -505,37 +536,7 @@ fn download_to(
                 if cancel() {
                     return;
                 }
-                let total = file
-                    .size
-                    .as_deref()
-                    .and_then(|size| size.parse::<u64>().ok())
-                    .unwrap_or(0);
                 let rate = bytes as f64 / started.elapsed().as_secs_f64().max(0.001);
-                let format_bytes = |n: f64| {
-                    if n < 1024. * 1024. {
-                        format!("{:.0} KB", (n / 1024.).round())
-                    } else {
-                        format!("{:.1} MB", n / (1024. * 1024.))
-                    }
-                };
-                let detail = crate::i18n::tv(
-                    "main.sync.downloadBytes",
-                    &[
-                        ("got", format_bytes(bytes as f64)),
-                        ("total", format_bytes(total as f64)),
-                        ("speed", format_bytes(rate)),
-                    ],
-                );
-                let message = crate::i18n::tv(
-                    "main.sync.downloadingFile",
-                    &[
-                        ("dir", dir.into()),
-                        ("file", file.name.clone()),
-                        ("index", index.to_string()),
-                        ("count", count.to_string()),
-                        ("detail", detail),
-                    ],
-                );
                 // Transferred bytes do not grant publication authority. The
                 // following digest and listing checks still gate every file.
                 let fraction = if total > 0 {
@@ -544,7 +545,7 @@ fn download_to(
                     0.
                 };
                 progress(
-                    message,
+                    download_copy(download_bytes(bytes as f64, rate)),
                     0.02 + 0.4
                         * ((index.saturating_sub(1) as f32 + fraction) / count.max(1) as f32),
                 );
@@ -552,7 +553,7 @@ fn download_to(
             check(cancel)?;
             let got = drive_snapshot::digest(&part.path, cancel)?;
             progress(
-                format!("Verifying {dir}/{} · {} bytes", file.name, got.size),
+                download_copy(crate::i18n::t("main.sync.downloadVerify")),
                 0.02 + 0.4 * index as f32 / count.max(1) as f32,
             );
             ensure!(
@@ -591,7 +592,10 @@ fn download_to(
                     return Err(error);
                 }
                 progress(
-                    format!("Retrying {dir}/{} · attempt {}", file.name, attempt + 1),
+                    download_copy(crate::i18n::tv(
+                        "main.sync.downloadRetry",
+                        &[("attempt", (attempt + 1).to_string())],
+                    )),
                     0.02 + 0.4 * (index.saturating_sub(1)) as f32 / count.max(1) as f32,
                 );
                 let deadline = Instant::now() + retry_delay * attempt;
@@ -926,9 +930,10 @@ fn adopt_using(
             remote.patch(&remote_top[index].id, &json!({"name":dir}), cancel)?;
             remote_top[index].name = dir.clone();
         }
-        on_progress(format!("Adding {dir} from phone"), 0.02);
+        on_progress(crate::i18n::tv("main.sync.addingFromPhone", &[("dir", dir.clone())]), 0.02);
         let tmp = root.path.join(stage_name(&remote_top[index].id));
         let mut stage = None;
+        let mut published = false;
         let attempt = (|| -> Result<()> {
             root.verify()?;
             mkdir(&tmp)?;
@@ -1073,6 +1078,7 @@ fn adopt_using(
             check(cancel)?;
             root.verify()?;
             crate::project_library::publish_directory(&tmp, &root.path.join(&dir))?;
+            published = true;
             #[cfg(unix)]
             File::open(&root.path)?.sync_all()?;
             Ok(())
@@ -1087,9 +1093,24 @@ fn adopt_using(
             if error.downcast_ref::<Refused>().is_none() && !local_failure(&error) {
                 return Err(error);
             }
-            result.warnings.push(format!(
-                "{dir}: not taken in from the phone yet: {error}; left on Drive for the next sync."
-            ));
+            if published {
+                result.warnings.push(format!(
+                    "{dir}: local adoption was published, but completion is deferred: {error}"
+                ));
+            } else {
+                crate::diagnostics::event(
+                    "gdrive",
+                    format!("{dir}: phone project adoption deferred: {error:#}"),
+                    crate::diagnostics::Level::Warn,
+                );
+                result.warnings.push(crate::i18n::tv(
+                    "main.sync.downloadDeferred",
+                    &[
+                        ("dir", dir.clone()),
+                        ("reason", crate::i18n::reason(&format!("{error:#}"))),
+                    ],
+                ));
+            }
             continue;
         }
         match finish(remote, &mut remote_top[index], &root, &dir, cancel) {

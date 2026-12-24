@@ -316,8 +316,35 @@ pub fn finish(remote:&Remote,handle:&PublicationHandle,cancel:&impl Fn()->bool,p
         if j.create_folder {remote.owned_folder_with_id(&j.folder.entry.id,&j.project,&j.binding.singz_root,&j.folder.entry.app_properties,cancel)?;}else{observed(remote,&j.folder,cancel)?;}
         if let Some(stems)=&j.stems {if j.create_stems{remote.owned_folder_with_id(&stems.entry.id,"stems",&j.folder.entry.id,&stems.entry.app_properties,cancel)?;}else{observed(remote,stems,cancel)?;}}
         namespace(remote,&j,false,cancel)?;
-        for (index,upload) in j.uploads.iter().enumerate(){if upload.desired.entry.name=="project.json"{accepted_roster(remote,&j,cancel)?;}progress(format!("Uploading {}",upload.desired.entry.name),index as f32/(j.uploads.len().max(1)as f32));put(remote,upload.before.as_ref(),&upload.desired,&payload(handle,&upload.payload)?,cancel)?;}
-        for old in j.trash.clone() {let mut expected=old.clone();expected.trashed=true;let current=remote.metadata(&old.entry.id,cancel)?;if !current.trashed{ensure!(current==old,"Remote trash candidate changed; preserving it");remote.trash(&old.entry.id,cancel)?;}let positive=remote.metadata(&old.entry.id,cancel)?;ensure!(positive==expected,"Exact planned prune has not been positively observed");if !j.pruned.contains(&positive){j.pruned.push(positive);save(handle,&j)?;}}
+        for (index, upload) in j.uploads.iter().enumerate() {
+            if upload.desired.entry.name == "project.json" {
+                accepted_roster(remote, &j, cancel)?;
+            }
+            let file = format!("{}/{}", j.project, upload.desired.entry.name);
+            progress(
+                crate::i18n::tv("main.sync.uploading", &[("file", file)]),
+                index as f32 / j.uploads.len().max(1) as f32,
+            );
+            put(remote, upload.before.as_ref(), &upload.desired, &payload(handle, &upload.payload)?, cancel)?;
+        }
+        for old in j.trash.clone() {
+            let mut expected = old.clone();
+            expected.trashed = true;
+            let current = remote.metadata(&old.entry.id, cancel)?;
+            if !current.trashed {
+                ensure!(current == old, "Remote trash candidate changed; preserving it");
+                let file = format!("{}/{}", j.project, old.entry.name);
+                let fraction = j.uploads.len().saturating_sub(1) as f32 / j.uploads.len().max(1) as f32;
+                progress(crate::i18n::tv("main.sync.removing", &[("file", file)]), fraction);
+                remote.trash(&old.entry.id, cancel)?;
+            }
+            let positive = remote.metadata(&old.entry.id, cancel)?;
+            ensure!(positive == expected, "Exact planned prune has not been positively observed");
+            if !j.pruned.contains(&positive) {
+                j.pruned.push(positive);
+                save(handle, &j)?;
+            }
+        }
         j.phase=Phase::PayloadsVerified;save(handle,&j)?;
     }
     namespace(remote,&j,false,cancel)?;observed(remote,&j.folder,cancel)?;for m in &j.members{observed(remote,m,cancel)?;}

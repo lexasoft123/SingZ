@@ -169,7 +169,20 @@ pub struct Snapshot {
     pub engine_probe_started: Option<Instant>,
     pub result: Option<Output>,
     pub error: Option<String>,
+    pub needs_models_error: bool,
 }
+
+#[derive(Debug)]
+struct BackingVocalPackRequired;
+
+impl std::fmt::Display for BackingVocalPackRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Backing-vocal separation requires the installed splitter pack. Download or reinstall it in AI models.")
+    }
+}
+
+impl std::error::Error for BackingVocalPackRequired {}
+
 enum Request {
     Run(u64, Job),
     Check(u64),
@@ -255,6 +268,7 @@ impl Service {
                 state.label = crate::i18n::t("main.source.preparing");
                 state.percent = 0.;
                 state.error = None;
+                state.needs_models_error = false;
                 state.result = None;
                 let description = match &job {
                     Job::Open(path) => format!("Opening {}", path.display()),
@@ -327,13 +341,18 @@ impl Service {
                             );
                             state.result = Some(result);
                         }
-                        Err(e) => {
-                            crate::diagnostics::event(
-                                "projects",
-                                format!("{e:#}"),
-                                crate::diagnostics::Level::Error,
-                            );
-                            state.error = Some(format!("{e:#}"));
+                        Err(error) => {
+                            state.needs_models_error = error.is::<BackingVocalPackRequired>();
+                            let presented = crate::i18n::error_copy(&error, "projects");
+                            state.error = Some(presented.unwrap_or_else(|| {
+                                let detail = format!("{error:#}");
+                                crate::diagnostics::event("projects", detail.clone(), crate::diagnostics::Level::Error);
+                                if state.needs_models_error {
+                                    crate::i18n::t("main.error.downloadSplitterToSeparateVocals")
+                                } else {
+                                    detail
+                                }
+                            }));
                         }
                     }
                 } else if let Ok(result) = result {
@@ -1162,7 +1181,14 @@ fn stems(
                 };
                 for stem in &STEMS[..6] {
                     let src = from.join(format!("{stem}.wav"));
-                    validate_wav(&src)?;
+                    validate_wav(&src).map_err(|error| {
+                        if onnx && error.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+                            error.context(crate::i18n::UserError::new("main.error.gpuPackNoStemFile", format!("Splitter did not produce {stem}.wav"))
+                                .with_vars(vec![("stem", crate::i18n::t(&format!("stem.{stem}")))]))
+                        } else {
+                            error
+                        }
+                    })?;
                     let dst = dir.join("stems").join(format!("{stem}.wav"));
                     if dst.exists() {
                         fs::remove_file(&dst)?;
@@ -1235,7 +1261,56 @@ fn stems(
             }
         }
     }
-    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("No splitter engine")))
+    let system = matches!(engine, crate::engine_status::ResolvedEngine::System { .. });
+    Err(last_error.map_or_else(|| anyhow::anyhow!("No splitter engine"), |error| splitter_failure(error, system)))
+}
+
+fn splitter_failure(error: anyhow::Error, system: bool) -> anyhow::Error {
+    if error.is::<crate::model_install::CommandLaunch>() {
+        let key = if system { "main.error.couldNotStartDemucs" } else { "main.error.couldNotStartGpuPack" };
+        let message = crate::i18n::reason(&format!("{:#}", error.root_cause()));
+        return error.context(crate::i18n::UserError::new(key, "Splitter could not start")
+            .with_vars(vec![("message", message)]));
+    }
+    if !error.is::<crate::model_install::CommandExit>() {
+        return error;
+    }
+    // Match engine diagnostics before translating, in the same order as Electron.
+    static ERRORS: std::sync::OnceLock<regex::RegexSet> = std::sync::OnceLock::new();
+    const PATTERNS: [(&str, &str); 8] = [
+        ("8007000E|Not enough memory resources", "main.error.gpuOutOfMemory"),
+        ("887A0006|887A0007|DEVICE_HUNG|DEVICE_RESET", "main.error.gpuDriverHung"),
+        ("887A0005|DXGI_ERROR_DEVICE_REMOVED|device.{0,10}removed|DmlExecutionProvider", "main.error.gpuDeviceRemoved"),
+        ("HF_HUB_OFFLINE|LocalEntryNotFound|Cannot find the requested files", "main.error.splitterMissingModel"),
+        ("TorchCodec is required|No module named 'torchcodec'", "main.error.demucsNeedsTorchCodec"),
+        ("ModuleNotFoundError|No module named", "main.error.demucsBrokenInstall"),
+        ("ffmpeg|torchaudio.*backend|Could not load|soundfile", "main.error.couldNotReadAudioFile"),
+        ("out of memory|MemoryError|bad_alloc", "main.error.splitterOutOfMemory"),
+    ];
+    let labels = ERRORS.get_or_init(|| {
+        regex::RegexSetBuilder::new(PATTERNS.map(|(pattern, _)| pattern))
+            .case_insensitive(true)
+            .build().unwrap()
+    });
+    let detail = error.to_string().replace('\0', "");
+    let copy = labels.matches(&detail).into_iter()
+        .find(|&index| !(4..=6).contains(&index) || (system && cfg!(target_os = "macos")))
+        .map_or_else(|| crate::i18n::UserError::new("main.error.separationFailed", "Separation failed")
+            .with_vars(vec![("tail", crate::i18n::reason(&failure_tail(&detail)))]),
+            |index| crate::i18n::UserError::new(PATTERNS[index].1, "Separation failed"));
+    error.context(copy)
+}
+/// Electron's choice: the last three lines, at most 400 characters.
+fn failure_tail(detail: &str) -> String {
+    let lines: Vec<_> = detail.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    lines[lines.len().saturating_sub(3)..].join(" — ").chars().take(400).collect()
+}
+#[cfg(test)]
+#[test]
+fn unknown_splitter_failures_show_their_own_last_lines() {
+    assert_eq!(failure_tail("one\n\n two \nthree\nfour\n"), "two — three — four");
+    assert_eq!(failure_tail(&"я".repeat(500)).chars().count(), 400);
+    assert_eq!(crate::i18n::reason(&failure_tail(" \n")), crate::i18n::t("main.error.unknownError"));
 }
 fn validate_wav(path: &Path) -> Result<()> {
     let mut b = [0u8; 12];
@@ -1641,7 +1716,7 @@ fn execute_with_engine(
             }
             ensure!(path.extension().and_then(|s| s.to_str()).is_some_and(|ext|
                 ["mp3", "wav", "flac", "m4a", "aac", "ogg", "oga", "opus", "aif", "aiff"].iter().any(|e| ext.eq_ignore_ascii_case(e))),
-                "Choose an audio file or a SingZ project");
+                crate::i18n::unsupported_audio_file(&path, "main.error.cantUseFileDrop", "Choose an audio file or a SingZ project"));
             if path
                 .parent()
                 .is_some_and(|p| p.join("project.json").is_file())
@@ -1704,7 +1779,7 @@ fn execute_with_engine(
                     "mp3", "wav", "flac", "m4a", "aac", "ogg", "oga", "opus", "aif", "aiff"
                 ]
                 .contains(&ext.as_str()),
-                "Choose an audio file or a SingZ project"
+                crate::i18n::unsupported_audio_file(&path, "main.error.cantUseFileDrop", "Choose an audio file or a SingZ project")
             );
             progress(&reading_song(&path), 0.);
             let song = format!("song.{ext}");
@@ -1765,7 +1840,7 @@ fn execute_with_engine(
             if mode != Mode::Stems || require_vocals {
                 ensure!(
                     crate::engine_status::validated_pack(config),
-                    "Backing-vocal separation requires the installed splitter pack. Download or reinstall it in AI models."
+                    BackingVocalPackRequired
                 );
             }
             progress(&crate::i18n::t("library.splitWorkflow.preparingAudio"), 0.);

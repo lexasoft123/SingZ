@@ -91,7 +91,10 @@ impl Player {
             let ids=self.lyrics_sidebar_needs.iter().map(|n|n.id.clone()).collect();
             match service.download(Some(ids)){
                 Ok(())=>self.lyrics_sidebar_download_started=true,
-                Err(e)=>{self.lyrics_sidebar_download_waiting=false;self.lyrics_sidebar.update(cx,|s,cx|s.failure(e.to_string(),cx));},
+                Err(e)=>{self.lyrics_sidebar_download_waiting=false;
+                    let message = crate::i18n::error_copy(&e, "models").unwrap_or_else(|| e.to_string());
+                    self.lyrics_sidebar.update(cx,|s,cx|s.failure(message,cx));
+                },
             }
             return;
         }
@@ -100,7 +103,11 @@ impl Player {
             self.lyrics_sidebar.update(cx,|s,cx|s.loading(Some(lyrics_sidebar::Progress{stage:"downloading-model".into(),percent}),cx));return;
         }
         self.lyrics_sidebar_download_waiting=false;
-        if let Some(error)=&status.error{self.lyrics_sidebar.update(cx,|s,cx|s.failure(error.clone(),cx));}
+        if let Some(error)=&status.error{
+            let precise = self.lyrics_sidebar_needs.iter().any(|need| need.id == "aligner");
+            let message = lyrics_align::model_download_error(precise, error.clone());
+            self.lyrics_sidebar.update(cx,|s,cx|s.failure(message,cx));
+        }
         else{self.start_sidebar_lyrics(self.lyrics_sidebar_intent,cx);}
     }
     pub(super) fn flush_sidebar_after(&mut self,cx:&mut Context<Self>){

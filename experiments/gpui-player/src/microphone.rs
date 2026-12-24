@@ -190,18 +190,20 @@ impl View {
         ensure!(v["protocol"] == 1, "Unsupported native input protocol");
         if v["ok"] != true {
             let permission = v["permission"].as_str().unwrap_or("");
+            let error = if cfg!(target_os = "macos") && matches!(permission, "denied" | "restricted") {
+                crate::diagnostics::event("audio", native_capture_error(v), crate::diagnostics::Level::Warn);
+                crate::i18n::t("main.error.micAccessBlocked")
+            } else {
+                v["error"].as_str().map(str::to_owned)
+                    .unwrap_or_else(|| crate::i18n::t("microphone.error.nativeInput"))
+            };
             return Ok(Self {
                 phase: if matches!(permission, "required" | "denied" | "restricted" | "timeout") {
                     Phase::Permission
                 } else {
                     Phase::Error
                 },
-                error: Some(
-                    v["error"]
-                        .as_str()
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| crate::i18n::t("microphone.error.nativeInput")),
-                ),
+                error: Some(error),
                 ..Self::default()
             });
         }

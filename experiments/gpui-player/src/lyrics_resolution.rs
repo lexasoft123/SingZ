@@ -39,7 +39,7 @@ impl Operations for Native<'_> {
     fn lookup(&self,meta:&lrclib::TrackMeta,cancel:&dyn Fn()->bool)->std::result::Result<lrclib::Lookup,Failure>{self.0.lookup(meta,&||cancel()).map_err(failed)}
     fn candidate(&self,id:u64,duration:f64,cancel:&dyn Fn()->bool)->std::result::Result<Option<lrclib::Hit>,Failure>{self.0.by_id(id,duration,&||cancel()).map_err(failed)}
     fn align(&self,p:&Project,lines:Vec<Line>,tier:Tier,cancel:&dyn Fn()->bool,progress:&dyn Fn(Progress))->std::result::Result<lyrics_align::Output,Failure>{
-        let input=lyrics_align::capture(p,lines,p.pitch.duration as f64,tier).map_err(failed)?;
+        let input=lyrics_align::capture(p,lines,p.pitch.duration as f64,tier).map_err(lyrics_align::failure)?;
         lyrics_align::run(&input,&||cancel(),&|p|progress(p))
     }
     fn transcribe(&self,p:&Project,cancel:&dyn Fn()->bool,progress:&dyn Fn(Progress))->std::result::Result<lyrics_align::Transcription,Failure>{lyrics_align::transcribe(p,p.pitch.duration as f64,&||cancel(),&|p|progress(p))}
@@ -109,7 +109,7 @@ fn resolve_inner(project:&Project,previous:Option<&Value>,mut intent:Intent,meta
     }
     if let Intent::Candidate(id)=intent{
         let selected=ops.candidate(id,project.pitch.duration as f64,cancel)?;active(cancel)?;
-        return hit(previous,selected.ok_or_else(||failed("This entry has no usable synced lyrics."))?);
+        return hit(previous,selected.ok_or_else(||failed(crate::i18n::t("main.error.entryNoUsableSyncedLyrics")))?);
     }
     let align=matches!(intent,Intent::Align|Intent::Precise)&&cache.as_ref().is_some_and(|r|r["source"]!="whisper");
     if matches!(intent,Intent::Align|Intent::Precise)&&!align{intent=Intent::Auto;}

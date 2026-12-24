@@ -171,7 +171,10 @@ fn rename_using_authorized(
             error.kind(),
             std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::DirectoryNotEmpty
         ) {
-            anyhow::bail!("A project called “{name}” already exists.");
+            anyhow::bail!(crate::i18n::UserError::new(
+                "main.error.projectNameExists",
+                format!("A project called “{name}” already exists."),
+            ).with_vars(vec![("name", name)]));
         }
         return Err(error).context(crate::project_publish::publish_error(&next));
     }

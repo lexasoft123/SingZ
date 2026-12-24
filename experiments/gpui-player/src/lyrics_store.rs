@@ -45,7 +45,8 @@ pub fn edited_value(
     let rows = lines
         .as_array()
         .context("Edited lyric lines must be an array")?;
-    ensure!(!rows.is_empty(), "No lyric lines to save");
+    let no_lines = || crate::i18n::UserError::new("main.error.noLinesToSave", "No lyric lines to save");
+    ensure!(!rows.is_empty(), no_lines());
     ensure!(rows.len() <= 10_000, "Too many lyric lines");
     ensure!(
         rows.iter().all(|line| line["text"]
@@ -94,7 +95,7 @@ pub fn edited_value(
     } else {
         raw.as_object_mut().unwrap().remove("credit");
     }
-    let document = crate::project_lyrics::from_value(&raw)?.context("No lyric lines to save")?;
+    let document = crate::project_lyrics::from_value(&raw)?.with_context(no_lines)?;
     ensure!(
         document.lines.len() == rows.len(),
         "Edited lyric lines could not be preserved"
@@ -158,7 +159,7 @@ pub(crate) fn backup_before_replace_locked(dir:&Path, expected:Option<&str>, inc
         let raw=serde_json::from_slice::<Value>(&bytes).ok();
         let unreadable=raw.as_ref().and_then(|value|crate::project_lyrics::from_value(value).ok().flatten()).is_none();
         if unreadable||(include_edited&&raw.as_ref().is_some_and(|value|value["source"]=="edited")) {
-            backup_bytes(dir,&bytes).context(crate::i18n::t("lyrics.editor.backupFailed"))?;
+            backup_bytes(dir,&bytes).context(crate::i18n::UserError::new("lyrics.editor.backupFailed", "Could not back up the existing lyrics"))?;
         }
     }
     Ok(())

@@ -153,7 +153,8 @@ impl Service {
                         refresh(&config, &mut state);
                         if let Err(error) = result {
                             if generation.load(Ordering::Acquire) == id {
-                                state.error = Some(error.to_string());
+                                state.error = Some(crate::i18n::error_copy(&error, "models")
+                                    .unwrap_or_else(|| error.to_string()));
                             }
                         }
                         publish(&mut state, &output);
@@ -183,7 +184,7 @@ impl Service {
             self.busy
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok(),
-            "A model download is already running"
+            crate::i18n::UserError::new("main.error.modelDownloadAlreadyRunning", "A model download is already running")
         );
         let id = self.serial.fetch_add(1, Ordering::AcqRel) + 1;
         if self.requests.try_send(Request::Download(id, ids)).is_err() {

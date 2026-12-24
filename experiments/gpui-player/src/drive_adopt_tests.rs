@@ -285,7 +285,7 @@ fn listing_hash_mismatch_refuses_after_document_only_without_downloading_song() 
 fn source_contract_requires_original_song_even_for_native_playable_stem_only() {
     let f = Fixture::new();
     let fake = Fake::default();
-    let (phone, _) = install(&fake, "Song", "phone");
+    let (phone, doc) = install(&fake, "Song", "phone");
     fake.0
         .lock()
         .unwrap()
@@ -295,7 +295,23 @@ fn source_contract_requires_original_song_even_for_native_playable_stem_only() {
         .retain(|e| e.name != "original.wav");
     let result = f.run(&fake, &mut vec![phone]).unwrap();
     assert!(result.adopted.is_empty());
-    assert!(result.warnings[0].contains("song file"));
+    let doc = serde_json::from_slice(&doc).unwrap();
+    let state = fake.0.lock().unwrap();
+    let vocal = listing_hash(&state.children["stems-phone"][0]).unwrap().unwrap();
+    let listed = HashMap::from([("stems/vocals.flac".into(), vocal)]);
+    let refusal = check_adoptable(&doc, &listed).unwrap_err();
+    assert!(refusal.to_string().contains("song file"));
+    assert!(state.calls.contains(&Call::Get("doc-phone".into())));
+    assert!(!state.calls.contains(&Call::Get("vocal-phone".into())));
+    assert_eq!(result.warnings, [deferred_song_warning(refusal)]);
+    assert!(!f.0.join("Song").exists());
+}
+
+fn deferred_song_warning(refusal: anyhow::Error) -> String {
+    crate::i18n::tv("main.sync.downloadDeferred", &[
+        ("dir", "Song".into()),
+        ("reason", refusal.to_string()),
+    ])
 }
 #[test]
 fn retry_integrity_failure_three_attempts_retains_verified_files_for_resume() {
@@ -381,7 +397,8 @@ fn cancellation_retains_verified_files_and_resume_reuses_them() {
         &mut top,
         &|| cancelled.load(Ordering::Acquire),
         &|message, _| {
-            if message.starts_with("Verifying Song/original.wav") {
+            if message.starts_with("Song · original.wav · ")
+                && message.ends_with(&crate::i18n::t("main.sync.downloadVerify")) {
                 cancelled.store(true, Ordering::Release);
             }
         },
@@ -464,7 +481,8 @@ fn destination_appearing_before_publish_is_never_overwritten() {
         &mut top,
         &|| false,
         &|message, _| {
-            if message.starts_with("Verifying Song/vocals.flac") {
+            if message.starts_with("Song · vocals.flac · ")
+                && message.ends_with(&crate::i18n::t("main.sync.downloadVerify")) {
                 fs::create_dir(f.0.join("Song")).unwrap();
                 fs::write(f.0.join("Song/sentinel"), b"foreign").unwrap();
             }
@@ -506,7 +524,11 @@ fn case_colliding_remote_files_are_refused_before_media_publication() {
         .push(entry("ORIGINAL.WAV", "other-song", b"other"));
     let result = f.run(&fake, &mut vec![phone]).unwrap();
     assert!(result.adopted.is_empty());
-    assert!(result.warnings[0].contains("ambiguous"));
+    let state = fake.0.lock().unwrap();
+    let refusal = safe_files(&state.children["phone"]).unwrap_err();
+    assert!(refusal.to_string().contains("ambiguous"));
+    assert!(!state.calls.iter().any(|call| matches!(call, Call::Get(_))));
+    assert_eq!(result.warnings, [deferred_song_warning(refusal)]);
     assert!(!f.0.join("Song").exists());
 }
 #[cfg(unix)]

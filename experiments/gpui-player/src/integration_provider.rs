@@ -77,7 +77,7 @@ impl ProviderState {
             availability.require_available(provider)?;
             // Discovery may wait for a native probe. Do it before the short
             // commit gate, then recheck every owner and generation at commit.
-            let inventory=crate::audio_devices::inventory_with_provider(alive,provider).map_err(|e|format!("{e:#}"));
+            let inventory=crate::audio_devices::inventory_with_provider(alive,provider).map_err(crate::audio_devices::inventory_error);
             let renderer_fence=self.renderer.clone();let pending=self.pending.clone();let retired=self.retired.clone();
             let valid=||!owner_busy.load(Ordering::Acquire)&&alive.load(Ordering::Acquire)&&epoch==latest.load(Ordering::Acquire)&&renderer==renderer_fence.load(Ordering::Acquire)
                 &&can_change(true,connection,training,intent.load(Ordering::Acquire),pending.load(Ordering::Acquire),retired.load(Ordering::Acquire)==0,renderer);
@@ -101,7 +101,8 @@ impl ProviderState {
             if let Some(error)=inventory_error {anyhow::bail!("Audio provider selected, but device refresh failed: {error}");}
             Ok(())
         })();
-        self.snapshot.request=request;self.snapshot.error=result.err().map(|e|format!("{e:#}"));
+        self.snapshot.request=request;self.snapshot.error=result.err().map(|e|
+            crate::i18n::error_copy(&e, "audio").unwrap_or_else(|| format!("{e:#}")));
         self.snapshot.epoch=latest.load(Ordering::Acquire);self.snapshot.renderer_revision=self.renderer.load(Ordering::Acquire);
         self.snapshot.can_change=can_change(cfg!(windows),connection,training,intent.load(Ordering::Acquire),self.pending.load(Ordering::Acquire),self.retired.load(Ordering::Acquire)==0,self.snapshot.renderer_revision)&&self.snapshot.availability.is_some()&&!self.reserved.load(Ordering::Acquire);
         self.snapshot.revision+=1;transaction_reserved.load(Ordering::Acquire)

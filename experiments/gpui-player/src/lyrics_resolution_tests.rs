@@ -637,9 +637,9 @@ fn unavailable_models_propagate_exact_consent_information_without_replacing_lyri
     transcribe
         .transcribed
         .borrow_mut()
-        .push_back(Err(Failure::NeedsEngine(vec!["llama-server".into()])));
+        .push_back(Err(Failure::NeedsEngine(vec![crate::lyrics_align::Engine::Speech])));
     assert!(
-        matches!(run_policy(&project,None,Intent::Auto,&transcribe),Err(Failure::NeedsEngine(engines)) if engines==["llama-server"])
+        matches!(run_policy(&project,None,Intent::Auto,&transcribe),Err(Failure::NeedsEngine(engines)) if engines==[crate::lyrics_align::Engine::Speech])
     );
     assert!(!fixture.0.join("lyrics.json").exists());
     Ok(())

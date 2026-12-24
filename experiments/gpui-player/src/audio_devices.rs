@@ -194,9 +194,15 @@ fn helper_json(alive: &Arc<AtomicBool>,args:&[String]) -> Result<Value> {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000);
     }
-    let mut child = command
-        .spawn()
-        .context("Cannot start native audio inventory")?;
+    let mut child = command.spawn().map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            anyhow::Error::from(error).context(crate::i18n::UserError::new(
+                "main.error.nativeAudioHostUnavailable", "Cannot start native audio inventory",
+            ))
+        } else {
+            anyhow::Error::from(error).context("Cannot start native audio inventory")
+        }
+    })?;
     let stdout = child.stdout.take().context("Missing inventory stdout")?;
     let (tx, rx) = mpsc::sync_channel(1);
     let reader = thread::spawn(move || {
@@ -251,9 +257,16 @@ fn native_inventory(alive:&Arc<AtomicBool>,selected:Provider,windows:bool)->Resu
     if windows {ensure!(matches!(selected,Provider::Wasapi|Provider::Asio),"Invalid Windows playback provider");args.extend(["--provider".into(),selected.as_str().into()]);}
     args.push("--devices".into());
     let raw=helper_json(alive,&args)?;verify_provider_receipt(&raw,selected)?;
-    let inventory=Inventory::parse(&raw)?;
+    let inventory = Inventory::parse(&raw).context(crate::i18n::UserError::new(
+        "main.error.nativeAudioHostInvalidInventory", "Invalid native device inventory",
+    ))?;
     if windows {validate_output_uid(selected,&inventory.default_output,true)?;for device in &inventory.devices {if device.outputs>0 {validate_output_uid(selected,&device.uid,true)?;}}}
     Ok(inventory)
+}
+pub(crate) fn inventory_error(error: anyhow::Error) -> String {
+    crate::i18n::error_copy(&error, "audio").unwrap_or_else(|| {
+        crate::i18n::operation_error("audio", "main.error.nativeAudioHostInventoryFailed", "message", format!("{error:#}"))
+    })
 }
 pub fn inventory_with_provider(alive:&Arc<AtomicBool>,selected:Provider)->Result<Inventory> {
     if cfg!(windows) {

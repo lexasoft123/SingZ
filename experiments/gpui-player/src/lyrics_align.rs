@@ -49,7 +49,7 @@ pub struct NeedModel {
 pub struct Capabilities {
     pub can_align: bool,
     pub can_precise: bool,
-    pub missing_engines: Vec<String>,
+    pub missing_engines: Vec<Engine>,
     pub precise_flavor: Flavor,
 }
 #[derive(Clone, Debug, Serialize)]
@@ -77,7 +77,7 @@ pub struct Transcription {
 pub enum Failure {
     Cancelled,
     NeedsModel(Vec<NeedModel>),
-    NeedsEngine(Vec<String>),
+    NeedsEngine(Vec<Engine>),
     Error(String),
 }
 impl std::fmt::Display for Failure {
@@ -85,12 +85,51 @@ impl std::fmt::Display for Failure {
         match self {
             Self::Cancelled => f.write_str(&crate::i18n::t("lyrics.align.cancelled")),
             Self::NeedsModel(_) => f.write_str(&crate::i18n::t("lyrics.align.modelsMissing")),
-            Self::NeedsEngine(m) => write!(f, "Missing alignment runtime: {}", m.join(", ")),
+            Self::NeedsEngine(missing) => {
+                let key = match missing.as_slice() {
+                    [Engine::Speech] => "main.error.llamaServerMissing",
+                    [Engine::WordAligner] => "main.error.wordAlignerMissing",
+                    [Engine::Splitter] => "main.error.preciseNeedsPack",
+                    _ => "main.error.lyricsEngineMissing",
+                };
+                f.write_str(&crate::i18n::t(key))
+            }
             Self::Error(e) => f.write_str(e),
         }
     }
 }
 impl std::error::Error for Failure {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum Engine {
+    #[serde(rename = "llama-server")]
+    Speech,
+    #[serde(rename = "crispasr")]
+    WordAligner,
+    #[serde(rename = "stem splitter Python")]
+    Splitter,
+}
+
+use crate::i18n::{self, UserError};
+
+pub(crate) fn failure(error: anyhow::Error) -> Failure {
+    Failure::Error(i18n::error_copy(&error, "lyrics").unwrap_or_else(|| format!("{error:#}")))
+}
+
+fn runtime_failure(error: anyhow::Error, key: &str) -> Failure {
+    Failure::Error(i18n::error_copy(&error, "lyrics").unwrap_or_else(|| {
+        i18n::operation_error("lyrics", key, "message", format!("{error:#}"))
+    }))
+}
+
+pub(crate) fn model_download_error(precise: bool, error: String) -> String {
+    let key = if precise {
+        "main.error.couldNotDownloadAlignerModel"
+    } else {
+        "main.error.couldNotDownloadSpeechModel"
+    };
+    i18n::operation_error("lyrics", key, "message", error)
+}
 #[derive(Clone)]
 pub struct Inputs {
     root: PathBuf,
@@ -126,16 +165,17 @@ fn capture_inner(
         duration.is_finite() && duration > 0. && duration <= 43200.,
         "Invalid alignment duration"
     );
-    ensure!(
-        (transcription || !draft.is_empty()) && draft.len() <= 10000,
-        "No lines to align or too many draft rows"
-    );
+    ensure!(transcription || !draft.is_empty(), UserError::new("main.error.noLinesToAlign", "No lines to align"));
+    ensure!(draft.len() <= 10000, "Too many draft rows to align");
     let root = project.dir.canonicalize()?;
     let vocals = project
         .lanes
         .iter()
         .find(|(i, _)| *i == 0)
-        .context("Split the song into vocal stems before aligning lyrics")?
+        .with_context(|| UserError::new(
+            if transcription { "main.error.splitFirstLyrics" } else { "main.error.splitFirstAlign" },
+            "Split the song into vocal stems before aligning lyrics",
+        ))?
         .1
         .canonicalize()?;
     let before = stamp(&vocals)?;
@@ -183,7 +223,7 @@ fn capture_inner(
         "Draft is too large for alignment"
     );
     draft.retain(|l| !l.text.is_empty());
-    ensure!(transcription || !draft.is_empty(), "No lines to align");
+    ensure!(transcription || !draft.is_empty(), UserError::new("main.error.noLinesToAlign", "No lines to align"));
     draft.sort_by(|a, b| a.start.total_cmp(&b.start));
     let original = project.raw["songFile"].as_str().and_then(|name| {
         let path = root.join(name).canonicalize().ok()?;
@@ -269,12 +309,12 @@ fn capability_for(config: &Config) -> Capabilities {
     )
     .is_none()
     {
-        missing.push("llama-server".into());
+        missing.push(Engine::Speech);
     }
     if crate::engine_status::resolve_bundled_engine(gated_env!("SINGZ_CRISPASR"), "crispasr")
         .is_none()
     {
-        missing.push("crispasr".into());
+        missing.push(Engine::WordAligner);
     }
     Capabilities {
         can_align: missing.is_empty(),
@@ -343,7 +383,11 @@ pub fn run(
     match result {
         Ok(v) => Ok(v),
         Err(_) if cancel() => Err(Failure::Cancelled),
-        Err(e) => Err(Failure::Error(format!("{e:#}"))),
+        Err(error) => Err(runtime_failure(error, if input.tier == Tier::Precise {
+            "main.error.preciseAlignmentFailed"
+        } else {
+            "main.error.alignmentFailed"
+        })),
     }
 }
 fn preflight(input: &Inputs, cancel: &impl Fn() -> bool) -> std::result::Result<(), Failure> {
@@ -351,11 +395,14 @@ fn preflight(input: &Inputs, cancel: &impl Fn() -> bool) -> std::result::Result<
         return Err(Failure::Cancelled);
     }
     let caps = capability_for(&input.config);
-    if input.tier == Tier::Align && !caps.can_align {
-        return Err(Failure::NeedsEngine(caps.missing_engines));
-    }
-    if input.tier == Tier::Precise && !caps.can_precise {
-        return Err(Failure::NeedsEngine(vec!["stem splitter Python".into()]));
+    let missing_engines = match (input.tier, caps.can_align, caps.can_precise) {
+        (Tier::Align, false, _) => Some(caps.missing_engines),
+        (Tier::Precise, _, false) => Some(vec![Engine::Splitter]),
+        _ => None,
+    };
+    if let Some(missing) = missing_engines {
+        crate::diagnostics::event("lyrics", format!("Missing alignment runtime: {missing:?}"), crate::diagnostics::Level::Error);
+        return Err(Failure::NeedsEngine(missing));
     }
     let missing = needed(&input.config, input.tier);
     if !missing.is_empty() {
@@ -375,7 +422,7 @@ pub fn transcribe(
         return Err(Failure::Cancelled);
     }
     let input =
-        capture_transcription(project, duration).map_err(|e| Failure::Error(format!("{e:#}")))?;
+        capture_transcription(project, duration).map_err(failure)?;
     run_transcription(&input, cancel, progress)
 }
 fn run_transcription(
@@ -387,7 +434,7 @@ fn run_transcription(
     match transcribe_inner(input, cancel, progress) {
         Ok(output) => Ok(output),
         Err(_) if cancel() => Err(Failure::Cancelled),
-        Err(error) => Err(Failure::Error(format!("{error:#}"))),
+        Err(error) => Err(runtime_failure(error, "main.error.transcriptionFailed")),
     }
 }
 fn transcribe_inner(
@@ -403,7 +450,7 @@ fn transcribe_inner(
     let (pcm, frames) = prepare_pcm(&work, &scratch, cancel)?;
     let (env, p90) = level_envelope(&pcm, frames, cancel)?;
     let chunks = plan_chunks(&env, p90);
-    ensure!(!chunks.is_empty(), "{}", crate::i18n::t("lyrics.state.noWordsDetected"));
+    ensure!(!chunks.is_empty(), UserError::new("main.error.noSingingFound", "No singing was found in the vocal stem"));
     let mut warnings = vec![];
     let (texts, cached_heard) = hear_chunks(
         &work,
@@ -420,8 +467,7 @@ fn transcribe_inner(
     work.draft = domain::lines_from_chunks(&texts);
     ensure!(
         !work.draft.is_empty(),
-        "{}",
-        crate::i18n::t("lyrics.state.noWordsDetected")
+        UserError::new("lyrics.state.noWordsDetected", "No words were detected in the vocals")
     );
     // The source first tries an already installed CTC model; it never prompts
     // for an optional aligner merely to time newly transcribed words.
@@ -444,7 +490,7 @@ fn transcribe_inner(
                 gated_env!("SINGZ_CRISPASR"),
                 "crispasr",
             )
-            .context("Word aligner is missing")?;
+            .context(UserError::new("main.error.wordAlignerMissing", "Word aligner is missing"))?;
             let mut warnings = vec![];
             let placed = place_chunks(
                 &work,
@@ -533,7 +579,7 @@ where
     ensure!(!cancel(), "Alignment cancelled");
     ensure!(
         !placed.is_empty(),
-        "Could not time the transcribed words against the vocals"
+        UserError::new("main.error.couldNotTimeTranscribedWords", "Could not time the transcribed words against the vocals")
     );
     let lines = domain::retime(reference, &placed, duration);
     ensure!(!cancel(), "Alignment cancelled");
@@ -1059,12 +1105,29 @@ fn curl(url: &str, data: Option<&Path>, cancel: &impl Fn() -> bool) -> Result<Ve
             .arg(format!("@{}", data.to_string_lossy()));
     }
     cmd.arg(url);
-    command(
+    let response = command(
         cmd,
         Duration::from_secs(if data.is_some() { 610 } else { 4 }),
         cancel,
         &|_| {},
-    )
+    );
+    if data.is_none() {
+        return response;
+    }
+    response.map_err(|error| {
+        // curl's fail-on-HTTP diagnostic carries the numeric response code.
+        // Keep connection errors, cancellations and timeouts on their own path.
+        static HTTP: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+        let detail = error.to_string();
+        let status = HTTP.get_or_init(|| regex::Regex::new(r"curl: \(22\) The requested URL returned error: ([45]\d{2})\b").unwrap())
+            .captures(&detail)
+            .map(|captures| captures[1].to_owned());
+        match status {
+            Some(status) => error.context(UserError::new("main.error.llamaServerHttpError", "llama-server rejected the transcription request")
+                .with_vars(vec![("status", status)])),
+            None => error,
+        }
+    })
 }
 struct Server {
     running: Running,
@@ -1077,7 +1140,7 @@ impl Server {
             gated_env!("SINGZ_LLAMA_SERVER"),
             "llama-server",
         )
-        .context("llama-server is missing")?;
+        .context(UserError::new("main.error.llamaServerMissing", "llama-server is missing"))?;
         let mut cmd = crate::engine_status::offline_engine_command(exe);
         cmd.arg("-m")
             .arg(input.config.models.join(ASR))
@@ -1102,15 +1165,18 @@ impl Server {
         loop {
             input.check(cancel)?;
             if let Some(status) = server.running.child.try_wait()? {
-                anyhow::bail!("llama-server stopped ({status}): {}", server.running.tail());
+                anyhow::bail!(UserError::new(
+                    "main.error.llamaServerStopped",
+                    format!("llama-server stopped ({status}): {}", server.running.tail()),
+                ));
             }
             if curl(&format!("http://127.0.0.1:{port}/health"), None, cancel).is_ok() {
                 return Ok(server);
             }
             ensure!(
                 Instant::now() < deadline,
-                "llama-server did not become ready: {}",
-                server.running.tail()
+                UserError::new("main.error.llamaServerNotReadyInTime",
+                    format!("llama-server did not become ready: {}", server.running.tail()))
             );
             thread::sleep(Duration::from_millis(100));
         }
@@ -1479,7 +1545,7 @@ fn fast(
 ) -> Result<Output> {
     let (env, p90) = level_envelope(pcm, frames, cancel)?;
     let chunks = plan_chunks(&env, p90);
-    ensure!(!chunks.is_empty(), "No singing was found in the vocal stem");
+    ensure!(!chunks.is_empty(), UserError::new("main.error.noSingingFound", "No singing was found in the vocal stem"));
     let code = domain::guess_language(&input.draft);
     let language = qwen_language(code);
     let mut warnings = vec![];
@@ -1503,7 +1569,7 @@ fn fast(
     let ref_count = input.draft.iter().map(|l| l.words.len()).sum();
     ensure!(
         domain::transcription_usable(&heard, ref_count),
-        "Could not make out enough of the vocals to check these lyrics"
+        UserError::new("main.error.couldNotMakeOutVocals", "Could not make out enough of the vocals to check these lyrics")
     );
     let judged = domain::align_to_transcription_cancellable(
         &input.draft,
@@ -1546,7 +1612,7 @@ fn fast(
     let assigned = domain::assign_words_to_chunks(flat.len(), &anchor_chunk);
     let runtime =
         crate::engine_status::resolve_bundled_engine(gated_env!("SINGZ_CRISPASR"), "crispasr")
-            .context("Word aligner is missing")?;
+            .context(UserError::new("main.error.wordAlignerMissing", "Word aligner is missing"))?;
     let bad_lines: HashSet<_> = judged.check.bad_lines.iter().copied().collect();
     let placed = place_chunks(
         input,
@@ -1567,7 +1633,7 @@ fn fast(
     )?;
     ensure!(
         !placed.is_empty(),
-        "Could not time the lyric words against the vocals"
+        UserError::new("main.error.couldNotTimeWords", "Could not time the lyric words against the vocals")
     );
     let lines = domain::retime(&input.draft, &placed, input.duration);
     let timed: HashSet<_> = placed.iter().map(|a| a.li).collect();

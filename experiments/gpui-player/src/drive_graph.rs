@@ -376,7 +376,10 @@ pub fn validate(bytes: &[u8], expected_format: u64) -> Result<()> {
     let format = envelope["format"].as_f64().unwrap() as u64;
     ensure!(
         format == expected_format,
-        "invalid-envelope: graph format differs from project reference"
+        crate::i18n::UserError::new(
+            "main.error.graphUnsupportedFormat",
+            "invalid-envelope: graph format differs from project reference"
+        )
     );
     if format > GRAPH_DOCUMENT_FORMAT {
         return Ok(());
@@ -467,6 +470,15 @@ pub fn validate(bytes: &[u8], expected_format: u64) -> Result<()> {
     Ok(())
 }
 
+pub fn invalid_document(error: anyhow::Error) -> anyhow::Error {
+    if error.is::<crate::i18n::UserError>() {
+        return error;
+    }
+    let message = crate::i18n::reason(&format!("{error:#}"));
+    error.context(crate::i18n::UserError::new("main.error.graphInvalid", "Invalid saved graph document")
+        .with_vars(vec![("message", message)]))
+}
+
 /// Private helper wire projection, never a replacement for graph.json. Native
 /// materialization still owns topology, lane binding and processor admission.
 pub fn playback_projection(bytes: &[u8]) -> Result<String> {
@@ -482,7 +494,7 @@ pub fn playback_projection(bytes: &[u8]) -> Result<String> {
         );
         Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
     }
-    validate(bytes, 1)?;
+    validate(bytes, GRAPH_DOCUMENT_FORMAT).map_err(invalid_document)?;
     let raw = project(bytes, Scope::Envelope)?;
     let nodes = raw["nodes"].as_array().unwrap();
     let edges = raw["connections"].as_array().unwrap();

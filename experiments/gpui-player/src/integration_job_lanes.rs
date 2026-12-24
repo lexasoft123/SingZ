@@ -414,7 +414,7 @@ fn run(requests: Receiver<Job>, dispatcher: Sender, context: Context) {
                     );
                     Ok(project)
                 })()
-                .map_err(|e| format!("{e:#}"));
+                .map_err(|e| crate::i18n::error_copy(&e, "projects").unwrap_or_else(|| format!("{e:#}")));
                 let _ = events.send(Event::PublicationRead(epoch, serial, result));
             }
             Request::Catalog(serial, catalog_intent) => {
@@ -504,7 +504,7 @@ fn run(requests: Receiver<Job>, dispatcher: Sender, context: Context) {
                 let token = provider_selected.load(Ordering::Acquire);
                 let selected = crate::audio_devices::Provider::from_code(token);
                 let result = crate::audio_devices::inventory_with_provider(&alive, selected)
-                    .map_err(|e| format!("{e:#}"));
+                    .map_err(crate::audio_devices::inventory_error);
                 let _gate = provider_gate.lock().unwrap_or_else(|e| e.into_inner());
                 if provider_selected.load(Ordering::Acquire) == token {
                     let _ = events.send(Event::Inventory(result));
@@ -516,7 +516,7 @@ fn run(requests: Receiver<Job>, dispatcher: Sender, context: Context) {
                 let result = crate::project_delete::inspect_for_confirmation(
                     &root, &dir, &crate::audio_devices::directory(), &|| !alive.load(Ordering::Acquire),
                 )
-                .map_err(|e| format!("{e:#}"));
+                .map_err(|e| crate::i18n::error_copy(&e, "projects").unwrap_or_else(|| format!("{e:#}")));
                 if alive.load(Ordering::Acquire) {
                     let _ = events.send(Event::DeleteInspected(serial, result));
                 }
@@ -665,8 +665,9 @@ fn run(requests: Receiver<Job>, dispatcher: Sender, context: Context) {
                     Err(e) => {
                         if alive.load(Ordering::Acquire) && latest.load(Ordering::Acquire) == epoch
                         {
-                            let _ = transport
-                                .send(Request::OpenPreparationFailed(epoch, format!("{e:#}")));
+                            let message = crate::i18n::error_copy(&e, "projects")
+                                .unwrap_or_else(|| format!("{e:#}"));
+                            let _ = transport.send(Request::OpenPreparationFailed(epoch, message));
                         }
                     }
                 }

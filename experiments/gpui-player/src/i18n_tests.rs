@@ -494,3 +494,10 @@ fn referenced_voice_keys_are_found_and_unknown_ones_are_detected() {
     // A bare namespace prefix is not a key.
     assert!(extraction::referenced_keys("starts_with(\"player.voice.\")").is_empty());
 }
+#[test]
+fn operation_errors_show_the_actual_reason() {
+    let shown = operation_error("lyrics", "main.error.couldNotSaveLyrics", "message", "Lyrics changed outside this app.".into());
+    assert_eq!(shown, tv("main.error.couldNotSaveLyrics", &[("message", "Lyrics changed outside this app.".into())]));
+    let bare = operation_error("lyrics", "main.error.couldNotSaveLyrics", "message", "  ".into());
+    assert_eq!(bare, tv("main.error.couldNotSaveLyrics", &[("message", t("main.error.unknownError"))]));
+}

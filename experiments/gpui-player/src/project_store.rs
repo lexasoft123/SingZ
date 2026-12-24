@@ -670,7 +670,15 @@ pub fn commit_custom(
     custom: &[crate::tracks::Lane],
     cancel: &impl Fn() -> bool,
 ) -> Result<CustomCommit> {
-    let dir = dir.canonicalize()?;
+    let dir = dir.canonicalize().map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            anyhow::Error::from(error).context(crate::i18n::UserError::new(
+                "main.error.songMoved", format!("Saved project no longer exists at {}", dir.display()),
+            ))
+        } else {
+            error.into()
+        }
+    })?;
     let _lease = crate::project_publish::lock(&dir)?;
     crate::project_publish::recover_locked(&dir)?;
     ensure!(

@@ -1135,7 +1135,8 @@ impl Player {
                         .and_then(|s| s.download(ids.clone()));
                     if let Err(error) = result {
                         this.models
-                            .update(cx, |m, cx| m.failure(error.to_string(), cx));
+                            .update(cx, |m, cx| m.failure(i18n::error_copy(&error, "models")
+                                .unwrap_or_else(|| error.to_string()), cx));
                     }
                 }
                 models::Event::Mode(cpu) => {
@@ -1918,7 +1919,12 @@ impl Player {
                     self.notice = None;
                     self.source_status = Arc::new(source_jobs::Snapshot {
                         generation: id,
-                        label: "Preparing…".into(),
+                        // The split footer translates this label itself.
+                        label: if split.is_some() {
+                            "Preparing…".into()
+                        } else {
+                            i18n::t(if saving { "app.save.saving" } else { "app.load.opening" })
+                        },
                         busy: true,
                         ready: self.source_status.ready,
                         ..Default::default()
@@ -2226,7 +2232,9 @@ impl Player {
             if snapshot.engine_probe_started.is_some_and(|started|self.engine_status_started.is_none_or(|floor|started>=floor)){
                 self.engine_status_started=snapshot.engine_probe_started;
                 self.engine_status=Some(snapshot.engine_status.clone());
-                self.header.update(cx,|h,cx|h.set_engine_status(snapshot.engine_status.ok, snapshot.engine_status.command.clone(), cx));
+                let status = &snapshot.engine_status;
+                let description = status.command.clone().map(|command| (command, status.description_key));
+                self.header.update(cx, |h, cx| h.set_engine_status(status.ok, description, cx));
             }
         }
         if self.source_job == Some(snapshot.generation) && !snapshot.busy {
@@ -2287,7 +2295,7 @@ impl Player {
                     self.notice = Some(Notice::error(format!("Queued Save failed: {error}")));
                 } else if was_saving {
                     self.notice = Some(Notice::error(i18n::tv("app.project.saveFailed", &[("error", error.clone())])));
-                } else if error.contains("AI models") || (was_splitting&&!snapshot.engine_status.ok&&snapshot.engine_status.needs_models) {
+                } else if snapshot.needs_models_error || (was_splitting&&!snapshot.engine_status.ok&&snapshot.engine_status.needs_models) {
                     self.open_models(models::Origin::Manual, cx);
                     self.models.update(cx, |m, cx| m.failure(error.clone(), cx));
                 } else if was_splitting&&!snapshot.engine_status.ok&&!snapshot.engine_status.needs_models {
@@ -2610,7 +2618,7 @@ impl Player {
         let token=(self.project_picker_session,self.project_picker_prompt_serial);
         self.project_picker_prompt=Some(token);
         self.project_picker.update(cx,|p,cx|p.set_moving(true,cx));
-        let prompt=cx.prompt_for_paths(PathPromptOptions{files:false,directories:true,multiple:false,prompt:Some("Choose a folder for your project library".into())});
+        let prompt=cx.prompt_for_paths(PathPromptOptions{files:false,directories:true,multiple:false,prompt:Some(i18n::t("main.dialog.chooseProjectsRoot").into())});
         cx.spawn(async move|this,cx|{
             let result=prompt.await;
             let _=this.update(cx,|s,cx|{
@@ -3761,7 +3769,8 @@ impl Player {
                 self.models.update(cx, |m, _| m.requested(None));
                 if let Err(error) = service.download(None) {
                     self.models
-                        .update(cx, |m, cx| m.failure(error.to_string(), cx));
+                        .update(cx, |m, cx| m.failure(i18n::error_copy(&error, "models")
+                            .unwrap_or_else(|| error.to_string()), cx));
                 }
             } else {
                 service.refresh();
@@ -4359,7 +4368,8 @@ impl Player {
                 Ok(())=>self.lyrics_download_started=true,
                 Err(error)=>{
                     self.lyrics_flight.lyrics_download_pending=None;
-                    self.lyrics_editor.update(cx,|s,cx|s.aligned(None,None,Some(error.to_string()),cx));
+                    let message = i18n::error_copy(&error, "models").unwrap_or_else(|| error.to_string());
+                    self.lyrics_editor.update(cx,|s,cx|s.aligned(None,None,Some(message),cx));
                 }
             }
             return;
@@ -4369,7 +4379,10 @@ impl Player {
             self.lyrics_editor.update(cx,|s,cx|s.alignment_progress(lyrics_editor::copy("stage.downloadingModel"),progress,cx));return;
         }
         self.lyrics_flight.lyrics_download_pending=None;
-        if let Some(error)=&status.error {self.lyrics_editor.update(cx,|s,cx|s.aligned(None,None,Some(error.clone()),cx));}
+        if let Some(error)=&status.error {
+            let message = lyrics_align::model_download_error(tier == lyrics_align::Tier::Precise, error.clone());
+            self.lyrics_editor.update(cx,|s,cx|s.aligned(None,None,Some(message),cx));
+        }
         else if self.lyrics_editor.read(cx).revision()!=revision {self.lyrics_editor.update(cx,|s,cx|s.aligned(None,None,Some("The draft changed during the download. Align again to use your latest words.".into()),cx));}
         else {self.start_lyrics_alignment(tier==lyrics_align::Tier::Precise,false,cx);}
     }
@@ -6407,7 +6420,7 @@ impl Render for Player {
             self.source_job.is_some() && self.source_split.is_none(),
             |root| {
                 root.child(
-                    singz_uikit::modal_scrim().id("source-job-scrim").a11y_dialog(if self.source_status.label.is_empty() { "Preparing…".to_owned() } else { self.source_status.label.clone() }).child(
+                    singz_uikit::modal_scrim().id("source-job-scrim").a11y_dialog(if self.source_status.label.is_empty() { i18n::t("app.load.opening") } else { self.source_status.label.clone() }).child(
                         singz_uikit::modal_card()
                             .w(px(440.))
                             .flex()
@@ -6418,7 +6431,7 @@ impl Render for Player {
                                     .text_size(px(16.))
                                     .font_family(singz_uikit::tokens::DISPLAY_700)
                                     .child(if self.source_status.label.is_empty() {
-                                        "Preparing…".to_owned()
+                                        i18n::t("app.load.opening")
                                     } else {
                                         self.source_status.label.clone()
                                     }),
@@ -6426,7 +6439,7 @@ impl Render for Player {
                             .child(singz_uikit::model_progress(self.source_status.percent))
                             .child(
                                 div().flex().justify_end().when(!self.source_saving, |row| row.child(
-                                    singz_uikit::ghost_pill("source-cancel", "Cancel")
+                                    singz_uikit::ghost_pill("source-cancel", i18n::t("player.transport.cancel"))
                                         .on_click(cx.listener(|s, _, _, cx| s.cancel_source(cx))),
                                 )),
                             ),

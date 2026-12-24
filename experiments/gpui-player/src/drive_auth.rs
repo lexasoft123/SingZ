@@ -1,5 +1,6 @@
 //! Native installed-app OAuth. This module never launches a browser or logs credentials.
 use crate::drive_http::{self, Body, Destination, Request, Response};
+use crate::i18n::{self, UserError};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
@@ -41,6 +42,18 @@ fn default_auth() -> String {
 fn default_api() -> String {
     "https://www.googleapis.com".into()
 }
+
+#[derive(Debug)]
+pub(crate) struct NotConfigured;
+
+impl std::fmt::Display for NotConfigured {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Drive OAuth client is not configured")
+    }
+}
+
+impl std::error::Error for NotConfigured {}
+
 impl Config {
     pub fn from_json(raw: &str) -> Result<Self> {
         ensure!(raw.len() <= 65536, "Drive configuration exceeds limit");
@@ -88,7 +101,7 @@ impl Config {
                 && self.client_secret.len() <= 8192
                 && !self.client_id.chars().any(char::is_control)
                 && !self.client_secret.chars().any(char::is_control),
-            "Drive OAuth client is not configured"
+            NotConfigured
         );
         for endpoint in [
             &self.auth_base,
@@ -1448,7 +1461,10 @@ impl OAuthSession {
         let cancelled = || cancel() || self.store.generation() != self.observed_generation;
         let code = loop {
             ensure!(!cancelled(), "Google sign-in cancelled");
-            ensure!(Instant::now() < self.deadline, "Google sign-in timed out");
+            ensure!(
+                Instant::now() < self.deadline,
+                UserError::new("main.error.googleSignInTimedOut", "Google sign-in timed out")
+            );
             match self.listener.accept() {
                 Ok((mut stream, peer)) => {
                     if !peer.ip().is_loopback() {
@@ -1456,7 +1472,10 @@ impl OAuthSession {
                     }
                     match self.callback(&mut stream, &cancelled) {
                         Ok(Some(code)) => break code,
-                        Ok(None) => bail!("{}", crate::i18n::t("main.error.googleSignInCancelled")),
+                        Ok(None) => bail!(UserError::new(
+                            "main.error.googleSignInCancelled",
+                            "Google sign-in was cancelled"
+                        )),
                         Err(_) => {
                             let _ = reply(
                                 &mut stream,
@@ -1501,10 +1520,16 @@ impl OAuthSession {
         let json = response.json()?;
         let access = json["access_token"]
             .as_str()
-            .context("Google sign-in did not return session credentials")?;
+            .context(UserError::new(
+                "main.error.googleNoTokens",
+                "Google sign-in did not return session credentials",
+            ))?;
         let refresh = json["refresh_token"]
             .as_str()
-            .context("Google sign-in did not return offline session credentials")?;
+            .context(UserError::new(
+                "main.error.googleNoTokens",
+                "Google sign-in did not return offline session credentials",
+            ))?;
         check_secret(access)?;
         check_secret(refresh)?;
         self.store.adopt_observed(
@@ -1611,7 +1636,11 @@ impl OAuthSession {
             reply(
                 stream,
                 200,
-                "Sign-in was cancelled. You can close this window.",
+                &format!(
+                    "{}\n\n{}",
+                    i18n::t("main.error.googleSignInCancelled"),
+                    i18n::t("main.drive.signedInPageBody"),
+                ),
             )?;
             return Ok(None);
         }
@@ -1625,7 +1654,7 @@ impl OAuthSession {
         reply(
             stream,
             200,
-            "Sign-in received. Return to SingZ; you can close this window.",
+            &i18n::t("main.drive.signedInPageBody"),
         )?;
         Ok(Some(codes[0].to_owned()))
     }

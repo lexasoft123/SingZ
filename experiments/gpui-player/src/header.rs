@@ -67,7 +67,7 @@ pub struct Header {
     downloads: crate::downloads_view::Badge,
     engine_ready: bool,
     engine_checked: bool,
-    engine_command: Option<String>,
+    engine_command: Option<(String, Option<&'static str>)>,
     editing: bool,
     rename_enabled: bool,
     update: Option<UpdateChip>,
@@ -234,7 +234,7 @@ impl Header {
             cx.notify();
         }
     }
-    pub fn set_engine_status(&mut self, ready: bool, command: Option<String>, cx: &mut Context<Self>) {
+    pub fn set_engine_status(&mut self, ready: bool, command: Option<(String, Option<&'static str>)>, cx: &mut Context<Self>) {
         if !self.engine_checked || self.engine_ready != ready || self.engine_command != command {
             self.engine_checked = true;
             self.engine_ready = ready;
@@ -926,8 +926,9 @@ impl Render for Header {
                             .aria_label(engine_label.clone())
                             .when(true, |d| self.guides.track_box(d,"engine",[1.;4]))
                             .when(compact, |chip| chip.min_w_0().flex_shrink_1())
-                            .when_some(self.engine_command.as_ref().filter(|_| self.engine_ready), |chip, command| {
-                                with_tooltip(chip, crate::i18n::tv("app.engine.manageTitle", &[("command", command.clone())]))
+                            .when_some(self.engine_command.as_ref().filter(|_| self.engine_ready), |chip, (command, key)| {
+                                let command = key.map_or_else(|| command.clone(), crate::i18n::t);
+                                with_tooltip(chip, crate::i18n::tv("app.engine.manageTitle", &[("command", command)]))
                             })
                             .child(
                                 div()

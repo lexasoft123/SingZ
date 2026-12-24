@@ -778,7 +778,8 @@ fn download_with(
             .as_u64()
             .filter(|n| *n > 0 && *n <= u32::MAX as u64)
             .context("Invalid downloaded graph format")?;
-        crate::drive_graph::validate(&fs::read(stage.path.join("graph.json"))?, format)?;
+        crate::drive_graph::validate(&fs::read(stage.path.join("graph.json"))?, format)
+            .map_err(crate::drive_graph::invalid_document)?;
     }
     // The existing native project reader must accept the verified document;
     // this catches unsupported graph playback and nonplayable unknown stems.

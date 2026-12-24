@@ -1,4 +1,5 @@
 //! Hash-bound saved graphs and private, immutable helper manifests.
+use crate::i18n::UserError;
 use anyhow::{Context, Result, ensure};
 use md5::{Digest, Md5};
 use serde_json::Value;
@@ -22,11 +23,12 @@ pub fn read(dir: &Path, metadata: &Value) -> Result<Option<Prepared>> {
     let format = reference["format"]
         .as_f64()
         .filter(|n| n.is_finite() && n.fract() == 0. && *n >= 1. && *n <= u32::MAX as f64)
-        .context("Invalid saved graph reference")?;
+        .context(UserError::new("main.error.invalidGraphHash", "Invalid saved graph reference"))?;
     let format = format as u64;
     ensure!(
-        format == 1,
-        "Saved graph format {format} is not supported for playback"
+        format == crate::drive_graph::GRAPH_DOCUMENT_FORMAT,
+        UserError::new("main.error.graphFormatUnsupported", format!("Saved graph format {format} is not supported for playback"))
+            .with_vars(vec![("have", format.to_string()), ("supported", crate::drive_graph::GRAPH_DOCUMENT_FORMAT.to_string())])
     );
     let size = reference["size"]
         .as_f64()
@@ -34,25 +36,28 @@ pub fn read(dir: &Path, metadata: &Value) -> Result<Option<Prepared>> {
             n.is_finite()
                 && n.fract() == 0.
                 && *n >= 0.
-                && *n <= crate::drive_graph::MAX_GRAPH_DOCUMENT_TEXT_BYTES as f64
         })
-        .context("Invalid saved graph byte count")?;
+        .context(UserError::new("main.error.invalidGraphHash", "Invalid saved graph byte count"))?;
+    ensure!(
+        size <= crate::drive_graph::MAX_GRAPH_DOCUMENT_TEXT_BYTES as f64,
+        UserError::new("main.error.invalidGraphFormatOrSize", "Invalid saved graph byte count")
+    );
     let size = size as u64;
     ensure!(
         reference["mtimeMs"]
             .as_f64()
             .is_some_and(|n| n.is_finite() && n >= 0.),
-        "Invalid saved graph timestamp"
+        UserError::new("main.error.invalidGraphHash", "Invalid saved graph timestamp")
     );
     let expected = reference["md5"]
         .as_str()
-        .context("Invalid saved graph hash")?;
+        .context(UserError::new("main.error.invalidGraphHash", "Invalid saved graph hash"))?;
     ensure!(
         expected.len() == 32
             && expected
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
-        "Invalid saved graph hash"
+        UserError::new("main.error.invalidGraphHash", "Invalid saved graph hash")
     );
     let path = dir.join("graph.json");
     let mut options = fs::OpenOptions::new();
@@ -62,24 +67,31 @@ pub fn read(dir: &Path, metadata: &Value) -> Result<Option<Prepared>> {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
+    let file_error = |error: std::io::Error, detail| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            anyhow::Error::from(error).context(UserError::new("main.error.graphMissing", detail))
+        } else {
+            anyhow::Error::from(error).context(detail)
+        }
+    };
     ensure!(
         !fs::symlink_metadata(&path)
-            .context("Saved graph is missing")?
+            .map_err(|error| file_error(error, "Saved graph is missing"))?
             .file_type()
             .is_symlink(),
         "Saved graph must be an ordinary file"
     );
-    let file = options.open(&path).context("Could not open saved graph")?;
+    let file = options.open(&path).map_err(|error| file_error(error, "Could not open saved graph"))?;
     let stat = file.metadata()?;
     ensure!(
         stat.is_file() && stat.len() == size,
-        "Saved graph bytes do not match their project reference"
+        UserError::new("main.error.graphMismatch", "Saved graph bytes do not match their project reference")
     );
     let mut bytes = Vec::new();
     file.take(size + 1).read_to_end(&mut bytes)?;
     ensure!(
         bytes.len() as u64 == size && format!("{:x}", Md5::digest(&bytes)) == expected,
-        "Saved graph bytes do not match their project reference"
+        UserError::new("main.error.graphMismatch", "Saved graph bytes do not match their project reference")
     );
     Ok(Some(Prepared {
         wire: crate::drive_graph::playback_projection(&bytes)?.into(),
@@ -181,12 +193,17 @@ mod tests {
         let (dir, bytes, mut meta) = fixture();
         assert!(read(&dir, &serde_json::json!({})).unwrap().is_none());
         meta["graphHash"]["format"] = serde_json::json!(2);
-        assert!(read(&dir, &meta).is_err());
+        let error = read(&dir, &meta).unwrap_err();
+        assert_eq!(crate::i18n::error_copy(&error, "projects"), Some(crate::i18n::tv(
+            "main.error.graphFormatUnsupported", &[("have", "2".into()), ("supported", "1".into())],
+        )));
         meta["graphHash"]["format"] = serde_json::json!(1);
         fs::write(dir.join("graph.json"), b"{}").unwrap();
-        assert!(read(&dir, &meta).is_err());
+        let error = read(&dir, &meta).unwrap_err();
+        assert_eq!(crate::i18n::error_copy(&error, "projects"), Some(crate::i18n::t("main.error.graphMismatch")));
         fs::remove_file(dir.join("graph.json")).unwrap();
-        assert!(read(&dir, &meta).is_err());
+        let error = read(&dir, &meta).unwrap_err();
+        assert_eq!(crate::i18n::error_copy(&error, "projects"), Some(crate::i18n::t("main.error.graphMissing")));
         fs::create_dir(dir.join("graph.json")).unwrap();
         assert!(read(&dir, &meta).is_err());
         fs::remove_dir(dir.join("graph.json")).unwrap();

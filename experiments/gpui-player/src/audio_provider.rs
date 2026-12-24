@@ -44,8 +44,13 @@ impl Providers {
         Ok(Self{platform:platform.into(),default_provider,providers})
     }
     pub fn require_available(&self,provider:Provider)->Result<()> {
-        let row=self.providers.iter().find(|r|r.id==provider).context("Requested audio provider is not reported by native code")?;
-        ensure!(row.available,"{}",if row.detail.is_empty(){"Requested audio provider is unavailable"}else{&row.detail});Ok(())
+        let platform_unavailable = |detail: &str| crate::i18n::UserError::new("main.error.audioProviderNotAvailable", detail);
+        let row = self.providers.iter().find(|r| r.id == provider)
+            .context(platform_unavailable("Requested audio provider is not reported by native code"))?;
+        let detail = if row.detail.is_empty() { "Requested audio provider is unavailable" } else { &row.detail };
+        ensure!(row.compiled, platform_unavailable(detail));
+        ensure!(row.available, "{}", detail);
+        Ok(())
     }
 }
 #[derive(Clone,Debug,PartialEq,Eq,Serialize)]

@@ -229,10 +229,11 @@ fn unconfigured_drive_keeps_independent_storage_fences_alive() {
     let service = Service::with_config(
         base.join("preferences"),
         base.join("library"),
-        Err(anyhow::anyhow!("not configured")),
+        Err(crate::drive_auth::NotConfigured.into()),
     );
     service.suspend().unwrap();
     wait(&service, |s| s.suspended);
+    assert!(service.snapshot().error.is_none(), "Unconfigured Drive is hidden without a service error");
     service.set_root(base.join("other")).unwrap();
     wait(&service, |s| !s.suspended);
     let before_wake = service.snapshot();

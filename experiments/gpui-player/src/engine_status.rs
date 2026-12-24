@@ -104,6 +104,8 @@ impl ResolvedEngine {
 pub struct EngineStatus {
     pub ok: bool,
     pub command: Option<String>,
+    #[serde(skip)]
+    pub description_key: Option<&'static str>,
     pub needs_models: bool,
     pub needs_pcm: bool,
     pub message: Option<String>,
@@ -115,6 +117,7 @@ impl Default for EngineStatus {
         Self {
             ok: false,
             command: None,
+            description_key: None,
             needs_models: true,
             needs_pcm: false,
             message: Some(crate::i18n::t("main.error.splitterNotDownloaded")),
@@ -304,29 +307,28 @@ pub fn validated_pack(config: &Config) -> bool {
     }
     true
 }
-fn described_pack(config: &Config, onnx: bool) -> String {
+fn pack_description_key(config: &Config, onnx: bool) -> Option<&'static str> {
     if !onnx {
-        return format!("{} -m demucs", pack_python(config).display());
+        return None;
     }
     if config.flavor != Flavor::Windows {
-        return "splitter pack (ONNX)".into();
+        return Some("main.engine.onnxPack");
     }
     if !config
         .pack
         .join("python/rtx/ep/onnxruntime_providers_nv_tensorrt_rtx.dll")
         .is_file()
     {
-        return "splitter pack (CPU — this pack has no GPU engine, update it in the model manager)"
-            .into();
+        return Some("main.engine.cpuPackNoGpu");
     }
     if config
         .pack
         .parent()
         .is_some_and(|p| p.join("trtrtx-disabled.json").exists())
     {
-        "splitter pack (CPU — the GPU engine is switched off here)".into()
+        Some("main.engine.cpuPackGpuOff")
     } else {
-        "splitter pack (TensorRT RTX)".into()
+        Some("main.engine.trtrtxPack")
     }
 }
 fn probe(
@@ -384,6 +386,7 @@ fn discover_in(
                                 .collect::<Vec<_>>()
                                 .join(" "),
                         ),
+                        description_key: None,
                         needs_models: false,
                         needs_pcm: false,
                         message: None,
@@ -411,14 +414,20 @@ fn discover_in(
         }
         match probe(command, &path, serial, id, environment.timeout) {
             Ok(()) => {
+                let description_key = pack_description_key(config, onnx);
+                let command = description_key.map_or_else(
+                    || format!("{} -m demucs", pack_python(config).display()),
+                    |key| crate::i18n::lookup(crate::i18n::Locale::En, key, &[]),
+                );
                 crate::diagnostics::event(
                     "splitter",
-                    format!("Using {}", described_pack(config, onnx)),
+                    format!("Using {command}"),
                     crate::diagnostics::Level::Info,
                 );
                 return Ok(EngineStatus {
                     ok: true,
-                    command: Some(described_pack(config, onnx)),
+                    command: Some(command),
+                    description_key,
                     needs_models: false,
                     needs_pcm: true,
                     message: None,

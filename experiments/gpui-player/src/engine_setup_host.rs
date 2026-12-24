@@ -81,7 +81,8 @@ impl Player {
         });
         if fresh {
             self.engine_status_started = snapshot.engine_probe_started;
-            self.header.update(cx, |h, cx| h.set_engine_status(status.ok, status.command.clone(), cx));
+            let description = status.command.clone().map(|command| (command, status.description_key));
+            self.header.update(cx, |h, cx| h.set_engine_status(status.ok, description, cx));
             self.engine_status = Some(status.clone());
         } else if let Some(current) = &self.engine_status {
             // The source worker may have completed a newer probe while this

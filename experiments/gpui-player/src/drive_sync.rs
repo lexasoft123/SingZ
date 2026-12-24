@@ -408,7 +408,7 @@ fn run_inner(
             continue;
         }
         progress(
-            format!("Syncing {name}…"),
+            crate::i18n::tv("main.sync.syncing", &[("dir", name.clone())]),
             index as f32 / dirs.len().max(1) as f32,
         );
         capturing(Some(root.join(name)));
@@ -419,9 +419,12 @@ fn run_inner(
                 if cancel() || crate::directory_identity::is_retry(&error) {
                     return Err(error);
                 }
-                report.warnings.push(format!(
-                    "{name}: {error:#}; left on Drive for the next sync"
-                ));
+                report.warnings.push(if let Some(copy) = crate::i18n::presented(&error) {
+                    crate::diagnostics::event("gdrive", format!("{name}: {error:#}"), crate::diagnostics::Level::Error);
+                    format!("{name}: {copy}")
+                } else {
+                    format!("{name}: {error:#}; left on Drive for the next sync")
+                });
                 report.skipped.push(root.join(name));
                 continue;
             }
@@ -573,7 +576,7 @@ fn run_inner(
         "Library changed before Drive cleanup; retry required");
     local_operations.assert_unchanged(&operation_guard)?;
     for orphan in orphans {
-        progress(format!("Removing {}…", orphan.name), 0.99);
+        progress(crate::i18n::tv("main.sync.removingGone", &[("name", orphan.name.clone())]), 0.99);
         remote.trash(&orphan.id, cancel)?;
         report.trashed += 1;
     }

@@ -76,7 +76,7 @@ impl Service {
                     Ok(())
                 })();
                 if let Err(error)=result {
-                    if !cancelled() {publish(&shared,id,|s|{s.busy=false;s.completed=None;s.rows.get_or_insert_with(Vec::new);s.message=format!("{error:#}");});}
+                    if !cancelled() {publish(&shared,id,|s|{s.busy=false;s.completed=None;s.rows.get_or_insert_with(Vec::new);s.message=crate::i18n::error_copy(&error,"gdrive").unwrap_or_else(||format!("{error:#}"));});}
                 }
             }
         });

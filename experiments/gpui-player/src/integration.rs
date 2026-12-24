@@ -176,7 +176,13 @@ fn read_project_mode_overlay(path:&Path,full:bool,overlay:Option<&OpenCustomOver
     };
     let dir = dir.canonicalize()?;
     crate::project_publish::recover(&dir)?;
-    let (meta, metadata_hash) = crate::project_store::read(&dir, "project.json")?;
+    let (meta, metadata_hash) = crate::project_store::read(&dir, "project.json").map_err(|error| {
+        if error.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+            error.context(crate::i18n::UserError::new("main.error.notProjectFolder", format!("Missing project.json in {}", dir.display())))
+        } else {
+            error
+        }
+    })?;
     if !meta.is_object() {
         bail!("Project must be a JSON object")
     }
@@ -195,7 +201,11 @@ fn read_project_mode_overlay(path:&Path,full:bool,overlay:Option<&OpenCustomOver
     // exact bytes before any audio handoff; future formats remain unopened.
     let graph = if full {
         crate::native_graph::read(&dir, &meta).map_err(|error| {
-            anyhow::anyhow!(crate::i18n::tv("app.load.graphError", &[("message", format!("{error:#}"))]))
+            if error.is::<crate::i18n::UserError>() {
+                error
+            } else {
+                anyhow::anyhow!(crate::i18n::tv("app.load.graphError", &[("message", format!("{error:#}"))]))
+            }
         })?
     } else {
         None
@@ -825,7 +835,7 @@ fn publish_resolved_lyrics(project:&Project,mut proposal:crate::lyrics_resolutio
         }
         Ok(ResolvedLyrics{raw:proposal.raw,document:Arc::new(document),fingerprint,check:proposal.check,written:proposal.write,cached:proposal.cached,warnings:proposal.warnings})
     })();
-    if cancel()&&!result.as_ref().is_ok_and(|r|r.written){Err(Failure::Cancelled)}else{result.map_err(|e|Failure::Error(format!("{e:#}")))}
+    if cancel()&&!result.as_ref().is_ok_and(|r|r.written){Err(Failure::Cancelled)}else{result.map_err(crate::lyrics_align::failure)}
 }
 #[derive(Clone,Copy,Debug,PartialEq)]
 pub enum RefusedCommand { Seek { target:f64 }, Other }
@@ -1507,6 +1517,11 @@ fn prevalidate_new_tracks_using(candidate:&mut Project,previous:&[crate::tracks:
     anyhow::ensure!(additions.len()<=256,"Choose at most 256 audio files per Add operation");
     candidate.lane_specs=requested.into_iter().filter(|lane|previous.iter().any(|old|old.id==lane.id)).collect();
     let mut failures=vec![];
+    let several=additions.len()>1;
+    let named=|path:&Path,copy:String|match path.file_name() {
+        Some(name) if several=>format!("{}: {copy}",name.to_string_lossy()),
+        _=>copy,
+    };
     for path in additions {
         anyhow::ensure!(!cancel(),"Track replacement cancelled");
         if candidate.lane_specs.len()>=crate::tracks::MAX_ACTIVE_LANES{failures.push(format!("Could not add {}: sixteen active tracks are already loaded.",path.display()));continue;}
@@ -1514,10 +1529,12 @@ fn prevalidate_new_tracks_using(candidate:&mut Project,previous:&[crate::tracks:
             Ok(file) => file,
             Err(error) => {
                 anyhow::ensure!(!cancel(), "Track replacement cancelled");
-                let message = crate::i18n::tv("app.tracks.decodeFailed", &[
-                    ("name", path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned()),
-                ]);
-                failures.push(format!("{message} {error:#}"));
+                failures.push(crate::i18n::error_copy(&error, "tracks").map(|copy| named(&path, copy)).unwrap_or_else(|| {
+                    let message = crate::i18n::tv("app.tracks.decodeFailed", &[
+                        ("name", path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned()),
+                    ]);
+                    format!("{message} {error:#}")
+                }));
                 continue;
             }
         };
@@ -1528,7 +1545,11 @@ fn prevalidate_new_tracks_using(candidate:&mut Project,previous:&[crate::tracks:
         });
         match accepted {
             Ok(lane)=>{candidate.gain[lane.slot]=1.;candidate.muted[lane.slot]=false;candidate.solo[lane.slot]=false;candidate.lane_specs.push(lane);}
-            Err(error)=>{anyhow::ensure!(!cancel(),"Track replacement cancelled");failures.push(format!("Could not add {}: {error:#}",path.display()));}
+            Err(error) => {
+                anyhow::ensure!(!cancel(), "Track replacement cancelled");
+                failures.push(crate::i18n::error_copy(&error, "tracks").map(|copy| named(&path, copy))
+                    .unwrap_or_else(|| format!("Could not add {}: {error:#}", path.display())));
+            }
         }
     }
     anyhow::ensure!(candidate.lane_specs!=previous,"{}",if failures.is_empty(){"No track changes were requested.".into()}else{failures.join("\n")});
@@ -1697,10 +1718,17 @@ fn measure_stdout_ready(output: &std::process::ChildStdout) -> std::io::Result<b
 }
 fn measure_new_track(path: &Path, cancel: &dyn Fn() -> bool, helper: &Path) -> Result<PathBuf> {
     anyhow::ensure!(!cancel(), "Track replacement cancelled");
-    let source = path.canonicalize().context("Track file is unavailable")?;
+    let source = path.canonicalize().context(crate::i18n::UserError::new(
+        "main.error.couldNotReadFile",
+        "Track file is unavailable",
+    ))?;
     let before = crate::project_analysis::stamp(&source)?;
     anyhow::ensure!(
-        source.is_file() && before.0 > 0 && before.0 <= 2 * 1024 * 1024 * 1024,
+        source.is_file(),
+        crate::i18n::UserError::new("main.error.notAFile", "Track file is not an ordinary file"),
+    );
+    anyhow::ensure!(
+        before.0 > 0 && before.0 <= 2 * 1024 * 1024 * 1024,
         "Track file must be an ordinary nonempty file of at most 2 GiB"
     );
     let mut command = Command::new(helper);

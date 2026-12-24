@@ -459,7 +459,7 @@ fn worker(
         Err(error) => {
             publish(shared, |s| {
                 s.configured = false;
-                if !error.to_string().contains("not configured") {
+                if !error.is::<crate::drive_auth::NotConfigured>() {
                     s.fail(ErrorKind::Service, error.to_string());
                 }
             });
@@ -628,7 +628,11 @@ fn worker(
                             s.signing_in = false;
                             s.error = None;
                             if let Err(error) = &result {
-                                s.fail(ErrorKind::SignIn, error.to_string());
+                                s.fail(
+                                    ErrorKind::SignIn,
+                                    crate::i18n::error_copy(error, "gdrive")
+                                        .unwrap_or_else(|| error.to_string()),
+                                );
                             }
                         });
                         if result.is_ok() {

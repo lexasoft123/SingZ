@@ -257,7 +257,7 @@ fn failed_receipt(error: &anyhow::Error) -> String {
     {
         format!("Project was saved, but its publication cleanup did not finish and will be repaired when the project is next opened: {error:#}")
     } else {
-        format!("{error:#}")
+        crate::i18n::error_copy(error, "projects").unwrap_or_else(|| format!("{error:#}"))
     }
 }
 fn writer_busy(error: &anyhow::Error) -> bool {

@@ -374,6 +374,76 @@ pub fn t(key: &str) -> String {
 pub fn tv(key: &str, vars: &[(&str, String)]) -> String {
     lookup(current(), key, vars)
 }
+
+/// Carries an existing dictionary message to the presentation boundary while
+/// keeping the error's diagnostic wording independent of the current locale.
+#[derive(Debug)]
+pub(crate) struct UserError {
+    key: &'static str,
+    detail: String,
+    vars: Vec<(&'static str, String)>,
+}
+
+impl UserError {
+    pub(crate) fn new(key: &'static str, detail: impl Into<String>) -> Self {
+        Self { key, detail: detail.into(), vars: Vec::new() }
+    }
+
+    pub(crate) fn with_vars(mut self, vars: Vec<(&'static str, String)>) -> Self {
+        self.vars = vars;
+        self
+    }
+}
+
+impl std::fmt::Display for UserError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
+impl std::error::Error for UserError {}
+
+pub(crate) fn error_copy(error: &anyhow::Error, source: &str) -> Option<String> {
+    let copy = presented(error)?;
+    crate::diagnostics::event(source, format!("{error:#}"), crate::diagnostics::Level::Error);
+    Some(copy)
+}
+
+/// The same text without the Log line, for callers that log more context.
+pub(crate) fn presented(error: &anyhow::Error) -> Option<String> {
+    let copy = error.downcast_ref::<UserError>()?;
+    Some(tv(copy.key, &copy.vars))
+}
+
+/// What a message's reason placeholder shows: the actual cause, like Electron.
+pub(crate) fn reason(detail: &str) -> String {
+    let detail = detail.trim();
+    if detail.is_empty() { t("main.error.unknownError") } else { detail.to_owned() }
+}
+
+pub(crate) fn operation_error(
+    source: &str,
+    key: &str,
+    placeholder: &str,
+    detail: String,
+) -> String {
+    let shown = reason(&detail);
+    crate::diagnostics::event(source, detail, crate::diagnostics::Level::Error);
+    tv(key, &[(placeholder, shown)])
+}
+
+pub(crate) fn unsupported_audio_file(
+    path: &std::path::Path,
+    key: &'static str,
+    detail: &'static str,
+) -> UserError {
+    let ext = path.extension()
+        .and_then(|ext| ext.to_str())
+        .filter(|ext| !ext.is_empty())
+        .map_or_else(|| t("main.error.thatFile"), |ext| format!(".{}", ext.to_lowercase()));
+    UserError::new(key, format!("{detail}: {}", path.display()))
+        .with_vars(vec![("ext", ext)])
+}
 pub fn tn(stem: &str, n: f64, vars: &[(&str, String)]) -> String {
     lookup_plural(current(), stem, n, vars)
 }

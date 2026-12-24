@@ -232,7 +232,9 @@ fn capture_inner(root:&Path,name:&str,spool_root:&Path,config:Option<&Path>,canc
     let local_identity = crate::directory_identity::read(&source)?;
     let spool = spool_root.join(name);
     fs::create_dir_all(&spool)?;
-    let bytes = read_bounded(&source.join("project.json"), JSON_LIMIT)?;
+    let bytes = read_bounded(&source.join("project.json"), JSON_LIMIT)
+        .with_context(|| crate::i18n::UserError::new("main.error.notReadableProjectFolder", "Could not read the project document for sync")
+            .with_vars(vec![("dir", source.display().to_string())]))?;
     let local_document = crate::project_store::fingerprint(&bytes);
     let parsed = serde_json::from_slice::<Value>(&bytes)
         .ok()

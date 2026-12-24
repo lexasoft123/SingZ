@@ -538,6 +538,28 @@ fn command_timeout_detail(
         trace.retire
     )
 }
+#[derive(Debug)]
+pub(super) struct CommandLaunch;
+
+impl std::fmt::Display for CommandLaunch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Could not start the native download/extraction tool")
+    }
+}
+
+impl std::error::Error for CommandLaunch {}
+
+#[derive(Debug)]
+pub(super) struct CommandExit(String);
+
+impl std::fmt::Display for CommandExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CommandExit {}
+
 /// Completion is the actual direct tool's exit status plus drained output, not
 /// proof that a descriptor inherited by an escaped/unrelated process reached EOF.
 /// Its currently buffered bytes are retained after owned descendants are retired.
@@ -566,7 +588,7 @@ pub(super) fn command_observe(
     }
     let child = command
         .spawn()
-        .context("Could not start the native download/extraction tool")?;
+        .context(CommandLaunch)?;
     let mut process = Process {
         child,
         retired: false,
@@ -694,12 +716,11 @@ pub(super) fn command_observe(
         .collect::<String>();
     ensure!(
         status.success(),
-        "{}",
-        if error.trim().is_empty() {
+        CommandExit(if error.trim().is_empty() {
             "Native download/extraction failed"
         } else {
             error.trim()
-        }
+        }.to_owned())
     );
     Ok(std::mem::take(&mut stdout.bytes))
 }
@@ -748,7 +769,8 @@ fn fetch(
     .args(["--write-out", "%{http_code}", "--url"])
     .arg(&part.url);
     let maximum = (part.mb * 1_000_000 * 3).max(part.min_bytes);
-    let result = command(curl, serial, generation, Duration::from_secs(7250), || {
+    let mut status = None;
+    let result = command_observe(curl, serial, generation, Duration::from_secs(7250), || {
         let bytes = fs::metadata(destination).map_or(0, |m| m.len());
         ensure!(
             bytes <= maximum,
@@ -756,10 +778,26 @@ fn fetch(
         );
         progress((bytes as f64 / (part.mb as f64 * 1e6) * 99.).min(99.) as f32);
         Ok(())
+    }, |stdout, _| {
+        status = std::str::from_utf8(stdout).ok().and_then(|code| code.parse::<u16>().ok());
+        Ok(())
+    }).map_err(|error| {
+        if let Some(status @ 400..=599) = status {
+            error.context(crate::i18n::UserError::new("main.error.downloadFailedHttp", format!("Model download failed (HTTP {status})"))
+                .with_vars(vec![("status", status.to_string())]))
+        } else {
+            error
+        }
     })?;
     ensure!(
         result == b"200",
-        "Unexpected HTTP response while downloading model"
+        match status {
+            Some(status @ 100..=599) => anyhow::Error::from(crate::i18n::UserError::new(
+                "main.error.downloadFailedHttp",
+                "Unexpected HTTP response while downloading model"
+            ).with_vars(vec![("status", status.to_string())])),
+            _ => anyhow::anyhow!("Unexpected HTTP response while downloading model"),
+        }
     );
     ensure!(
         valid_part(destination, part),
@@ -960,7 +998,7 @@ fn publish_pack(config: &Config, staging: &Path) -> Result<()> {
             .is_ok_and(|meta| meta.is_dir() || meta.file_type().is_symlink()),
         "An incomplete splitter pack already exists; it was left untouched"
     );
-    ensure!(pack_complete(config, staging), "Downloaded splitter pack is incompatible with this build");
+    ensure!(pack_complete(config, staging), crate::i18n::UserError::new("main.error.splitterPackIncompatible", "Downloaded splitter pack is incompatible with this build"));
     fs::rename(staging, &config.pack).context("Could not publish the verified splitter pack")?;
     sync_dir(config.pack.parent().unwrap())
 }
@@ -987,7 +1025,7 @@ fn install_pack(
         fetch(part, &archive, config.fixture, serial, generation, |p| progress(p * 0.9))?;
         progress(92.);
         extract(&archive, &staging, serial, generation, progress)?;
-        ensure!(pack_complete(config, &staging), "Downloaded splitter pack is incompatible with this build");
+        ensure!(pack_complete(config, &staging), crate::i18n::UserError::new("main.error.splitterPackIncompatible", "Downloaded splitter pack is incompatible with this build"));
         cancelled(serial, generation)?;
         publish_pack(config, &staging)?;
         Ok(())

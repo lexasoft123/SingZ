@@ -122,7 +122,7 @@ pub fn new_custom(path: PathBuf, existing: &[Lane]) -> Result<Lane> {
             "mp3", "wav", "flac", "m4a", "aac", "ogg", "oga", "opus", "aif", "aiff"
         ]
         .contains(&extension.as_str()),
-        "Unsupported custom track file extension"
+        crate::i18n::unsupported_audio_file(&path, "main.error.cantUseFilePick", "Unsupported custom track file extension")
     );
     let name = path
         .file_stem()

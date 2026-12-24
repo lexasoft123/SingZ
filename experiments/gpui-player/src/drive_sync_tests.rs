@@ -700,7 +700,7 @@ fn review_cleanup_catalog_refresh_preserves_phone_row_from_project_loop() {
 }
 #[test]
 fn review_cleanup_catalog_refresh_preserves_phone_row_during_orphan_pass() {
-    review_concurrent_catalog("Removing Project-002…");
+    review_concurrent_catalog("Removing Project-002 from Drive (renamed or deleted here)…");
 }
 
 #[test]
