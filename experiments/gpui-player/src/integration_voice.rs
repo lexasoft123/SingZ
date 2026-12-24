@@ -9,7 +9,8 @@ use crate::voice::{
 
 #[cfg(test)]
 pub(super) fn real_test_helper() -> Option<PathBuf> {
-    (std::env::var("SINGZ_C17_CASE").as_deref() == Ok("voice_actor_real_helper_runtime"))
+    matches!(std::env::var("SINGZ_C17_CASE").as_deref(),
+        Ok("voice_actor_real_helper_runtime" | "replacement_helper_restores_missing_saved_output"))
         .then(|| std::env::var_os("SINGZ_WP3_NATIVE_AUDIO").map(PathBuf::from)).flatten()
 }
 

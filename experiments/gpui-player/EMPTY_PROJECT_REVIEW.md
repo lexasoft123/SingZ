@@ -12,7 +12,7 @@ exact native cleanup proof. Root fences late statuses by epoch, accepted revisio
 and document intent. Failed or uncertain native changes remain stopped and dirty
 with recovery feedback; they do not fabricate a successful release. Logical mix and
 route preferences survive, and a valid Add starts paused. A disconnected selected
-output is retained and refuses Add instead of falling back to the system default.
+output is retained and Add prepares on the current system default.
 Standalone training temporarily owns output independently, then proves release again.
 
 Save publishes explicit boolean empty/original-disabled flags and an empty custom

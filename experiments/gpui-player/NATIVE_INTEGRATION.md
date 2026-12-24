@@ -86,8 +86,18 @@ Settings now displays real native AudioHost inputs/outputs and channel counts.
 Merely opening it does not pause playback. Choosing an output explicitly rebuilds
 on that endpoint, preserving project seconds across sample-rate changes plus mix,
 loop, tempo and transpose, and stays paused until Play. Missing selections are
-validated before teardown and retain the working route; a missing saved device
-refuses project prepare and can be repaired in Settings without silent fallback.
+validated before teardown and retain the working route. When a saved device is
+absent, project prepare uses the current default and Settings and the player
+show a warning. The saved preference is retained and tried again when available.
+If the returning device fails to open, playback is restored on the previous
+route. The helper retries the automatic switch after the device inventory
+changes. An automatic return waits for a live take or voice monitor to end,
+then takes effect on the next reconciliation. With System default selected,
+Play and cues follow the system's current output, also while monitoring. Losing
+the device in use still ends monitoring. Retry, on the failure card and in
+Settings, restores the saved choice: when the helper is gone and the device is
+missing, it recovers on the default. Picking a device stays strict.
+A terminal device loss stops playback and keeps the existing recovery control.
 Native playback stays enabled; its source-layout checkbox is checked/disabled.
 The header reports the actual endpoint label. Shared UIKit modal scrims occlude
 pointer input, including error notices over Settings. This is an explicit stream rebuild,
@@ -1107,8 +1117,8 @@ without invalid clamp bounds.
 Logical output, volume, tempo and transpose remain available. Song transport, split,
 metronome and editing actions require audio; shared UIKit supplies disabled styling.
 Standalone training can temporarily own output while the song graph stays empty,
-then returns to proven release. An unavailable selected output remains selected;
-fresh Add refuses that route rather than choosing the system default.
+then returns to proven release. An unavailable saved device remains selected
+and a fresh Add prepares on the current system default.
 
 The checkpoint has 507 passing Rust tests (two ignored), real native helper lifecycle
 and disconnected-route tests, and three independent hidden UI launches at both sizes

@@ -724,6 +724,20 @@ fn retained_output(before:&Value,rejected:&Value,after:&Value)->Result<Status> {
         "Native playback changed while the output route was refused");
     Ok(current)
 }
+fn verify_restored_output(reply: &Value, saved: &str, effective: &str) -> Result<()> {
+    let Some(fallback) = reply["outputFallback"].as_bool() else {
+        anyhow::ensure!(saved.is_empty() || effective == saved, "Native output differs from the selected device");
+        return Ok(());
+    };
+    anyhow::ensure!(reply["selectedOutput"].as_str() == Some(saved), "Native output preference differs from the saved device");
+    let inventory = crate::audio_devices::Inventory::parse(&reply["deviceInventory"])?;
+    let available = |uid| inventory.output(uid).ok().filter(|device| device.sample_rate > 0.);
+    let preferred = (!saved.is_empty()).then(|| available(saved)).flatten();
+    let expected = preferred.or_else(|| available("")).map_or("", |device| device.uid.as_str());
+    anyhow::ensure!(effective == expected && fallback == (!saved.is_empty() && !expected.is_empty() && preferred.is_none()),
+        "Native output differs from the saved device or its system default");
+    Ok(())
+}
 fn accepted_output(before:&Value,reply:&Value,uid:&str)->Result<Status> {
     let old=Status::parse(before)?;let status=Status::parse(reply)?;
     anyhow::ensure!(uid.is_empty()||status.output_uid==uid,"Native output differs from the selected device");
@@ -2298,8 +2312,7 @@ impl Connection {
         let status = Status::parse_prepare(&startup)?;
         anyhow::ensure!(status.training_only && status.graph_generation==0 && status.lane_ids.is_empty(),
             "Native helper did not start without a project");
-        anyhow::ensure!(output_uid.is_empty() || status.output_uid==output_uid,
-            "Native output differs from the selected device");
+        verify_restored_output(&startup, output_uid, &status.output_uid)?;
         let value=if let Some(project)=project {
             connection.load_project(project,epoch,graph_manifest)?
         }else {startup};
@@ -3181,6 +3194,25 @@ mod tests {
         }
         let mut rejected=rejected;rejected["outputUid"]="changed despite refusal".into();
         assert!(retained_output(&before,&rejected,&before).is_err());
+    }
+    #[test]
+    fn restored_missing_output_requires_the_reported_system_default() {
+        let mut reply = serde_json::json!({
+            "outputFallback": true,
+            "selectedOutput": "saved",
+            "deviceInventory": {"protocol": 1, "ok": true, "defaultOutputUid": "default",
+                "devices": [
+                    {"uid": "default", "label": "Default", "sampleRate": 48000, "inputChannels": 0, "outputChannels": 2},
+                    {"uid": "other", "label": "Other", "sampleRate": 48000, "inputChannels": 0, "outputChannels": 2}
+                ]}
+        });
+        assert!(verify_restored_output(&reply, "saved", "default").is_ok());
+        assert!(verify_restored_output(&reply, "saved", "other").is_err());
+        assert!(verify_restored_output(&reply, "another preference", "default").is_err());
+        reply["deviceInventory"]["devices"][1]["uid"] = "saved".into();
+        assert!(verify_restored_output(&reply, "saved", "default").is_err());
+        reply["outputFallback"] = false.into();
+        assert!(verify_restored_output(&reply, "saved", "saved").is_ok());
     }
     #[test]
     fn accepted_output_requires_the_requested_route_and_retained_audio_controls() {

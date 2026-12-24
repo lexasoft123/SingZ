@@ -179,7 +179,7 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
      let original=std::fs::read(source.join("project.json"))?;
      handle.update(cx,|_,_,cx|view.update(cx,|p,cx|p.open_project(source.clone(),cx)))?;
      wait!(p,cx=>!p.loading&&p.project.as_ref().is_some_and(|s|s.dir==source));
-     if kind=="Added copy"{let file=root.join("new-one.wav");add!(file);handle.update(cx,|_,w,cx|key(w,cx,"escape"))?;}
+     if kind=="Added copy"{let file=root.join("new-one.wav");add!(file);}
      if kind=="Removed move"{cx.background_executor().timer(Duration::from_millis(650)).await;remove!();}
      handle.update(cx,|_,w,cx|header(&view,w,cx,"import"))??;wait!(p,cx=>p.library_import_open);
      handle.update(cx,|_,_,cx|view.read(cx).library_import.clone().update(cx,|d,cx|d.set_animation_time(Some(0.25),cx)))?;
@@ -197,13 +197,13 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
     handle.update(cx,|_,w,cx|shot(&view,w,cx,&out,&format!("restarted-empty-{}",width as u32)))??;
     let bad=root.join("bad.wav");handle.update(cx,|_,w,cx|{view.update(cx,|p,_|p.empty_picker_paths.push_back(vec![bad]));crate::ui_custom_tracks::press(&view,w,cx,"add")})??;wait!(p,cx=>p.tracks_flight.tracks_pending.is_none()&&p.notice.is_some()&&empty(p));
     handle.update(cx,|_,w,cx|key(w,cx,"escape"))?;
-    let short=root.join("short.wav");add!(short);handle.update(cx,|_,w,cx|key(w,cx,"escape"))?;
+    let short=root.join("short.wav");add!(short);
     handle.update(cx,|_,_,cx|->anyhow::Result<()>{view.update(cx,|p,cx|p.zoom_by(0.5,cx));let p=view.read(cx);anyhow::ensure!(p.duration>0.&&p.duration<1.&&p.view_start.is_finite()&&p.view_end.is_finite(),"Short track zoom is not finite");Ok(())})??;
     cx.background_executor().timer(Duration::from_millis(650)).await;remove!();
-    let first=root.join("new-one.wav");add!(first);handle.update(cx,|_,w,cx|key(w,cx,"escape"))?;
+    let first=root.join("new-one.wav");add!(first);
     let (epoch,old)=handle.update(cx,|_,_,cx|{let p=view.read(cx);anyhow::ensure!(!p.playing&&p.duration>=5.&&p.native_graph>0,"Fresh Add was not paused native audio");Ok::<_,anyhow::Error>((p.native_epoch,p.last_playback_status.clone().unwrap()))})??;
     cx.background_executor().timer(Duration::from_millis(650)).await;remove!();
-    let second=root.join("new-two.flac");add!(second);handle.update(cx,|_,w,cx|key(w,cx,"escape"))?;
+    let second=root.join("new-two.flac");add!(second);
     handle.update(cx,|_,_,cx|->anyhow::Result<()>{view.update(cx,|p,cx|{let mut delayed=old.clone();delayed.sampled_at=Instant::now();p.playback_status(epoch,delayed,cx);});let p=view.read(cx);anyhow::ensure!(!p.playing&&p.duration>=7.&&p.native_lane_revision>old.lane_revision,"Late same-epoch nonempty status replaced the new lane set");Ok(())})??;
     save!();handle.update(cx,|_,_,cx|view.update(cx,|p,cx|p.open_project(project.clone(),cx)))?;
     wait!(p,cx=>!p.loading&&p.project.as_ref().is_some_and(|s|s.has_audio()&&s.custom_tracks().len()==1)&&p.duration>=7.&&!p.playing);

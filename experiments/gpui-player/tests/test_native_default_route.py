@@ -14,6 +14,7 @@ import wave
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('helper', type=Path)
 parser.add_argument('out', type=Path)
+parser.add_argument('--case', help='Run one named fake-host case')
 parser.add_argument('--check-real-guard', action='store_true', help='Check rejection in a real empty session, without opening a stream')
 args = parser.parse_args()
 helper, out = args.helper.resolve(), args.out.resolve()
@@ -21,7 +22,9 @@ out.mkdir(parents=True, exist_ok=False)
 records = []
 
 
-def run(source, selected=None, trigger='play', name='default-play'):
+def run(source, selected=None, trigger='play', name='default-play', saved_missing=False):
+    if args.case and args.case != name:
+        return
     options = ['--test-fake-host']
     options += [] if selected is None else ['--output', selected]
     with (out / (name + '.stderr.log')).open('w') as stderr:
@@ -39,7 +42,6 @@ def run(source, selected=None, trigger='play', name='default-play'):
                 value = json.loads(child.stdout.readline())
                 records.append({'case': name,
                                 'command': command, 'status': value})
-                (out / 'receipts.json').write_text(json.dumps(records, indent=2) + '\n')
                 assert value['protocol'] == 1 and value['ok'] == ok, value
                 assert value['masterGain'] == 0, 'Mute was bypassed'
                 return value
@@ -48,7 +50,7 @@ def run(source, selected=None, trigger='play', name='default-play'):
                 deadline = time.monotonic() + 5
                 while time.monotonic() < deadline:
                     value = reply('status')
-                    if value['playing'] and value['position'] > .45:
+                    if value['playing'] and value['position'] > .45 and (not saved_missing or not value['countingIn']):
                         return value
                     time.sleep(.01)
                 raise AssertionError(value)
@@ -61,7 +63,9 @@ def run(source, selected=None, trigger='play', name='default-play'):
             if source is not None:
                 reply('project-begin 1 1 0 1')
                 reply('project-lane ' + 'vocals'.encode().hex() + ' ' + str(source).encode().hex())
-                reply('project-apply')
+                prepared = reply('project-apply')
+                if saved_missing:
+                    assert prepared['outputUid'] == original and prepared['selectedOutput'] == selected and prepared['outputFallback']
                 reply('lane 0 0.3 1 0')
                 reply('loop 0.2 6')
                 reply('rate 0.8 2')
@@ -69,6 +73,105 @@ def run(source, selected=None, trigger='play', name='default-play'):
                 reply('met-beats 0 4 0 1 2 3')
                 reply('met-apply')
                 reply('seek 0.5')
+            if name == 'saved-missing-swap-failure':
+                reply('region 0.2 6 1')
+                reply('play-flat')
+                reply('test-default alternate')
+                reply('test-fail-output-swap')
+                before = running()
+                reconciling = reply('route-reconcile')
+                assert reconciling['state'] == before['state'], reconciling
+                assert abs(reconciling['position'] - before['position']) < .12, (before, reconciling)
+                rolled_back = running()
+                assert rolled_back['outputUid'] == rolled_back['serviceOutputUid'] == original, rolled_back
+                assert rolled_back['outputFallback'] and rolled_back['selectedOutput'] == selected, rolled_back
+                assert rolled_back['playing'] and rolled_back['transportState'] == before['transportState'], rolled_back
+                assert rolled_back['testOutputOpens'] == before['testOutputOpens'] + 2, (before, rolled_back)
+                assert abs(rolled_back['position'] - before['position']) < .12, (before, rolled_back)
+                for key in ('playbackRate', 'transpose', 'masterGain', 'referenceGain', 'looping',
+                            'loopStart', 'loopEnd', 'regionEnabled', 'regionStart', 'regionEnd',
+                            'regionStopArmed', 'laneSetRevision'):
+                    assert rolled_back[key] == before[key], (key, before, rolled_back)
+                for key in ('id', 'gain', 'muted', 'solo'):
+                    assert rolled_back['lanes'][0][key] == before['lanes'][0][key], (key, before, rolled_back)
+                reply('route-reconcile')
+                skipped = reply('status')
+                for key in ('outputUid', 'graphGeneration', 'testOutputOpens'):
+                    assert skipped[key] == rolled_back[key], (key, rolled_back, skipped)
+                deadline = time.monotonic() + 5
+                while True:
+                    advancing = reply('status')
+                    assert advancing['playing'] and advancing['outputUid'] == original, advancing
+                    if advancing['position'] > before['position'] + .05:
+                        break
+                    assert time.monotonic() < deadline, advancing
+                    time.sleep(.01)
+                reply('test-default original')
+                reply('route-reconcile')
+                assert reply('status')['testOutputOpens'] == skipped['testOutputOpens']
+                reply('test-default alternate')
+                reply('route-reconcile')
+                retried = running()
+                assert retried['outputUid'] == selected and not retried['outputFallback'] and retried['playing'], retried
+                assert retried['testOutputOpens'] > skipped['testOutputOpens'], retried
+                child.stdin.write('quit\n')
+                child.stdin.flush()
+                assert child.wait(timeout=10) == 0
+                return
+            if saved_missing:
+                assert initial['selectedOutput'] == selected and initial['outputFallback']
+                if source is None:
+                    cue = reply(trigger)
+                    assert cue['cueActive'] and cue['outputUid'] == cue['serviceOutputUid'] == original
+                    assert cue['selectedOutput'] == selected and cue['outputFallback']
+                else:
+                    reply('met-begin 1 1 0.5 0 4 0 8 2')
+                    reply('met-beats 0 8 0 0.25 0.5 0.75 1 1.25 1.5 1.75')
+                    reply('met-bars 0 2 0 4')
+                    reply('met-apply')
+                    reply('play')
+                    def count_in():
+                        wait_until = time.monotonic() + 5
+                        while True:
+                            status = reply('status')
+                            if status['countingIn']:
+                                return status
+                            assert time.monotonic() < wait_until, status
+                            time.sleep(.01)
+                    counting = count_in()
+                    assert counting['outputUid'] == original and counting['outputFallback']
+                    switch_during_count_in = name == 'saved-missing-return-during-count-in'
+                    if not switch_during_count_in:
+                        running()
+                    reply('test-default alternate')
+                    restored = reply('route-reconcile')
+                    assert restored['outputUid'] == restored['selectedOutput'] == selected and not restored['outputFallback']
+                    if switch_during_count_in:
+                        restored = count_in()
+                        assert restored['outputUid'] == selected and restored['playbackRate'] == .8, restored
+                        assert restored['countInHeard']['landingSeconds'] == counting['countInHeard']['landingSeconds'], (counting, restored)
+                    running()
+                    reply('test-default original')
+                    fallback = reply('route-reconcile')
+                    assert fallback['outputUid'] == original and fallback['selectedOutput'] == selected and fallback['outputFallback']
+                    running()
+                    refused = reply('output ' + b'just-disconnected'.hex(), ok=False)
+                    assert refused['playing'] and refused['outputUid'] == original and refused['selectedOutput'] == selected
+                    reply('test-default alternate')
+                    reply('route-reconcile')
+                    before_loss = running()
+                    lost = reply('test-output-loss')
+                    assert lost['baseHostState'] == 4 and lost['outputUid'] == selected
+                    refused = reply('route-reconcile', ok=False)
+                    after = reply('status')
+                    assert not after['playing'] and after['outputUid'] == selected and not after['outputFallback']
+                    assert refused['error'] == 'Native output stopped unexpectedly'
+                    assert after['testOutputOpens'] == before_loss['testOutputOpens']
+                child.stdin.write('quit\n')
+                child.stdin.flush()
+                child.wait(timeout=10)
+                assert child.returncode == 0
+                return
             before = reply('status')
             if source is not None:
                 deadline = time.monotonic() + 5
@@ -133,6 +236,7 @@ def run(source, selected=None, trigger='play', name='default-play'):
                 child.kill()
                 child.wait(timeout=5)
             selector.close()
+            (out / 'receipts.json').write_text(json.dumps(records, indent=2) + '\n')
 
 
 with tempfile.TemporaryDirectory(prefix='singz-default-route-') as temporary:
@@ -145,6 +249,11 @@ with tempfile.TemporaryDirectory(prefix='singz-default-route-') as temporary:
     run(source, trigger='met-preview 1', name='default-preview')
     run(source, trigger='cue 1 0 .4 1 1 0 1 60', name='default-song-cue')
     run(None, trigger='cue 1 0 .4 1 1 0 1 60', name='default-training-cue')
+    run(source, selected='singz:fake-new-default', name='saved-missing-play-and-loss', saved_missing=True)
+    run(source, selected='singz:fake-new-default', name='saved-missing-return-during-count-in', saved_missing=True)
+    run(source, selected='singz:fake-new-default', name='saved-missing-swap-failure', saved_missing=True)
+    run(None, selected='singz:fake-new-default', trigger='cue 1 0 .4 1 1 0 1 60',
+        name='saved-missing-training', saved_missing=True)
 if args.check_real_guard:
     with (out / 'real-empty-guard.stderr.log').open('w') as stderr:
         child = subprocess.Popen([str(helper)], stdin=subprocess.PIPE,
@@ -173,6 +282,7 @@ if args.check_real_guard:
             if child.poll() is None:child.kill();child.wait(timeout=5)
             selector.close()
 
+assert records, f'Unknown fake-host case: {args.case}'
 (out / 'result.json').write_text(json.dumps({'passed': True,
     'helperSha256': hashlib.sha256(helper.read_bytes()).hexdigest(),
     'nativeDecodeAndDsp': True, 'audioBackend': 'explicit fake only',

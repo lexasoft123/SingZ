@@ -31,6 +31,13 @@ fn click(window: &mut Window, cx: &mut App, x: f32, y: f32) {
         cx,
     );
 }
+fn plays_on_default_for_missing_device(player: &Player, cx: &App) -> bool {
+    let settings = player.settings.read(cx);
+    let (inventory, _, _, _) = settings.native_snapshot();
+    settings.output_uses_default_for_missing_device() && player.last_playback_status.as_ref().is_some_and(|status| {
+        inventory.is_some_and(|inventory| status.output_uid == inventory.default_output && !status.output_uid.is_empty())
+    })
+}
 pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut App) {
     if std::env::var_os("SINGZ_GPUI_SETTINGS_PREFS_TEST").is_some() {
         run_preferences(handle, view, out, cx);
@@ -42,18 +49,28 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
   let path=PathBuf::from(std::env::var_os("SINGZ_GPUI_TEST_PROJECT").ok_or_else(||anyhow::anyhow!("Missing test project"))?);
   handle.update(cx,|_,_,cx|view.update(cx,|p,cx|p.open_project(path.clone(),cx)))?;
   if std::env::var_os("SINGZ_GPUI_SETTINGS_MISSING_START").is_some(){
+    let before=std::fs::read(config.join("audio.json"))?;
     let deadline=Instant::now()+Duration::from_secs(15);
     loop{cx.background_executor().timer(Duration::from_millis(20)).await;
-      if handle.update(cx,|_,_,cx|view.read(cx).notice.as_ref().is_some_and(|n|n.contains("unavailable")))?{break;}anyhow::ensure!(Instant::now()<deadline,"Missing saved output did not fail explicitly");
+      if handle.update(cx,|_,_,cx|{let p=view.read(cx);p.project.is_some()&&plays_on_default_for_missing_device(p,cx)})?{break;}
+      anyhow::ensure!(Instant::now()<deadline,"Saved output did not fall back on project open");
     }
-    // An error notice must block the actual header control underneath it.
+    handle.update(cx,|_,window,cx|->anyhow::Result<()>{let p=view.read(cx);anyhow::ensure!(p.notice.is_none()&&p.screen==Screen::Player&&p.settings.read(cx).output_uses_default_for_missing_device(),"The fallback blocked the player");click(window,cx,96.,718.);Ok(())})??;
+    let deadline=Instant::now()+Duration::from_secs(5);
+    loop{cx.background_executor().timer(Duration::from_millis(20)).await;
+      if handle.update(cx,|_,_,cx|{let p=view.read(cx);p.playing&&plays_on_default_for_missing_device(p,cx)&&p.last_playback_status.as_ref().is_some_and(|status|status.position>0.1)})?{break;}
+      anyhow::ensure!(Instant::now()<deadline,"Saved output did not play on the default");
+    }
+    anyhow::ensure!(std::fs::read(config.join("audio.json"))?==before,"Fallback rewrote the saved output");
+    // Keep the existing scrim guard with an injected notice.
+    handle.update(cx,|_,_,cx|view.update(cx,|p,cx|{p.notice=Some(Notice::error("Fixture notice"));cx.notify();}))?;
     handle.update(cx,|_,window,cx|click(window,cx,if cfg!(any(target_os="windows",target_os="linux")){1114.}else{1248.},26.))?;
     cx.background_executor().timer(Duration::from_millis(30)).await;
-    handle.update(cx,|_,window,cx|->anyhow::Result<()>{let p=view.read(cx);anyhow::ensure!(p.screen==Screen::Library&&p.notice.is_some(),"Notice allowed a click through to Settings");window.dispatch_event(PlatformInput::KeyDown(KeyDownEvent{keystroke:Keystroke::parse("escape").unwrap(),is_held:false,prefer_character_input:false}),cx);Ok(())})??;
+    handle.update(cx,|_,window,cx|->anyhow::Result<()>{let p=view.read(cx);anyhow::ensure!(p.screen==Screen::Player&&p.notice.is_some(),"Notice allowed a click through to Settings");window.dispatch_event(PlatformInput::KeyDown(KeyDownEvent{keystroke:Keystroke::parse("escape").unwrap(),is_held:false,prefer_character_input:false}),cx);Ok(())})??;
     cx.background_executor().timer(Duration::from_millis(30)).await;
     handle.update(cx,|_,window,cx|click(window,cx,if cfg!(any(target_os="windows",target_os="linux")){1114.}else{1248.},26.))?;
     cx.background_executor().timer(Duration::from_millis(100)).await;
-    handle.update(cx,|_,window,cx|->anyhow::Result<()>{let p=view.read(cx);let (_,uid,_,error)=p.settings.read(cx).native_snapshot();anyhow::ensure!(p.screen==Screen::Settings&&p.notice.is_none()&&p.project.is_none()&&!p.playing&&uid=="missing-saved-output"&&error.is_some(),"Missing saved route was silently replaced");let _=window.draw(cx);window.render_to_image()?.save(out.join("saved-output-missing.png"))?;click(window,cx,600.,168.);Ok(())})??;
+    handle.update(cx,|_,window,cx|->anyhow::Result<()>{let p=view.read(cx);let settings=p.settings.read(cx);let (_,uid,_,error)=settings.native_snapshot();anyhow::ensure!(p.screen==Screen::Settings&&p.notice.is_none()&&p.project.is_some()&&p.playing&&uid.ends_with("missing-saved-output")&&error.is_none()&&settings.output_uses_default_for_missing_device(),"Settings lost the missing saved device or its fallback");let _=window.draw(cx);anyhow::ensure!(view.read(cx).settings.read(cx).field_label("settings-output").as_deref()==Some(i18n::t("settings.common.savedDeviceMissing").as_str()),"Settings did not label the disconnected selection");window.render_to_image()?.save(out.join("saved-output-missing.png"))?;click(window,cx,600.,168.);Ok(())})??;
     cx.background_executor().timer(Duration::from_millis(30)).await;
     handle.update(cx,|_,window,cx|click(window,cx,600.,202.))?;
     let deadline=Instant::now()+Duration::from_secs(15);

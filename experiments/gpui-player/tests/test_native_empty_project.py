@@ -44,9 +44,12 @@ def record(completed=False):
 
 
 class Session:
-    def __init__(self, lanes=None, output=None, *, stream_lanes=True):
+    def __init__(self, lanes=None, output=None, *, stream_lanes=True, muted=False):
         environment = dict(os.environ)
-        environment.pop('SINGZ_MUTE', None)
+        if muted:
+            environment['SINGZ_MUTE'] = '1'
+        else:
+            environment.pop('SINGZ_MUTE', None)
         arguments = []
         if not stream_lanes:
             arguments.insert(0, '--no-stream-lanes')
@@ -65,7 +68,7 @@ class Session:
             self.lines.put(None)
 
         threading.Thread(target=reader, daemon=True).start()
-        startup = self.read(no_project=True)
+        startup = self.startup = self.read(no_project=True)
         assert startup['ok'] and startup['graphGeneration'] == 0 and startup['laneIds'] == [], startup
         self.command(f'project-begin 1 1 0 {len(lanes or [])}', no_project=True)
         for identifier, path in lanes or []:
@@ -175,26 +178,29 @@ with tempfile.TemporaryDirectory(prefix='singz-native-empty-') as directory:
     fixture(first, 220)
     fixture(second, 330)
     broken.write_bytes(b'not audio')
-    # A remembered disconnected route must not become permission to play
-    # through system default when the first lane is added to an empty project.
+    # A disconnected saved device follows the default, with no stream until needed.
     missing_uid = 'singz-empty-regression-disconnected-output'
-    session = Session(output=missing_uid)
+    session = Session(output=missing_uid, muted=True)
     try:
         empty(session.initial, never_claimed=True)
-        assert session.initial['outputUid'] == missing_uid and session.initial['baseCallbacks'] == 0, session.initial
-        rejected = session.replace([('custom-first', first)], ok=False)
+        default = session.startup['deviceInventory']['defaultOutputUid']
+        assert session.initial['outputUid'] == default and session.initial['baseCallbacks'] == 0, session.initial
+        assert session.initial['selectedOutput'] == missing_uid and session.initial['outputFallback'], session.initial
+        rejected = session.replace([('custom-first', broken)], ok=False)
         empty(rejected, never_claimed=True)
         assert not rejected['lanesCommitted'] and rejected['laneSetRevision'] == 1, rejected
-        assert rejected['outputUid'] == missing_uid and rejected['baseCallbacks'] == 0, rejected
-        assert rejected['error'] == 'Selected native output device is unavailable', rejected
-        no_source_handles(session, (first,))
-        # Only an explicit real route change enables the subsequent prepare.
-        selected = session.command('output default')
-        empty(selected, never_claimed=True)
-        assert selected['outputUid'] and selected['outputUid'] != missing_uid, selected
+        assert rejected['outputUid'] == default and rejected['baseCallbacks'] == 0, rejected
+        assert rejected['error'] == 'Cannot decode bounded replacement audio source', rejected
+        no_source_handles(session, (broken,))
         added = session.replace([('custom-first', first)])
         assert added['lanesCommitted'] and not added['emptyProject'] and not added['playing'], added
         assert added['laneSetRevision'] == 2 and added['duration'] == 2, added
+        assert added['selectedOutput'] == missing_uid and added['outputUid'] == default and added['outputFallback'], added
+        empty(session.replace([]))
+        no_source_handles(session, (first,))
+        selected = session.command('output default')
+        empty(selected)
+        assert selected['outputUid'] == default and not selected['selectedOutput'] and not selected['outputFallback'], selected
     finally:
         session.close()
     session = Session()

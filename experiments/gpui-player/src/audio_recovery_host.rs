@@ -130,7 +130,7 @@ impl Player {
             || self.loading
     }
 
-    pub(super) fn begin_audio_recovery(&mut self, uid: String, cx: &mut Context<Self>) {
+    pub(super) fn begin_audio_recovery(&mut self, uid: String, restore_saved_output: bool, cx: &mut Context<Self>) {
         if self.audio_recovery.is_some() {
             return;
         }
@@ -150,6 +150,7 @@ impl Player {
         let serial = self.audio_recovery_serial;
         let request = integration::AudioRecovery {
             replace: self.tracks_audio_failed,
+            restore_saved_output,
             project: project.clone(),
             mix: self.current_mix(project),
             position: self.playhead.position(),
@@ -443,11 +444,11 @@ impl Player {
                 if !sidebar_retained && !self.lyric_document.lines.is_empty() {
                     self.sidebar_ready(None, cx);
                 }
-                if let Some(uid) = pending
-                    .route
-                    .or_else(|| pending.recover.then(|| self.settings.read(cx).output_uid()))
-                {
-                    self.begin_audio_recovery(uid, cx);
+                if let Some(uid) = pending.route {
+                    self.begin_audio_recovery(uid, false, cx);
+                } else if pending.recover {
+                    let uid = self.settings.read(cx).output_uid();
+                    self.begin_audio_recovery(uid, true, cx);
                 }
             }
             Err(error) => {

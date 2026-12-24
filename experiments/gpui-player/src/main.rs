@@ -1242,6 +1242,7 @@ impl Player {
                 }
                 settings::SettingsEvent::VoiceChanged => cx.notify(),
                 settings::SettingsEvent::Output(uid) => this.select_output(uid.clone(), cx),
+                settings::SettingsEvent::RetryOutput => this.retry_output(cx),
                 settings::SettingsEvent::Provider(provider) => this.select_audio_provider(*provider, cx),
                 settings::SettingsEvent::Close => this.screen = this.previous_screen,
                 settings::SettingsEvent::CheckUpdates => updater_host::check_now(),
@@ -2707,7 +2708,7 @@ impl Player {
             return;
         }
         if self.project.is_some() {
-            self.begin_audio_recovery(uid, cx);
+            self.begin_audio_recovery(uid, false, cx);
             return;
         }
         if let Some(backend) = &self.backend {
@@ -2715,6 +2716,18 @@ impl Player {
                 self.settings
                     .update(cx, |s, cx| s.route_failed(error.to_string(), cx));
             }
+        }
+    }
+    /// Retry restores the saved choice rather than picking a device: once the
+    /// helper is gone, a missing device falls back to the default, as it does
+    /// when a project opens.
+    fn retry_output(&mut self, cx: &mut Context<Self>) {
+        let uid = self.settings.read(cx).output_uid();
+        if self.tracks_audio_failed && self.project.is_some() && self.source_publication.is_none() {
+            self.pause_practice(cx);
+            self.begin_audio_recovery(uid, true, cx);
+        } else {
+            self.select_output(uid, cx);
         }
     }
     fn defer_metronome_navigation(
@@ -2911,7 +2924,7 @@ impl Player {
         self.transport.update(cx, |transport, cx| transport.set_native_peak(peak, clips, covered, cx));
     }
     /// Root-visible transport state a status event can change.
-    fn telemetry_signature(&self) -> (bool, bool, bool, bool, u64, u32, u64, u64, bool) {
+    fn telemetry_signature(&self, cx: &App) -> (bool, bool, bool, bool, u64, u32, u64, u64, bool, bool) {
         (
             self.playing,
             self.loading,
@@ -2922,6 +2935,7 @@ impl Player {
             self.native_graph as u64,
             f64::from(self.playhead.position()).to_bits(),
             self.playhead.pending_seek().is_some(),
+            self.settings.read(cx).output_uses_default_for_missing_device(),
         )
     }
     fn poll_backend(&mut self, cx: &mut Context<Self>) {
@@ -2935,7 +2949,7 @@ impl Player {
             // Telemetry arrives ~25 Hz even while paused; it only repaints the
             // root when something the root shows actually changed.
             let telemetry_before = matches!(event, integration::Event::Status(..) | integration::Event::Playback(..))
-                .then(|| self.telemetry_signature());
+                .then(|| self.telemetry_signature(cx));
             match event {
                 integration::Event::Voice(event) => self.voice.adopt(event),
                 integration::Event::VoiceLane(epoch, status) => self.adopt_voice_lane(epoch, status, cx),
@@ -2953,6 +2967,7 @@ impl Player {
                     }
                     match result {
                         Ok(Some(status)) => {
+                            self.settings.update(cx, |settings, cx| settings.set_effective_output(Some(&status.output_uid), cx));
                             self.header.update(cx, |h, cx| {
                                 h.set_output_label(status.output_label.clone(), cx)
                             });
@@ -3063,7 +3078,7 @@ impl Player {
                         .update(cx, |settings, cx| settings.set_route(uid, label, error, cx));
                     if epoch == self.native_epoch {
                         if let Some(status) = status {
-
+                            self.settings.update(cx, |settings, cx| settings.set_effective_output(Some(&status.output_uid), cx));
                             self.playing = status.playing;
 
                             self.playhead.reset(status.position);
@@ -3656,7 +3671,7 @@ impl Player {
                 }
                 _ => {}
             }
-            if telemetry_before.is_none_or(|before| before != self.telemetry_signature()) {
+            if telemetry_before.is_none_or(|before| before != self.telemetry_signature(cx)) {
                 cx.notify();
             }
         }
@@ -3714,7 +3729,7 @@ impl Player {
             // failure state. Leave manual Settings retry available.
             self.helper_recovery=None;return;
         }
-        let uid=self.settings.read(cx).output_uid();self.begin_audio_recovery(uid,cx);
+        let uid=self.settings.read(cx).output_uid();self.begin_audio_recovery(uid,true,cx);
         // A saturated admission queue has not consumed the one recovery intent.
         if self.audio_recovery.is_some(){self.helper_recovery_budget.admitted(epoch,self.audio_recovery_serial);self.helper_recovery=None;}
     }
@@ -6082,6 +6097,10 @@ impl Render for Player {
                             })))))
                         .when(self.backend.is_some(),|sidebar|sidebar.child(self.lyrics_sidebar.clone()))
                         .when(self.backend.is_none()||self.lyrics_sidebar.read(cx).shows_lyrics(),|sidebar|sidebar.child(self.lyrics(cx))))))
+                .when(playback_failure.is_none() && self.settings.read(cx).output_uses_default_for_missing_device(), |player| {
+                    player.child(div().id("player-output-fallback").flex_shrink_0().px(px(18.)).py(px(6.))
+                        .text_size(px(12.)).text_color(rgb(DIM)).child(settings::SettingsScreen::output_fallback_message()))
+                })
                 .when(playback_failure.is_none(), |player| player.child(self.transport.clone()))
                 .children(playback_failure).into_any_element(),
         };

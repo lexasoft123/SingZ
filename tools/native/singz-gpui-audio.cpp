@@ -39,6 +39,7 @@
 #include <stdexcept>
 #include <functional>
 #include <cctype>
+#include <utility>
 #include <sys/stat.h>
 #if defined(__APPLE__)
 #include <mach/mach_time.h>
@@ -449,15 +450,27 @@ class TestDefaultAudioHost final : public singz::AudioHostBackend {
   }
   singz::AudioHostResult open(const singz::AudioHostConfig& config,
                             singz::AudioHostRender render, void* context) override {
+    ++opens_;
+    if(std::exchange(failNextOpen_,false)){
+      singz::AudioHostResult result;
+      result.message="Injected output swap failure";
+      return result;
+    }
     auto translated = config;
     if (translated.outputDeviceUid == alternateUid() && alternate_->load(std::memory_order_acquire))
       translated.outputDeviceUid = host_->enumerate().defaultOutputUid;
-    render_=render;context_=context;++opens_;
+    render_=render;context_=context;
     return host_->open(translated,renderProbe,this);
   }
   singz::AudioHostResult start() override { clockOrigin_=cueClockNs();return host_->start(); }
-  void stop() noexcept override { host_->stop(); }
-  singz::AudioHostStatus status() const noexcept override { return host_->status(); }
+  void stop() noexcept override { host_->stop();lost_=false; }
+  singz::AudioHostStatus status() const noexcept override {
+    auto status=host_->status();
+    if(lost_){status.state=singz::AudioHostState::DeviceLost;status.terminalReason=singz::AudioHostTerminalReason::DeviceLost;}
+    return status;
+  }
+  void loseOutput() { host_->stop();lost_=true; }
+  void failNextOpen() { failNextOpen_=true; }
   singz::AudioHostResult suspend() override { return host_->suspend(); }
   singz::AudioHostResult resume() override { return host_->resume(); }
   static const char* alternateUid() { return "singz:fake-new-default"; }
@@ -518,8 +531,10 @@ class TestDefaultAudioHost final : public singz::AudioHostBackend {
   }
   singz::AudioHostRender render_{nullptr};void* context_{nullptr};
   uint64_t opens_{0},clockOrigin_{0};
+  bool failNextOpen_{false};
   std::atomic<uint64_t> frames_{0},silent_{0};
   std::atomic<uint64_t> probeSequence_{0};
+  std::atomic<bool> lost_{false};
   std::array<std::atomic<float>,4096> samples_{};
   std::unique_ptr<singz::AudioHostBackend> host_;
   std::shared_ptr<std::atomic<bool>> alternate_;
@@ -755,7 +770,8 @@ int run(int argc, char** argv) {
   // alone does not close that base output; Park below verifies both layers.
   // Routing is explicit in this helper. Disable the service's automatic route
   // watcher, which follows a missing preferred endpoint to system default.
-  // Refresh before Play/cues/route commands and retain the app's refusal policy.
+  // Resolve the saved route on the control thread, where a terminal song
+  // generation cannot be moved to another device behind the transport's back.
   FakeAudioHostOptions fakeOptions;fakeOptions.callbackCount=1000000;fakeOptions.realtimePaced=true;
   auto testDefault = fake ? std::make_shared<std::atomic<bool>>(false) : nullptr;
   std::unique_ptr<AudioHostBackend> provider;
@@ -813,22 +829,40 @@ int run(int argc, char** argv) {
   config.streamLanes = true;
 #endif
   if(forceDecodedLanes)config.streamLanes=false;
+  auto findOutput=[](const AudioHostInventory& inventory,const std::string& uid) -> const AudioHostDeviceInfo* {
+    for(const auto& device:inventory.devices)
+      if(device.uid==uid && device.outputChannels>0 && device.nominalSampleRate>0) return &device;
+    return nullptr;
+  };
+  auto savedOutput=[&](const AudioHostInventory& inventory) {
+    if(!selectedOutput.empty())
+      if(const auto* preferred=findOutput(inventory,selectedOutput)) return preferred;
+    return findOutput(inventory,inventory.defaultOutputUid);
+  };
+  auto setConfigOutput=[](NativePlaybackPrepareConfig& cfg,const AudioHostDeviceInfo& device) {
+    cfg.outputDeviceUid=device.uid;
+    cfg.outputChannels=device.outputChannels>=2?std::vector<uint32_t>{0,1}:std::vector<uint32_t>{0};
+    cfg.requestedSampleRate=device.nominalSampleRate;
+    cfg.requestedBufferFrames=device.bufferFrames.preferredFrames;
+  };
+  // Compare route capabilities independently of enumeration order, transient
+  // probe ownership and the preferred buffer we may change by reopening.
+  auto sameRouteInventory=[](const AudioHostInventory& a,const AudioHostInventory& b) {
+    return a.defaultOutputUid==b.defaultOutputUid && a.defaultInputUid==b.defaultInputUid &&
+      std::is_permutation(a.devices.begin(),a.devices.end(),b.devices.begin(),b.devices.end(),
+        [](const AudioHostDeviceInfo& x,const AudioHostDeviceInfo& y) {
+          return x.uid==y.uid && x.outputChannels==y.outputChannels && x.inputChannels==y.inputChannels &&
+            x.nominalSampleRate==y.nominalSampleRate && x.bufferFrames.minimumFrames==y.bufferFrames.minimumFrames &&
+            x.bufferFrames.maximumFrames==y.bufferFrames.maximumFrames && x.bufferFrames.fundamentalFrames==y.bufferFrames.fundamentalFrames;
+        });
+  };
+  std::optional<AudioHostInventory> failedAutomaticInventory;
   const auto inventory=engine.enumerate();
-  const AudioHostDeviceInfo* output=nullptr;
-  for(const auto& device:inventory.devices) if(device.uid==(selectedOutput.empty()?inventory.defaultOutputUid:selectedOutput) && device.outputChannels>0) {output=&device;break;}
-  if(!output && !emptyProject) return providerFailure(providerSelection.id,"device-unavailable","Selected native output device is unavailable");
+  const auto* output=savedOutput(inventory);
   // An empty saved document is still usable without any output endpoint.
   // These are desired prepare options only; no device is opened or claimed.
-  if(output){
-    config.outputDeviceUid=output->uid;
-    config.outputChannels=output->outputChannels>=2?std::vector<uint32_t>{0,1}:std::vector<uint32_t>{0};
-    config.requestedSampleRate=output->nominalSampleRate;
-    config.requestedBufferFrames=output->bufferFrames.preferredFrames;
-  }else{
-    // Preserve an unavailable explicit preference. An empty document needs no
-    // device, but a later Add must not silently turn this into system default.
-    config.outputDeviceUid=selectedOutput;config.requestedSampleRate=48000;
-  }
+  if(output) setConfigOutput(config,*output);
+  else config.requestedSampleRate=48000;
   config.playbackRate=1.;config.transposeSemitones=0.;
   // Desktop playback always has a reference bus, including a zero-event plan
   // used by click previews. Explicit saved graphs must be admitted against that
@@ -844,7 +878,7 @@ int run(int argc, char** argv) {
   std::vector<OwnedFileDescriptor> pinned;
   std::vector<std::string> sourceKeys;
   std::vector<double> laneDurations;
-  std::string outputUid=output?output->uid:selectedOutput,outputLabel=output?output->label:"";
+  std::string outputUid=output?output->uid:"",outputLabel=output?output->label:"";
   bool parked=false,physicalReleased=emptyProject;
   NativePlaybackStatus parkedStatus{};
   size_t parkedBytes=0;
@@ -903,8 +937,9 @@ int run(int argc, char** argv) {
     // frames are the runway relative to that landing.
     const double latencyProjectFrames=std::round(s.totalPresentationLatencyFrames*s.playbackRate);
     std::optional<double> secondsToLanding;
-    const bool advancing=wantsPlaying && (s.transportState==NativePlaybackTransportState::Playing || s.transportState==NativePlaybackTransportState::PreRoll);
-    if(countInPending && countInLandingSeconds>=0 && advancing && rate>0 && s.countInEventCount>0 && s.countInBeatsPerBar>0){
+    const bool advancing=s.state!=NativePlaybackState::Terminal && s.state!=NativePlaybackState::Quarantined &&
+      (s.transportState==NativePlaybackTransportState::Playing || s.transportState==NativePlaybackTransportState::PreRoll);
+    if(countInPending && countInLandingSeconds>=0 && wantsPlaying && advancing && rate>0 && s.countInEventCount>0 && s.countInBeatsPerBar>0){
       if(s.renderedProjectFrame<0){countInSeen=true;secondsToLanding=std::min(0.,s.renderedProjectFrame-latencyProjectFrames)/rate;}
       else if(countInSeen){
         const double sinceLanding=s.renderedProjectFrame-std::round(countInLandingSeconds*rate);
@@ -915,10 +950,12 @@ int run(int argc, char** argv) {
     }
     const bool countingIn=secondsToLanding.has_value();
     std::cout << "{\"protocol\":1,\"ok\":" << (receipt.ok?"true":"false");
-    voice.outputPreference(selectedOutput);
+    const bool outputFallback=!selectedOutput.empty() && !outputUid.empty() && outputUid!=selectedOutput;
+    voice.outputPreference(outputFallback?"":selectedOutput);
     voice.writeStatus(std::cout);
     if(closing)voice.writeClosingRecording(std::cout);
     std::cout<<",\"selectedOutput\":"<<singz::tools::jsonString(selectedOutput)<<",\"serviceOutputUid\":"<<singz::tools::jsonString(service->activeOutputUid());
+    std::cout<<",\"outputFallback\":"<<(outputFallback?"true":"false");
     std::cout<<",\"serviceOwnsMasterGain\":"<<(config.serviceOwnsMasterGain?"true":"false");
     if(testHost && peaks)testHost->writeProbe(std::cout);
     singz::tools::writeGpuiAudioProviderIdentity(std::cout,providerSelection);
@@ -961,7 +998,7 @@ int run(int argc, char** argv) {
       << ",\"transportTelemetryQuality\":" << static_cast<unsigned>(s.transportTelemetryQuality)
       << ",\"transportCommandsQueued\":" << s.transportCommandsQueued
       << ",\"transportCommandsApplied\":" << s.transportCommandsApplied
-      << ",\"playing\":" << ((s.transportState == NativePlaybackTransportState::Playing || s.transportState == NativePlaybackTransportState::PreRoll)?"true":"false")
+      << ",\"playing\":" << (advancing?"true":"false")
       << ",\"position\":" << std::max(0.,position)
       << ",\"duration\":" << (rate>0 ? s.durationFrames/rate : 0)
       << ",\"outputUid\":" << singz::tools::jsonString(outputUid) << ",\"outputLabel\":" << singz::tools::jsonString(outputLabel)
@@ -1060,6 +1097,14 @@ int run(int argc, char** argv) {
   if(trainingOnly || emptyProject)result.ok=true;else result=engine.prepare(config, std::move(lanes), generation);
   reply(result, true);
   if (!result.ok) return 1;
+  auto recordIdleOutput=[&](const AudioHostDeviceInfo* target) {
+    if(target) setConfigOutput(baseConfig,*target);
+    else {
+      baseConfig.outputDeviceUid.clear();baseConfig.outputChannels.clear();
+      baseConfig.requestedSampleRate=48000;baseConfig.requestedBufferFrames=0;
+    }
+    outputUid=target?target->uid:"";outputLabel=target?target->label:"";
+  };
   bool started = false;
   // Preview can run callbacks with transport still Stopped. Track accepted
   // starts explicitly: callback telemetry may lag a just-issued paused Start.
@@ -1200,7 +1245,12 @@ int run(int argc, char** argv) {
       baseConfig.playbackRate=draft->tempo;baseConfig.transposeSemitones=draft->transpose;
       baseConfig.graphDocument=std::move(draft->graph);config.graphDocument=baseConfig.graphDocument;
       if(baseConfig.graphDocument){PlaybackCuePlanRequest silent;silent.playbackRate=draft->tempo;baseConfig.cuePlan=silent;}
-      if(draft->lanes.count==0){result.ok=true;reply(result,true);continue;}
+      if(draft->lanes.count==0){
+        service->refreshInventory();const auto devices=engine.enumerate();
+        recordIdleOutput(savedOutput(devices));
+        publishInventory=true;
+        result.ok=true;reply(result,true);continue;
+      }
       laneDraft=std::move(draft->lanes);command="lanes-apply";projectApplying=true;
     }
     if(command=="test-status" && testHost && validEnd()) {result.ok=true;reply(result,true);continue;}
@@ -1211,6 +1261,12 @@ int run(int argc, char** argv) {
         result.ok=true;
       }
       reply(result);continue;
+    }
+    if(command=="test-output-loss" && testHost && muted && validEnd() &&
+       testDefault->load(std::memory_order_acquire) && service->activeOutputUid()==outputUid){
+      testDefault->store(false,std::memory_order_release);
+      testHost->loseOutput();
+      result.ok=true;reply(result);continue;
     }
     auto before=parked?parkedStatus:engine.status();
     if(trainingOnly){before.host=service->status();before.playbackRate=1;before.masterGain=0;}
@@ -1235,48 +1291,130 @@ int run(int argc, char** argv) {
       if(!parked.ok){reply(parked);continue;}
       wantsPlaying=false;completionParked=true;
     }
-    auto changeOutputRaw=[&](std::string uid){NativePlaybackResult result;const bool useDefault=uid.empty();
-        if(!providerSelection.validOutputUid(uid)){result.message="Output device identity does not match the selected provider";return result;}
-        service->refreshInventory();
-        const auto devices=engine.enumerate();if(uid.empty())uid=devices.defaultOutputUid;
-        const AudioHostDeviceInfo* target=nullptr;for(const auto& d:devices.devices)if(d.uid==uid&&d.outputChannels>0&&d.nominalSampleRate>0){target=&d;break;}
-        if(!target){result.ok=false;result.message="Selected native output device is unavailable";}
-        else {
-          clearCues();
-          if(trainingOnly || emptyProject){if(!voice.monitoring())service->parkOutput();baseConfig.outputDeviceUid=target->uid;baseConfig.outputChannels=target->outputChannels>=2?std::vector<uint32_t>{0,1}:std::vector<uint32_t>{0};baseConfig.requestedSampleRate=target->nominalSampleRate;baseConfig.requestedBufferFrames=target->bufferFrames.preferredFrames;outputUid=target->uid;outputLabel=target->label;selectedOutput=useDefault?"":uid;result.ok=true;return result;}
-          auto replacement=baseConfig;replacement.outputDeviceUid=target->uid;replacement.outputChannels=target->outputChannels>=2?std::vector<uint32_t>{0,1}:std::vector<uint32_t>{0};replacement.requestedSampleRate=target->nominalSampleRate;replacement.requestedBufferFrames=target->bufferFrames.preferredFrames;
-          replacement.playbackRate=before.playbackRate;replacement.transposeSemitones=before.transposeSemitones;if(replacement.cuePlan)replacement.cuePlan->playbackRate=replacement.playbackRate;replacement.masterGain=muted?0.F:before.masterGain;if(replacement.cuePlan)replacement.referenceGainOverride=static_cast<float>(replacement.cuePlan->volume);replacement.initialTransport.startPaused=true;
-          replacement.trainingDuck=nativeCarry(carry,target->nominalSampleRate,ids);
-          const double oldRate=before.host.format.sampleRate;
-          const auto projectFrame=audibleFrame();
-          replacement.preparedStartProjectFrame=static_cast<int64_t>(std::clamp<int64_t>(projectFrame,0,before.durationFrames)*target->nominalSampleRate/oldRate);
-          if(loopIntent){replacement.initialTransport.loop=NativePlaybackInitialLoop{static_cast<int64_t>(loopIntent->startProjectFrame*target->nominalSampleRate/oldRate),static_cast<int64_t>(loopIntent->endProjectFrame*target->nominalSampleRate/oldRate)};}
-          if(regionIntent){replacement.initialTransport.region=NativePlaybackInitialLoop{static_cast<int64_t>(regionIntent->startProjectFrame*target->nominalSampleRate/oldRate),static_cast<int64_t>(regionIntent->endProjectFrame*target->nominalSampleRate/oldRate)};replacement.initialTransport.regionStopArmed=before.regionStopArmed;}
-          std::vector<NativePlaybackLaneSource> sources;result.ok=true;
-          for(size_t j=0;j<ids.size();++j){NativePlaybackLaneSource lane;lane.id=ids[j];lane.sourceKey=sourceKeys[j];lane.descriptor=OwnedFileDescriptor(duplicateSource(pinned[j].get()));if(!lane.descriptor.valid()){result.ok=false;result.message="Cannot duplicate audio source";break;}for(const auto& control:before.lanes)if(control.id==lane.id){lane.gain=control.gain;lane.muted=control.muted;lane.solo=control.solo;break;}sources.push_back(std::move(lane));}
-          // Same-session reprepare retains decoded PCM; no fallback/output-owner handoff.
-          if(result.ok)result=engine.unload(generation,NativePlaybackLaneRetention::Park);
-          if(result.ok && testFailOutputSwap){testFailOutputSwap=false;result.ok=false;result.message="Injected output swap failure";}
-          if(result.ok){started=false;songStarted=false;wantsPlaying=false;const auto candidate=nextGeneration++;auto nextLoop=replacement.initialTransport.loop;auto nextRegion=replacement.initialTransport.region;auto nextBase=replacement;nextBase.initialTransport.loop.reset();nextBase.initialTransport.region.reset();nextBase.initialTransport.regionStopArmed.reset();nextBase.preparedStartProjectFrame.reset();
-            result=engine.prepare(std::move(replacement),std::move(sources),candidate);if(result.ok){generation=candidate;result=engine.openOutput(generation);if(result.ok)result=startSong();started=result.ok;}
-            if(result.ok){baseConfig=nextBase;countInPending=false;countInSeen=false;countInLandingSeconds=-1.;outputUid=target->uid;outputLabel=target->label;loopIntent=nextLoop;regionIntent=nextRegion;selectedOutput=useDefault?"":uid;completionParked=false;
-              {const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(2);while(true){const auto state=engine.status();if(state.transportGeneration==generation&&state.transportState==NativePlaybackTransportState::Paused)break;if(std::chrono::steady_clock::now()>=deadline){result.ok=false;result.message="Native output route did not settle paused";break;}std::this_thread::sleep_for(std::chrono::milliseconds(2));}}}
+    auto changeOutputRaw=[&](const AudioHostDeviceInfo& device,const std::string& preference,bool resume,bool openOutput,
+                             const AudioHostInventory* automaticInventory){
+      NativePlaybackResult result;
+      clearCues();
+      if(trainingOnly || emptyProject){
+        if(!voice.monitoring())service->parkOutput();
+        recordIdleOutput(&device);
+        selectedOutput=preference;
+        result.ok=true;return result;
+      }
+      const auto previousGeneration=generation;
+      const bool previousCompletionParked=completionParked;
+      bool unloadAttempted=false;
+      bool previousUnloaded=false;
+      auto replaceGraph=[&](NativePlaybackPrepareConfig replacement,bool restoring){
+        NativePlaybackResult result;
+        replacement.playbackRate=before.playbackRate;
+        replacement.transposeSemitones=before.transposeSemitones;
+        replacement.masterGain=muted?0.F:before.masterGain;
+        if(replacement.cuePlan){
+          replacement.cuePlan->playbackRate=replacement.playbackRate;
+          replacement.referenceGainOverride=restoring?before.referenceGain:static_cast<float>(replacement.cuePlan->volume);
+        }
+        replacement.initialTransport.startPaused=!resume;
+        replacement.trainingDuck=nativeCarry(carry,replacement.requestedSampleRate,ids);
+        const auto scaleFrame=[&](int64_t frame) {
+          return static_cast<int64_t>(frame*replacement.requestedSampleRate/before.host.format.sampleRate);
+        };
+        replacement.preparedStartProjectFrame=scaleFrame(audibleFrame());
+        if(loopIntent)replacement.initialTransport.loop=NativePlaybackInitialLoop{scaleFrame(loopIntent->startProjectFrame),scaleFrame(loopIntent->endProjectFrame)};
+        if(regionIntent){
+          replacement.initialTransport.region=NativePlaybackInitialLoop{scaleFrame(regionIntent->startProjectFrame),scaleFrame(regionIntent->endProjectFrame)};
+          replacement.initialTransport.regionStopArmed=before.regionStopArmed;
+        }
+        std::vector<NativePlaybackLaneSource> sources;
+        for(size_t j=0;j<ids.size();++j){
+          NativePlaybackLaneSource lane;
+          lane.id=ids[j];lane.sourceKey=sourceKeys[j];lane.descriptor=OwnedFileDescriptor(duplicateSource(pinned[j].get()));
+          if(!lane.descriptor.valid()){result.message="Cannot duplicate audio source";return result;}
+          for(const auto& control:before.lanes)if(control.id==lane.id){
+            lane.gain=control.gain;lane.muted=control.muted;lane.solo=control.solo;break;
+          }
+          sources.push_back(std::move(lane));
+        }
+        // Same-session reprepare retains decoded PCM and the existing owner.
+        if(!restoring || generation!=previousGeneration){
+          unloadAttempted=true;
+          result=engine.unload(generation,NativePlaybackLaneRetention::Park);
+          if(!result.ok)return result;
+          previousUnloaded=true;
+        }
+        if(!restoring && testFailOutputSwap && (!automaticInventory || !openOutput)){
+          testFailOutputSwap=false;result.ok=false;result.message="Injected output swap failure";return result;
+        }
+
+        started=false;songStarted=false;wantsPlaying=false;
+        const auto candidate=nextGeneration++;
+        auto nextLoop=replacement.initialTransport.loop;
+        auto nextRegion=replacement.initialTransport.region;
+        auto nextBase=replacement;
+        nextBase.initialTransport.loop.reset();nextBase.initialTransport.region.reset();
+        nextBase.initialTransport.regionStopArmed.reset();nextBase.preparedStartProjectFrame.reset();
+        const bool restartCountIn=resume && countInPending && before.renderedProjectFrame<0 && metronome && countInLandingSeconds>=0;
+        if(restartCountIn){
+          replacement.cuePlan=*metronome;replacement.cuePlan->volume=muted?0.:metronome->volume;
+          replacement.cuePlan->playbackRate=replacement.playbackRate;
+          replacement.cuePlan->countInAnchorSeconds=countInLandingSeconds;
+          replacement.preparedStartProjectFrame.reset();
+        }
+        result=engine.prepare(std::move(replacement),std::move(sources),candidate);
+        // Failed prepare may still own a cleanup claim for this generation.
+        if(!result.ok){if(automaticInventory)generation=candidate;return result;}
+        generation=candidate;
+        if(openOutput){
+          if(!restoring && std::exchange(testFailOutputSwap,false))testHost->failNextOpen();
+          result=engine.openOutput(generation);
+          if(result.ok)result=startSong();
+          if(!result.ok)return result;
+          started=true;
+        }
+        if(openOutput && !resume){
+          const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(2);
+          while(true){
+            const auto state=engine.status();
+            if(state.transportGeneration==generation && state.transportState==NativePlaybackTransportState::Paused)break;
+            if(std::chrono::steady_clock::now()>=deadline){result.ok=false;result.message="Native output route did not settle paused";return result;}
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
           }
         }
+        baseConfig=std::move(nextBase);countInPending=restartCountIn;countInSeen=false;
+        if(!restartCountIn)countInLandingSeconds=-1.;
+        loopIntent=nextLoop;regionIntent=nextRegion;completionParked=restoring && previousCompletionParked;wantsPlaying=resume;
+        return result;
+      };
+      auto replacement=baseConfig;
+      setConfigOutput(replacement,device);
+      result=replaceGraph(std::move(replacement),false);
+      if(result.ok){
+        outputUid=device.uid;outputLabel=device.label;selectedOutput=preference;
+        failedAutomaticInventory.reset();
+      }else if(automaticInventory){
+        // The target may be listed yet fail to open. Rebuild the previous
+        // route from the same transport and mixer snapshot before replying.
+        NativePlaybackResult restored;
+        if(previousUnloaded)restored=replaceGraph(baseConfig,true);
+        else restored.ok=!unloadAttempted;
+        if(restored.ok){
+          failedAutomaticInventory=*automaticInventory;
+          return restored;
+        }
+        if(previousUnloaded)result.message+="; previous output could not be restored: "+restored.message;
+      }
       return result;
     };
-    auto changeOutput=[&](const std::string& uid) {
+    auto routeOutput=[&](const AudioHostDeviceInfo& target,const std::string& preference,bool resume,bool openOutput,
+                         const AudioHostInventory* automaticInventory=nullptr) {
       const bool monitorHeld=voice.monitoring();
       const auto previousRoute=service->activeOutputUid();
       const auto previousSelected=selectedOutput,previousUid=outputUid,previousLabel=outputLabel;
       const auto previousBase=baseConfig,previousConfig=config;
       NativePlaybackResult routed;
       routed.ok=true;
-      if(monitorHeld){
-        if(!providerSelection.validOutputUid(uid)){routed.ok=false;routed.message="Output device identity does not match the selected provider";}
-        else {service->refreshInventory();const auto physical=service->configureOutput(uid);routed.ok=physical.ok;routed.message=physical.message;}
-      }
-      if(routed.ok)routed=changeOutputRaw(uid);
+      if(monitorHeld){const auto physical=service->configureOutput(target.uid);routed.ok=physical.ok;routed.message=physical.message;}
+      if(routed.ok)routed=changeOutputRaw(target,preference,resume,openOutput,automaticInventory);
       if(!routed.ok && monitorHeld){
         const auto restored=service->configureOutput(previousRoute);
         selectedOutput=previousSelected;outputUid=previousUid;outputLabel=previousLabel;
@@ -1285,6 +1423,51 @@ int run(int argc, char** argv) {
       }
       return routed;
     };
+    auto changeOutput=[&](const std::string& uid) {
+      NativePlaybackResult routed;
+      if(!providerSelection.validOutputUid(uid)){routed.message="Output device identity does not match the selected provider";return routed;}
+      service->refreshInventory();
+      const auto devices=engine.enumerate();
+      const auto* target=findOutput(devices,uid.empty()?devices.defaultOutputUid:uid);
+      if(!target){routed.message="Selected native output device is unavailable";return routed;}
+      return routeOutput(*target,uid,false,true);
+    };
+    auto reconcileSavedOutput=[&] {
+      NativePlaybackResult routed;
+      service->refreshInventory();
+      const auto devices=engine.enumerate();
+      if(failedAutomaticInventory && !sameRouteInventory(*failedAutomaticInventory,devices))failedAutomaticInventory.reset();
+      voice.refreshMonitor();
+      if(!emptyProject){
+        // Check the graph after enumeration, which can race a hardware loss.
+        before=engine.status();rate=before.host.format.sampleRate;
+        if(before.state==NativePlaybackState::Terminal || before.state==NativePlaybackState::Quarantined ||
+           before.host.state==AudioHostState::DeviceLost){
+          routed.message="Native output stopped unexpectedly";return routed;
+        }
+      }
+      const auto* target=savedOutput(devices);
+      if(!target){routed.message="Selected native output device is unavailable";return routed;}
+      // Wait for live capture to finish. If the current monitor output has
+      // disappeared, the existing service route change marks the monitor lost
+      // before opening any other endpoint. With System default selected this
+      // runs only for a command the user gave, which follows the system.
+      const auto monitorOutput=voice.monitoring()?service->activeOutputUid():std::string{};
+      const bool monitorOutputPresent=!selectedOutput.empty() && !monitorOutput.empty() && std::any_of(devices.devices.begin(),devices.devices.end(),
+        [&](const AudioHostDeviceInfo& device){return device.uid==monitorOutput && device.outputChannels>0;});
+      if(target->uid==outputUid || failedAutomaticInventory || monitorOutputPresent ||
+         (voice.taking() && !outputUid.empty())){routed.ok=true;return routed;}
+      auto preference=selectedOutput;
+      routed=routeOutput(*target,preference,wantsPlaying,started,&devices);
+      if(routed.ok && !emptyProject){before=engine.status();rate=before.host.format.sampleRate;}
+      return routed;
+    };
+    if(command=="route-reconcile" && validEnd()){
+      if(selectedOutput.empty() || parked || emptyProject || trainingOnly || voice.taking() || cueMixer.active(cueGeneration)){
+        result.ok=true;
+      }else result=reconcileSavedOutput();
+      reply(result);continue;
+    }
     auto rebuild=[&](NativePlaybackPrepareConfig replacement,bool countIn=false,const std::vector<std::string>* unmute=nullptr,bool forceSwap=false){NativePlaybackResult result;
       replacement.masterGain=muted?0.0F:before.masterGain;if(replacement.cuePlan)replacement.referenceGainOverride=static_cast<float>(replacement.cuePlan->volume);
       replacement.preparedStartProjectFrame=before.renderedProjectFrame<0?audibleFrame():std::clamp<int64_t>(before.renderedProjectFrame,0,before.durationFrames);
@@ -1437,18 +1620,14 @@ int run(int argc, char** argv) {
       if(emptyProject && !emptyNeverClaimed && (!emptyCleanup || !emptyCleanup->globallyComplete())){result.message="Empty project cleanup is uncertain; reopen before adding audio";reply(result);continue;}
       if(parked){result.message="Playback is parked for microphone monitoring";reply(result);continue;}
       if(countInPending){result.message="Wait for the count-in before changing playback lanes";reply(result);continue;}
+      AudioHostInventory devices;
+      const AudioHostDeviceInfo* target=nullptr;
       if(emptyProject){
-        // Resolve desired routing before claiming a generation or touching any
-        // candidate PCM. Default follows the current endpoint; an unavailable
-        // explicit UID is a refusal, never permission to use another device.
-        service->refreshInventory();const auto devices=engine.enumerate();
-        const auto requested=selectedOutput.empty()?devices.defaultOutputUid:selectedOutput;
-        const AudioHostDeviceInfo* target=nullptr;
-        for(const auto& device:devices.devices)if(device.uid==requested && device.outputChannels>0 && device.nominalSampleRate>0){target=&device;break;}
+        // Resolve before touching candidate PCM, then adopt only on commit.
+        service->refreshInventory();devices=engine.enumerate();
+        target=savedOutput(devices);
         if(!target){result.message="Selected native output device is unavailable";reply(result);continue;}
-        outputUid=target->uid;outputLabel=target->label;baseConfig.outputDeviceUid=target->uid;
-        baseConfig.outputChannels=target->outputChannels>=2?std::vector<uint32_t>{0,1}:std::vector<uint32_t>{0};
-        baseConfig.requestedSampleRate=target->nominalSampleRate;baseConfig.requestedBufferFrames=target->bufferFrames.preferredFrames;rate=baseConfig.requestedSampleRate;
+        rate=target->nominalSampleRate;
       }
       // Every descriptor and native duration is prepared while the old graph
       // is untouched. A malformed, missing or undecodable lane cannot retire
@@ -1499,6 +1678,7 @@ int run(int argc, char** argv) {
       }
       if(!result.ok){reply(result);continue;}
       auto replacement=baseConfig;replacement.playbackRate=emptyProject?config.playbackRate:before.playbackRate;replacement.transposeSemitones=emptyProject?config.transposeSemitones:before.transposeSemitones;
+      if(target) setConfigOutput(replacement,*target);
       replacement.masterGain=muted?0.F:(emptyProject?config.masterGain:before.masterGain);
       if(replacement.cuePlan){replacement.cuePlan->playbackRate=replacement.playbackRate;replacement.referenceGainOverride=static_cast<float>(replacement.cuePlan->volume);}
       auto nextCarry=carry;
@@ -1524,6 +1704,8 @@ int run(int argc, char** argv) {
         result=engine.prepare(std::move(replacement),std::move(candidateSources),candidate,cancellation);
         emptyNeverClaimed=false;
         if(result.ok){
+          recordIdleOutput(target);
+          if(projectApplying)publishInventory=true;
           generation=candidate;ids=std::move(candidateIds);sourceKeys=std::move(candidateKeys);pinned=std::move(candidatePinned);laneDurations=std::move(candidateDurations);
           emptyProject=false;emptyCleanup.reset();physicalReleased=false;parked=false;parkedBytes=0;
           started=false;songStarted=false;wantsPlaying=false;completionParked=false;
@@ -1681,12 +1863,7 @@ int run(int argc, char** argv) {
       if(valid && validEnd()) {
         auto phrase=renderTrainingPhrase(static_cast<TrainingInstrument>(sound),cues,timing,CueSamples::lookup,&cueSamples);
         if(!phrase.ok()){result.message="Native training phrase rendering failed";reply(result);continue;}
-        service->refreshInventory();
-        const auto devices=engine.enumerate();
-        if(selectedOutput.empty() && devices.defaultOutputUid!=outputUid){result=changeOutput("");if(!result.ok){reply(result);continue;}}
-        else if(std::none_of(devices.devices.begin(),devices.devices.end(),[&](const auto& d){return d.uid==outputUid&&d.outputChannels>0;})){
-          result.message="Selected native output device is unavailable";reply(result);continue;
-        }
+        result=reconcileSavedOutput();if(!result.ok){reply(result);continue;}
         // Start a paused song callback if needed, retaining its transport state.
         // This also establishes the exact selected route for the shared base.
         if(trainingOnly || emptyProject){AudioHostConfig route;route.outputDeviceUid=outputUid;
@@ -1773,14 +1950,12 @@ int run(int argc, char** argv) {
       }else metDraft.reset();
     }
     else if(command=="met-preview" && input>>index && validEnd() && index<=1) {
-      service->refreshInventory();
-      if(selectedOutput.empty()&&engine.enumerate().defaultOutputUid!=outputUid){result=changeOutput("");if(!result.ok){reply(result);continue;}}
+      result=reconcileSavedOutput();if(!result.ok){reply(result);continue;}
       result=engine.previewClick(generation,index?NativePlaybackPreviewClickSound::Accent:NativePlaybackPreviewClickSound::Ordinary);
       if(result.ok)started=true;
     }
     else if((command=="play" || command=="play-flat") && validEnd()) {
-      service->refreshInventory();
-      if(selectedOutput.empty()&&engine.enumerate().defaultOutputUid!=outputUid){result=changeOutput("");if(!result.ok){reply(result);continue;}}
+      result=reconcileSavedOutput();if(!result.ok){reply(result);continue;}
       if(command=="play" && !wantsPlaying && metronome && metronome->countInBars>0){
         auto replacement=baseConfig;replacement.playbackRate=before.playbackRate;replacement.transposeSemitones=before.transposeSemitones;
         replacement.cuePlan=*metronome;replacement.cuePlan->volume=muted?0.:metronome->volume;replacement.cuePlan->countInAnchorSeconds=before.transportState==NativePlaybackTransportState::Completed?0.:audibleFrame()/rate;countInLandingSeconds=replacement.cuePlan->countInAnchorSeconds;

@@ -540,7 +540,7 @@ fn scene(
     let key = data
         .as_ref()
         .map_or("G#m".to_owned(), |d| d.key_label(transpose));
-    let original_key = data.as_ref().map(|d| d.key_label(0)).filter(|key| transpose != 0 && key != "—");
+    let original_key = data.as_ref().filter(|_| transpose != 0).map(|d| d.key_label(0)).filter(|key| key != "—");
     let tempo = beat_tempo
         .map(|b| format!("{:.0}", b * rate as f64))
         .unwrap_or_else(|| {

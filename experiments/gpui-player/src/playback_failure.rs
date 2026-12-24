@@ -179,8 +179,7 @@ impl Player {
         match action {
             Action::Retry => {
                 failure.focus_retry = true;
-                let uid = self.settings.read(cx).output_uid();
-                self.select_output(uid, cx);
+                self.retry_output(cx);
             }
             Action::Device => {
                 self.open_desktop_settings(window, cx);

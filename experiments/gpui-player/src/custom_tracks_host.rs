@@ -422,18 +422,17 @@ impl Player {
                 });
                 self.transport
                     .update(cx, |t, cx| t.set_duration(status.duration, cx));
-                if !added.is_empty() {
+                let added_message = (!added.is_empty()).then(|| {
                     let names = added.join(", ");
-                    let message = if status.duration > previous + 0.05 {
+                    if status.duration > previous + 0.05 {
                         i18n::tv("app.tracks.addedExtends", &[
                             ("names", names),
                             ("end", format!("{}:{:02}", status.duration as u32 / 60, status.duration as u32 % 60)),
                         ])
                     } else {
                         i18n::tv("app.tracks.addedAligned", &[("names", names)])
-                    };
-                    self.success_toast.update(cx, |toast, cx| toast.show(message, cx));
-                }
+                    }
+                });
                 self.pitch_strip.update(cx, |strip, cx| {
                     strip.update_native_timeline(project.pitch.clone(), cx)
                 });
@@ -443,6 +442,15 @@ impl Player {
                         notice.append_line(&warning);
                     } else {
                         self.notice = Some(Notice::information(warning));
+                    }
+                }
+                // The toast stays hidden behind a notice, so a batch that was
+                // only partly added reports both parts in one place.
+                if let Some(message) = added_message {
+                    if let Some(notice) = &mut self.notice {
+                        notice.append_line(&message);
+                    } else {
+                        self.success_toast.update(cx, |toast, cx| toast.show(message, cx));
                     }
                 }
                 let empty = project.empty_tracks;

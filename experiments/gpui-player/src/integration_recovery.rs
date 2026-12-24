@@ -3,6 +3,7 @@ use super::*;
 
 pub struct AudioRecovery {
     pub replace: bool,
+    pub restore_saved_output: bool,
     pub project: Project,
     pub mix: crate::project_store::Mix,
     pub position: f64,
@@ -108,6 +109,7 @@ pub(super) fn prepare(
     provider_retired:Arc<AtomicU64>,
     manifest:Option<jobs::Manifest>,
     existing:Option<Connection>,
+    restore_saved_output:bool,
 ) -> Result<(Connection, Status, RecoveredMedia)> {
     anyhow::ensure!(
         uid.len() <= 2000 && !uid.contains('\0'),
@@ -121,8 +123,10 @@ pub(super) fn prepare(
     // Provider/output is established before master, then the paused project.
     // A healthy same-project recovery uses the existing in-process route seam.
     if child.ownership["parked"]==true {child.command("unpark")?;}
-    child.output_route(uid).map_err(|error|anyhow::anyhow!("{}",match error {
-        LaneReplaceFailure::Refused(e)|LaneReplaceFailure::Disconnected(e)|LaneReplaceFailure::Committed(e)=>e}))?;
+    if !restore_saved_output {
+        child.output_route(uid).map_err(|error|anyhow::anyhow!("{}",match error {
+            LaneReplaceFailure::Refused(e)|LaneReplaceFailure::Disconnected(e)|LaneReplaceFailure::Committed(e)=>e}))?;
+    }
     child.command(&format!("master {}",project.master))?;
     let receipt=if child.load_id==epoch {
         // A publication reanchors this same open song to its saved files. It
@@ -150,7 +154,7 @@ pub(super) fn prepare(
             u8::from(project.solo[*slot])
         ))?;
     }
-    if project.has_audio() {
+    let status = if project.has_audio() {
         child.metronome(&crate::beat::commands(
             &project.metronome,
             project.beat.as_ref(),
@@ -170,21 +174,26 @@ pub(super) fn prepare(
                 )
             })?;
         }
-        let status = settled_seek(&mut child, request.position)?;
+        settled_seek(&mut child, request.position)?
+    } else {
+        let status = child.command("status")?;
         anyhow::ensure!(
-            alive.load(Ordering::Acquire) && latest.load(Ordering::Acquire) == epoch,
-            "Output recovery superseded"
+            status.empty_project
+                && !status.playing
+                && status.position == 0.
+                && status.physical_output_released,
+            "Empty project recovery opened song audio"
         );
-        return Ok((child, status, media));
+        status
+    };
+    if restore_saved_output {
+        // The replacement starts with the saved preference; validate the
+        // effective route against the inventory used by project prepare.
+        verify_restored_output(&receipt, uid, &status.output_uid)?;
+    } else {
+        anyhow::ensure!(uid.is_empty() || status.output_uid == uid,
+            "Native output differs from the selected device");
     }
-    let status = child.command("status")?;
-    anyhow::ensure!(
-        status.empty_project
-            && !status.playing
-            && status.position == 0.
-            && status.physical_output_released,
-        "Empty project recovery opened song audio"
-    );
     anyhow::ensure!(
         alive.load(Ordering::Acquire) && latest.load(Ordering::Acquire) == epoch,
         "Output recovery superseded"
@@ -298,6 +307,7 @@ mod tests {
             };
             AudioRecovery {
                 replace: true,
+                restore_saved_output: false,
                 project,
                 mix,
                 position: 2.,

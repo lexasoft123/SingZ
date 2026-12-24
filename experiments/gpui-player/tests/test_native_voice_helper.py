@@ -21,11 +21,12 @@ from native_test_process import kill_now
 
 
 class Helper:
-    def __init__(self, path: Path, *, muted=True, legacy=False):
+    def __init__(self, path: Path, *, muted=True, legacy=False, output=None):
         env = dict(os.environ, SINGZ_MUTE='1')
         if not muted:
             env.pop('SINGZ_MUTE', None)
-        self.child = subprocess.Popen([str(path.resolve()), '--test-fake-host'],
+        options = ['--test-fake-host'] if output is None else ['--test-fake-host', '--output', output]
+        self.child = subprocess.Popen([str(path.resolve()), *options],
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
         self.buffer = b''
         self.legacy = legacy
@@ -279,10 +280,15 @@ def main():
     def output_lifetime():
         rows=[]
         for armed in (False,True):
-            h=Helper(args.helper)
+            saved='missing-saved-voice-output' if armed else None
+            h=Helper(args.helper,output=saved)
             try:
+                default=h.startup['deviceInventory']['defaultOutputUid']
+                assert h.startup['outputUid']==default and h.startup['outputFallback']==armed
+                assert h.startup['selectedOutput']==(saved or '')
                 if armed: h.command('capture-begin 1 - 0')
                 h.command('monitor-begin 1 - 0 -6'); time.sleep(.12)
+                assert h.command('status')['serviceOutputUid']==default
                 refused=h.command('park',False)
                 assert refused['errorCode']=='voice-active' and refused['error']!='voice-active'
                 ended=h.command('monitor-end 1'); assert ended['physicalOutputReleased']
@@ -335,6 +341,37 @@ def main():
             assert monitor['running'] and (after['captureGeneration'],after['monitorGeneration'])==(1,1)
             return dict(pid=h.child.pid,outputUid=after['outputUid'],selectedOutput=after['selectedOutput'],monitorRunning=True)
         finally: h.close()
+    def saved_output_during_take():
+        saved = 'singz:fake-new-default'
+        h = Helper(args.helper, output=saved)
+        try:
+            original = h.startup['deviceInventory']['defaultOutputUid']
+            load(h, 1, source)
+            h.command('play')
+            h.command('capture-begin 31 - 0')
+            folder = take_root / 'saved-output'
+            folder.mkdir()
+            h.command(f'take-start 31 saved-output "{folder}"')
+            deadline = time.monotonic() + 5
+            while h.command('capture-stats')['takeFrame'] == 0:
+                assert time.monotonic() < deadline, 'Take received no fixture frames'
+                time.sleep(.01)
+            before = h.command('status')
+            h.command('test-default alternate')
+            deferred = h.command('route-reconcile')
+            assert deferred['takeActive'] and deferred['playing'] and deferred['outputFallback']
+            assert deferred['outputUid'] == original and deferred['selectedOutput'] == saved
+            during = h.command('status')
+            assert during['graphGeneration'] == before['graphGeneration']
+            assert during['testOutputOpens'] == before['testOutputOpens']
+            finished = h.command('take-finish 31')
+            assert pcm(Path(finished['path'])) == finished['frames']
+            restored = h.command('route-reconcile')
+            assert restored['outputUid'] == restored['selectedOutput'] == saved and not restored['outputFallback']
+            assert restored['captureGeneration'] == before['captureGeneration']
+            return dict(savedOutput=saved, deferredDuringTake=True)
+        finally:
+            h.close()
     def quit_failure():
         h=Helper(args.helper)
         folder=take_root/'quit-error'; folder.mkdir(); target=folder/'SingZ-microphone-close-failure.wav'
@@ -346,10 +383,62 @@ def main():
             assert (folder/'.writing-41'/target.name).is_file()
             return dict(exitCode=h.child.returncode,existingPreserved=True,recoverableStaging=True)
         finally: h.close()
+    def saved_output_during_monitor():
+        saved = 'singz:fake-new-default'
+        h = Helper(args.helper, output=saved)
+        try:
+            original = h.startup['outputUid']
+            load(h, 1, source)
+            h.command('play-flat')
+            h.command('capture-begin 31 - 0')
+            h.command('monitor-begin 41 - 0 -6')
+            before = h.command('status')
+            h.command('test-default alternate')
+            deferred = h.command('route-reconcile')
+            assert deferred['outputUid'] == deferred['serviceOutputUid'] == original, deferred
+            assert deferred['outputFallback'] and deferred['playing'], deferred
+            assert deferred['graphGeneration'] == before['graphGeneration'], deferred
+            assert h.command('status')['testOutputOpens'] == before['testOutputOpens'], deferred
+            monitor = h.command('monitor-status')
+            assert monitor['running'] and monitor['monitorGeneration'] == before['monitorGeneration'] == 41, monitor
+            h.command('monitor-end 41')
+            h.command('route-reconcile')
+            deadline = time.monotonic() + 5
+            while True:
+                restored = h.command('status')
+                if restored['playing']:
+                    break
+                assert time.monotonic() < deadline, restored
+                time.sleep(.01)
+            assert restored['outputUid'] == restored['serviceOutputUid'] == saved, restored
+            assert restored['selectedOutput'] == saved and not restored['outputFallback'], restored
+            assert restored['playing'] and not restored['monitorActive'] and restored['captureGeneration'] == 31, restored
+            return dict(savedOutput=saved, deferredDuringMonitor=True)
+        finally: h.close()
+    def system_default_during_monitor():
+        # System default follows the system on a command the user gives, also
+        # while a monitor is live. Only returns to a saved device wait.
+        h = Helper(args.helper)
+        try:
+            original = h.startup['outputUid']
+            load(h, 1, source)
+            h.command('capture-begin 31 - 0')
+            h.command('monitor-begin 41 - 0 -6')
+            h.command('test-default alternate')
+            held = h.command('route-reconcile')
+            assert held['outputUid'] == original and h.command('monitor-status')['running'], held
+            h.command('play-flat')
+            played = h.command('status')
+            assert played['selectedOutput'] == '' and played['outputUid'] == 'singz:fake-new-default', played
+            return dict(followedOnPlay=True)
+        finally: h.close()
     if not args.master_only:
         measure('cueConfirmation',cue_confirmation)
         measure('outputLifetime',output_lifetime)
         measure('outputRollback',output_rollback)
+        measure('savedOutputDuringTake',saved_output_during_take)
+        measure('savedOutputDuringMonitor',saved_output_during_monitor)
+        measure('systemDefaultDuringMonitor',system_default_during_monitor)
         measure('quitFailure',quit_failure)
     if args.baseline_helper:
         def unused():

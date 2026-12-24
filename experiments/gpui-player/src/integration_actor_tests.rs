@@ -942,10 +942,60 @@ fn recovery_request(project: Project) -> AudioRecovery {
     };
     AudioRecovery {
         replace: true,
+        restore_saved_output: false,
         project,
         mix,
         position: 0.,
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires SINGZ_WP3_NATIVE_AUDIO pointing to the built fake-host-capable helper"]
+fn replacement_helper_restores_missing_saved_output() {
+    let Some(root) = isolated("replacement_helper_restores_missing_saved_output") else { return; };
+    assert!(voice_runtime::real_test_helper().unwrap().is_file());
+    let dir = root.canonicalize().unwrap().join("song");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("project.json"), br#"{"version":2,"name":"Song","settings":{"nativeEmptyTracks":true,"custom":[]}}"#).unwrap();
+    let project = read_project(&dir).unwrap();
+    let cx = gpui_kit::TestAppContext::build(gpui_kit::TestDispatcher::new(495), None);
+    let backend = Backend::new(cx.text_system().clone());
+    backend.epoch.store(1, Ordering::Release);
+    let saved = "singz:fake-new-default";
+    let recover = |serial, request| {
+        backend.recover_output(1, serial, request, saved.into()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            for event in backend.drain() {
+                if let Event::OutputRecovered(1, received, uid, result) = event {
+                    assert_eq!(received, serial);
+                    return (uid, result);
+                }
+            }
+            assert!(Instant::now() < deadline, "Missing output recovery event");
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+
+    let (_, strict) = recover(1, recovery_request(project.clone()));
+    assert!(strict.err().unwrap().contains("Selected native output device is unavailable"));
+
+    // The failed helper has been retired. Restore from the retained document
+    // and publish the replacement's effective endpoint under the saved UID.
+    let mut automatic = recovery_request(project.clone());
+    automatic.restore_saved_output = true;
+    let (uid, restored) = recover(2, automatic);
+    let restored = restored.expect("Missing saved output should restore on the system default");
+    assert_eq!(uid, saved);
+    assert_eq!(restored.status.output_uid, "singz:fake-duplex");
+    assert!(restored.status.empty_project && restored.status.physical_output_released);
+    assert!(restored.media.is_some());
+
+    let mut direct = recovery_request(project);
+    direct.replace = false;
+    let (_, strict) = recover(3, direct);
+    assert!(strict.err().unwrap().contains("Selected native output device is unavailable"));
 }
 #[cfg(feature = "ui-tests")]
 fn wait_recovery(backend: &Backend, serial: u64) {

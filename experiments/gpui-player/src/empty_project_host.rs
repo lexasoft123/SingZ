@@ -87,6 +87,9 @@ impl Player {
                 ));
             }
         }
+        if self.transport_flight.timing_status.as_ref().is_none_or(|previous| previous.output_label != status.output_label) {
+            self.header.update(cx, |header,cx| header.set_output_label(status.output_label.clone(), cx));
+        }
         self.settings.update(cx, |settings, cx| settings.set_playback_status(Some(&status), cx));
         self.transport_flight.timing_status=Some(status.clone());
         #[cfg(feature = "ui-tests")]

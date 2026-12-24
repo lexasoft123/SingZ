@@ -78,6 +78,7 @@ pub(super) fn run(
     let mut active_training: Option<(u64, u64)> = None;
     let mut capture_cleanup = None;
     let mut poll = Instant::now();
+    let mut route_poll = Instant::now();
     let mut status_period = STATUS_ACTIVE;
     let mut recovery_inflight = None;
     let mut provider_inflight = false;
@@ -1494,9 +1495,12 @@ pub(super) fn run(
                                 bail!("{error}");
                             }
                         };
+                        anyhow::ensure!(uid.is_empty() || status.output_uid == uid,
+                            "Native output differs from the selected device");
                         (status, None, None)
                     } else {
                         let mut existing=take_connection(&mut connection,ConnectionEnd::RecoveryTransfer)?;
+                        let restore_saved_output=request.restore_saved_output && existing.is_none();
                         if existing.is_none() && voice_session.has_buffers() {
                             let (mut child, _) = Connection::open(
                                 None, epoch, latest.clone(), alive.clone(), copy_handoff.clone(), &uid,
@@ -1522,13 +1526,10 @@ pub(super) fn run(
                             provider_retired.clone(),
                             manifest,
                             existing,
+                            restore_saved_output,
                         )?;
                         (status, Some(media), Some(child))
                     };
-                    anyhow::ensure!(
-                        uid.is_empty() || status.output_uid == uid,
-                        "Native output differs from the selected device"
-                    );
                     anyhow::ensure!(
                         alive.load(Ordering::Acquire) && latest.load(Ordering::Acquire) == epoch,
                         "Output recovery superseded"
@@ -1667,7 +1668,21 @@ pub(super) fn run(
                 .filter(|c| c.epoch == latest.load(Ordering::Acquire))
             {
                 let epoch = child.epoch;
-                match child.command("status") {
+                let reconcile = !output_uid.is_empty()
+                    && child.project_dir.is_some()
+                    && !child.voice_recording()
+                    && child.ownership["outputFallback"].is_boolean()
+                    && route_poll.elapsed() >= Duration::from_secs(2);
+                let status = if reconcile {
+                    route_poll = Instant::now();
+                    match child.classified_command("route-reconcile") {
+                        CommandOutcome::Applied(_) | CommandOutcome::Refused { .. } => child.command("status"),
+                        CommandOutcome::Fault(error) => Err(error),
+                    }
+                } else {
+                    child.command("status")
+                };
+                match status {
                     Ok(s) => {
                         status_period = status_period_for(&s, child.voice.monitor_generation != 0, active_training.is_some());
                         if child.voice_recording() {

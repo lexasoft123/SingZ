@@ -14,6 +14,7 @@ pub enum SettingsEvent {
     Close,
     QuickStart,
     Output(String),
+    RetryOutput,
     Provider(crate::audio_devices::Provider),
     InputPrefs(crate::microphone::Prefs),
     EnableMicrophone,
@@ -65,6 +66,7 @@ pub struct SettingsScreen {
     inventory: Option<crate::audio_devices::Inventory>,
     inventory_failed: bool,
     output_uid: String,
+    output_fallback: Option<bool>,
     route_error: Option<String>,
     route_busy: bool,
     route_retrying: bool,
@@ -144,6 +146,7 @@ impl SettingsScreen {
             inventory: None,
             inventory_failed: false,
             output_uid: String::new(),
+            output_fallback: None,
             route_error: None,
             route_busy: false,
             route_retrying: false,
@@ -214,6 +217,7 @@ impl SettingsScreen {
             .child(self.check_row("settings-update-beta", t("update.settings.beta"), update.beta, cx))
     }
     pub fn set_playback_status(&mut self, status: Option<&crate::integration::Status>, cx: &mut Context<Self>) {
+        self.set_effective_output(status.map(|status| status.output_uid.as_str()), cx);
         let unloaded = status.is_none_or(|s| s.training_only || s.state == 0);
         if self.route_unloaded != unloaded {
             self.route_unloaded = unloaded;
@@ -478,7 +482,7 @@ impl SettingsScreen {
             self.inventory.clone(),
             self.output_uid.clone(),
             self.route_busy,
-            self.route_error.clone(),
+            self.output_route_error(),
         )
     }
     pub fn output_uid(&self) -> String { self.output_uid.clone() }
@@ -549,9 +553,6 @@ impl SettingsScreen {
         { self.inventory_revision += 1; }
         match result {
             Ok(inventory) => {
-                if let Err(error) = inventory.output(&self.output_uid) {
-                    self.route_error = Some(error.to_string());
-                }
                 self.inventory = Some(inventory);
                 self.sync_route();
                 self.voice.monitor.reprobe();
@@ -614,6 +615,37 @@ impl SettingsScreen {
         self.route_label = Some(label);
         cx.notify();
     }
+    pub fn set_effective_output(&mut self, effective: Option<&str>, cx: &mut Context<Self>) {
+        // A direct selection publishes its saved UID with the route receipt.
+        // Ordinary telemetry can reach the UI before that preference receipt.
+        if self.route_busy && effective.is_some() { return; }
+        let fallback = effective.map(|uid| !self.output_uid.is_empty() && !uid.is_empty() && self.output_uid != uid);
+        if self.output_fallback != fallback {
+            self.output_fallback = fallback;
+            cx.notify();
+        }
+    }
+    pub fn output_uses_default_for_missing_device(&self) -> bool {
+        self.output_fallback.unwrap_or_else(|| {
+            let provider = self.provider.as_ref().map_or_else(
+                crate::audio_devices::Provider::platform_default, |snapshot| snapshot.selected);
+            !self.output_uid.is_empty()
+                && crate::audio_devices::validate_output_uid(provider, &self.output_uid, self.windows_provider()).is_ok()
+                && self.inventory.as_ref().is_some_and(|inventory| {
+                    inventory.output(&self.output_uid).is_err() && inventory.output("").is_ok()
+                })
+        })
+    }
+    pub fn output_fallback_message() -> String {
+        format!("{} {}", crate::i18n::t("app.output.missingDefault"), crate::i18n::t("settings.route.retryNextStart"))
+    }
+    fn output_route_error(&self) -> Option<String> {
+        self.route_error.clone().or_else(|| {
+            let inventory = self.inventory.as_ref()?;
+            if self.output_uses_default_for_missing_device() { return None; }
+            inventory.output(&self.output_uid).err().map(|error| error.to_string())
+        })
+    }
     pub fn set_route(
         &mut self,
         uid: String,
@@ -622,6 +654,7 @@ impl SettingsScreen {
         cx: &mut Context<Self>,
     ) {
         if self.output_uid == uid && self.route_label == label && self.route_error == error && !self.route_busy { return; }
+        if self.output_uid != uid { self.output_fallback = None; }
         self.output_uid = uid;
         self.route_label = label.or_else(|| self.route_label.take());
         self.route_retry_failed = self.route_retrying && error.is_some();
@@ -917,7 +950,7 @@ impl SettingsScreen {
                     self.route_retrying = true;
                     self.route_retry_failed = false;
                     self.route_busy = true;
-                    cx.emit(SettingsEvent::Output(self.output_uid.clone()));
+                    cx.emit(SettingsEvent::RetryOutput);
                 }
             }
             "settings-native" => self.native_playback = !self.native_playback,
@@ -1636,8 +1669,11 @@ impl SettingsScreen {
                 .child(self.check_row("settings-native",crate::i18n::t("settings.playback.useNativeLabel"),self.native_playback,cx))
                 .child(Self::hint(crate::i18n::t("settings.playback.hint"))))
             .when(self.native,|view|view
-                .when(self.route_error.is_some(),|view|view.child(div().mt(px(9.)).px(px(11.)).py(px(10.)).rounded(px(9.)).border_1().border_color(Self::recovery_border()).bg(Rgba {r:0.124706,g:0.080902,b:0.0617255,a:1.})
-                    .child(Self::hint(self.route_error.clone().unwrap_or_default()).mt(px(0.)).text_color(rgb(DANGER)))
+                .when(self.output_uses_default_for_missing_device(), |view| {
+                    view.child(Self::hint(Self::output_fallback_message()).id("settings-output-fallback"))
+                })
+                .when_some(self.output_route_error(),|view,error|view.child(div().mt(px(9.)).px(px(11.)).py(px(10.)).rounded(px(9.)).border_1().border_color(Self::recovery_border()).bg(Rgba {r:0.124706,g:0.080902,b:0.0617255,a:1.})
+                    .child(Self::hint(error).mt(px(0.)).text_color(rgb(DANGER)))
                     .child(div().mt(px(8.)).flex().items_center().gap(px(10.))
                         .child(self.retry_route(cx))
                         .when(self.route_retry_failed, |row| {
