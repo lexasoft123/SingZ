@@ -1134,6 +1134,9 @@ int run(int argc, char** argv) {
     }return receipt;
   };
   bool completionParked = false;
+  // The newest seek until it lands. The engine counts every landed seek once;
+  // `receipt` is that count for this one, `command` its place in the queue.
+  struct PendingSeek { uint64_t generation=0,command=0,receipt=0;int64_t frame=0; } pendingSeek;
   auto unloadProject=[&] {
     NativePlaybackResult receipt;receipt.ok=true;
     if(testFailProjectCleanup){testFailProjectCleanup=false;receipt.ok=false;receipt.error=NativePlaybackError::TeardownUncertain;receipt.message="Project cleanup is uncertain (injected)";return receipt;}
@@ -1296,6 +1299,25 @@ int run(int argc, char** argv) {
       if(frame<0 && countInLandingSeconds>=0)frame=static_cast<int64_t>(countInLandingSeconds*rate);
       return std::clamp<int64_t>(frame,0,before.durationFrames);
     };
+    // Where the next Play starts. A seek that has not landed yet wins over the
+    // old position. After the end the audible position is unknown for one
+    // output delay, so the rendered one has to say that the song is over.
+    // A shorter queue means that the output was reopened and dropped the seek.
+    if(pendingSeek.generation!=generation || before.seekCount>=pendingSeek.receipt || before.transportCommandsQueued<pendingSeek.command)pendingSeek={};
+    const bool seekPending=pendingSeek.generation!=0;
+    auto seekTo=[&](int64_t frame) {
+      // Play may just have moved the song to another output, which counts anew.
+      if(pendingSeek.generation!=generation)pendingSeek={};
+      const auto landed=engine.status().seekCount;
+      const auto sent=engine.seek(generation,frame);
+      if(sent.ok)pendingSeek={generation,engine.status().transportCommandsQueued,std::max<uint64_t>(landed,pendingSeek.receipt)+1,frame};
+      return sent;
+    };
+    const auto songFrames=static_cast<int64_t>(before.durationFrames);
+    // A loop takes a seek past its end back inside, so that is not the song's end.
+    const bool playFromStart=songFrames>0 && (seekPending ? !loopIntent && pendingSeek.frame>=songFrames :
+      before.transportState==NativePlaybackTransportState::Completed || before.audibleProjectFrame>=songFrames ||
+      (before.transportState!=NativePlaybackTransportState::Playing && before.renderedProjectFrame>=songFrames));
     // Core completion is callback-owned; explicitly park its desired transport
     // before a later seek/resume, rather than confusing ended with paused.
     if(before.transportState!=NativePlaybackTransportState::Completed) completionParked=false;
@@ -1976,7 +1998,7 @@ int run(int argc, char** argv) {
       result=reconcileSavedOutput();if(!result.ok){reply(result);continue;}
       if(command=="play" && !wantsPlaying && metronome && metronome->countInBars>0){
         auto replacement=baseConfig;replacement.playbackRate=before.playbackRate;replacement.transposeSemitones=before.transposeSemitones;
-        replacement.cuePlan=*metronome;replacement.cuePlan->volume=muted?0.:metronome->volume;replacement.cuePlan->countInAnchorSeconds=before.transportState==NativePlaybackTransportState::Completed?0.:audibleFrame()/rate;countInLandingSeconds=replacement.cuePlan->countInAnchorSeconds;
+        replacement.cuePlan=*metronome;replacement.cuePlan->volume=muted?0.:metronome->volume;replacement.cuePlan->countInAnchorSeconds=playFromStart?0.:(seekPending?pendingSeek.frame:audibleFrame())/rate;countInLandingSeconds=replacement.cuePlan->countInAnchorSeconds;
         result=rebuild(std::move(replacement),true);
         if(result.ok){result=engine.openOutput(generation);if(result.ok)result=startSong();started=result.ok;}
         if(result.ok){wantsPlaying=true;countInSeen=false;countInPending=true;}
@@ -1985,7 +2007,7 @@ int run(int argc, char** argv) {
       if(!started) { result=engine.openOutput(generation); if(result.ok) result=startSong(); started=result.ok; }
       else if(!songStarted)result=startSong();
       else result.ok=true;
-      if(result.ok && before.durationFrames>0 && (before.transportState==NativePlaybackTransportState::Completed || before.audibleProjectFrame>=static_cast<int64_t>(before.durationFrames))) result=engine.seek(generation,0);
+      if(result.ok && playFromStart) result=seekTo(0);
       if(result.ok && !wantsPlaying) result=engine.resume(generation);
       if(result.ok) wantsPlaying=true;
     } else if(command=="pause" && validEnd()) {
@@ -1997,7 +2019,7 @@ int run(int argc, char** argv) {
       if(!started) { result=engine.openOutput(generation); if(result.ok) result=startSong(); started=result.ok; }
       else if(!songStarted)result=startSong();
       else result.ok=true;
-      if(result.ok){result=engine.seek(generation,std::min<int64_t>(engine.status().durationFrames,static_cast<int64_t>(a*rate)));if(result.ok){countInPending=false;countInSeen=false;countInLandingSeconds=-1.;}}
+      if(result.ok){result=seekTo(std::min<int64_t>(engine.status().durationFrames,static_cast<int64_t>(a*rate)));if(result.ok){countInPending=false;countInSeen=false;countInLandingSeconds=-1.;}}
     } else if(command=="master" && input>>a && validEnd() && std::isfinite(a) && a>=0 && a<=4) {result=engine.setMasterGain(generation,muted?0.0F:static_cast<float>(a));if(result.ok){baseConfig.masterGain=muted?0.F:static_cast<float>(a);config.masterGain=baseConfig.masterGain;}}
     else if(command=="lane" && input>>index>>a>>mute>>solo && validEnd() && index<ids.size() && std::isfinite(a) && a>=0 && a<=4 && mute<=1 && solo<=1) result=engine.setLaneControl(generation,ids[index],static_cast<float>(a),mute,solo);
     else if(command=="rate" && input>>a>>b && validEnd() && std::isfinite(a)&&std::isfinite(b)&&a>=0.25&&a<=4.&&b>=-24.&&b<=24.&&std::floor(b)==b) {

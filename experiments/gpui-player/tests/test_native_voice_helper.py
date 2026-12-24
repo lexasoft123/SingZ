@@ -230,6 +230,56 @@ def main():
             return dict(pid=h.child.pid, switches=rows, missingDelta=after['missingFrames']-before['missingFrames'], outputReopens=0, captureGeneration=301, monitorGeneration=401, oldSongTakeFrames=finished['frames'])
         finally: h.close()
     if not args.master_only: measure('continuity',continuity)
+    def after_end():
+        """Play after a song ran out, with the output kept open by the monitor."""
+        h=Helper(args.helper)
+        def until(want, seconds=6):
+            deadline=time.monotonic()+seconds
+            while not want(value:=h.command('status')):
+                assert time.monotonic() < deadline, value
+            return value
+        def run_out():
+            h.command('seek 2.9'); h.command('play-flat')
+            until(lambda v: v['transportState']==2)
+            # Paused at the end: the audible position is unknown for one output delay.
+            until(lambda v: v['transportState']==3 and v['position']>=2.99)
+        try:
+            h.command('capture-begin 301 - 0'); h.command('monitor-begin 401 - 0 -12'); load(h,1,source)
+            for _ in range(20):
+                run_out(); h.command('play-flat')
+                assert until(lambda v: v['transportState']==2 and v['position']>.01)['position']<1, 'Play did not start over'
+            for _ in range(10):
+                run_out(); h.command('seek 1.5'); h.command('play-flat')
+                started=until(lambda v: v['transportState']==2 and .01<v['position']<2.99)['position']
+                # The audible position starts one output delay before the target.
+                assert 1.4<started<2.5, f'Play ignored the seek before it: {started}'
+            beats=[i*.25 for i in range(12)]
+            h.command('pause'); h.command(f'met-begin 0 1 .7 1 4 0 {len(beats)} 0')
+            h.command(f'met-beats 0 {len(beats)} '+' '.join(map(str,beats))); h.command('met-apply')
+            for target,landing in ((None,0),(1.5,1.5)):
+                run_out()
+                if target is not None: h.command(f'seek {target}')
+                h.command('play')
+                heard=until(lambda v: v['countInHeard'] is not None)['countInHeard']
+                assert abs(heard['landingSeconds']-landing)<.002, heard
+                started=until(lambda v: not v['countingIn'] and v['playing'] and v['position']>landing+.05)['position']
+                assert started<landing+1, started
+                h.command('pause')
+            # Play may move the song to another output, whose seek count starts again.
+            h.command('met-begin 0 0 .7 0 4 0 0 0'); h.command('met-apply')
+            for output in ('alternate','original'):
+                run_out(); h.command(f'test-default {output}'); h.command('seek 3'); h.command('play-flat')
+                run_out(); h.command('play-flat')
+                assert until(lambda v: v['transportState']==2 and v['position']>.01)['position']<1, f'Play did not start over on the {output} output'
+            # A loop that ends with the song takes a seek to that end back to its start.
+            for _ in range(5):
+                h.command('pause'); until(lambda v: v['transportState']==3)
+                h.command('loop 1 3'); h.command('seek 3'); h.command('play-flat')
+                looped=until(lambda v: v['transportState']==2 and v['position']>.01)['position']
+                assert .9<looped<2.5, f'Play left the loop: {looped}'
+            return dict(replays=20, seekReplays=10, countIns=2, outputs=2, loops=5)
+        finally: h.close()
+    if not args.master_only: measure('playAfterEnd',after_end)
     def shutdown():
         h=Helper(args.helper)
         try:
