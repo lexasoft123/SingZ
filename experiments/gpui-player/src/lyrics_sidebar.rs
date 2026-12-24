@@ -423,6 +423,14 @@ impl Sidebar {
         )
     }
 }
+pub(crate) fn whisper_note() -> Div {
+    div().pt(px(22.)).px(px(14.)).opacity(0.75)
+        .font_family(ui::tokens::DISPLAY_400).font_weight(FontWeight::NORMAL)
+        .text_size(px(12.)).line_height(px(14.5)).text_color(rgb(ui::tokens::FAINT))
+        .child(crate::a11y::text_region("lyrics-ai-note", t("lyrics.panel.whisperNote.text"))
+            .child(format!("{} ", t("lyrics.panel.whisperNote.text"))))
+}
+
 impl Render for Sidebar {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(query) = self.pending_query.take() {
@@ -507,7 +515,8 @@ impl Render for Sidebar {
                             ))
                             .child(self.control(
                                 "lyrics-transcribe",
-                                ui::lyrics_sidebar_chip("lyrics-transcribe", t("lyrics.panel.variants.aiTranscribeLabel")),
+                                crate::a11y::hint(ui::lyrics_sidebar_chip("lyrics-transcribe", t("lyrics.panel.variants.aiTranscribeLabel")),
+                                    t("lyrics.panel.variants.aiTranscribeTitle")),
                                 true,
                                 cx,
                             )),

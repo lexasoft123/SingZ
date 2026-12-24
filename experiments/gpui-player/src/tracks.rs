@@ -253,9 +253,7 @@ pub fn resolve_custom(dir: &Path, raw: &Value) -> Result<ResolvedCustom> {
         let file = match usable {
             Ok(file) => file,
             Err(_) => {
-                out.warnings.push(format!(
-                    "Custom track \"{label}\" is missing or unsafe and was not loaded."
-                ));
+                out.warnings.push(crate::i18n::tv("app.load.laneMissing", &[("label", label.to_owned())]));
                 continue;
             }
         };

@@ -184,6 +184,11 @@ impl ImportDialog {
         )
     }
     fn button(&self, id: &str, label: String, cx: &mut Context<Self>) -> Stateful<Div> {
+        let tip = match id {
+            "library-import-copy" => Some(t("library.libraryImport.copyInTitle")),
+            "library-import-move" => Some(t("library.libraryImport.moveInTitle")),
+            _ => None,
+        };
         let focus = self
             .controls
             .borrow_mut()
@@ -198,6 +203,7 @@ impl ImportDialog {
             id,
             ui::library_import_action(id.to_owned(), label.to_owned(), !self.busy)
                 .a11y_button(label.to_owned())
+                .when_some(tip, crate::a11y::with_tooltip)
                 .when(!self.busy, |d| {
                     d.track_focus(&focus).child(ui::guide_focus_ring(
                         focus.clone(),

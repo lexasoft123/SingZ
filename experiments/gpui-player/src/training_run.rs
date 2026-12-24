@@ -4,6 +4,15 @@ use super::{
     microphone, training_audio as audio, training_capture, training_domain as domain,
     training_lock as lock, training_scoring as scoring, training_session as session,
 };
+
+pub(super) fn start_error(error: &str) -> String {
+    let message = error.trim();
+    if message.is_empty() {
+        crate::i18n::t("training.error.audio.startFailedGeneric")
+    } else {
+        crate::i18n::tv("training.error.audio.startFailedWithMessage", &[("message", message.to_owned())])
+    }
+}
 use anyhow::{Result, ensure};
 use std::time::{Duration, Instant};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,6 +62,7 @@ pub struct Snapshot {
     pub total: usize,
     pub target: usize,
     pub target_locked: bool,
+    pub pitch_steady: bool,
     pub melody_grid: Option<domain::MelodyGrid>,
     pub progress: f32,
     pub display_midi: Option<f64>,
@@ -191,6 +201,7 @@ impl Run {
             total: self.session.prompts().len(),
             target: self.target,
             target_locked: self.live.locked,
+            pitch_steady: matches!(self.live.state, lock::State::Holding | lock::State::Locked),
             melody_grid: self.displayed_prompt().melody_grid(config),
             progress: self.live.progress as f32,
             display_midi: self.live.display_midi,
@@ -429,9 +440,17 @@ impl Run {
                 || mic.phase != microphone::Phase::Live
                 || !mic.fresh())
         {
-            self.fail(mic.error.clone().unwrap_or_else(|| {
-                "Microphone capture changed or stopped providing fresh pitch frames. Continue to retry this exercise.".into()
-            }));
+            let error = mic.error.clone().unwrap_or_else(|| {
+                if mic.generation != self.capture_generation
+                    || mic.owner != training_capture::TRAINING_OWNER
+                    || mic.phase != microphone::Phase::Live
+                {
+                    crate::i18n::t("training.session.error.micDisconnected")
+                } else {
+                    "Microphone capture stopped providing fresh pitch frames. Continue to retry this exercise.".into()
+                }
+            });
+            self.fail(error);
             return Ok(None);
         }
         if self.phase == Phase::Preparing {
@@ -867,6 +886,7 @@ mod tests {
                 assert!(!run.needs_microphone());
                 assert!(run.gate.is_none() && run.cue.is_none() && run.waiting.is_none());
                 if fault == 0 { assert_eq!(run.error.as_deref(), Some("Input disconnected")); }
+                if fault == 2 { assert_eq!(run.error, Some(crate::i18n::t("training.session.error.micDisconnected"))); }
                 run.resume();
                 assert_eq!(run.session.id(), id);
                 assert!(run.results.is_empty() && run.observations.is_empty());

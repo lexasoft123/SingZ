@@ -167,7 +167,7 @@ impl Player {
         let plan = match self.carry_plan_for(desired) {
             Ok(plan) => plan,
             Err(e) => {
-                self.notice = Some(Notice::error(format!("Could not apply Carry the line: {e}")));
+                self.notice = Some(Notice::error(i18n::tv("app.native.trainingNotApplied", &[("error", e.to_string())])));
                 cx.notify();
                 return;
             }
@@ -188,7 +188,7 @@ impl Player {
                     );
                 }
                 Err(error) => {
-                    self.notice = Some(Notice::error(format!("Could not apply Carry the line: {error}")))
+                    self.notice = Some(Notice::error(i18n::tv("app.native.trainingNotApplied", &[("error", error.to_string())])))
                 }
             }
         }
@@ -256,7 +256,8 @@ impl Player {
             Err(error) => {
                 let queued = std::mem::take(&mut self.carry_flight.carry_save_requested);
                 self.notice = Some(Notice::error(format!(
-                    "Carry the line was not applied: {error}{}",
+                    "{}{}",
+                    i18n::tv("app.native.trainingNotApplied", &[("error", error)]),
                     if queued {
                         format!(" {}", crate::i18n::t("carryLine.queuedSaveDidNotRun"))
                     } else {
@@ -350,8 +351,13 @@ impl Player {
     pub(super) fn carry_sing_mask(&self) -> Option<Vec<bool>> {
         self.carry_paint_mask().map(|mask| mask.as_ref().clone())
     }
-    pub(super) fn refresh_carry_widget(&mut self, cx: &mut Context<Self>) {
-        let ducking = self.carry_flight.carry_plan.as_ref().is_some_and(|p| {
+    pub(super) fn lane_is_ducked(&self, id: &str) -> bool {
+        self.carry_flight.carry_plan.as_ref().is_some_and(|plan| plan.lane_ids.iter().any(|lane| lane == id))
+            && self.carry_is_ducking()
+    }
+
+    fn carry_is_ducking(&self) -> bool {
+        self.carry_flight.carry_plan.as_ref().is_some_and(|p| {
             p.on && !p.lane_ids.is_empty()
                 && !self.transport_flight.counting_in
                 && if p.mode == 0 {
@@ -360,7 +366,11 @@ impl Player {
                     let i = p.windows.partition_point(|w| w.s <= self.playhead.position() as f64);
                     i > 0 && (self.playhead.position() as f64) < p.windows[i - 1].e
                 }
-        });
+        })
+    }
+
+    pub(super) fn refresh_carry_widget(&mut self, cx: &mut Context<Self>) {
+        let ducking = self.carry_is_ducking();
         self.transport.update(cx, |t, cx| {
             t.set_carry_state(self.carry.enabled, ducking, cx)
         });

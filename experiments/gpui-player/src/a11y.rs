@@ -27,6 +27,14 @@ pub fn expose_id(mut element: Stateful<Div>) -> Stateful<Div> {
     element
 }
 
+/// A localized hover tip with the same description available to assistive technology.
+pub fn hint(element: Stateful<Div>, text: impl Into<SharedString>) -> Stateful<Div> {
+    let text = text.into();
+    element.aria_description(text.clone()).tooltip(move |window, cx| {
+        gpui_kit::component::tooltip::Tooltip::new(text.clone()).build(window, cx)
+    })
+}
+
 /// A control a keyboard user reaches: button role, a localized name, and its id.
 pub trait ButtonSurface: Sized {
     fn a11y_button(self, name: impl Into<SharedString>) -> Self;
@@ -42,6 +50,24 @@ impl ButtonSurface for Stateful<Div> {
 /// but not published as an identifier.
 pub fn button(control: Stateful<Div>, name: impl Into<SharedString>) -> Stateful<Div> {
     ButtonSurface::a11y_button(control, name)
+}
+
+/// A native hover tip with the same description available to the platform reader.
+pub fn with_tooltip(element: Stateful<Div>, text: String) -> Stateful<Div> {
+    element.aria_description(text.clone()).tooltip(move |window, cx| {
+        gpui_kit::component::tooltip::Tooltip::new(text.clone()).build(window, cx)
+    })
+}
+
+pub fn progress(element: Stateful<Div>, name: String, fraction: f32) -> Stateful<Div> {
+    // Expose milestones so the platform tree does not update on every pitch frame.
+    let percent = (f64::from(fraction.clamp(0., 1.)) * 10.).floor() * 10.;
+    element.role(Role::ProgressIndicator).aria_label(name).a11y_synthetic_children(move |builder| {
+        let node = builder.parent_node();
+        node.set_min_numeric_value(0.);
+        node.set_max_numeric_value(100.);
+        node.set_numeric_value(percent);
+    })
 }
 
 /// The selected state of a radio or menu radio. AccessKit's Windows adapter builds the UIA SelectionItem

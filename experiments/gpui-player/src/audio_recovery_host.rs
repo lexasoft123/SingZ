@@ -399,6 +399,13 @@ impl Player {
         match result {
             Ok(mut published) => {
                 let previous = self.project.as_ref().unwrap();
+                let saved_custom = published.raw["settings"]["custom"].as_array();
+                let missing = previous.lane_specs.iter().filter(|lane| {
+                    lane.custom && !saved_custom.is_some_and(|saved| {
+                        saved.iter().any(|entry| entry["id"].as_str() == Some(lane.id.as_str()))
+                    })
+                }).map(|lane| lane.label.clone()).collect::<Vec<_>>();
+                let saved_dir = published.dir.clone();
                 let mut raw = previous.raw.clone();
                 for key in ["name", "version", "songFile", "savedAt", "stemHashes"] {
                     raw[key] = published.raw[key].clone();
@@ -425,6 +432,7 @@ impl Player {
                 self.saved_seq = pending.save_seq;
                 self.source_working = false;
                 self.source_target = None;
+                self.show_saved_project(&saved_dir, &missing, cx);
                 self.library.update(cx, |l, cx| {
                     l.set_open_song(Some(self.song_title.clone()), cx)
                 });

@@ -32,6 +32,17 @@ pub enum ProgressKind {
     Finishing,
 }
 
+/// What failed, so that views name the right thing next to the message.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ErrorKind {
+    /// Drive itself is unavailable. The message says so on its own.
+    #[default]
+    Service,
+    SignIn,
+    Sync,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
@@ -47,9 +58,14 @@ pub struct Snapshot {
     pub progress_kind: ProgressKind,
     pub fraction: f32,
     pub error: Option<String>,
+    pub error_kind: ErrorKind,
     pub projects: BTreeMap<PathBuf, ProjectState>,
 }
 impl Snapshot {
+    pub fn fail(&mut self, kind: ErrorKind, error: String) {
+        self.error = Some(error);
+        self.error_kind = kind;
+    }
     pub fn is_up_to_date(&self) -> bool {
         self.configured && self.signed_in && !self.signing_in && !self.busy
             && !self.suspended && self.error.is_none()
@@ -73,6 +89,7 @@ impl Default for Snapshot {
             progress_kind: ProgressKind::None,
             fraction: 0.,
             error: None,
+            error_kind: ErrorKind::Service,
             projects: BTreeMap::new(),
         }
     }

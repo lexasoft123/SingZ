@@ -258,6 +258,7 @@ pub struct CustomMaterialized {
     pub files: Vec<String>,
     pub custom: Vec<crate::tracks::Lane>,
     pub warnings: Vec<String>,
+    pub missing: Vec<String>,
 }
 fn custom_base(id: &str, index: usize) -> String {
     let mut slug = String::new();
@@ -444,6 +445,7 @@ pub fn materialize_custom(
     let mut files = vec![];
     let mut values = vec![];
     let mut warnings = vec![];
+    let mut missing = vec![];
     for (index, lane) in custom.iter().enumerate() {
         custom_cancel(cancel)?;
         ensure!(
@@ -462,6 +464,7 @@ pub fn materialize_custom(
         let meta = match fs::symlink_metadata(&lane.file) {
             Ok(meta) => meta,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(lane.label.clone());
                 warnings.push(format!(
                     "Custom track \"{}\": {} is gone — not saved",
                     lane.label,
@@ -539,6 +542,7 @@ pub fn materialize_custom(
         files,
         custom: saved,
         warnings,
+        missing,
     })
 }
 /// Only exact ordinary custom-* files in this project's stems directory are
@@ -752,8 +756,21 @@ pub fn commit_custom(
         metadata_hash: fingerprint(&bytes),
         raw,
         custom,
-        warnings: materialized.warnings,
+        warnings: if materialized.missing.is_empty() {
+            materialized.warnings
+        } else {
+            vec![saved_message(&dir, &materialized.missing, false)]
+        },
     })
+}
+
+pub(crate) fn saved_message(dir: &Path, missing: &[String], drive_signed_out: bool) -> String {
+    let path = dir.display().to_string();
+    if !missing.is_empty() {
+        return crate::i18n::tv("app.project.savedMissingFile", &[("dir", path), ("names", missing.join(", "))]);
+    }
+    let key = if drive_signed_out { "app.project.savedDriveSignedOut" } else { "app.project.saved" };
+    crate::i18n::tv(key, &[("dir", path)])
 }
 pub fn commit(dir: &Path, name: &str, expected: &str, value: &Value) -> Result<String> {
     let dir = dir.canonicalize()?;

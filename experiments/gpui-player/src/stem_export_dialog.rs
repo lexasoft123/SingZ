@@ -389,7 +389,7 @@ impl Render for Dialog {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(|_, _, cx| cx.stop_propagation())
             .capture_key_down(cx.listener(|s, e, w, cx| s.key(e, w, cx)))
-            .child(ui::stem_export_title_label(t("player.stack.export"), w))
+            .child(ui::stem_export_title_label(t("player.stack.exportTitle"), w))
             .child(ui::stem_export_paragraph(
                 t("player.stack.exportOriginal"),
                 false,

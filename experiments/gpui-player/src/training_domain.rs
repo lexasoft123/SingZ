@@ -232,6 +232,59 @@ impl Config {
             DirectionChoice::Descending => vec![Direction::Descending],
         }
     }
+
+    pub fn range_notice(&self) -> Option<String> {
+        use crate::i18n::{t, tv};
+        self.validate().ok()?;
+        let kinds = if self.kind == Kind::Mixed { &self.mixed_kinds[..] } else { std::slice::from_ref(&self.kind) };
+        let directions = self.directions();
+        let mut missing = vec![];
+        for &kind in kinds {
+            let pool = self.candidates(kind);
+            let label = t(match kind {
+                Kind::Note => "training.exercise.note.label",
+                Kind::Degree | Kind::Scale => "training.exercise.scaleDegree.label",
+                Kind::Interval => "training.exercise.interval.label",
+                Kind::Chord => "training.exercise.chordTone.label",
+                Kind::Arpeggio => "training.exercise.arpeggio.label",
+                Kind::Melody => "training.exercise.melody.label",
+                Kind::Mixed => unreachable!("Validated mixed exercise selection"),
+            });
+            if pool.is_empty() {
+                missing.push(label);
+            } else if kind == Kind::Interval && self.interval_semitones.is_none() {
+                let mut omitted = vec![];
+                for size in &self.intervals {
+                    let absent = directions.iter().filter(|direction| !pool.iter().any(|prompt| {
+                        prompt.interval == Some(*size) && prompt.direction.as_ref() == Some(*direction)
+                    })).collect::<Vec<_>>();
+                    if absent.len() == directions.len() {
+                        omitted.push(size.to_string());
+                    } else {
+                        omitted.extend(absent.into_iter().map(|direction| {
+                            let name = t(match direction {
+                                Direction::Ascending => "training.word.ascending",
+                                Direction::Descending => "training.word.descending",
+                            });
+                            format!("{size} ({name})")
+                        }));
+                    }
+                }
+                if !omitted.is_empty() {
+                    missing.push(format!("{label}: {}", omitted.join(", ")));
+                }
+            } else if matches!(kind, Kind::Chord | Kind::Arpeggio) {
+                let omitted = self.chord_degrees.iter().filter(|degree| !pool.iter().any(|prompt| {
+                    prompt.chord.as_ref().is_some_and(|chord| chord.degree == **degree)
+                })).map(u8::to_string).collect::<Vec<_>>();
+                if !omitted.is_empty() {
+                    missing.push(tv("training.range.chordDegrees", &[("exercise", label), ("degrees", omitted.join(", "))]));
+                }
+            }
+        }
+        (!missing.is_empty()).then(|| tv("training.range.omitted", &[("items", missing.join("; "))]))
+    }
+
     fn steps(&self, harmonic: bool) -> [i32; 7] {
         if !self.minor {
             [0, 2, 4, 5, 7, 9, 11]
@@ -803,7 +856,7 @@ pub fn generate(config: &Config) -> Result<Vec<Prompt>> {
         .collect();
     ensure!(
         !available.is_empty(),
-        "No requested exercises fit the comfortable working range."
+        "{}", crate::i18n::t("training.session.error.rangeTooNarrow")
     );
     if config.kind == Kind::Interval && config.task == Task::Imitate {
         return interval_lesson(&config, &available[0].1, &mut rng);

@@ -1,0 +1,398 @@
+diff --git a/BACKGROUND_RESIZE.md b/BACKGROUND_RESIZE.md
+new file mode 100644
+index 0000000..753a606
+--- /dev/null
++++ b/BACKGROUND_RESIZE.md
+@@ -0,0 +1,17 @@
++# Non-activating resize and client-drawn chrome
++
++Pinned published gpui_platform_windows 0.3.0, Cargo checksum
++`95287a8a84146797f782a341fabb59650cb433cb24c5b02711406c3a5b30b700`.
++
++`WindowsWindow::resize` preserves position, Z order and activation when
++calling `SetWindowPos`. Explicit activation is a separate operation.
++
++For transparent titlebars, `WM_NCCALCSIZE` gives the full restored frame to the
++client. Maximized windows with a sizing frame inset the client by the
++horizontal and vertical resize margins. When DPI changes, their outer rectangle
++extends past the new work area by the same margins. These maximized margins
++never enter the restored window's sizing and placement calculations.
++`WM_NCHITTEST` restores all eight
++resize zones for resizable, restored windows. Upstream's caption hit targets
++and button dispatch handle the controls inside the frame. Opaque titlebars
++continue through the native non-client path.
+diff --git a/src/events.rs b/src/events.rs
+index b28715e..f9b0ba1 100644
+--- a/src/events.rs
++++ b/src/events.rs
+@@ -788,14 +788,10 @@ impl WindowsWindowInner {
+ 
+         unsafe {
+             let params = lparam.0 as *mut NCCALCSIZE_PARAMS;
+-            let saved_top = (*params).rgrc[0].top;
+-            let result = DefWindowProcW(handle, WM_NCCALCSIZE, wparam, lparam);
+-            (*params).rgrc[0].top = saved_top;
+-            if self.state.is_maximized() {
+-                let dpi = GetDpiForWindow(handle);
+-                (*params).rgrc[0].top += get_frame_thicknessx(dpi);
+-            }
+-            Some(result.0 as isize)
++            let maximized_dpi = (self.state.is_maximized() && has_resize_frame(handle))
++                .then(|| GetDpiForWindow(handle));
++            (*params).rgrc[0] = client_frame_rect((*params).rgrc[0], maximized_dpi);
++            Some(0)
+         }
+     }
+ 
+@@ -880,12 +876,15 @@ impl WindowsWindowInner {
+         wparam: WPARAM,
+         lparam: LPARAM,
+     ) -> Option<isize> {
+-        let new_dpi = wparam.loword() as f32;
++        let new_dpi = u32::from(wparam.loword());
+ 
+         let is_maximized = self.state.is_maximized();
+-        let new_scale_factor = new_dpi / USER_DEFAULT_SCREEN_DPI as f32;
++        let new_scale_factor = new_dpi as f32 / USER_DEFAULT_SCREEN_DPI as f32;
+         self.state.scale_factor.set(new_scale_factor);
+-        self.state.border_offset.update(handle).log_err();
++        self.state
++            .border_offset
++            .update(handle, self.hide_title_bar)
++            .log_err();
+ 
+         self.state
+             .direct_manipulation
+@@ -898,8 +897,14 @@ impl WindowsWindowInner {
+             monitor_info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+             if unsafe { GetMonitorInfoW(monitor, &mut monitor_info) }.as_bool() {
+                 let work_area = monitor_info.rcWork;
+-                let width = work_area.right - work_area.left;
+-                let height = work_area.bottom - work_area.top;
++                let window_area = if self.hide_title_bar && has_resize_frame(handle) {
++                    // WM_NCCALCSIZE takes these margins back out of the outer rect.
++                    maximized_client_frame_window_rect(work_area, new_dpi)
++                } else {
++                    work_area
++                };
++                let width = window_area.right - window_area.left;
++                let height = window_area.bottom - window_area.top;
+ 
+                 // Update the window size to match the new monitor work area
+                 // This will trigger WM_SIZE which will handle the size change
+@@ -907,8 +912,8 @@ impl WindowsWindowInner {
+                     SetWindowPos(
+                         handle,
+                         None,
+-                        work_area.left,
+-                        work_area.top,
++                        window_area.left,
++                        window_area.top,
+                         width,
+                         height,
+                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+@@ -919,7 +924,10 @@ impl WindowsWindowInner {
+ 
+                 // SetWindowPos may not send WM_SIZE for maximized windows in some cases,
+                 // so we manually update the size to ensure proper rendering
+-                let device_size = size(DevicePixels(width), DevicePixels(height));
++                let device_size = size(
++                    DevicePixels(work_area.right - work_area.left),
++                    DevicePixels(work_area.bottom - work_area.top),
++                );
+                 self.handle_size_change(device_size, new_scale_factor, true);
+             }
+         } else {
+@@ -1002,45 +1010,34 @@ impl WindowsWindowInner {
+             None
+         };
+ 
+-        if !self.hide_title_bar {
+-            // If the OS draws the title bar, we don't need to handle hit test messages.
++        if !self.hide_title_bar || self.state.is_maximized() || !has_resize_frame(handle) {
+             return drag_area;
+         }
+ 
+         let dpi = unsafe { GetDpiForWindow(handle) };
+-        // We do not use the OS title bar, so the default `DefWindowProcW` will only register a 1px edge for resizes
+-        // We need to calculate the frame thickness ourselves and do the hit test manually.
+-        let frame_y = get_frame_thicknessx(dpi);
+-        let frame_x = get_frame_thicknessy(dpi);
+         let mut cursor_point = POINT {
+             x: lparam.signed_loword().into(),
+             y: lparam.signed_hiword().into(),
+         };
+-
+-        unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
+-        if self.is_resizable
+-            && !self.state.is_maximized()
+-            && 0 <= cursor_point.y
+-            && cursor_point.y <= frame_y
+-        {
+-            // x-axis actually goes from -frame_x to 0
+-            return Some(if cursor_point.x <= 0 {
+-                HTTOPLEFT
+-            } else {
+-                let mut rect = Default::default();
+-                unsafe { GetWindowRect(handle, &mut rect) }.log_err();
+-                // right and bottom bounds of RECT are exclusive, thus `-1`
+-                let right = rect.right - rect.left - 1;
+-                // the bounds include the padding frames, so accommodate for both of them
+-                if right - 2 * frame_x <= cursor_point.x {
+-                    HTTOPRIGHT
+-                } else {
+-                    HTTOP
+-                }
+-            } as _);
++        let mut rect = RECT::default();
++        let geometry = unsafe {
++            ScreenToClient(handle, &mut cursor_point)
++                .ok()
++                .and_then(|()| GetClientRect(handle, &mut rect))
++        };
++        if geometry.log_err().is_none() {
++            return drag_area;
+         }
+ 
+-        drag_area
++        // Client-drawn chrome needs an explicit hit zone for every resize edge.
++        client_frame_hit_test(
++            cursor_point,
++            rect,
++            get_frame_thicknessx(dpi),
++            get_frame_thicknessy(dpi),
++        )
++        .map(|edge| edge as isize)
++        .or(drag_area)
+     }
+ 
+     fn handle_nc_mouse_move_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
+@@ -1230,7 +1227,10 @@ impl WindowsWindowInner {
+     ) -> Option<isize> {
+         if wparam.0 != 0 {
+             self.state.click_state.system_update(wparam.0);
+-            self.state.border_offset.update(handle).log_err();
++            self.state
++                .border_offset
++                .update(handle, self.hide_title_bar)
++                .log_err();
+             // system settings may emit a window message which wants to take the refcell self.state, so drop it
+ 
+             self.system_settings().update(wparam.0);
+@@ -1833,6 +1833,55 @@ fn get_frame_thicknessy(dpi: u32) -> i32 {
+     resize_frame_thickness + padding_thickness
+ }
+ 
++fn has_resize_frame(hwnd: HWND) -> bool {
++    let style = WINDOW_STYLE(unsafe { get_window_long(hwnd, GWL_STYLE) } as u32);
++    style.contains(WS_THICKFRAME)
++}
++
++fn client_frame_rect(rect: RECT, maximized_dpi: Option<u32>) -> RECT {
++    // Client-drawn chrome owns the full restored frame. On maximize the
++    // invisible resize margins sit outside the monitor work area.
++    match maximized_dpi {
++        Some(dpi) => inset_frame(rect, get_frame_thicknessx(dpi), get_frame_thicknessy(dpi)),
++        None => rect,
++    }
++}
++
++fn maximized_client_frame_window_rect(work_area: RECT, dpi: u32) -> RECT {
++    inset_frame(
++        work_area,
++        -get_frame_thicknessx(dpi),
++        -get_frame_thicknessy(dpi),
++    )
++}
++
++fn inset_frame(rect: RECT, x: i32, y: i32) -> RECT {
++    RECT {
++        left: rect.left + x,
++        top: rect.top + y,
++        right: rect.right - x,
++        bottom: rect.bottom - y,
++    }
++}
++
++fn client_frame_hit_test(cursor: POINT, rect: RECT, frame_x: i32, frame_y: i32) -> Option<u32> {
++    let left = cursor.x < rect.left + frame_x;
++    let right = cursor.x >= rect.right - frame_x;
++    let top = cursor.y < rect.top + frame_y;
++    let bottom = cursor.y >= rect.bottom - frame_y;
++    match (left, right, top, bottom) {
++        (true, _, true, _) => Some(HTTOPLEFT),
++        (_, true, true, _) => Some(HTTOPRIGHT),
++        (true, _, _, true) => Some(HTBOTTOMLEFT),
++        (_, true, _, true) => Some(HTBOTTOMRIGHT),
++        (true, _, _, _) => Some(HTLEFT),
++        (_, true, _, _) => Some(HTRIGHT),
++        (_, _, true, _) => Some(HTTOP),
++        (_, _, _, true) => Some(HTBOTTOM),
++        _ => None,
++    }
++}
++
+ fn notify_frame_changed(handle: HWND) {
+     unsafe {
+         SetWindowPos(
+@@ -1855,3 +1904,80 @@ fn notify_frame_changed(handle: HWND) {
+         .log_err();
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::{client_frame_hit_test, client_frame_rect, maximized_client_frame_window_rect};
++    use windows::Win32::{
++        Foundation::{POINT, RECT},
++        UI::{
++            HiDpi::GetSystemMetricsForDpi,
++            WindowsAndMessaging::{
++                HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
++                HTTOPRIGHT, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CYSIZEFRAME,
++            },
++        },
++    };
++
++    #[test]
++    fn client_frame_rect_fills_window_or_maximized_work_area() {
++        let work_area = RECT {
++            left: -1920,
++            top: 40,
++            right: 0,
++            bottom: 1080,
++        };
++        let mut previous_frame_x = 0;
++        let mut previous_frame_y = 0;
++        for dpi in [96, 144, 192] {
++            let padding = unsafe { GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi) };
++            let frame_x = unsafe { GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) } + padding;
++            let frame_y = unsafe { GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) } + padding;
++            assert!(frame_x > previous_frame_x && frame_y > previous_frame_y);
++            previous_frame_x = frame_x;
++            previous_frame_y = frame_y;
++            let outer = RECT {
++                left: work_area.left - frame_x,
++                top: work_area.top - frame_y,
++                right: work_area.right + frame_x,
++                bottom: work_area.bottom + frame_y,
++            };
++            assert_eq!(client_frame_rect(outer, None), outer);
++            assert_eq!(client_frame_rect(outer, Some(dpi)), work_area);
++            assert_eq!(maximized_client_frame_window_rect(work_area, dpi), outer);
++        }
++    }
++
++    #[test]
++    fn client_frame_hit_tests_all_edges_and_corners() {
++        let client = RECT {
++            left: 0,
++            top: 0,
++            right: 100,
++            bottom: 70,
++        };
++        // Unequal margins detect accidentally swapped X and Y metrics.
++        let frame_x = 7;
++        let frame_y = 11;
++        for (x, y, expected) in [
++            (6, 10, Some(HTTOPLEFT)),
++            (50, 10, Some(HTTOP)),
++            (93, 10, Some(HTTOPRIGHT)),
++            (6, 35, Some(HTLEFT)),
++            (93, 35, Some(HTRIGHT)),
++            (6, 59, Some(HTBOTTOMLEFT)),
++            (50, 59, Some(HTBOTTOM)),
++            (93, 59, Some(HTBOTTOMRIGHT)),
++            (7, 11, None),
++            (92, 11, None),
++            (7, 58, None),
++            (92, 58, None),
++        ] {
++            assert_eq!(
++                client_frame_hit_test(POINT { x, y }, client, frame_x, frame_y),
++                expected,
++                "cursor ({x}, {y})"
++            );
++        }
++    }
++}
+diff --git a/src/window.rs b/src/window.rs
+index 24677fa..fe537dd 100644
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -33,6 +33,10 @@ use crate::graphics::{GraphicsRenderer, GraphicsSession};
+ use crate::*;
+ use gpui::*;
+ 
++// Resizing must preserve position, Z order and focus for hidden and visible windows.
++const RESIZE_WINDOW_FLAGS: SET_WINDOW_POS_FLAGS =
++    SET_WINDOW_POS_FLAGS(SWP_NOMOVE.0 | SWP_NOZORDER.0 | SWP_NOACTIVATE.0);
++
+ pub(crate) struct WindowsWindow {
+     inner: Rc<WindowsWindowInner>,
+ }
+@@ -584,7 +588,7 @@ impl WindowsWindow {
+         if params.kind == WindowKind::PopUp {
+             hide_dwm_border(hwnd, windows_build_number);
+         }
+-        this.state.border_offset.update(hwnd)?;
++        this.state.border_offset.update(hwnd, hide_title_bar)?;
+         let placement =
+             retrieve_window_placement(hwnd, display, params.bounds, &this.state.border_offset)?;
+         if params.show {
+@@ -688,7 +692,7 @@ impl PlatformWindow for WindowsWindow {
+                         bounds.origin.y.0,
+                         rect.right - rect.left,
+                         rect.bottom - rect.top,
+-                        SWP_NOMOVE,
++                        RESIZE_WINDOW_FLAGS,
+                     )
+                     .context("unable to set window content size")
+                     .log_err();
+@@ -1418,7 +1422,12 @@ pub(crate) struct WindowBorderOffset {
+ }
+ 
+ impl WindowBorderOffset {
+-    pub(crate) fn update(&self, hwnd: HWND) -> anyhow::Result<()> {
++    pub(crate) fn update(&self, hwnd: HWND, client_draws_frame: bool) -> anyhow::Result<()> {
++        if client_draws_frame {
++            // These offsets describe restored geometry. The client owns the
++            // restored frame, even if a maximized window has invisible margins.
++            return Ok(());
++        }
+         let window_rect = unsafe {
+             let mut rect = std::mem::zeroed();
+             GetWindowRect(hwnd, &mut rect)?;
+@@ -1752,10 +1761,31 @@ fn is_cloaked(hwnd: HWND) -> bool {
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::ClickState;
++    use super::{
++        ClickState, HWND, RESIZE_WINDOW_FLAGS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
++        WindowBorderOffset,
++    };
+     use gpui::{DevicePixels, MouseButton, point};
+     use std::time::Duration;
+ 
++    #[test]
++    fn programmatic_resize_preserves_position_z_order_and_activation() {
++        assert_eq!(
++            RESIZE_WINDOW_FLAGS,
++            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
++        );
++    }
++
++    #[test]
++    fn client_frame_restored_offsets_do_not_sample_the_current_window() {
++        let offsets = WindowBorderOffset::default();
++        // A missing HWND makes any attempt to sample Win32 geometry fail.
++        offsets.update(HWND::default(), true).unwrap();
++        assert_eq!(offsets.width_offset.get(), 0);
++        assert_eq!(offsets.height_offset.get(), 0);
++        assert!(offsets.update(HWND::default(), false).is_err());
++    }
++
+     #[test]
+     fn test_double_click_interval() {
+         let state = ClickState::new();

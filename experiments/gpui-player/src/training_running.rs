@@ -173,6 +173,8 @@ impl TrainingScreen {
             "training-run-dock",
             training_session_responsive_dock(compact)
                 .id("training-run-dock")
+                .role(gpui_kit::accesskit::Role::Group)
+                .aria_label(t("training.transport.ariaControls"))
                 .child(
                     self.probe(
                         "training-run-replay",
@@ -197,6 +199,9 @@ impl TrainingScreen {
                 )
                 .child(
                     training_session_transport_status(compact)
+                        .id("training-run-listening")
+                        .role(gpui_kit::accesskit::Role::Status)
+                        .aria_label(t("training.transport.aria.listeningStatus"))
                         .child(
                             div()
                                 .size(px(if compact { 42. } else { 46. }))
@@ -249,18 +254,21 @@ impl TrainingScreen {
             return self.summary(run, compact, cx);
         }
         let interval_sets = run.prompt.kind == Kind::Interval && run.prompt.task == Task::Imitate;
+        let (current, total) = if interval_sets {
+            ((run.current - 1) / 3 + 1, run.total.div_ceil(3))
+        } else {
+            (run.current, run.total)
+        };
         let progress = if interval_sets {
             format!(
-                "{} / {} · {}",
-                (run.current - 1) / 3 + 1,
-                run.total.div_ceil(3),
+                "{current} / {total} · {}",
                 tv(
                     "training.program.repetition",
                     &[("attempt", ((run.current - 1) % 3 + 1).to_string())]
                 )
             )
         } else {
-            format!("{} / {}", run.current, run.total)
+            format!("{current} / {total}")
         };
         let reveal = run.prompt.task != Task::Identify || run.phase == Phase::Feedback;
         let target = &run.prompt.targets[run.target.min(run.prompt.targets.len() - 1)];
@@ -282,8 +290,17 @@ impl TrainingScreen {
                         .when(true,|d|self.run_control("training-run-exit",d,TrainingEvent::End,cx)),
                 ),
             )
-            .child(Self::text(progress, 12., DIM).font_family(MONO_400));
+            .child(Self::text(progress, 12., DIM).font_family(MONO_400)
+                .id("training-run-exercise-progress")
+                .role(gpui_kit::accesskit::Role::Label)
+                .aria_label(tv("training.session.aria.exerciseProgress", &[
+                    ("current", current.to_string()), ("total", total.to_string()),
+                ])));
         let sequence = (!is_melody).then(|| div()
+            .id("training-run-sequence")
+            .when(run.prompt.targets.len() > 1, |sequence| sequence
+                .role(gpui_kit::accesskit::Role::Group)
+                .aria_label(t("training.session.aria.targetNotes")))
             .h(px(if compact { 26. } else { 34. }))
             .flex()
             .justify_center()
@@ -294,8 +311,9 @@ impl TrainingScreen {
                     .iter()
                     .enumerate()
                     .filter(|_| run.prompt.targets.len() > 1)
-                    .map(|(i, t)| {
-                        div()
+                    .map(|(i, target)| {
+                        let label = if reveal { target.note_name.clone() } else { "?".into() };
+                        crate::a11y::text_region(("training-run-sequence-note", i), label.clone())
                             .min_w(px(36.))
                             .px(px(8.))
                             .py(px(4.))
@@ -305,11 +323,7 @@ impl TrainingScreen {
                             .line_height(px(18.))
                             .text_color(rgb(if i == run.target { ACCENT } else { DIM }))
                             .when(i == run.target, |d| d.bg(rgba(ACCENT_SOFT)))
-                            .child(if reveal {
-                                t.note_name.clone()
-                            } else {
-                                "?".into()
-                            })
+                            .child(label)
                     }),
             ));
         let label = if run.prompt.task == Task::Identify && !reveal {
@@ -478,6 +492,20 @@ impl TrainingScreen {
                 let cents = run
                     .display_midi
                     .map(|m| ((m - target.midi as f64) * 100.) as f32);
+                let spoken = match cents {
+                    None => tv("training.session.accessible.listeningFor", &[("target", target.note_name.clone())]),
+                    Some(_) if !run.pitch_steady => tv("training.session.accessible.voiceDetected", &[("target", target.note_name.clone())]),
+                    Some(cents) => tv("training.session.accessible.pitchSteady", &[
+                        ("target", target.note_name.clone()),
+                        ("guidance", t(if cents.abs() <= run.tolerance as f32 {
+                            "training.session.pitch.onTarget"
+                        } else if cents > 0. {
+                            "training.session.pitch.sharp"
+                        } else {
+                            "training.session.pitch.flat"
+                        })),
+                    ]),
+                };
                 let detected = run
                     .display_midi
                     .map(|m| {
@@ -610,7 +638,12 @@ impl TrainingScreen {
                                     })),
                                 ),
                         )
-                        .child(training_hold_meter(run.progress))
+                        .child(crate::a11y::progress(
+                            training_hold_meter(run.progress).id("training-run-hold-progress"),
+                            t("training.session.runway.ariaHoldProgress"),
+                            run.progress,
+                        ))
+                        .child(crate::a11y::live_region("training-run-pitch-status", Some(spoken.into()), false))
                         .child(
                             self.probe(
                                 "training-run-guidance",
@@ -806,7 +839,10 @@ impl TrainingScreen {
                     )
                     .children(self.result_acknowledgement(run,compact))
                     .child(
-                        training_summary_strip().children(
+                        training_summary_strip().id("training-summary-metrics")
+                            .role(gpui_kit::accesskit::Role::Group)
+                            .aria_label(t("training.summary.ariaMetrics"))
+                            .children(
                             [
                                 (
                                     t("training.session.pitch.onTarget"),
@@ -835,7 +871,11 @@ impl TrainingScreen {
                             .into_iter()
                             .enumerate()
                             .map(|(index, (label, value))| {
-                                training_metric(label.to_uppercase(), value, index == 0)
+                                training_metric(label.to_uppercase(), value.clone(), index == 0)
+                                    .id(("training-summary-metric", index))
+                                    .role(gpui_kit::accesskit::Role::Label)
+                                    .aria_label(label)
+                                    .aria_value(value)
                             }),
                         ),
                     )

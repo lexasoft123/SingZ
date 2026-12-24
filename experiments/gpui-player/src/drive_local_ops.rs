@@ -464,6 +464,48 @@ impl Store {
             epoch,
         })
     }
+    /// Names under which Drive may still hold this folder: its current one, and
+    /// those it had before committed renames that no sync has settled yet. The
+    /// retirement of a later Delete follows the same chain. Reads only, and
+    /// takes no operation lease, so asking cannot make a running sync see one
+    /// as busy.
+    pub fn unsettled_names(
+        &self,
+        root: &Path,
+        project: &Path,
+        local: &DirectoryIdentity,
+        binding: &str,
+    ) -> Result<Vec<PathBuf>> {
+        let root = root.canonicalize()?;
+        let mut renames = vec![];
+        let ledger = sync_dirty::Store::new(self.config.clone()).snapshot()?;
+        for (id, sequence) in &ledger.retire_ops {
+            ensure!(valid_id(id), "Invalid local operation identity");
+            let bytes = bounded(&self.path().join(format!("{id}.json")))?;
+            ensure!(
+                crate::project_store::fingerprint(&bytes) == *id,
+                "Local operation body changed"
+            );
+            let op: Operation = serde_json::from_slice(&bytes)?;
+            ensure!(op.version == 1, "Unsupported local operation version");
+            if op.kind == Kind::Rename
+                && op.local_root == root
+                && op.binding.as_deref() == Some(binding)
+                && op.local_identity.matches_live(local)?
+            {
+                renames.push((*sequence, op));
+            }
+        }
+        renames.sort_by_key(|(sequence, _)| std::cmp::Reverse(*sequence));
+        let mut names = vec![project.to_owned()];
+        // Newest first, so each step can only continue to an earlier rename.
+        for (_, op) in renames {
+            if names.last() == Some(&op.destination) {
+                names.push(op.old_path);
+            }
+        }
+        Ok(names)
+    }
     pub fn assert_unchanged(&self, guard: &Guard) -> Result<()> {
         let current = self.snapshot(&guard.root)?;
         ensure!(guard.root_identity.matches_live(&current.root_identity)?, "Local operations changed during Drive reconciliation");

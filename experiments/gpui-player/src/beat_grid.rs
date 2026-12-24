@@ -367,8 +367,10 @@ impl Render for Handles {
         let start = self.start;
         let end = self.end;
         let weak = cx.entity().downgrade();
-        div()
-            .id("beat-bar-handles")
+        crate::a11y::hint(
+            div().id("beat-bar-handles"),
+            crate::i18n::t("player.beatGrid.dragTitle"),
+        )
             .absolute()
             .top_0()
             .left_0()

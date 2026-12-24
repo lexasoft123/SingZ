@@ -348,7 +348,7 @@ impl Popover {
                         .when(wide, |d| d.flex_1().flex().justify_center()),
                         (*label).to_owned(),
                         *on,
-                    ),
+                    ).when(*id == "carry-lines", |d| crate::a11y::hint(d, t("player.training.byLinesTitle"))),
                     cx,
                 )
             }))
@@ -429,7 +429,10 @@ impl Render for Popover {
                     .child(self.step("carry-sing-plus", "+", cx)),
             );
         }
-        let mut lanes = ui::carry_line_lanes_label(t("player.training.mutedWhileSinging"));
+        let mut lanes = crate::a11y::hint(
+            ui::carry_line_lanes_label(t("player.training.mutedWhileSinging")).id("carry-muted-lanes"),
+            t("player.training.mutedWhileSingingTitle"),
+        );
         for (i, lane) in self.lanes.iter().enumerate() {
             let id = format!("carry-lane-{i}");
             lanes = lanes.child(self.control(

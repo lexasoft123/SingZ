@@ -403,7 +403,7 @@ fn transcribe_inner(
     let (pcm, frames) = prepare_pcm(&work, &scratch, cancel)?;
     let (env, p90) = level_envelope(&pcm, frames, cancel)?;
     let chunks = plan_chunks(&env, p90);
-    ensure!(!chunks.is_empty(), "No words detected in the vocal stem");
+    ensure!(!chunks.is_empty(), "{}", crate::i18n::t("lyrics.state.noWordsDetected"));
     let mut warnings = vec![];
     let (texts, cached_heard) = hear_chunks(
         &work,
@@ -420,7 +420,8 @@ fn transcribe_inner(
     work.draft = domain::lines_from_chunks(&texts);
     ensure!(
         !work.draft.is_empty(),
-        "No words detected in the vocal stem"
+        "{}",
+        crate::i18n::t("lyrics.state.noWordsDetected")
     );
     // The source first tries an already installed CTC model; it never prompts
     // for an optional aligner merely to time newly transcribed words.

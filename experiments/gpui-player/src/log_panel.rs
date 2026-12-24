@@ -903,7 +903,10 @@ impl LogPanel {
                 .collect::<Vec<_>>();
             let mut picker = div().relative().self_center().child(self.control(
                 "log-session",
-                ui::log_session(label, &options, w),
+                ui::log_session(label.clone(), &options, w)
+                    .aria_label(t("library.logPanel.whichLaunch"))
+                    .aria_value(label)
+                    .aria_expanded(self.popup),
                 false,
                 cx,
             ));

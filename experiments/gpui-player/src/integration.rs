@@ -193,7 +193,13 @@ fn read_project_mode_overlay(path:&Path,full:bool,overlay:Option<&OpenCustomOver
     }
     // Stray graph files are invisible. A published reference must prove the
     // exact bytes before any audio handoff; future formats remain unopened.
-    let graph = if full {crate::native_graph::read(&dir,&meta)?} else {None};
+    let graph = if full {
+        crate::native_graph::read(&dir, &meta).map_err(|error| {
+            anyhow::anyhow!(crate::i18n::tv("app.load.graphError", &[("message", format!("{error:#}"))]))
+        })?
+    } else {
+        None
+    };
     for key in ["nativeEmptyTracks","nativeOriginalDisabled"] {
         if let Some(value)=settings.get(key){anyhow::ensure!(value.is_boolean(),"Invalid persisted {key} flag");}
     }
@@ -803,6 +809,21 @@ fn publish_resolved_lyrics(project:&Project,mut proposal:crate::lyrics_resolutio
 pub enum RefusedCommand { Seek { target:f64 }, Other }
 #[derive(Clone,Copy,Debug,PartialEq)]
 pub enum Severity { Fatal, Refused(RefusedCommand) }
+#[derive(Clone, Copy, Debug)]
+pub enum OpenStage {
+    ReadingStems,
+    DrawingWaveforms,
+}
+
+impl OpenStage {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ReadingStems => "app.load.readingStems",
+            Self::DrawingWaveforms => "app.load.drawingWaveforms",
+        }
+    }
+}
+
 pub enum Event {
     Voice(crate::voice::Notice),
     VoiceLane(u64, Status),
@@ -848,6 +869,7 @@ pub enum Event {
     KaraokePrefSaved(u64, Option<String>),
     OutputChanged(u64, String, Option<Status>, Option<String>),
     Catalog(u64,PathBuf,Vec<Project>),
+    Opening(u64, OpenStage),
     Opened(u64, Project, Status, Vec<Vec<f32>>),
     Status(u64, Status),
     Error(u64, String, Severity),
@@ -1396,7 +1418,9 @@ fn inspect_delete_requests(requests:Receiver<(PathBuf,PathBuf,u64)>,events:mpsc:
         match requests.recv_timeout(Duration::from_millis(20)) {
             Ok((root,dir,serial))=>{
                 if !alive.load(Ordering::Acquire){break;}
-                let result=crate::project_delete::inspect_cancel(&root,&dir,&||!alive.load(Ordering::Acquire)).map_err(|e|format!("{e:#}"));
+                let result = crate::project_delete::inspect_for_confirmation(
+                    &root, &dir, &crate::audio_devices::directory(), &|| !alive.load(Ordering::Acquire),
+                ).map_err(|e|format!("{e:#}"));
                 if alive.load(Ordering::Acquire){let _=events.send(Event::DeleteInspected(serial,result));}
             }
             Err(mpsc::RecvTimeoutError::Disconnected)=>break,
@@ -1463,7 +1487,22 @@ fn prevalidate_new_tracks_using(candidate:&mut Project,previous:&[crate::tracks:
     for path in additions {
         anyhow::ensure!(!cancel(),"Track replacement cancelled");
         if candidate.lane_specs.len()>=crate::tracks::MAX_ACTIVE_LANES{failures.push(format!("Could not add {}: sixteen active tracks are already loaded.",path.display()));continue;}
-        let accepted=(||->Result<crate::tracks::Lane>{let file=measure(&path,cancel)?;anyhow::ensure!(!cancel(),"Track replacement cancelled");let mut lane=crate::tracks::new_custom(path.clone(),&candidate.lane_specs)?;lane.file=file;Ok(lane)})();
+        let file = match measure(&path, cancel) {
+            Ok(file) => file,
+            Err(error) => {
+                anyhow::ensure!(!cancel(), "Track replacement cancelled");
+                let message = crate::i18n::tv("app.tracks.decodeFailed", &[
+                    ("name", path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned()),
+                ]);
+                failures.push(format!("{message} {error:#}"));
+                continue;
+            }
+        };
+        anyhow::ensure!(!cancel(), "Track replacement cancelled");
+        let accepted = crate::tracks::new_custom(path.clone(), &candidate.lane_specs).map(|mut lane| {
+            lane.file = file;
+            lane
+        });
         match accepted {
             Ok(lane)=>{candidate.gain[lane.slot]=1.;candidate.muted[lane.slot]=false;candidate.solo[lane.slot]=false;candidate.lane_specs.push(lane);}
             Err(error)=>{anyhow::ensure!(!cancel(),"Track replacement cancelled");failures.push(format!("Could not add {}: {error:#}",path.display()));}
@@ -1906,15 +1945,58 @@ impl std::fmt::Display for NativeReplyPending {
 }
 impl std::error::Error for NativeReplyPending {}
 #[derive(Debug)]
-struct ProjectLoadRefused(String);
+struct ProjectLoadRefused {
+    reason: Option<&'static str>,
+    detail: String,
+}
+
+impl ProjectLoadRefused {
+    fn for_reply(value: &Value) -> Self {
+        Self {
+            reason: match value["errorCode"].as_str() {
+                Some("invalid-configuration" | "invalid-argument") => Some("player.failure.argument"),
+                Some("decode-failure" | "malformed-data") => Some("player.failure.decode"),
+                Some("graph-failure") => Some("player.failure.graphFailure"),
+                Some("resource-exhausted") => Some("player.failure.resources"),
+                Some("limit-exceeded") => Some("player.failure.limit"),
+                Some("teardown-uncertain") => Some("player.failure.teardown"),
+                _ => None,
+            },
+            detail: value["error"].as_str().unwrap_or("Project preparation refused").into(),
+        }
+    }
+
+    fn reason_copy(&self) -> Option<String> {
+        self.reason.map(crate::i18n::t)
+    }
+}
 impl std::fmt::Display for ProjectLoadRefused {
-    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {f.write_str(&self.0)}
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {f.write_str(&self.detail)}
 }
 impl std::error::Error for ProjectLoadRefused {}
+
+#[cfg(test)]
+#[test]
+fn project_failure_copy_uses_the_wire_reason_and_retains_diagnostic_detail() {
+    for (code, key) in [
+        ("invalid-configuration", "player.failure.argument"),
+        ("decode-failure", "player.failure.decode"),
+        ("graph-failure", "player.failure.graphFailure"),
+        ("resource-exhausted", "player.failure.resources"),
+        ("teardown-uncertain", "player.failure.teardown"),
+    ] {
+        let failure = ProjectLoadRefused::for_reply(&serde_json::json!({"errorCode":code, "error":"driver detail"}));
+        assert_eq!(failure.reason_copy(), Some(crate::i18n::t(key)));
+        assert_eq!(failure.to_string(), "driver detail");
+    }
+    let old_helper = ProjectLoadRefused::for_reply(&serde_json::json!({"error":"driver detail"}));
+    assert_eq!(old_helper.reason_copy(), None);
+}
+
 fn project_reply(value:&Value)->Result<Status> {
     if value["ok"]==false {
         Status::reported(value)?;
-        return Err(ProjectLoadRefused(value["error"].as_str().unwrap_or("Project preparation refused").into()).into());
+        return Err(ProjectLoadRefused::for_reply(value).into());
     }
     Status::parse(value)
 }
@@ -2258,7 +2340,12 @@ impl Connection {
             .and_then(|v|{project_reply(&v)?;Ok(v)})?;
         for (id,path) in sources {
             let command=format!("project-lane {} {}",hex_utf8(&id),hex_utf8(path.to_str().context("Non-UTF-8 native lane path")?));
-            anyhow::ensure!(command.len()<=4096,"Project lane command exceeds native bound");
+            if command.len() > 4096 || path.as_os_str().as_encoded_bytes().len() > 1800 {
+                return Err(ProjectLoadRefused {
+                    reason: Some("player.failure.pathLength"),
+                    detail: "Project lane path exceeds the native command bound".into(),
+                }.into());
+            }
             let v=self.raw_command_for(&command,Duration::from_secs(10))?;project_reply(&v)?;
         }
         if let Some(manifest)=manifest {

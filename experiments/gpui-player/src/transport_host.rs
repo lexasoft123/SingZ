@@ -85,8 +85,8 @@ impl Player {
                 Ok(()) => {}
                 Err(error) => {
                     self.transport_flight.native_rate_pending.cancel();
-                    let save=std::mem::take(&mut self.transport_flight.native_rate_save_requested);
-                    self.notice = Some(Notice::error(format!("Could not apply playback speed: {error}{}",if save {" Queued Save did not run."} else {""})));
+                    let save = std::mem::take(&mut self.transport_flight.native_rate_save_requested);
+                    self.notice = Some(Notice::error(rate_notice(transpose != self.transpose, error.to_string(), save)));
                 }
             }
         } else {
@@ -101,9 +101,12 @@ impl Player {
         result: Result<integration::Status, String>,
         cx: &mut Context<Self>,
     ) {
-        if epoch != self.native_epoch || self.transport_flight.native_rate_pending.settle(epoch, serial).is_none() {
+        if epoch != self.native_epoch {
             return;
         }
+        let Some((_, transpose)) = self.transport_flight.native_rate_pending.settle(epoch, serial) else {
+            return;
+        };
         match result {
             Ok(status) => {
                 let queued = self.transport_flight.native_rate_queued.take();
@@ -126,14 +129,7 @@ impl Player {
             Err(error) => {
                 self.transport_flight.native_rate_queued = None;
                 let save = std::mem::take(&mut self.transport_flight.native_rate_save_requested);
-                self.notice = Some(Notice::error(format!(
-                    "Playback speed was not applied: {error}{}",
-                    if save {
-                        " Queued Save did not run."
-                    } else {
-                        ""
-                    }
-                )));
+                self.notice = Some(Notice::error(rate_notice(transpose != self.transpose, error, save)));
             }
         }
         self.flush_queued_loop(cx);
@@ -230,10 +226,10 @@ impl Player {
             .map(|grid| grid.bpm as f32);
         let mut analysis = self
             .analysis_progress
-            .map(|p| ("Reading the melody".to_owned(), p))
+            .map(|p| (i18n::t("app.analysis.readingMelody"), p))
             .or_else(|| {
                 self.beat_job
-                    .map(|_| ("Finding the beat".to_owned(), self.beat_progress))
+                    .map(|_| (i18n::t("app.analysis.findingBeat"), self.beat_progress))
             });
         #[cfg(feature = "ui-tests")]
         if let Some(value) = &self.timing_analysis_override {
@@ -314,4 +310,14 @@ pub(super) struct TransportFlight {
     pub(super) counting_in: bool,
     pub(super) timing_status: Option<integration::Status>,
     pub(super) count_in_cache: Option<transport_host::CountInCache>,
+}
+
+fn rate_notice(transpose: bool, error: String, queued_save: bool) -> String {
+    let key = if transpose { "app.native.transposeNotApplied" } else { "app.native.tempoNotApplied" };
+    let mut message = i18n::tv(key, &[("error", error)]);
+    if queued_save {
+        message.push(' ');
+        message.push_str(&i18n::t("carryLine.queuedSaveDidNotRun"));
+    }
+    message
 }

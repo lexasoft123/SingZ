@@ -1,7 +1,7 @@
 //! Independent OAuth/sync worker; the GPUI thread only sends intent and reads state.
 use crate::{
     drive_auth::{AuthClient, Config, OAuthSession, TokenStore},
-    drive_state::{Action, ProgressKind, ProjectState, Snapshot},
+    drive_state::{Action, ErrorKind, ProgressKind, ProjectState, Snapshot},
     sync_scheduler::{Outcome, Phase, Run, Scheduler},
 };
 use anyhow::{ensure, Context, Result};
@@ -89,7 +89,7 @@ impl Service {
                         s.busy = false;
                         s.signing_in = false;
                         s.capture_project = None;
-                        s.error = Some(format!("Google Drive is unavailable: {error:#}"));
+                        s.fail(ErrorKind::Service, format!("Google Drive is unavailable: {error:#}"));
                     });
                 }
             });
@@ -97,7 +97,7 @@ impl Service {
             Ok(worker) => Some(worker),
             Err(error) => {
                 publish(&shared, |s| {
-                    s.error = Some(format!("Google Drive worker could not start: {error}"))
+                    s.fail(ErrorKind::Service, format!("Google Drive worker could not start: {error}"))
                 });
                 None
             }
@@ -322,7 +322,7 @@ fn refresh_state(
         match signed_in {
             Ok(value) => s.signed_in = value,
             Err(error) => {
-                s.error = Some(error.to_string());
+                s.fail(ErrorKind::Service, error.to_string());
                 return;
             }
         }
@@ -460,7 +460,7 @@ fn worker(
             publish(shared, |s| {
                 s.configured = false;
                 if !error.to_string().contains("not configured") {
-                    s.error = Some(error.to_string());
+                    s.fail(ErrorKind::Service, error.to_string());
                 }
             });
             // Disabled Drive still acknowledges storage-worker fences.
@@ -476,7 +476,7 @@ fn worker(
                     }
                     Ok(Command::Action(e, _)) if e == epoch.load(Ordering::Acquire) => {
                         publish(shared, |s| {
-                            s.error = Some(crate::i18n::t("library.drive.notConfigured"))
+                            s.fail(ErrorKind::Service, crate::i18n::t("library.drive.notConfigured"))
                         })
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -626,7 +626,10 @@ fn worker(
                         }
                         publish(shared, |s| {
                             s.signing_in = false;
-                            s.error = result.as_ref().err().map(|e| e.to_string());
+                            s.error = None;
+                            if let Err(error) = &result {
+                                s.fail(ErrorKind::SignIn, error.to_string());
+                            }
                         });
                         if result.is_ok() {
                             session = store.generation();
@@ -831,10 +834,10 @@ fn worker(
                             s.progress = if explicit_follow_up {
                                 crate::i18n::t("library.drive.finishingSync")
                             } else if clean {
-                                format!(
-                                    "Drive is up to date — {} uploaded, {} unchanged. Your phones see them under Google Drive.",
-                                    report.uploaded, report.unchanged
-                                )
+                                crate::i18n::tv("library.projectPicker.driveUpToDate", &[
+                                    ("uploaded", report.uploaded.to_string()),
+                                    ("unchanged", report.unchanged.to_string()),
+                                ])
                             } else {
                                 "Some projects are still waiting to sync. See Log for details."
                                     .into()
@@ -867,7 +870,7 @@ fn worker(
                             crate::diagnostics::Level::Error,
                         );
                         publish(shared, |s| {
-                            s.error = Some(error.to_string());
+                            s.fail(ErrorKind::Sync, error.to_string());
                             for state in s.projects.values_mut() {
                                 if *state == ProjectState::Syncing {
                                     *state = ProjectState::Pending;
@@ -927,7 +930,7 @@ fn worker(
                     }
                     running.store(false, Ordering::Release);
                     s.capture_project = None;
-                    s.error = Some(message);
+                    s.fail(ErrorKind::Service, message);
                     for state in s.projects.values_mut() {
                         if *state == ProjectState::Syncing {
                             *state = ProjectState::Pending;
@@ -960,7 +963,7 @@ fn worker(
                 s.busy = false;
                 running.store(false, Ordering::Release);
                 s.capture_project = None;
-                s.error = Some(message);
+                s.fail(ErrorKind::Sync, message);
                 for state in s.projects.values_mut() {
                     if *state == ProjectState::Syncing {
                         *state = ProjectState::Pending;

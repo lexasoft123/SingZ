@@ -8,7 +8,7 @@ crate (crates.io archive, SHA256 pinned in `vendor.lock`).
     scripts/gpui-vendor.py --check --allow-pending # development form: pending patches are not an error
     scripts/gpui-vendor.py --update-patch gpui     # after editing vendor/gpui
 
-## State on `codex/gpui-upstream`: official GPUI 0.3.0, patches pending
+## State: official GPUI 0.3.0, all patches ported
 
 This branch builds against Zed's standalone GPUI (`gpui` 0.3.0 and its `gpui_platform*` /
 `gpui_renderer_wgpu` crates) with Longbridge `gpui-kit` / `gpui-component` 1.0.0, pinned together,
@@ -19,9 +19,9 @@ entry has `"patch_pending": true` until its SingZ patch lands.
 |---|---|---|---|
 | `gpui` | 0.3.0 | `gpui.patch` | `gpui-pre.patch` |
 | `gpui_platform_apple` | 0.3.0 | `gpui_platform_apple.patch` | `gpui-pre-apple.patch` |
-| `gpui_platform_linux` | 0.3.0 | Pending | `gpui-pre-linux.patch` |
-| `gpui_renderer_wgpu` | 0.3.0 | Pending | `gpui-pre-wgpu.patch` |
-| `gpui_platform_windows` | 0.3.0 | Pending | `gpui-pre-windows.patch` |
+| `gpui_platform_linux` | 0.3.0 | `gpui_platform_linux.patch` | `gpui-pre-linux.patch` |
+| `gpui_renderer_wgpu` | 0.3.0 | `gpui_renderer_wgpu.patch` | `gpui-pre-wgpu.patch` |
+| `gpui_platform_windows` | 0.3.0 | `gpui_platform_windows.patch` | `gpui-pre-windows.patch` |
 | `gpui-component` | 1.0.0 | `gpui-component.patch` | 0.9.0 patch in the parity branch history |
 
 The historical patches remain as source material for the ports. The Component

@@ -1629,7 +1629,7 @@ fn execute_with_engine(
             return Ok(output);
         }
         Job::Open(path) => {
-            let path = path.canonicalize()?;
+            let path = path.canonicalize().context(crate::i18n::t("app.file.resolveFailed"))?;
             if path.is_dir() || path.file_name().is_some_and(|s| s == "project.json") {
                 let project = crate::integration::read_project(&path)?;
                 return Ok(Output {
@@ -1706,12 +1706,13 @@ fn execute_with_engine(
                 .contains(&ext.as_str()),
                 "Choose an audio file or a SingZ project"
             );
-            progress(&crate::i18n::t("library.progress.readingAudio"), 0.);
+            progress(&reading_song(&path), 0.);
             let song = format!("song.{ext}");
             copy(&path, &dir.join(&song), serial, id)?;
             progress(&crate::i18n::t("library.progress.decodingAudio"), 20.);
             let rendered = dir.join("input44k.wav");
-            render(&dir.join(&song), &rendered, serial, id)?;
+            render(&dir.join(&song), &rendered, serial, id)
+                .with_context(|| crate::i18n::t("app.load.decodeFailed"))?;
             fs::remove_file(rendered)?;
             let raw = json!({"version":2,"name":path.file_stem().and_then(|s|s.to_str()).unwrap_or("Song"),"sourceFileName":path.file_name().and_then(|s|s.to_str()).unwrap_or("Song"),"songFile":song,"settings":{}});
             fs::write(dir.join("project.json"), serde_json::to_vec_pretty(&raw)?)?;
@@ -1815,10 +1816,11 @@ fn execute_with_engine(
                     .as_str()
                     .context("This project has no original song to re-split")?;
                 let input = dir.join("input44k.wav");
-                let source = dir.join(song).canonicalize()?;
+                let reread_failed = || crate::i18n::t("app.split.rereadFailed");
+                let source = dir.join(song).canonicalize().with_context(reread_failed)?;
                 ensure!(source.starts_with(&dir), "Song leaves its project");
                 let inference_input = if engine.needs_pcm() {
-                    render(&source, &input, serial, id)?;
+                    render(&source, &input, serial, id).with_context(reread_failed)?;
                     &input
                 } else {
                     &source
@@ -1978,6 +1980,25 @@ fn sync_warning(result: Result<()>) {
     if let Err(error) = result {
         crate::diagnostics::event("sync", format!("Could not record project sync intent: {error:#}"), crate::diagnostics::Level::Warn);
     }
+}
+
+fn reading_song(path: &Path) -> String {
+    let name = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or_default();
+    if name.is_empty() || name.chars().count() > 28 {
+        crate::i18n::t("library.dropScreen.reading")
+    } else {
+        crate::i18n::tv("library.dropScreen.readingSong", &[("song", name.to_owned())])
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn reading_progress_names_short_songs_and_keeps_long_titles_off_the_progress_label() {
+    assert_eq!(reading_song(Path::new("Ready.wav")), crate::i18n::tv(
+        "library.dropScreen.readingSong", &[("song", "Ready".into())],
+    ));
+    assert_eq!(reading_song(Path::new("a very long name that does not fit on the progress label.wav")),
+        crate::i18n::t("library.dropScreen.reading"));
 }
 impl SaveSync {
     fn new(store: crate::sync_dirty::Store, target: Option<PathBuf>) -> Self {

@@ -427,16 +427,16 @@ impl Render for Editor {
             .capture_key_down(cx.listener(|s,e,w,cx|s.key(e,w,cx)))
             .child(ui::lyrics_editor_head()
                 .child(div().flex().items_baseline().gap(px(12.)).flex_1().min_w_0()
-                    .child(ui::lyrics_editor_title(copy("title"))).when(self.dirty,|d|d.child(ui::lyrics_editor_dirty_dot())).child(ui::lyrics_editor_song(self.name.clone())))
+                    .child(ui::lyrics_editor_title(copy("title"))).when(self.dirty,|d|d.child(crate::a11y::hint(ui::lyrics_editor_dirty_dot().id("lyed-unsaved"), copy("unsavedChanges")))).child(ui::lyrics_editor_song(self.name.clone())))
                 .child(div().flex().items_center().gap(px(10.))
                     .child(self.button("lyed-play".into(),ui::lyrics_editor_play("lyed-play",self.playing),true,true,cx))
                     .child(ui::lyrics_editor_clock(edit::fmt_stamp(Some(self.position))))
                     .child(self.button("lyed-help".into(),ui::lyrics_editor_help_button("lyed-help",false),true,true,cx))))
             .child(ui::lyrics_editor_tools()
-                .child(self.button("lyed-align".into(),ui::lyrics_editor_tool("lyed-align",copy("tools.alignLabel"),!blocked,false),!blocked,true,cx))
-                .when(self.precise,|d|d.child(self.button("lyed-precise".into(),ui::lyrics_editor_tool("lyed-precise",copy("tools.preciseLabel"),!blocked,false),!blocked,true,cx)))
-                .child(self.button("lyed-replace".into(),ui::lyrics_editor_tool("lyed-replace",copy("replaceAll"),!blocked,false),!blocked,true,cx))
-                .when(!silent.is_empty(),|d|d.child(self.button("lyed-drop-silent".into(),ui::lyrics_editor_tool("lyed-drop-silent",crate::i18n::tn("lyrics.editor.tools.silentLines",silent.len() as f64,&[]),!blocked,true),!blocked,true,cx)))
+                .child(self.button("lyed-align".into(),crate::a11y::hint(ui::lyrics_editor_tool("lyed-align",copy("tools.alignLabel"),!blocked,false), copy("tools.alignTitle")),!blocked,true,cx))
+                .when(self.precise,|d|d.child(self.button("lyed-precise".into(),crate::a11y::hint(ui::lyrics_editor_tool("lyed-precise",copy("tools.preciseLabel"),!blocked,false), copy("tools.preciseTitle")),!blocked,true,cx)))
+                .child(self.button("lyed-replace".into(),crate::a11y::hint(ui::lyrics_editor_tool("lyed-replace",copy("replaceAll"),!blocked,false), copy("tools.replaceTitle")),!blocked,true,cx))
+                .when(!silent.is_empty(),|d|d.child(self.button("lyed-drop-silent".into(),crate::a11y::hint(ui::lyrics_editor_tool("lyed-drop-silent",crate::i18n::tn("lyrics.editor.tools.silentLines",silent.len() as f64,&[]),!blocked,true), copy("tools.silentTitle")),!blocked,true,cx)))
                 .child(div().flex_1())
                 .child(self.button("lyed-undo".into(),ui::lyrics_editor_linkish("lyed-undo",copy("undo"),self.history.can_undo()),self.history.can_undo(),true,cx)));
         if let Some(notice)=&self.notice {card=card.child(ui::lyrics_editor_status(notice.clone(),true));}
@@ -458,8 +458,9 @@ impl Render for Editor {
                 let add_focused=self.focus_controls.borrow().get(&add).is_some_and(|f|f.is_focused(w));
                 let remove_focused=self.focus_controls.borrow().get(&remove).is_some_and(|f|f.is_focused(w));
                 let line=ui::lyrics_editor_row(format!("lyed-row-{id}"),current==Some(i)).group(group.clone())
-                    .child(self.button(stamp.clone(),ui::lyrics_editor_stamp(stamp,edit::fmt_stamp(row.start),false,true),true,true,cx))
-                    .child(self.button(print_id,print,row.start.is_some(),false,cx))
+                    .child(self.button(stamp.clone(),ui::lyrics_editor_stamp(stamp,edit::fmt_stamp(row.start),false,true).when(row.start.is_none(), |d|
+                        crate::a11y::hint(d, crate::i18n::tv("lyrics.editor.row.stampTitleUntimed", &[("mod", if cfg!(target_os="macos") {"⌘Enter".into()} else {"Ctrl+Enter".into()})]))),true,true,cx))
+                    .child(self.button(print_id,print.when(row.start.is_none(), |d| crate::a11y::hint(d, copy("row.printTitleUntimed"))),row.start.is_some(),false,cx))
                     .child(ui::lyrics_editor_row_input(&input,focused,silent.contains(&id)).accessibility_id(format!("lyed-input-{id}")).aria_label(copy("row.placeholder")))
                     .child(self.button(add.clone(),ui::lyrics_editor_row_action(add,false,false,add_focused,true).group_hover(group.clone(),|s|s.opacity(1.)),true,false,cx))
                     .child(self.button(remove.clone(),ui::lyrics_editor_row_action(remove,true,false,remove_focused,true).group_hover(group.clone(),|s|s.opacity(1.)),true,false,cx));
@@ -485,7 +486,8 @@ impl Render for Editor {
         if self.discard {
             footer=footer.child(ui::lyrics_editor_status(copy("discard.question"),false)).child(button(self,"lyed-keep",copy("discard.keep"),true,false,cx)).child(button(self,"lyed-discard",copy("discard.discard"),true,false,cx));
         } else {
-            footer=footer.child(button(self,"lyed-cancel",copy("cancel"),!self.busy&&!self.saving,false,cx)).child(button(self,"lyed-save",copy(if self.saving{"save.saving"}else{"save.label"}),!blocked&&self.rows.iter().any(|r|!edit::trim_text(&r.text).is_empty()),true,cx));
+            footer=footer.child(button(self,"lyed-cancel",copy("cancel"),!self.busy&&!self.saving,false,cx)
+                .when(self.busy, |d| crate::a11y::hint(d, copy("footer.cancelBusyTitle")))).child(button(self,"lyed-save",copy(if self.saving{"save.saving"}else{"save.label"}),!blocked&&self.rows.iter().any(|r|!edit::trim_text(&r.text).is_empty()),true,cx));
         }
         card=card.child(footer);
         if self.help {

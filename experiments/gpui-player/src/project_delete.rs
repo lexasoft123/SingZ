@@ -20,6 +20,7 @@ pub struct Target {
     pub stem_count: usize,
     pub has_lyrics: bool,
     pub bytes: u64,
+    pub drive_trash: bool,
     root_identity: Identity,
     project_identity: Identity,
     tree: BTreeMap<PathBuf, Stamp>,
@@ -316,10 +317,69 @@ pub fn verify_original_folder(target: &Target) -> Result<()> {
     );
     Ok(())
 }
+#[cfg(test)]
 pub fn inspect(root: &Path, dir: &Path) -> Result<Target> {
     inspect_cancel(root, dir, &|| false)
 }
-pub fn inspect_cancel(root: &Path, dir: &Path, cancel: &impl Fn() -> bool) -> Result<Target> {
+pub fn inspect_for_confirmation(
+    root: &Path,
+    dir: &Path,
+    config_dir: &Path,
+    cancel: &impl Fn() -> bool,
+) -> Result<Target> {
+    let mut target = inspect_cancel(root, dir, cancel)?;
+    check(cancel)?;
+    match recorded_drive_copy(&target, config_dir) {
+        Ok(published) => target.drive_trash = published,
+        Err(error) => crate::diagnostics::event(
+            "projects",
+            format!("Could not read the Drive publication for the delete confirmation: {error:#}"),
+            crate::diagnostics::Level::Warn,
+        ),
+    }
+    check(cancel)?;
+    Ok(target)
+}
+
+/// Whether deleting this project also sends a Drive copy to the trash. Uses the
+/// retirement's own rule: any publication of this folder counts, whatever its
+/// project.json says by now, and under the names it had before renames that
+/// have not synced yet.
+fn recorded_drive_copy(target: &Target, config_dir: &Path) -> Result<bool> {
+    use crate::{directory_identity, drive_local_ops, drive_retirement};
+
+    let storage = config_dir.join("gdrive/retirements");
+    if target.dir.parent() != Some(target.root.as_path()) {
+        return Ok(false);
+    }
+    let Some(binding) = drive_retirement::read_active_binding(&storage, &target.root)? else {
+        return Ok(false);
+    };
+    let local = directory_identity::read(&target.dir)?;
+    if !local.persistent_eligible() {
+        return Ok(false);
+    }
+    let names = drive_local_ops::Store::new(config_dir.to_owned())
+        .unsettled_names(&target.root, &target.dir, &local, &binding.key)?;
+    let mut published = false;
+    for name in names.iter().filter_map(|path| path.file_name()?.to_str()) {
+        if crate::drive_plan::plain_name(name)
+            && !drive_retirement::publication_candidates(
+                &storage, &binding.key, &binding.root_identity, name, &local,
+            )?.is_empty()
+        {
+            published = true;
+            break;
+        }
+    }
+    if published {
+        verify_original_folder(target)?;
+        ensure!(ordinary_dir(&target.root)? == target.root_identity, "Library folder changed during inspection");
+    }
+    Ok(published)
+}
+
+fn inspect_cancel(root: &Path, dir: &Path, cancel: &impl Fn() -> bool) -> Result<Target> {
     let (root, dir) = anchored(root, dir)?;
     check(cancel)?;
     let root_identity = ordinary_dir(&root)?;
@@ -355,6 +415,7 @@ pub fn inspect_cancel(root: &Path, dir: &Path, cancel: &impl Fn() -> bool) -> Re
         stem_count,
         has_lyrics,
         bytes,
+        drive_trash: false,
         root_identity,
         project_identity,
         tree,

@@ -122,11 +122,20 @@ impl TrainingScreen {
             ));
         div()
             .child(
-                training_summary_strip().children(
+                training_summary_strip().id("training-progress-statistics")
+                    .role(gpui_kit::accesskit::Role::Group)
+                    .aria_label(t("training.progress.ariaStatistics"))
+                    .children(
                     metrics
                         .into_iter()
                         .enumerate()
-                        .map(|(i, (label, value))| training_metric(label, value, i == 0)),
+                        .map(|(i, (label, value))| {
+                            training_metric(label.clone(), value.clone(), i == 0)
+                                .id(("training-progress-metric", i))
+                                .role(gpui_kit::accesskit::Role::Label)
+                                .aria_label(label)
+                                .aria_value(value)
+                        }),
                 ),
             )
             .child(focus)
@@ -151,9 +160,9 @@ fn weaknesses(map: &BTreeMap<String, Counter>) -> String {
 fn readable(value: &str) -> String {
     match value {
         "note" => t("training.exercise.note.label"),
-        "scale-degree" => t("training.exercise.scaleDegree.label"),
+        "scale-degree" => t("training.kind.scaleDegree"),
         "interval" => t("training.exercise.interval.label"),
-        "chord-tone" => t("training.exercise.chordTone.label"),
+        "chord-tone" => t("training.kind.chordTone"),
         "arpeggio" => t("training.exercise.arpeggio.label"),
         "scale" => t("training.program.scaleLabel"),
         "melody" => t("training.exercise.melody.label"),
@@ -173,7 +182,8 @@ fn readable(value: &str) -> String {
                     "5" => capitalize(t("training.word.fifth")),
                     "6" => capitalize(t("training.word.sixth")),
                     "7" => capitalize(t("training.word.seventh")),
-                    _ => capitalize(t("training.word.octave")),
+                    "8" => capitalize(t("training.word.octave")),
+                    _ => capitalize(tv("training.word.intervalGeneric", &[("n", n.to_owned())])),
                 },
                 t(if d == "ascending" {
                     "training.word.ascending"

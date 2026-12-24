@@ -929,7 +929,8 @@ int run(int argc, char** argv) {
       << ",\"lanesCommitted\":" << (lanesCommitted?"true":"false")
       << ",\"lanesWarning\":" << singz::tools::jsonString(lanesCommitted&&!receipt.ok?receipt.message:"")
       << ",\"error\":" << singz::tools::jsonString(receipt.ok?"":receipt.message=="voice-active"?"Release microphone monitoring or recording before parking playback output":receipt.message)
-      << ",\"errorCode\":" << singz::tools::jsonString(!receipt.ok&&receipt.message=="voice-active"?"voice-active":"")
+      << ",\"errorCode\":" << singz::tools::jsonString(receipt.ok ? "" : receipt.message == "voice-active"
+          ? "voice-active" : singz::nativePlaybackErrorName(receipt.error))
       << ",\"parked\":" << (parked?"true":"false")
       << ",\"physicalOutputReleased\":" << (physicalReleased?"true":"false")
       << ",\"parkedLaneBytes\":" << parkedBytes
@@ -1077,13 +1078,13 @@ int run(int argc, char** argv) {
   bool completionParked = false;
   auto unloadProject=[&] {
     NativePlaybackResult receipt;receipt.ok=true;
-    if(testFailProjectCleanup){testFailProjectCleanup=false;receipt.ok=false;receipt.message="Project cleanup is uncertain (injected)";return receipt;}
+    if(testFailProjectCleanup){testFailProjectCleanup=false;receipt.ok=false;receipt.error=NativePlaybackError::TeardownUncertain;receipt.message="Project cleanup is uncertain (injected)";return receipt;}
     if(generation){
       const auto retired=engine.unloadWithCleanup(generation,NativePlaybackLaneRetention::Release);
       emptyCleanup=retired.cleanup;emptyNeverClaimed=false;
       receipt=retired.playback;
       receipt.ok=receipt.ok && retired.cleanup.globallyComplete();
-      if(!receipt.ok){receipt.message="Project cleanup is uncertain; refusing another generation";return receipt;}
+      if(!receipt.ok){receipt.error=NativePlaybackError::TeardownUncertain;receipt.message="Project cleanup is uncertain; refusing another generation";return receipt;}
     }
     // The cue renderer is a service client, independent of the song client.
     // Never clear it or park its provider while it still owns output.
@@ -1158,6 +1159,8 @@ int run(int argc, char** argv) {
         loadId=draft.loadId;projectDraft.reset();
         result=unloadProject();
         if(result.ok)projectDraft=std::move(draft);
+      }else{
+        result.error=NativePlaybackError::InvalidConfiguration;
       }
       reply(result);continue;
     }
@@ -1183,7 +1186,11 @@ int run(int argc, char** argv) {
       if(projectDraft && !projectDraft->graph && projectDraft->lanes.count && input>>encoded && validEnd() &&
          decodeManifestText(encoded,1800,path) && readGpuiGraphManifest(path,graph)){
         projectDraft->graph=std::move(graph);result.ok=true;
-      }else projectDraft.reset();
+      }else{
+        projectDraft.reset();
+        result.error=NativePlaybackError::GraphFailure;
+        result.message="Could not read the native playback graph manifest";
+      }
       reply(result);continue;
     }
     if(command=="project-apply") {
@@ -1469,7 +1476,7 @@ int run(int argc, char** argv) {
           const auto decoded=prepareDecodedAudio(OwnedFileDescriptor(duplicateSource(file.get())),options,cancellation);
           if(decoded.ok() && decoded.audio && decoded.audio->sampleRate())seconds=static_cast<double>(decoded.audio->frameCount())/decoded.audio->sampleRate();
         }
-        if(!std::isfinite(seconds) || seconds<=0 || seconds>3600 || rate<=0){result.ok=false;result.message="Cannot decode bounded replacement audio source";break;}
+        if(!std::isfinite(seconds) || seconds<=0 || seconds>3600 || rate<=0){result.ok=false;result.error=NativePlaybackError::DecodeFailure;result.message="Cannot decode bounded replacement audio source";break;}
         candidateDurations.push_back(seconds);
         durationFrames=std::max(durationFrames,static_cast<int64_t>(std::floor(seconds*rate+0.5)));
         NativePlaybackLaneSource lane;lane.id=entry.first;lane.descriptor=OwnedFileDescriptor(duplicateSource(file.get()));

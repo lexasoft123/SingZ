@@ -512,7 +512,7 @@ impl Render for Picker {
             for (index, c) in snapshot.cloud.iter().enumerate() {
                 let active = snapshot.root == c.path;
                 let enabled = !self.moving && !active;
-                actions = actions.child(action(
+                actions = actions.child(crate::a11y::with_tooltip(action(
                     self,
                     &format!("picker-cloud-{index}"),
                     if active {
@@ -528,7 +528,7 @@ impl Render for Picker {
                     },
                     enabled,
                     cx,
-                ));
+                ), tv("library.projectPicker.cloudTitle", &[("path", c.path.display().to_string())])));
             }
         }
         if self.drive.signed_in {
@@ -599,13 +599,15 @@ impl Render for Picker {
             let message = if self.drive.signing_in {
                 Some(t("library.common.finishGoogleSignIn"))
             } else if let Some(error) = &self.drive.error {
-                Some(if self.drive.signed_in {
-                    tv("library.common.syncFailed", &[("error", error.clone())])
-                } else {
-                    tv(
+                Some(match self.drive.error_kind {
+                    crate::drive_state::ErrorKind::Sync => {
+                        tv("library.common.syncFailed", &[("error", error.clone())])
+                    }
+                    crate::drive_state::ErrorKind::SignIn => tv(
                         "library.projectPicker.googleSignInFailed",
                         &[("error", error.clone())],
-                    )
+                    ),
+                    crate::drive_state::ErrorKind::Service => error.clone(),
                 })
             } else if !self.drive.progress.is_empty() {
                 let fraction = self.drive.fraction;

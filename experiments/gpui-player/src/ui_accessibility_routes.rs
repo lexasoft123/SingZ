@@ -221,7 +221,7 @@ const STATES: &[State] = &[
         reached: |p, _| p.library_import_open },
     State { name: "dialog-project-delete", needs_backend: false, opener: None, closes_on_escape: true,
         open: |v, _, cx| v.update(cx, |p, cx| {
-            p.project_delete.update(cx, |d, cx| d.open(project_delete_dialog::Details { name: "Fixture song".into(), stem_count: 4, has_lyrics: true, bytes: 12_345_678, opened: false }, cx));
+            p.project_delete.update(cx, |d, cx| d.open(project_delete_dialog::Details { name: "Fixture song".into(), stem_count: 4, has_lyrics: true, bytes: 12_345_678, opened: false, drive_trash: false }, cx));
             cx.notify();
         }),
         reached: |p, cx| p.project_delete.read(cx).is_open() },

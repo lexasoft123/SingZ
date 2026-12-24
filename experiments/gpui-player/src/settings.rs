@@ -65,9 +65,13 @@ pub struct SettingsScreen {
     input_pref_error: Option<String>,
     native: bool,
     inventory: Option<crate::audio_devices::Inventory>,
+    inventory_failed: bool,
     output_uid: String,
     route_error: Option<String>,
     route_busy: bool,
+    route_retrying: bool,
+    route_retry_failed: bool,
+    route_unloaded: bool,
     provider: Option<crate::integration::ProviderSnapshot>,
     provider_renderer_revision: u64,
     provider_renderer_busy: bool,
@@ -141,9 +145,13 @@ impl SettingsScreen {
             input_pref_error: None,
             native: !crate::integration::fixture_mode(),
             inventory: None,
+            inventory_failed: false,
             output_uid: String::new(),
             route_error: None,
             route_busy: false,
+            route_retrying: false,
+            route_retry_failed: false,
+            route_unloaded: true,
             provider: None,
             provider_renderer_revision: 0,
             provider_renderer_busy: true,
@@ -209,6 +217,11 @@ impl SettingsScreen {
             .child(self.check_row("settings-update-beta", t("update.settings.beta"), update.beta, cx))
     }
     pub fn set_playback_status(&mut self, status: Option<&crate::integration::Status>, cx: &mut Context<Self>) {
+        let unloaded = status.is_none_or(|s| s.training_only || s.state == 0);
+        if self.route_unloaded != unloaded {
+            self.route_unloaded = unloaded;
+            cx.notify();
+        }
         let next = status.filter(|s| !s.training_only && !s.empty_project && s.graph_generation != 0 && s.state != 0)
             .map(|s| PlaybackGraphView { generation: s.graph_generation, state: s.state,
                 transport_state: s.transport_state, graph: s.graph_snapshot.clone(), error: s.graph_error.clone() });
@@ -535,12 +548,15 @@ impl SettingsScreen {
         if self.route_busy && self.route_error.is_none() { return; }
         self.route_busy = true;
         self.route_error = None;
+        self.route_retry_failed = false;
         cx.notify();
     }
     pub fn route_failed(&mut self, error: String, cx: &mut Context<Self>) {
         if self.route_error.as_deref() == Some(error.as_str()) && !self.route_busy { return; }
         self.route_error = Some(error);
         self.route_busy = false;
+        self.route_retry_failed = self.route_retrying;
+        self.route_retrying = false;
         cx.notify();
     }
     pub fn input_availability(&self) -> Option<bool> {
@@ -553,6 +569,7 @@ impl SettingsScreen {
         result: Result<crate::audio_devices::Inventory, String>,
         cx: &mut Context<Self>,
     ) {
+        self.inventory_failed = result.is_err();
         #[cfg(feature = "ui-tests")]
         { self.inventory_revision += 1; }
         match result {
@@ -632,8 +649,10 @@ impl SettingsScreen {
         if self.output_uid == uid && self.route_label == label && self.route_error == error && !self.route_busy { return; }
         self.output_uid = uid;
         self.route_label = label.or_else(|| self.route_label.take());
+        self.route_retry_failed = self.route_retrying && error.is_some();
         self.route_error = error;
         self.route_busy = false;
+        self.route_retrying = false;
         cx.notify();
     }
     /// The first dropdown row, which selects the system's own choice.
@@ -695,11 +714,8 @@ impl SettingsScreen {
                     "Saved microphone · unavailable".into(),
                 ));
             }
-            if id == "settings-output"
-                && !self.output_uid.is_empty()
-                && !options.iter().any(|(uid, _)| uid == &self.output_uid)
-            {
-                options.push((self.output_uid.clone(), "Saved output · unavailable".into()));
+            if id == "settings-output" {
+                retain_saved_output(&mut options, &self.output_uid);
             }
             return options;
         }
@@ -922,7 +938,12 @@ impl SettingsScreen {
             "settings-quick-start" => cx.emit(SettingsEvent::QuickStart),
             "settings-enable-microphone" => cx.emit(SettingsEvent::EnableMicrophone),
             "settings-retry" => {
-                if !self.route_busy { self.route_busy = true; cx.emit(SettingsEvent::Output(self.output_uid.clone())); }
+                if !self.route_busy {
+                    self.route_retrying = true;
+                    self.route_retry_failed = false;
+                    self.route_busy = true;
+                    cx.emit(SettingsEvent::Output(self.output_uid.clone()));
+                }
             }
             "settings-native" => self.native_playback = !self.native_playback,
             "settings-voice-monitor" => self.voice_toggle(cx),
@@ -1040,6 +1061,7 @@ impl SettingsScreen {
                                             self.output = index;
                                             if self.native {
                                                 self.route_busy = true;
+                                                self.route_retry_failed = false;
                                                 self.route_error = None;
                                                 cx.emit(SettingsEvent::Output(uid.clone()));
                                             }
@@ -1647,6 +1669,15 @@ impl SettingsScreen {
     fn audio(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         div().w_full().child(Self::label(crate::i18n::t("settings.output.label")).mt(px(2.)))
             .child(self.field("settings-output",OUTPUTS,self.output,cx))
+            .when(self.native && self.route_unloaded, |view| {
+                let status = crate::i18n::t("settings.route.notOpen");
+                view.child(Self::hint(status.clone()).id("settings-output-unloaded")
+                    .role(Role::Status).aria_label(status))
+            })
+            .when(self.native && self.inventory_failed, |view| {
+                view.child(self.voice_note("settings-inventory-unavailable".into(), "settings-inventory-unavailable",
+                    crate::i18n::t("settings.route.inventoryUnavailable"), true))
+            })
             .child(self.buffer_section(cx))
             .when(!self.native,|view|view
                 .child(div().mt(px(9.)).px(px(11.)).py(px(10.)).rounded(px(9.)).border_1().border_color(Self::recovery_border()).bg(Rgba { r:0.124706,g:0.080902,b:0.0617255,a:1. })
@@ -1657,8 +1688,22 @@ impl SettingsScreen {
             .when(self.native,|view|view
                 .when(self.route_error.is_some(),|view|view.child(div().mt(px(9.)).px(px(11.)).py(px(10.)).rounded(px(9.)).border_1().border_color(Self::recovery_border()).bg(Rgba {r:0.124706,g:0.080902,b:0.0617255,a:1.})
                     .child(Self::hint(self.route_error.clone().unwrap_or_default()).mt(px(0.)).text_color(rgb(DANGER)))
-                    .child(div().mt(px(8.)).flex().items_center().gap(px(10.)).child(self.retry_route(cx)))))
-                .when(self.route_busy,|view|view.child(Self::hint(crate::i18n::t("settings.route.applying"))))
+                    .child(div().mt(px(8.)).flex().items_center().gap(px(10.))
+                        .child(self.retry_route(cx))
+                        .when(self.route_retry_failed, |row| {
+                            let status = crate::i18n::t("settings.output.stillUnconfirmed");
+                            row.child(Self::hint(status.clone()).id("settings-output-retry-failed")
+                                .role(Role::Status).aria_label(status))
+                        }))))
+                .when(self.route_busy, |view| {
+                    let status = crate::i18n::t(if self.route_retrying {
+                        "settings.output.confirming"
+                    } else {
+                        "settings.route.applying"
+                    });
+                    view.child(Self::hint(status.clone()).id("settings-output-confirming")
+                        .role(Role::Status).aria_label(status))
+                })
                 .child(div().opacity(0.45).child(self.check_row("settings-native",crate::i18n::t("settings.playback.useNativeLabel"),true,cx)))
                 .child(Self::hint(crate::i18n::t("settings.dsp.alwaysOn"))))
             .when(self.windows_provider(),|view|view
@@ -1684,6 +1729,29 @@ impl SettingsScreen {
             .when_some(self.playback_graph.as_ref(), |view, graph| view.child(self.playback_graph(graph, cx)))
     }
 }
+fn retain_saved_output(options: &mut Vec<(String, String)>, saved: &str) {
+    if !saved.is_empty() && !options.iter().any(|(uid, _)| uid == saved) {
+        options.push((saved.to_owned(), crate::i18n::t("settings.common.savedDeviceMissing")));
+    }
+}
+
+#[cfg(test)]
+mod output_options_tests {
+    use super::retain_saved_output;
+
+    #[test]
+    fn unplugged_saved_output_stays_in_the_menu_until_it_is_available_again() {
+        let default = (String::new(), "Default".to_owned());
+        let mut missing = vec![default.clone()];
+        retain_saved_output(&mut missing, "headphones");
+        assert_eq!(missing[1], ("headphones".into(), crate::i18n::t("settings.common.savedDeviceMissing")));
+        let mut connected = vec![default, ("headphones".into(), "Headphones".into())];
+        retain_saved_output(&mut connected, "headphones");
+        assert_eq!(connected.len(), 2);
+        assert_eq!(connected[1].1, "Headphones");
+    }
+}
+
 impl Render for SettingsScreen {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.focus_order.borrow_mut().clear();

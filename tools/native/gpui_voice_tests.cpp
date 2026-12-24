@@ -10,12 +10,15 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <sstream>
 #include <thread>
 using namespace singz;
 using singz::tools::GpuiVoice;
 #define CHECK(x) do {if(!(x)){std::fprintf(stderr,"line %d: %s\n",__LINE__,#x);std::abort();}}while(0)
 namespace {
+// The helper reads paths with std::quoted, so Windows backslashes must be escaped.
+std::string quotedPath(const std::filesystem::path& path) {std::ostringstream out;out<<std::quoted(path.string());return out.str();}
 AudioHostInventory inventory() {
   AudioHostDeviceInfo d;d.uid="device";d.label="wired";d.inputChannels=2;d.outputChannels=2;
   d.defaultInput=d.defaultOutput=true;d.nominalSampleRate=48000;d.bufferFrames={16,4096,128,1};d.transport=AudioHostTransport::Usb;
@@ -85,7 +88,7 @@ void ownershipAndTakes(const std::filesystem::path& root) {
   constexpr unsigned monitorUsers=0;
 #endif
   CHECK(!ok(run(h.voice,"capture-end 99")));CHECK(h.voice.active());
-  const auto dir='"'+root.string()+'"';
+  const auto dir=quotedPath(root);
   CHECK(ok(run(h.voice,"take-start 100 first "+dir)));
   CHECK(!ok(run(h.voice,"take-start 100 second "+dir)));
   input->feed(32);delivered(h.voice,4096);
@@ -119,7 +122,7 @@ void captureTelemetry(const std::filesystem::path& root) {
   CHECK(before.find("\"firstSampleCaptured\":false")!=std::string::npos);
   CHECK(before.find("\"inputLatencySource\":\"reported\"")!=std::string::npos);
   CHECK(before.find("\"inputLatencyStable\":true")!=std::string::npos);
-  CHECK(ok(run(h.voice,"take-start 1 metadata \""+root.string()+"\"")));
+  CHECK(ok(run(h.voice,"take-start 1 metadata "+quotedPath(root))));
   const auto fed=std::chrono::steady_clock::now();
   const auto deadline=fed+std::chrono::seconds(2);
   input->feed(1);delivered(h.voice,128);
@@ -165,7 +168,7 @@ void masterAndBuffers(const std::filesystem::path& root) {
     CHECK(std::abs(left[127]-expected)<1e-5);CHECK(right[127]==left[127]);
     if(gain==0)for(auto sample:left)CHECK(sample==0);
   }
-  CHECK(ok(run(h.voice,"take-start 1 buffers \""+root.string()+"\"")));
+  CHECK(ok(run(h.voice,"take-start 1 buffers "+quotedPath(root))));
   CHECK(ok(run(h.voice,"buffers-begin 1")));CHECK(ok(run(h.voice,"buffers-add 646576696365 256")));
   const auto deferred=run(h.voice,"buffers-apply");CHECK(ok(deferred)&&deferred.find("take-recording")!=std::string::npos);
   CHECK(h.service.requestedBufferFrames("device")==128);
