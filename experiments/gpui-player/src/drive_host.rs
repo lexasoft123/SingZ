@@ -1,6 +1,13 @@
 //! Native account actions and worker state adoption; no filesystem/network IO here.
 use super::*;
 impl Player {
+    pub(super) fn show_saved_project(&mut self, dir: &std::path::Path, missing: &[String], cx: &mut Context<Self>) {
+        let signed_out = self.drive_snapshot.configured && !self.drive_snapshot.signed_in;
+        let text = project_store::saved_message(dir, missing, signed_out);
+        self.header.update(cx, |header, cx| header.save_completed(self.native_epoch, cx));
+        self.success_toast.update(cx, |toast, cx| toast.show(text, cx));
+    }
+
     pub(super) fn drive_capture_busy(&self) -> bool {
         self.drive_service.as_ref().is_some_and(|service| {
             self.project

@@ -513,9 +513,9 @@ fn run(requests: Receiver<Job>, dispatcher: Sender, context: Context) {
             Request::InspectDelete(root, dir, serial) => {
                 #[cfg(test)]
                 hooks.enter("inspect", &alive);
-                let result = crate::project_delete::inspect_cancel(&root, &dir, &|| {
-                    !alive.load(Ordering::Acquire)
-                })
+                let result = crate::project_delete::inspect_for_confirmation(
+                    &root, &dir, &crate::audio_devices::directory(), &|| !alive.load(Ordering::Acquire),
+                )
                 .map_err(|e| format!("{e:#}"));
                 if alive.load(Ordering::Acquire) {
                     let _ = events.send(Event::DeleteInspected(serial, result));

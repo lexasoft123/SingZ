@@ -1,6 +1,6 @@
 //! App.tsx titlebar content; the host owns the native drag surface and reservation.
 use crate::i18n::t;
-use crate::a11y::ButtonSurface;
+use crate::a11y::{ButtonSurface, with_tooltip};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -52,7 +52,11 @@ pub struct Header {
     voice_monitor: Option<(String, Option<String>)>,
     monitor_status_focus: FocusHandle,
     save_status: u8,
+    save_feedback: Option<(u64, std::time::Instant, Task<()>)>,
     save_enabled: bool,
+    saved_project: bool,
+    project_epoch: u64,
+    dirty: bool,
     native_audio_ready: bool,
     training: bool,
     loaded: bool,
@@ -62,6 +66,7 @@ pub struct Header {
     import_available: bool,
     downloads: crate::downloads_view::Badge,
     engine_ready: bool,
+    engine_command: Option<String>,
     editing: bool,
     rename_enabled: bool,
     update: Option<UpdateChip>,
@@ -94,7 +99,11 @@ impl Header {
             monitor_status_focus: cx.focus_handle().tab_stop(true),
             native_audio_ready: false,
             save_status: 0,
+            save_feedback: None,
             save_enabled: true,
+            saved_project: false,
+            project_epoch: 0,
+            dirty: false,
             training: false,
             loaded: false,
             catalog: true,
@@ -103,6 +112,7 @@ impl Header {
             import_available: false,
             downloads: Default::default(),
             engine_ready: false,
+            engine_command: None,
             editing: false,
             rename_enabled: true,
             update: None,
@@ -165,7 +175,9 @@ impl Header {
     }
     fn rename_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let weak=cx.entity().downgrade();
+        let label = self.rename_label();
         let button = settings_control_with_focus(text_link("header-rename", "✎")
+            .aria_label(label.clone())
             .text_size(px(13.))
             .font_family("SingZ Display 400")
             .line_height(px(13.))
@@ -183,6 +195,7 @@ impl Header {
                 });
             },
         );
+        let button = with_tooltip(button, label);
         #[cfg(feature = "ui-tests")]
         {
             let hit = self.rename_bounds.clone();
@@ -219,11 +232,54 @@ impl Header {
             cx.notify();
         }
     }
-    pub fn set_engine(&mut self, ready: bool, cx: &mut Context<Self>) {
-        if self.engine_ready != ready {
+    pub fn set_engine_status(&mut self, ready: bool, command: Option<String>, cx: &mut Context<Self>) {
+        if self.engine_ready != ready || self.engine_command != command {
             self.engine_ready = ready;
+            self.engine_command = command;
             cx.notify();
         }
+    }
+    #[cfg(feature = "ui-tests")]
+    pub fn set_engine(&mut self, ready: bool, cx: &mut Context<Self>) {
+        self.set_engine_status(ready, None, cx);
+    }
+
+    pub fn set_project_status(&mut self, saved_project: bool, dirty: bool, epoch: u64, cx: &mut Context<Self>) {
+        if self.saved_project != saved_project || self.dirty != dirty || self.project_epoch != epoch {
+            self.saved_project = saved_project;
+            self.dirty = dirty;
+            self.project_epoch = epoch;
+            cx.notify();
+        }
+    }
+
+    pub fn save_completed(&mut self, epoch: u64, cx: &mut Context<Self>) {
+        let duration = std::time::Duration::from_millis(2500);
+        let expires_at = std::time::Instant::now() + duration;
+        let clear = cx.spawn(async move |header, cx| {
+            cx.background_executor().timer(duration).await;
+            let _ = header.update(cx, |header, cx| {
+                header.save_feedback = None;
+                cx.notify();
+            });
+        });
+        self.save_feedback = Some((epoch, expires_at, clear));
+        cx.notify();
+    }
+
+    fn save_label(&self) -> String {
+        if self.review_fixture {
+            return t("app.save.saved");
+        }
+        if crate::integration::fixture_mode() {
+            return t("app.save.save");
+        }
+        let feedback = self.save_feedback.as_ref().map(|&(epoch, expires_at, _)| (epoch, expires_at));
+        t(save_label_key(self.save_status, feedback, self.project_epoch, std::time::Instant::now()))
+    }
+
+    fn rename_label(&self) -> String {
+        t(if self.saved_project { "app.titlebar.renameProject" } else { "app.titlebar.renameSong" })
     }
     #[cfg(feature="ui-tests")]
     pub fn engine_ready(&self)->bool{self.engine_ready}
@@ -236,6 +292,9 @@ impl Header {
     pub fn set_save_status(&mut self, status: u8, cx: &mut Context<Self>) {
         if self.save_status != status {
             self.save_status = status;
+            if status == 1 {
+                self.save_feedback = None;
+            }
             cx.notify();
         }
     }
@@ -502,6 +561,36 @@ impl Header {
             )
     }
 }
+fn save_label_key(
+    status: u8,
+    feedback: Option<(u64, std::time::Instant)>,
+    project_epoch: u64,
+    now: std::time::Instant,
+) -> &'static str {
+    match status {
+        1 => "app.save.saving",
+        2 if feedback.is_some_and(|(epoch, expires_at)| epoch == project_epoch && now < expires_at) => "app.save.saved",
+        _ => "app.save.save",
+    }
+}
+
+#[cfg(test)]
+mod save_label_tests {
+    use super::save_label_key;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn save_label_only_confirms_a_recent_save_for_this_song() {
+        let now = Instant::now();
+        let expires_at = now + Duration::from_millis(2500);
+        let feedback = Some((4, expires_at));
+        assert_eq!(save_label_key(2, None, 4, now), "app.save.save");
+        assert_eq!(save_label_key(2, feedback, 4, now), "app.save.saved");
+        assert_eq!(save_label_key(2, feedback, 4, expires_at), "app.save.save");
+        assert_eq!(save_label_key(2, feedback, 5, now), "app.save.save");
+        assert_eq!(save_label_key(1, feedback, 4, now), "app.save.saving");
+    }
+}
 
 impl Render for Header {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -600,7 +689,9 @@ impl Render for Header {
                     ),
             )
             .child(
-                segmented_nav()
+                segmented_nav().id("header-sections")
+                    .role(gpui_kit::accesskit::Role::Navigation)
+                    .aria_label(t("app.titlebar.sections"))
                     .child(
                         segmented_tab("header-songs", t("app.titlebar.songs"), !self.training)
                             .when(true,|d|self.guides.track(d,"songs"))
@@ -614,7 +705,12 @@ impl Render for Header {
             )
             .when(self.loaded && !self.training, |d| {
                 d.child(
-                    self.button("header-catalog", "", HeaderEvent::Catalog, cx)
+                    with_tooltip(
+                        self.button("header-catalog", "", HeaderEvent::Catalog, cx)
+                            .aria_label(t("app.titlebar.catalog"))
+                            .aria_toggled(if catalog { gpui_kit::accesskit::Toggled::True } else { gpui_kit::accesskit::Toggled::False }),
+                        t(if catalog { "app.titlebar.catalogBack" } else { "app.titlebar.catalogBrowse" }),
+                    )
                         .when(true, |d| self.guides.track(d, "catalog"))
                         .ml(px(-4.))
                         .gap(px(7.))
@@ -675,7 +771,7 @@ impl Render for Header {
                                     .child(singz_uikit::title_input(
                                         &self.title_input,
                                         f32::from(window.viewport_size().width),
-                                    ).accessibility_id("header-title").aria_label(t("app.titlebar.renameSong")).w_full())
+                                    ).accessibility_id("header-title").aria_label(self.rename_label()).w_full())
                                     .when(cfg!(feature = "ui-tests"), |editor| {
                                         self.guides.track(editor, "title-editor")
                                     }),
@@ -730,24 +826,22 @@ impl Render for Header {
                     })
                     .when(self.loaded, |d| {
                         d.child(
-                            self.right_button(
+                            with_tooltip(self.right_button(
                                 "header-save",
-                                if self.review_fixture
-                                    || (!crate::integration::fixture_mode()
-                                        && self.save_status == 2)
-                                {
-                                    t("app.save.saved")
-                                } else if !crate::integration::fixture_mode()
-                                    && self.save_status == 1
-                                {
-                                    t("app.save.saving")
-                                } else {
-                                    t("app.save.save")
-                                },
+                                self.save_label(),
                                 HeaderEvent::Save,
                                 tight,
                                 cx,
-                            )
+                            ), t(if self.saved_project { "app.save.tooltipProject" } else { "app.save.tooltipLibrary" }))
+                            .when(self.saved_project && self.dirty && self.save_status == 0, |button| {
+                                let label = t("app.save.unsavedTitle");
+                                button.relative().child(with_tooltip(
+                                    crate::a11y::text_region("header-save-dirty", label.clone())
+                                        .absolute().top(px(3.)).right(px(3.))
+                                        .size(px(5.)).rounded_full().bg(rgb(ACCENT)),
+                                    label,
+                                ))
+                            })
                             .when(true, |button| {
                                 self.guides.track_box(button, "save", [1.; 4])
                             }),
@@ -757,13 +851,13 @@ impl Render for Header {
                         self.loaded && (self.review_fixture || self.import_available),
                         |d| {
                             d.child(
-                                self.right_button(
+                                with_tooltip(self.right_button(
                                     "header-import",
                                     t("app.library.add"),
                                     HeaderEvent::AddToLibrary,
                                     tight,
                                     cx,
-                                )
+                                ), t("app.library.addTooltip"))
                                 .when(true, |button| {
                                     self.guides.track_box(button, "import", [1.; 4])
                                 }),
@@ -809,18 +903,21 @@ impl Render for Header {
                                 .child(crate::i18n::tv("app.update.downloading", &[("percent", percent.to_string())])),
                         ),
                     })
-                    .child(self.right_button(
+                    .child(with_tooltip(self.right_button(
                         "header-log",
                         t("app.titlebar.log"),
                         HeaderEvent::Log,
                         tight,
                         cx,
-                    ).when(true,|d|self.guides.track_box(d,"log",[1.;4])))
+                    ), t("app.titlebar.logTooltip")).when(true,|d|self.guides.track_box(d,"log",[1.;4])))
                     .child(
                         status_chip("header-engine", "")
                             .aria_label(t(if crate::integration::fixture_mode() || self.engine_ready { "app.engine.ready" } else { "app.engine.setup" }))
                             .when(true, |d| self.guides.track_box(d,"engine",[1.;4]))
                             .when(compact, |chip| chip.min_w_0().flex_shrink_1())
+                            .when_some(self.engine_command.as_ref().filter(|_| self.engine_ready), |chip, command| {
+                                with_tooltip(chip, crate::i18n::tv("app.engine.manageTitle", &[("command", command.clone())]))
+                            })
                             .child(
                                 div()
                                     .size(px(7.))

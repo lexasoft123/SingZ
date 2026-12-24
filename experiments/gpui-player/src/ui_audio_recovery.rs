@@ -695,7 +695,7 @@ fn busy_delete_under_notice(view: &Entity<Player>, window: &mut Window, cx: &mut
     view.update(cx, |p, cx| { p.screen = Screen::Player; p.focus_player = true; cx.notify(); });
     draw(window, cx);
     let dialog = view.read(cx).project_delete.clone();
-    dialog.update(cx, |d, cx| d.open(crate::project_delete_dialog::Details { name: "Fixture".into(), stem_count: 1, has_lyrics: false, bytes: 1, opened: false }, cx));
+    dialog.update(cx, |d, cx| d.open(crate::project_delete_dialog::Details { name: "Fixture".into(), stem_count: 1, has_lyrics: false, bytes: 1, opened: false, drive_trash: false }, cx));
     for _ in 0..3 { draw(window, cx); }
     dialog.update(cx, |d, cx| d.set_busy(true, cx));
     for _ in 0..3 { draw(window, cx); }
@@ -859,7 +859,7 @@ fn walk_one(view: &Entity<Player>, window: &mut Window, cx: &mut App, case: Walk
         WalkCase::Layer(Layer::LibraryImport) => view.update(cx, |p, cx| { p.library_import_open = true; let dir = std::env::temp_dir(); p.library_import.update(cx, |d, cx| d.open(dir.clone(), dir, cx)); }),
         WalkCase::Layer(Layer::ProjectPicker) => view.update(cx, |p, cx| p.open_project_picker(cx)),
         WalkCase::Layer(Layer::DriveProjects) => view.update(cx, |p, cx| p.open_drive_projects(window, cx)),
-        WalkCase::Layer(Layer::ProjectDelete) => view.update(cx, |p, cx| p.project_delete.update(cx, |d, cx| d.open(crate::project_delete_dialog::Details { name: "Fixture".into(), stem_count: 1, has_lyrics: false, bytes: 1, opened: false }, cx))),
+        WalkCase::Layer(Layer::ProjectDelete) => view.update(cx, |p, cx| p.project_delete.update(cx, |d, cx| d.open(crate::project_delete_dialog::Details { name: "Fixture".into(), stem_count: 1, has_lyrics: false, bytes: 1, opened: false, drive_trash: false }, cx))),
         WalkCase::Layer(Layer::LyricsEditor) => view.update(cx, |p, cx| { p.lyrics_editor_open = true; p.lyrics_editor.update(cx, |d, cx| d.open("Fixture".into(), Vec::new(), 10.0, false, cx)); }),
         WalkCase::Layer(Layer::Downloads) => view.update(cx, |p, cx| p.open_downloads(false, window, cx)),
         WalkCase::Layer(Layer::QuickStart) => view.update(cx, |p, cx| p.open_quick_start(false, cx)),

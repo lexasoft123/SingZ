@@ -52,6 +52,24 @@ pub fn button(control: Stateful<Div>, name: impl Into<SharedString>) -> Stateful
     ButtonSurface::a11y_button(control, name)
 }
 
+/// A native hover tip with the same description available to the platform reader.
+pub fn with_tooltip(element: Stateful<Div>, text: String) -> Stateful<Div> {
+    element.aria_description(text.clone()).tooltip(move |window, cx| {
+        gpui_kit::component::tooltip::Tooltip::new(text.clone()).build(window, cx)
+    })
+}
+
+pub fn progress(element: Stateful<Div>, name: String, fraction: f32) -> Stateful<Div> {
+    // Expose milestones so the platform tree does not update on every pitch frame.
+    let percent = (f64::from(fraction.clamp(0., 1.)) * 10.).floor() * 10.;
+    element.role(Role::ProgressIndicator).aria_label(name).a11y_synthetic_children(move |builder| {
+        let node = builder.parent_node();
+        node.set_min_numeric_value(0.);
+        node.set_max_numeric_value(100.);
+        node.set_numeric_value(percent);
+    })
+}
+
 /// The selected state of a radio or menu radio. AccessKit's Windows adapter builds the UIA SelectionItem
 /// pattern (IsSelected, Select) for these roles only from the *toggled* state, and without it a radio is a
 /// button with no state that Narrator cannot say is selected. macOS reads `selected`, so both are set on

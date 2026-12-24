@@ -126,11 +126,27 @@ fn missing_custom_source_warns_and_drops_only_that_definition() {
     fs::remove_file(&missing.file).unwrap();
     let good = f.lane("custom-good", "good.ogg", b"OggSencoded");
     missing.slot = 8;
+    let label = missing.label.clone();
     let saved = f.save(&[missing, good]);
     assert_eq!(saved.warnings.len(), 1);
+    assert_eq!(saved.warnings[0], crate::i18n::tv("app.project.savedMissingFile", &[
+        ("dir", f.project.canonicalize().unwrap().display().to_string()),
+        ("names", label),
+    ]));
     assert_eq!(saved.custom.len(), 1);
     assert_eq!(saved.custom[0].id, "custom-good");
     assert_eq!(saved.raw["settings"]["custom"].as_array().unwrap().len(), 1);
+}
+#[test]
+fn saved_feedback_prioritizes_missing_files_and_reports_signed_out_drive() {
+    let dir = Path::new("Library").join("Song");
+    let display = dir.display().to_string();
+    assert_eq!(saved_message(&dir, &[], false),
+        crate::i18n::tv("app.project.saved", &[("dir", display.clone())]));
+    assert_eq!(saved_message(&dir, &[], true),
+        crate::i18n::tv("app.project.savedDriveSignedOut", &[("dir", display.clone())]));
+    assert_eq!(saved_message(&dir, &["Lead".into(), "Harmony".into()], true),
+        crate::i18n::tv("app.project.savedMissingFile", &[("dir", display), ("names", "Lead, Harmony".into())]));
 }
 #[test]
 fn cancelled_or_conflicting_save_never_prunes_old_audio_or_publishes_new_metadata() {

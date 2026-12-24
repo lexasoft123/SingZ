@@ -41,7 +41,7 @@ impl Player {
             diagnostics::Level::Warn,
         );
         self.library.update(cx, |library, cx| {
-            library.set_delete_error(Some(format!("Could not delete it: {error}")), cx)
+            library.set_delete_error(Some(i18n::tv("library.dropScreen.deleteFailed", &[("error", error)])), cx)
         });
     }
     fn delete_target_loaded(&self, dir: &Path) -> bool {
@@ -122,6 +122,7 @@ impl Player {
                     has_lyrics: target.has_lyrics,
                     bytes: target.bytes,
                     opened: self.delete_target_loaded(&target.dir),
+                    drive_trash: target.drive_trash,
                 };
                 self.delete_target = Some(target);
                 self.header.update(cx, |header, cx| header.cancel_title(cx));

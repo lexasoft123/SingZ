@@ -1418,7 +1418,9 @@ fn inspect_delete_requests(requests:Receiver<(PathBuf,PathBuf,u64)>,events:mpsc:
         match requests.recv_timeout(Duration::from_millis(20)) {
             Ok((root,dir,serial))=>{
                 if !alive.load(Ordering::Acquire){break;}
-                let result=crate::project_delete::inspect_cancel(&root,&dir,&||!alive.load(Ordering::Acquire)).map_err(|e|format!("{e:#}"));
+                let result = crate::project_delete::inspect_for_confirmation(
+                    &root, &dir, &crate::audio_devices::directory(), &|| !alive.load(Ordering::Acquire),
+                ).map_err(|e|format!("{e:#}"));
                 if alive.load(Ordering::Acquire){let _=events.send(Event::DeleteInspected(serial,result));}
             }
             Err(mpsc::RecvTimeoutError::Disconnected)=>break,

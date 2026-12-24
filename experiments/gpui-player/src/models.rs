@@ -229,7 +229,8 @@ impl Render for ModelsScreen {
                             )
                         },
                     )
-                    .when(busy, |d| d.opacity(0.45).cursor_default()),
+                    .when(busy, |d| d.opacity(0.45).cursor_default())
+                    .when(row.present, |button| crate::a11y::with_tooltip(button, t("settings.wizard.reinstallTitle"))),
                     !busy, cx,
                 );
                 if row.present {
@@ -316,7 +317,11 @@ impl Render for ModelsScreen {
                                                 format!("model-mode-{label}"),
                                                 label,
                                                 state.cpu_only == cpu,
-                                            ),
+                                            ).when(true, |button| crate::a11y::with_tooltip(button, t(if cpu {
+                                                "settings.wizard.cpuTitle"
+                                            } else {
+                                                "settings.wizard.gpuTitle"
+                                            }))),
                                             true, cx,
                                         )
                                     }),

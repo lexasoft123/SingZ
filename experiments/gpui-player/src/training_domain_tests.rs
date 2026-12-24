@@ -1,5 +1,32 @@
 use super::*;
 use std::collections::BTreeSet;
+
+#[test]
+fn narrow_range_explains_partial_interval_and_chord_selections_before_generation() {
+    let mut config = Config {
+        kind: Kind::Mixed,
+        mixed_kinds: vec![Kind::Interval, Kind::Chord],
+        low: 60,
+        high: 67,
+        intervals: vec![2, 8],
+        chord_degrees: vec![1, 7],
+        ..Default::default()
+    };
+    let notice = config.range_notice().expect("Some requested choices are omitted");
+    let degree = crate::i18n::tv("training.range.chordDegrees", &[
+        ("exercise", crate::i18n::t("training.exercise.chordTone.label")),
+        ("degrees", "7".into()),
+    ]);
+    assert_eq!(notice, crate::i18n::tv("training.range.omitted", &[("items", format!(
+        "{}: 8; {degree}", crate::i18n::t("training.exercise.interval.label")
+    ))]));
+    assert!(generate(&config).is_ok());
+    config.low = 48;
+    config.high = 72;
+    assert!(config.range_notice().is_none());
+    config.intervals.clear();
+    assert!(config.range_notice().is_none(), "Invalid setup has its own validation");
+}
 #[test]
 fn guided_references_reveal_only_the_current_target() {
     for kind in [Kind::Note, Kind::Interval, Kind::Chord, Kind::Scale] {

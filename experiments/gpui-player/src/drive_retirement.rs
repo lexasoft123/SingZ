@@ -74,6 +74,13 @@ fn bounded(path: &Path) -> Result<Vec<u8>> {
     let mut bytes=vec![];File::open(path)?.take(LIMIT+1).read_to_end(&mut bytes)?;
     ensure!(bytes.len() as u64<=LIMIT,"Lineage record exceeds limit");Ok(bytes)
 }
+fn record_exists(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
 fn write_record(path: &Path, bytes: &[u8], immutable: bool) -> Result<()> {
     ensure!(bytes.len() as u64<=LIMIT,"Lineage record exceeds limit");
     let parent=path.parent().context("Lineage record has no parent")?;ordinary_dir(parent)?;
@@ -142,14 +149,36 @@ pub fn bind(remote: &Remote, storage: &Path, root: &Path, singz: &str, cancel: &
     write_record(&path,&serde_json::to_vec(&binding)?,false)?;Ok(binding)
 }
 /// Missing/stale context grants no authority. Unsafe existing state is an error.
+pub(crate) fn read_active_binding(storage: &Path, root: &Path) -> Result<Option<Binding>> {
+    if !record_exists(storage)? {
+        return Ok(None);
+    }
+    ordinary_dir(storage)?;
+    let root = root.canonicalize()?;
+    let directory = storage.join("bindings");
+    if !record_exists(&directory)? {
+        return Ok(None);
+    }
+    ordinary_dir(&directory)?;
+    let path = directory.join(format!("{}.json", fingerprint(&serde_json::to_vec(&root)?)));
+    if !record_exists(&path)? {
+        return Ok(None);
+    }
+    let mut binding: Binding = serde_json::from_slice(&bounded(&path)?)?;
+    ensure!(
+        binding.local_root == root && binding.key.len() == 64 && !binding.singz_root.is_empty(),
+        "Invalid cached lineage binding"
+    );
+    let current = directory_identity::read(&root)?;
+    if !current.persistent_eligible() || !binding.root_identity.persistent_eligible()
+        || !binding.root_identity.matches_live(&current)? {
+        return Ok(None);
+    }
+    binding.root_identity = current;
+    Ok(Some(binding))
+}
 pub fn active_binding(storage: &Path, root: &Path) -> Result<Option<String>> {
-    if !storage.exists() {return Ok(None);}ordinary_dir(storage)?;
-    let root=root.canonicalize()?;let directory=storage.join("bindings");if !directory.exists(){return Ok(None);}ordinary_dir(&directory)?;
-    let path=directory.join(format!("{}.json",fingerprint(&serde_json::to_vec(&root)?)));if !path.exists(){return Ok(None);}
-    let binding:Binding=serde_json::from_slice(&bounded(&path)?)?;
-    ensure!(binding.local_root==root&&binding.key.len()==64&&!binding.singz_root.is_empty(),"Invalid cached lineage binding");
-    let current=directory_identity::read(&root)?;
-    Ok((current.persistent_eligible()&&binding.root_identity.persistent_eligible()&&binding.root_identity.matches_live(&current)?).then_some(binding.key))
+    Ok(read_active_binding(storage, root)?.map(|binding| binding.key))
 }
 fn actual(remote: &Remote, expected: &RemoteEntry, cancel: &impl Fn()->bool) -> Result<Metadata> {
     let value=remote.metadata(&expected.id,cancel)?;
@@ -288,11 +317,11 @@ pub fn recorded_publication(storage: &Path, binding: &Binding, project: &str,
         return Ok(None);
     }
     let latest = storage.join("latest");
-    if !latest.exists() { return Ok(None); }
+    if !record_exists(&latest)? { return Ok(None); }
     ordinary_dir(&latest)?;
     let key = identity_key(&binding.key, &capture.root_identity, project, &capture.local_identity)?;
     let pointer = latest.join(format!("{key}.json"));
-    if !pointer.exists() { return Ok(None); }
+    if !record_exists(&pointer)? { return Ok(None); }
     let id: String = serde_json::from_slice(&bounded(&pointer)?)?;
     ensure!(id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()), "Invalid publication pointer");
     let directory = storage.join("publications"); ordinary_dir(&directory)?;
@@ -321,6 +350,143 @@ mod tests {
     use crate::drive_auth::{AuthClient,Config,OAuthSession,TokenStore};
     use serde_json::json;
     use std::{io::{BufRead,BufReader},process::{Child,Command,Stdio}};
+
+    struct DeleteConfirmation {
+        base: PathBuf,
+        preferences: PathBuf,
+        storage: PathBuf,
+        project: PathBuf,
+        binding: Binding,
+        capture: LocalCapture,
+    }
+    impl DeleteConfirmation {
+        fn new() -> Self {
+            let base = std::env::temp_dir().join(format!(
+                "singz-delete-confirmation-{}", crate::drive_http::random_id().unwrap()
+            ));
+            fs::create_dir(&base).unwrap();
+            let base = base.canonicalize().unwrap();
+            let local_root = base.join("library");
+            let project = local_root.join("Song");
+            fs::create_dir_all(&project).unwrap();
+            let bytes = br#"{"version":2,"name":"Song"}"#;
+            fs::write(project.join("project.json"), bytes).unwrap();
+            let preferences = base.join("preferences");
+            let storage = preferences.join("gdrive/retirements");
+            let bindings = storage.join("bindings");
+            private_dir(&bindings).unwrap();
+            let root_identity = directory_identity::read(&local_root).unwrap();
+            let capture = LocalCapture {
+                root_identity: root_identity.clone(),
+                local_identity: directory_identity::read(&project).unwrap(),
+                local_document: fingerprint(bytes),
+            };
+            let binding = Binding {
+                key: "a".repeat(64),
+                local_root,
+                singz_root: "fixture-root".into(),
+                root_identity,
+            };
+            let key = fingerprint(&serde_json::to_vec(&binding.local_root).unwrap());
+            write_record(&bindings.join(format!("{key}.json")), &serde_json::to_vec(&binding).unwrap(), false).unwrap();
+            Self { base, preferences, storage, project, binding, capture }
+        }
+
+        fn record_publication(&self) -> String {
+            record_publication(&self.storage, &PublicationLineage {
+                version: 1,
+                binding: self.binding.clone(),
+                project: "Song".into(),
+                capture: self.capture.clone(),
+                folder: Metadata {
+                    entry: RemoteEntry {
+                        id: "fixture-song".into(),
+                        name: "Song".into(),
+                        mime_type: Some(FOLDER.into()),
+                        parents: vec![self.binding.singz_root.clone()],
+                        ..Default::default()
+                    },
+                    trashed: false,
+                },
+                members: vec![],
+                catalog_row: json!({"dir":"Song","files":[]}),
+            }).unwrap()
+        }
+
+        fn inspect(&self) -> crate::project_delete::Target {
+            crate::project_delete::inspect_for_confirmation(
+                &self.binding.local_root, &self.project, &self.preferences, &|| false,
+            ).unwrap()
+        }
+    }
+    impl Drop for DeleteConfirmation {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.base);
+        }
+    }
+
+    #[test]
+    fn delete_confirmation_reports_a_recorded_drive_publication() {
+        let fixture = DeleteConfirmation::new();
+        fixture.record_publication();
+        assert!(fixture.inspect().drive_trash);
+    }
+
+    #[test]
+    fn delete_confirmation_still_reports_the_copy_after_an_unsynced_edit() {
+        let fixture = DeleteConfirmation::new();
+        fixture.record_publication();
+        let document = fixture.project.join("project.json");
+        let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&document).unwrap()).unwrap();
+        value["editedAfterSync"] = json!(true);
+        fs::write(&document, serde_json::to_vec(&value).unwrap()).unwrap();
+        assert!(fixture.inspect().drive_trash);
+    }
+
+    #[test]
+    fn delete_confirmation_follows_a_rename_that_has_not_synced() {
+        let mut fixture = DeleteConfirmation::new();
+        fixture.record_publication();
+        let operations = crate::drive_local_ops::Store::new(fixture.preferences.clone());
+        for name in ["Renamed", "Renamed again"] {
+            let next = fixture.binding.local_root.join(name);
+            let rename = operations.prepare(crate::drive_local_ops::Kind::Rename, &fixture.binding.local_root,
+                &fixture.project, &next, &fixture.capture.local_document, Some(fixture.binding.key.clone())).unwrap();
+            fs::rename(&fixture.project, &next).unwrap();
+            rename.commit(&crate::sync_dirty::Store::new(fixture.preferences.clone())).unwrap();
+            fixture.project = next;
+        }
+        assert!(fixture.inspect().drive_trash);
+    }
+
+    #[test]
+    fn delete_confirmation_makes_no_promise_for_a_folder_renamed_outside_singz() {
+        // Its retirement looks for the new name, so the old copy stays on Drive.
+        let mut fixture = DeleteConfirmation::new();
+        fixture.record_publication();
+        let next = fixture.binding.local_root.join("Renamed in Finder");
+        fs::rename(&fixture.project, &next).unwrap();
+        fixture.project = next;
+        assert!(!fixture.inspect().drive_trash);
+    }
+
+    #[test]
+    fn delete_confirmation_uses_the_local_note_for_an_unpublished_project() {
+        let fixture = DeleteConfirmation::new();
+        assert!(!fixture.inspect().drive_trash);
+    }
+
+    #[test]
+    fn delete_confirmation_uses_the_local_note_when_a_publication_cannot_be_read() {
+        let fixture = DeleteConfirmation::new();
+        let id = fixture.record_publication();
+        let record = fixture.storage.join("publications").join(format!("{id}.json"));
+        fs::remove_file(&record).unwrap();
+        fs::create_dir(&record).unwrap();
+        assert!(recorded_publication(&fixture.storage, &fixture.binding, "Song", &fixture.capture).is_err());
+        assert!(!fixture.inspect().drive_trash);
+    }
+
     struct Fixture {base:PathBuf,root:PathBuf,storage:PathBuf,remote:Remote,server:Child}
     impl Fixture {
         fn new()->Self {

@@ -435,16 +435,21 @@ impl TrainingScreen {
     }
     fn history_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
         self.history.error().map(|error| {
+            let message = if self.history.load_error.as_deref() == Some(error) {
+                format!("{error} {}", t("app.training.unavailableBody"))
+            } else {
+                tv("app.training.saveError", &[("error", error.to_owned())])
+            };
             training_banner()
                 .relative()
                 .mb(px(18.))
                 .flex()
                 .items_center()
                 .gap(px(12.))
-                .child(Self::text(error.to_string(), 14., DIM).flex_1())
+                .child(Self::text(message.clone(), 14., DIM).flex_1())
                 .child(crate::a11y::live_region(
                     "live-training-save-error",
-                    Some(error.to_owned().into()),
+                    Some(message.into()),
                     true,
                 ))
                 .child(
@@ -712,6 +717,7 @@ impl TrainingScreen {
             "training-test"=>t(if self.testing {"training.setup.testNote.playing"} else {"training.setup.testNote.idle"}),
             "training-progress-start"=>t("training.progress.empty.cta"),
             "training-key"=>t("training.setup.label.key"),
+            "training-mode"=>t("training.setup.ariaLabel.keyMode"),
             "training-interval-focus"=>t("training.program.intervalFocus"),
             "training-length"=>t("training.setup.label.exercises"),
             "training-melody-level"=>t("training.melody.level"),
@@ -1054,6 +1060,9 @@ impl TrainingScreen {
                     )
                     .my(px(12.)),
                 )
+                .when(stages[index].lesson.kind == crate::training_domain::Kind::Interval, |card| {
+                    card.child(Self::text(t("training.program.intervalSession"), 14., DIM).mb(px(12.)))
+                })
                 .child(
                     training_primary(
                         "training-program-start",
@@ -1196,7 +1205,10 @@ impl TrainingScreen {
                     .line_height(px(23.25))
                     .mb(px(24.)),
             )
-            .child(div().flex().flex_col().gap(px(10.)).children(
+            .child(div().id("training-home-exercises")
+                .role(gpui_kit::accesskit::Role::Group)
+                .aria_label(t("training.home.exercisesAriaLabel"))
+                .flex().flex_col().gap(px(10.)).children(
                 // Visual order follows Electron, while existing cards retain their IDs.
                 [0, 1, 2, 3, 7, 4, 5, 6].map(|i| {
                     let exercise = EXERCISES[i];
@@ -1352,8 +1364,9 @@ impl TrainingScreen {
     }
 
     fn setup(&self, cx: &mut Context<Self>) -> Div {
+        let config = self.config(String::new());
         let (intervals_required, chords_required, direction) =
-            crate::training_preparation::requirements(&self.config(String::new()));
+            crate::training_preparation::requirements(&config);
         let musical = Self::fieldset(t("training.setup.legend.musicalContext"))
             .pt(px(27.))
             .flex_1()
@@ -1507,6 +1520,12 @@ impl TrainingScreen {
                     .mt(px(5.))
                     .mb(px(34.)),
             )
+            .when_some(config.range_notice(), |page, notice| {
+                page.child(training_banner().mb(px(18.)).child(
+                    crate::a11y::text_region("training-range-notice", notice.clone())
+                        .text_size(px(14.)).text_color(rgb(DIM)).child(notice),
+                ))
+            })
             .when(self.exercise == Exercise::Melody, |d| d.child(self.melody_setup(cx)))
             .child(
                 div()

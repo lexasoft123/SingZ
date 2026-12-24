@@ -450,7 +450,12 @@ impl LibraryScreen {
         let status=if drive.signing_in {
             singz_uikit::drive_status_line(t("library.common.finishGoogleSignIn"),true,true,false,true,w)
         } else if let Some(error)=&drive.error {
-            singz_uikit::drive_status_line(error.clone(),true,true,false,true,w)
+            let text = match drive.error_kind {
+                crate::drive_state::ErrorKind::Sync => tv("library.common.syncFailed", &[("error", error.clone())]),
+                crate::drive_state::ErrorKind::SignIn => tv("library.dropScreen.signInFailed", &[("error", error.clone())]),
+                crate::drive_state::ErrorKind::Service => error.clone(),
+            };
+            singz_uikit::drive_status_line(text,true,true,false,true,w)
         } else if syncing {
             singz_uikit::drive_status_line(tv("library.dropScreen.syncProgress", &[("msg",drive.progress.clone())]),true,false,false,true,w)
         } else if drive_keeps_progress(drive) {
@@ -506,7 +511,10 @@ impl LibraryScreen {
     ) {
         let songs = projects
             .into_iter()
-            .map(|p| CatalogSong::new(p.name, catalog_date(&p.saved), p.has_lyrics, Some(p.dir), p.lanes.len()))
+            .map(|p| {
+                let stems = project_stem_count(&p.lane_specs);
+                CatalogSong::new(p.name, catalog_date(&p.saved), p.has_lyrics, Some(p.dir), stems)
+            })
             .collect::<Vec<_>>();
         #[cfg(feature = "ui-tests")]
         CATALOG_DELIVERIES.fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -682,6 +690,9 @@ impl LibraryScreen {
         let delete_key_event=delete_event.clone();
         let delete = catalog_project_delete(format!("library-delete:{key:?}"))
             .aria_label(tv("library.dropScreen.deleteAria", &[("name", song.title.to_string())]))
+            .when(true, |button| crate::a11y::with_tooltip(button, tv(
+                "library.dropScreen.deleteTitle", &[("name", song.title.to_string())],
+            )))
             .track_focus(&delete_focus).tab_index(0)
             .absolute()
             .right(px(7.))
@@ -714,9 +725,17 @@ impl LibraryScreen {
             delete
         };
         let (month, day) = song.saved.split_once(' ').unwrap_or(("", ""));
-        let meta = format!("{}{} · {day} {month}",
-            tn("library.dropScreen.stemsCount", song.stems as f64, &[]),
-            if song.lyrics {format!(" · {}",t("library.dropScreen.lyricsBadge"))}else{String::new()});
+        let mut meta = if song.stems > 0 {
+            tn("library.dropScreen.stemsCount", song.stems as f64, &[])
+        } else {
+            t("library.dropScreen.noStems")
+        };
+        if song.lyrics {
+            meta.push_str(&format!(" · {}", t("library.dropScreen.lyricsBadge")));
+        }
+        if !song.saved.is_empty() {
+            meta.push_str(&format!(" · {day} {month}"));
+        }
         let song_label=format!("{} · {}",song.title,meta);
         let card=div()
             .relative()
@@ -1174,11 +1193,9 @@ impl Render for LibraryScreen {
                                             .text_size(px(11.))
                                             .line_height(px(13.))
                                             .text_color(rgb(DIM))
-                                            .child(if native {
-                                                t("library.folders.savedInPlace")
-                                            } else {
-                                                tv("library.dropScreen.libraryLivesHere", &[("cloud",t("library.dropScreen.cloudLocal"))])
-                                            }),
+                                            .child(tv("library.dropScreen.libraryLivesHere", &[(
+                                                "cloud", t(folder_cloud_key(&self.native_root)),
+                                            )])),
                                     ),
                             )
                             .child(
@@ -1239,7 +1256,13 @@ impl Render for LibraryScreen {
                                     .children(rows)
                                     .when(indices.is_empty(), |d| {
                                         d.child(
-                                            div()
+                                            {
+                                            let message = if native && self.query.trim().is_empty() {
+                                                t("library.picker.noPlayable")
+                                            } else {
+                                                tv("library.dropScreen.noMatches", &[("query", self.query.clone())])
+                                            };
+                                            crate::a11y::text_region("library-empty-results", message.clone())
                                                 .flex_shrink_0()
                                                 .w(px((width
                                                     - gutter
@@ -1250,20 +1273,27 @@ impl Render for LibraryScreen {
                                                 .line_height(px(19.2))
                                                 .mb(px(28.))
                                                 .text_color(rgb(FAINT))
-                                                .child(if native && self.query.is_empty() {
-                                                    t("library.picker.noPlayable")
-                                                } else {
-                                                    format!(
-                                                        "Nothing matches “{}”.",
-                                                        self.query.trim()
-                                                    )
-                                                }),
+                                                .child(message)
+                                            },
                                         )
                                     }),
                             )
                             .child(production_scrollbar(&self.scroll)),
                     ),
             )
+    }
+}
+fn project_stem_count(lanes: &[crate::tracks::Lane]) -> usize {
+    lanes.iter().filter(|lane| !lane.custom && lane.id != "original").count()
+}
+
+fn folder_cloud_key(root: &str) -> &'static str {
+    if root.contains("Mobile Documents") {
+        "library.dropScreen.cloudIcloud"
+    } else if root.contains("OneDrive") {
+        "library.dropScreen.cloudOnedrive"
+    } else {
+        "library.dropScreen.cloudLocal"
     }
 }
 /// Source driveMsg survives the completed operation for these kinds only. The
@@ -1276,6 +1306,24 @@ fn drive_keeps_progress(drive: &crate::drive_state::Snapshot) -> bool {
 mod drive_progress_tests {
     use super::drive_keeps_progress;
     use crate::drive_state::{ProgressKind, Snapshot};
+
+    #[test]
+    fn original_and_custom_audio_do_not_count_as_split_stems() {
+        let original = crate::tracks::Lane::original("song.flac".into());
+        let mut custom = original.clone();
+        custom.id = "custom-harmony".into();
+        custom.custom = true;
+        assert_eq!(super::project_stem_count(&[original, custom.clone()]), 0);
+        let stem = crate::tracks::Lane::builtin(0, "stems/vocals.flac".into()).unwrap();
+        assert_eq!(super::project_stem_count(&[stem, custom]), 1);
+    }
+
+    #[test]
+    fn storage_caption_identifies_the_folder_sync_provider() {
+        assert_eq!(super::folder_cloud_key("/Users/test/Library/Mobile Documents/iCloud/SingZ"), "library.dropScreen.cloudIcloud");
+        assert_eq!(super::folder_cloud_key(r"C:\Users\test\OneDrive - Work\SingZ"), "library.dropScreen.cloudOnedrive");
+        assert_eq!(super::folder_cloud_key("/Users/test/Documents/SingZ"), "library.dropScreen.cloudLocal");
+    }
     #[test]
     fn kept_drive_status_follows_the_typed_kind_in_any_language() {
         let mut drive = Snapshot { progress: "Синхронизация приостановлена.".into(), ..Default::default() };

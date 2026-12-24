@@ -1456,7 +1456,7 @@ impl OAuthSession {
                     }
                     match self.callback(&mut stream, &cancelled) {
                         Ok(Some(code)) => break code,
-                        Ok(None) => bail!("Google sign-in was cancelled"),
+                        Ok(None) => bail!("{}", crate::i18n::t("main.error.googleSignInCancelled")),
                         Err(_) => {
                             let _ = reply(
                                 &mut stream,

@@ -62,7 +62,10 @@ impl TrainingScreen {
                 .child(Self::text(key, 12.5, TEXT).font_family(MONO_400).mt(px(3.)))
                 .child(Self::text(t("training.home.songPrep.tagline"), 12.5, DIM).mt(px(3.)))
                 .child(
-                    div().flex().gap(px(7.)).mt(px(17.)).children(
+                    div().id("training-song-preparation-actions")
+                        .role(gpui_kit::accesskit::Role::Group)
+                        .aria_label(tv("training.home.songPrep.ariaPrepareFor", &[("name", song.name.clone())]))
+                        .flex().gap(px(7.)).mt(px(17.)).children(
                         [
                             (
                                 "notes",

@@ -1285,7 +1285,7 @@ impl Player {
                     }
                 }
                 header::HeaderEvent::Settings => this.toggle_desktop_settings(window,cx),
-                header::HeaderEvent::Training => {if this.screen!=Screen::Training{this.songs_catalog=this.screen==Screen::Library;}this.restart_cycle.observe_component(false);this.transport.update(cx,|transport,cx|transport.set_output_mounted(false,this.master_volume,cx));this.training.update(cx,|training,cx|training.on_open(cx));this.screen=Screen::Training;if this.project.is_some()||this.playing{this.native_command("pause".into(),cx);}},
+                header::HeaderEvent::Training => {if this.screen!=Screen::Training{this.songs_catalog=this.screen==Screen::Library;}this.restart_cycle.observe_component(false);this.transport.update(cx,|transport,cx|transport.set_output_mounted(false,this.master_volume,cx));this.training.update(cx,|training,cx|training.on_open(cx));if let Some(backend)=&this.backend {backend.inventory();}this.screen=Screen::Training;if this.project.is_some()||this.playing{this.native_command("pause".into(),cx);}},
                 header::HeaderEvent::Log => this.open_diagnostics(cx),
                 header::HeaderEvent::Engine => {
                     if this.engine_status.as_ref().is_some_and(|s|!s.ok&&!s.needs_models){this.open_engine_setup(cx);}
@@ -1923,7 +1923,11 @@ impl Player {
                         ..Default::default()
                     });
                 }
-                Err(e) => self.notice = Some(Notice::error(e.to_string())),
+                Err(e) => self.notice = Some(Notice::error(if saving {
+                    i18n::tv("app.project.saveFailed", &[("error", e.to_string())])
+                } else {
+                    e.to_string()
+                })),
             }
         }
         cx.notify();
@@ -2221,7 +2225,7 @@ impl Player {
             if snapshot.engine_probe_started.is_some_and(|started|self.engine_status_started.is_none_or(|floor|started>=floor)){
                 self.engine_status_started=snapshot.engine_probe_started;
                 self.engine_status=Some(snapshot.engine_status.clone());
-                self.header.update(cx,|h,cx|h.set_engine(snapshot.engine_status.ok,cx));
+                self.header.update(cx,|h,cx|h.set_engine_status(snapshot.engine_status.ok, snapshot.engine_status.command.clone(), cx));
             }
         }
         if self.source_job == Some(snapshot.generation) && !snapshot.busy {
@@ -2247,6 +2251,7 @@ impl Player {
                 }
             }
             let was_splitting=self.source_split.is_some();
+            let was_saving = self.source_saving;
             let accepted_stems = self.source_split_combined && self.source_split == Some(source_jobs::Mode::Vocals);
             let resume = self.source_split.and_then(|mode| {
                 self.project.as_ref().map(|project| SourceResume {
@@ -2279,6 +2284,8 @@ impl Player {
                 if self.metronome_flight.metronome_save_waiting {
                     self.metronome_flight.metronome_save_waiting = false;
                     self.notice = Some(Notice::error(format!("Queued Save failed: {error}")));
+                } else if was_saving {
+                    self.notice = Some(Notice::error(i18n::tv("app.project.saveFailed", &[("error", error.clone())])));
                 } else if error.contains("AI models") || (was_splitting&&!snapshot.engine_status.ok&&snapshot.engine_status.needs_models) {
                     self.open_models(models::Origin::Manual, cx);
                     self.models.update(cx, |m, cx| m.failure(error.clone(), cx));
@@ -2958,6 +2965,7 @@ impl Player {
                         }
                         Err(error) => {
                             self.training_test = None;
+                            let error = training_run::start_error(&error);
                             if let Some(run) = &mut self.practice {
                                 run.fail(error.clone());
                             }
@@ -3363,8 +3371,10 @@ impl Player {
                         }
                         if let Some(warning)=outcome.warning {self.notice=Some(Notice::information(warning));}
                         else if outcome.imported {
-                            let message=if outcome.moved {format!("Moved into your library — the project now lives in {}",outcome.dir.display())}
-                                else {format!("Copied into your library — {}. The original folder is untouched.",outcome.dir.display())};
+                            let message = i18n::tv(
+                                if outcome.moved { "app.project.moved" } else { "app.project.copied" },
+                                &[("dir", outcome.dir.display().to_string())],
+                            );
                             self.success_toast.update(cx,|s,cx|s.show(message,cx));
                         }
                         if let Some(backend)=&self.backend{backend.catalog();}
@@ -3508,7 +3518,12 @@ impl Player {
                             }
                         }
                     }
-                    if !warnings.is_empty(){self.notice=Some(Notice::information(warnings.join("\n")));}
+                    if !warnings.is_empty() {
+                        self.header.update(cx, |header, cx| header.save_completed(epoch, cx));
+                        self.notice = Some(Notice::information(warnings.join("\n")));
+                    } else if let Some(dir) = self.project.as_ref().map(|project| project.dir.clone()) {
+                        self.show_saved_project(&dir, &[], cx);
+                    }
                 }
                 integration::Event::Playback(epoch, serial, status) if epoch == self.native_epoch => {
                     if self.transport_flight.native_play.is_current(serial) {
@@ -3552,7 +3567,7 @@ impl Player {
                         self.metronome_flight.metronome_save_waiting = false;
                         format!("Queued Save failed: {error}")
                     } else {
-                        error
+                        i18n::tv("app.project.saveFailed", &[("error", error)])
                     }));
                 }
                 integration::Event::Error(epoch, error, severity) if epoch == self.native_epoch => {
@@ -4041,10 +4056,14 @@ impl Player {
         self.mic_serial += 1;
         match training_run::Run::new(config, sound, volume, tolerance) {
             Ok(mut run) => {
-                if run.needs_microphone() && !self.mic_prefs_valid {
-                    run.fail(self.mic_pref_error.clone().unwrap_or_else(|| {
-                        "Review the saved microphone device in Settings.".into()
-                    }));
+                if run.needs_microphone() {
+                    if self.settings.read(cx).input_availability() == Some(false) {
+                        run.fail(i18n::t("training.error.mic.notFound"));
+                    } else if !self.mic_prefs_valid {
+                        run.fail(self.mic_pref_error.clone().unwrap_or_else(|| {
+                            "Review the saved microphone device in Settings.".into()
+                        }));
+                    }
                 }
                 self.training
                     .update(cx, |s, cx| s.set_run(Some(run.snapshot()), cx));
@@ -4167,7 +4186,7 @@ impl Player {
                             run.cue_requested(generation, &plan);
                             self.practice_reached = None;
                         }
-                        Err(error) => run.fail(error.to_string()),
+                        Err(error) => run.fail(training_run::start_error(&error.to_string())),
                     }
                 }
                 Ok(None) => {}
@@ -4532,13 +4551,13 @@ impl Player {
                         },
                         cx,
                     ),
-                    Err(e) => self.notice = Some(Notice::error(e.to_string())),
+                    Err(e) => self.notice = Some(Notice::error(i18n::tv("app.project.saveFailed", &[("error", e.to_string())]))),
                 }
                 return;
             }
             match backend.save(self.native_epoch, self.edit_seq, project, mix) {
                 Ok(()) => self.saving = true,
-                Err(error) => self.notice = Some(Notice::error(error.to_string())),
+                Err(error) => self.notice = Some(Notice::error(i18n::tv("app.project.saveFailed", &[("error", error.to_string())]))),
             }
             cx.notify();
         }
@@ -5766,6 +5785,12 @@ impl Render for Player {
                 cx,
             );
             header.set_save_enabled(save_enabled,cx);
+            header.set_project_status(
+                self.project.is_some() && (!self.source_working || self.source_target.is_some()),
+                self.edit_seq != self.saved_seq,
+                self.native_epoch,
+                cx,
+            );
             header.set_save_status(
                 if self.saving || self.source_saving || self.transport_flight.native_rate_save_requested || self.metronome_flight.metronome_save_requested || self.metronome_flight.metronome_save_waiting {
                     1

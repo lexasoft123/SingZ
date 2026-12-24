@@ -20,6 +20,7 @@ pub struct Details {
     pub has_lyrics: bool,
     pub bytes: u64,
     pub opened: bool,
+    pub drive_trash: bool,
 }
 #[derive(Clone, Debug)]
 pub enum Event {
@@ -128,7 +129,7 @@ impl DeleteDialog {
         cx.notify();
     }
     pub fn state(&self, w: &Window, cx: &App) -> serde_json::Value {
-        serde_json::json!({"open":self.open,"busy":self.busy,"details":self.details,"formattedSize":self.details.as_ref().map(|d|format_size(d.bytes)),"focusInside":self.scope.contains_focused(w,cx),"focusedControl":self.controls.borrow().iter().find(|(_,f)|f.is_focused(w)).map(|(id,_)|id.clone()),"focusOrder":self.order.borrow().clone(),"animationSeconds":self.animation_time.unwrap_or_else(||self.opened_at.elapsed().as_secs_f32()),"openedSongCopyDeviation":"Corrected obsolete source English copy: deletion stops playback and closes the loaded project.","cloudAccount":"unconfigured; source offline resplit note"})
+        serde_json::json!({"open":self.open,"busy":self.busy,"details":self.details,"formattedSize":self.details.as_ref().map(|d|format_size(d.bytes)),"focusInside":self.scope.contains_focused(w,cx),"focusedControl":self.controls.borrow().iter().find(|(_,f)|f.is_focused(w)).map(|(id,_)|id.clone()),"focusOrder":self.order.borrow().clone(),"animationSeconds":self.animation_time.unwrap_or_else(||self.opened_at.elapsed().as_secs_f32()),"openedSongCopyDeviation":"Corrected obsolete source English copy: deletion stops playback and closes the loaded project."})
     }
     fn activate(&mut self, id: &str, cx: &mut Context<Self>) {
         if !self.open || self.busy {
@@ -295,11 +296,15 @@ impl Render for DeleteDialog {
                 ("size", size.clone()),
             ],
         );
-        let resplit_note = t("library.dropScreen.resplitNote");
-        let note = if details.opened {
-            format!("{} {resplit_note}", t("library.dropScreen.deleteOpenProjectNote"))
+        let storage_note = t(if details.drive_trash {
+            "library.dropScreen.driveTrashNote"
         } else {
-            resplit_note
+            "library.dropScreen.resplitNote"
+        });
+        let note = if details.opened {
+            format!("{} {storage_note}", t("library.dropScreen.deleteOpenProjectNote"))
+        } else {
+            storage_note
         };
         let card = ui::project_delete_card(w.viewport_size())
             .id("project-delete-card")
