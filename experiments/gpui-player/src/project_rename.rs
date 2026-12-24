@@ -11,7 +11,7 @@ pub struct Outcome {
 }
 
 #[cfg(unix)]
-fn exclusive_move(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn exclusive_move(from: &Path, to: &Path) -> std::io::Result<()> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
     let from = CString::new(from.as_os_str().as_bytes())?;
     let to = CString::new(to.as_os_str().as_bytes())?;
@@ -47,7 +47,7 @@ fn exclusive_move(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 #[cfg(windows)]
-fn exclusive_move(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn exclusive_move(from: &Path, to: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     unsafe extern "system" {

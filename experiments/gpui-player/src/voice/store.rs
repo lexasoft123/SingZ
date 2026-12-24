@@ -13,8 +13,19 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-const SIDECAR_MAX: u64 = 4 * 1024 * 1024;
+pub(crate) const SIDECAR_MAX: u64 = 4 * 1024 * 1024;
+pub(crate) const IMPORT_JOURNAL: &str = ".import-journal";
+pub(crate) const IMPORT_PENDING: &str = "pending.json";
 const STALE_SIDECAR_AGE: Duration = Duration::from_secs(5 * 60);
+#[derive(Debug)]
+pub(crate) struct ImportSongBusy;
+impl std::fmt::Display for ImportSongBusy {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("Song has a recording or finalizing take")
+    }
+}
+impl std::error::Error for ImportSongBusy {}
+
 #[derive(Default)]
 struct Song {
     active: HashSet<String>,
@@ -91,7 +102,8 @@ impl Store {
             .or_default()
             .clone())
     }
-    /// Importer WP10 uses this same lock for its per-song publication transaction.
+    /// Import publication and replay share the native per-song fence. The
+    /// callback may receive a missing directory for an atomic first publish.
     pub fn with_song_lock<T>(
         &self,
         song: &str,
@@ -100,15 +112,22 @@ impl Store {
         let shared = self.song_lock(song)?;
         let guard = lock(&shared)?;
         if !guard.active.is_empty() {
-            return Err(invalid("Song has a recording or finalizing take"));
+            return Err(ImportSongBusy.into());
         }
-        action(&self.song_dir(song, true)?)
+        directory(&self.root)?;
+        action(&self.root.join(song))
     }
     pub fn song_dir(&self, song: &str, create: bool) -> Result<PathBuf> {
         if !valid_id(song) {
             return Err(invalid("Invalid song id"));
         }
         directory(&self.root)?;
+        let pending = self.root.join(IMPORT_JOURNAL).join(song).join(IMPORT_PENDING);
+        match fs::symlink_metadata(pending) {
+            Ok(_) => return Err(invalid("Take import is still publishing this song")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
         let dir = self.root.join(song);
         if create {
             mkdir(&dir)?;
