@@ -9,6 +9,9 @@ macro_rules! gated_env {
     }};
 }
 mod voice;
+mod voice_takes_ui;
+#[cfg(feature = "ui-tests")]
+mod ui_voice_takes;
 mod gated_env;
 mod a11y;
 mod desktop_drop;
@@ -547,6 +550,7 @@ struct Player {
     notice_close_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     backend: Option<integration::Backend>,
     voice: voice::Attachment,
+    voice_takes: voice_takes_ui::Takes,
     audio_provider: Option<integration::ProviderSnapshot>,
 
     native_epoch: u64,
@@ -1565,6 +1569,7 @@ impl Player {
             native_rate: 1.,
             backend,
             voice: voice::Attachment::default(),
+            voice_takes: voice_takes_ui::Takes::new(cx),
             audio_provider: None,
 
 
@@ -2965,6 +2970,7 @@ impl Player {
                 .then(|| self.telemetry_signature());
             match event {
                 integration::Event::Voice(event) => self.voice.adopt(event),
+                integration::Event::VoiceLane(epoch, status) => self.adopt_voice_lane(epoch, status, cx),
                 integration::Event::Provider(snapshot)=>self.adopt_audio_provider(snapshot,cx),
                 integration::Event::Training(epoch, generation, result)
                     if epoch == self.native_epoch =>
@@ -3842,6 +3848,7 @@ impl Player {
         if self.screen == Screen::Models && self.models.read(cx).auto_done() {
             self.close_models(cx);
         }
+        self.poll_voice_takes(cx);
         self.poll_release_highlights(cx);
         self.maybe_open_quick_start(std::env::var_os("SINGZ_GPUI_BACKGROUND").is_none(), cx);
     }
@@ -5525,7 +5532,7 @@ impl Player {
             .border_color(rgba(0xfff0d614))
             .child(
                 div()
-                    .w(px(228.))
+                    .w(px(timeline_host::LANE_CONTROLS_WIDTH))
                     .flex_shrink_0()
                     .pl(px(14.))
                     .pr(px(18.))
@@ -6171,7 +6178,7 @@ impl Render for Player {
                     .child(div().flex_1().min_w_0().min_h_0().flex().flex_col()
                         .child(div().relative().flex_1().min_h_0().overflow_hidden().pl(px(10.)).pr(px(22.)).pt(px(4.)).pb(px(10.)).flex().flex_col()
                             .child(div().h(px(30.)).flex_shrink_0().flex()
-                                .child(div().w(px(228.)).pl(px(14.)).flex().gap(px(5.)).items_center()
+                                .child(div().w(px(timeline_host::LANE_CONTROLS_WIDTH)).pl(px(14.)).flex().gap(px(5.)).items_center()
                                     .child(singz_uikit::song_button_with_focus(self.track_probe("add".into(),a11y::button(singz_uikit::ruler_button("add-track",i18n::t("player.stack.addTrack"),false,false),i18n::t("player.stack.addTrack"))),self.track_header_focus[0].clone(),true,{
                                         let entity=cx.entity().downgrade();
                                         move|w,cx| {let _=entity.update(cx,|this,cx| {
@@ -6220,7 +6227,7 @@ impl Render for Player {
                                     }))
                                     .child(self.beat_handles.clone())
                                 ))
-                            .child(div().id("stem-lane-scroll").track_scroll(&self.stem_scroll_handle).flex().flex_col().flex_1().min_h_0().overflow_y_scroll().children(self.project.as_ref().map(|p|p.lanes.iter().map(|(slot,_)|*slot).collect::<Vec<_>>()).unwrap_or_else(||(0..6).collect()).into_iter().map(|i|self.lane(i,cx)))).when(self.audio_available(),|d|d.child(playhead)).child(zoom_controls))
+                            .child(div().id("stem-lane-scroll").track_scroll(&self.stem_scroll_handle).flex().flex_col().flex_1().min_h_0().overflow_y_scroll().children(self.project.as_ref().map(|p|p.lanes.iter().map(|(slot,_)|*slot).collect::<Vec<_>>()).unwrap_or_else(||(0..6).collect()).into_iter().map(|i|self.lane(i,cx))).when(self.backend.is_some() && self.project.is_some() && !self.loading, |d| d.child(self.voice_take_strip(cx)))).when(self.audio_available(),|d|d.child(playhead)).child(zoom_controls))
                         .when(self.karaoke, |column| column.child(self.pitch_strip.clone())))
                     .when(self.karaoke,|row|row.child(div().w(px(360.)).flex_shrink_0().border_l_1().border_color(rgba(0xfff0d614)).bg(rgba(0x1b181466)).flex().flex_col()
                         .child(div().h(px(53.)).flex_shrink_0().when(true,|d|self.quick_start.read(cx).anchors.track_box(d,"lyrics",[0.,0.,0.,1.])).px(px(18.)).pt(px(14.)).pb(px(12.)).flex().items_center().justify_between().border_b_1().border_color(rgba(0xfff0d614))
@@ -7002,6 +7009,11 @@ fn main() {
         if let Some(directory) = std::env::var_os("SINGZ_GPUI_MONITOR_TEST") {
             assert!(background && std::env::var_os("SINGZ_MUTE").is_some());
             ui_monitor::run(window_handle, view.clone(), directory.into(), cx);
+        }
+        #[cfg(feature = "ui-tests")]
+        if let Some(directory) = gated_env!("SINGZ_GPUI_UI_VOICE_TAKES") {
+            assert!(background && std::env::var("SINGZ_MUTE").as_deref() == Ok("1"));
+            ui_voice_takes::run(window_handle, view.clone(), directory.into(), cx);
         }
         #[cfg(feature = "ui-tests")]
         if let Some(directory) = std::env::var_os("SINGZ_GPUI_MONITOR_PUBLICATION_TEST") {

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { en } from '../../src/shared/i18n/en'
 import { native as enNative } from '../../src/shared/i18n/en/native'
 import { torrent as enTorrent } from '../../src/shared/i18n/en/torrent'
+import { voice as enVoice } from '../../src/shared/i18n/en/voice'
 import { readFileSync, readdirSync } from 'node:fs'
 import { resolve } from 'node:path'
 
@@ -17,11 +18,11 @@ const NON_KEY_LITERALS = new Set([
 
 describe('native-only strings', () => {
   it('resolves every translation-key literal used by the GPUI Rust sources', () => {
-    // Match build_i18n.rs: eager index parts, native.ts and renamed torrent.ts.
+    // Match build_i18n.rs: eager index parts, voice.ts, native.ts and renamed torrent.ts.
     const downloads = Object.fromEntries(Object.entries(enTorrent).map(([key, text]) => [
       key.replace(/^torrent\./, 'downloads.'), text
     ]))
-    const dictionary: Record<string, string> = { ...en, ...enNative, ...downloads }
+    const dictionary: Record<string, string> = { ...en, ...enVoice, ...enNative, ...downloads }
     const namespaces = new Set(Object.keys(dictionary).map(key => key.split('.')[0]))
     const root = resolve(__dirname, '../../experiments/gpui-player/src')
     const missing = new Set<string>()

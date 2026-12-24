@@ -27,7 +27,51 @@ pub(crate) enum Request {
     Start(Start),
     Stop,
     Cancel,
+    TakeLane {
+        song: String,
+        source: Option<conform::Conformed>,
+        cancellation: conform::Cancellation,
+        mix: TakeMix,
+    },
+    TakeMix(TakeMix),
     Native(Command),
+}
+
+pub(crate) const TAKE_LANE: &str = "voice:take";
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct TakeMix {
+    pub muted: bool,
+    pub solo: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LaneOmission {
+    GraphIncompatible,
+    LaneLimit,
+    NodeLimit,
+}
+
+impl LaneOmission {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::GraphIncompatible => "graph-incompatible",
+            Self::LaneLimit => "lane-limit",
+            Self::NodeLimit => "node-limit",
+        }
+    }
+
+    pub fn check(explicit: bool, lanes: usize, nodes: u64) -> Option<Self> {
+        if explicit {
+            Some(Self::GraphIncompatible)
+        } else if lanes >= crate::tracks::MAX_ACTIVE_LANES {
+            Some(Self::LaneLimit)
+        } else if nodes.saturating_add(3) > crate::playback_graph::MAX_NODES as u64 {
+            Some(Self::NodeLimit)
+        } else {
+            None
+        }
+    }
 }
 
 pub(crate) struct Start {
@@ -42,6 +86,7 @@ pub(crate) enum Response {
     Finished(StopResult),
     Native(Value),
     Recovered(store::WavInfo),
+    Lane(Option<LaneOmission>, u64),
     Done,
 }
 
@@ -356,6 +401,19 @@ impl<H: Helper> Service<H> {
     fn presentation(&mut self, host: u64, generation: u64) -> Result<Presentation> {
         Presentation::parse(&self.client.call(Command::Presentation(host))?, generation)
     }
+    fn readiness_presentation(&mut self, host: u64, generation: u64) -> Result<Option<Presentation>> {
+        let reply = self.client.call(Command::Presentation(host))?;
+        // After a lane/key swap, the latency-trimmed timestamp can still
+        // refer to the retired graph. Wait for current coverage without
+        // accepting that historical point as the first sample.
+        if reply["found"] == true
+            && counter(&reply, "generation")? < generation
+            && counter(&reply, "latestGeneration").ok() == Some(generation)
+        {
+            return Ok(None);
+        }
+        Presentation::parse(&reply, generation).map(Some)
+    }
     fn recorded_presentation(&mut self, host: u64) -> Result<Presentation> {
         let reply = self.client.call(Command::Presentation(host))?;
         let key = if reply["found"] == true { "generation" } else { "latestGeneration" };
@@ -377,8 +435,9 @@ impl<H: Helper> Service<H> {
         for _ in 0..80 {
             covered = None; // Never reuse an earlier covered probe after a miss.
             let capture = self.capture(generation)?;
-            if capture.last_host != 0 {
-                let raw = self.presentation(capture.last_host, playback)?;
+            if capture.last_host != 0
+                && let Some(raw) = self.readiness_presentation(capture.last_host, playback)?
+            {
                 if raw.covered() {
                     let latency = Latency {
                         input_frames: if capture.reported && capture.stable {
@@ -391,9 +450,9 @@ impl<H: Helper> Service<H> {
                         input_rate: capture.rate,
                         output_rate: raw.sample_rate,
                     };
-                    let placed =
-                        self.presentation(latency.aligned_host_ns(capture.last_host)?, playback)?;
-                    if placed.covered() && !placed.fault_since(&raw) {
+                    if let Some(placed) = self.readiness_presentation(
+                        latency.aligned_host_ns(capture.last_host)?, playback
+                    )? && placed.covered() && !placed.fault_since(&raw) {
                         let estimate = if !capture.stable {
                             Some("latency-not-settled")
                         } else if !capture.reported || raw.output_latency.is_none() {
@@ -953,6 +1012,7 @@ mod tests {
         cursor: Option<(u64, u64)>,
         omit_take_frame: bool,
         presentations: std::collections::HashMap<u64, Value>,
+        presentation_queue: VecDeque<Value>,
     }
     impl Helper for Fake {
         fn exchange(&mut self, ticket: Ticket, command: &Command) -> Result<Reply> {
@@ -969,7 +1029,7 @@ mod tests {
                     "firstSampleHostNs":"2000000000","firstSampleQuality":"hardware","takeFrame":(!self.omit_take_frame).then_some(frame),"takeFrameHostNs":host.to_string()})
                 }
                 Command::Presentation(host) => {
-                    self.presentations.get(host).cloned().unwrap_or_else(|| json!({"found":self.coverage.pop_front().unwrap_or(true),"generation":7,"sampleRate":48000,
+                    self.presentation_queue.pop_front().or_else(|| self.presentations.get(host).cloned()).unwrap_or_else(|| json!({"found":self.coverage.pop_front().unwrap_or(true),"generation":7,"sampleRate":48000,
                     "songSeconds":*host as f64 / 1e9,"rate":1,"outputLatencyFrames":self.output_latency,"graphLatencyFrames":0,
                     "discontinuitySerial":self.fault,"faultSerial":self.fault}))
                 }
@@ -1062,6 +1122,21 @@ mod tests {
         assert!(calls[..start].contains(&Command::Presentation(1_980_000_000)));
         let result = service.stop(None).unwrap();
         assert!((result.take.value()["startPositionSec"].as_f64().unwrap() - 1.98).abs() < 0.001);
+        drop(service);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn recording_waits_out_retired_presentation_after_a_lane_or_key_swap() {
+        let (mut service, root) = service();
+        service.helper_mut().presentation_queue.push_back(json!({
+            "found": true, "generation": 6, "latestGeneration": 7,
+            "sampleRate": 48000, "songSeconds": 1.99, "rate": 1
+        }));
+        let mut waits = Vec::new();
+        service.start(request(), "take", &mut |wait| waits.push(wait)).unwrap();
+        assert_eq!(waits, [Duration::from_millis(25)]);
+        let result = service.stop(None).unwrap();
+        assert_eq!(result.take.anchors().unwrap().unwrap()[0].project_frame, 95_040);
         drop(service);
         fs::remove_dir_all(root).unwrap();
     }

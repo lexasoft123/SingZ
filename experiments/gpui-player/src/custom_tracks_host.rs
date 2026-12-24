@@ -388,6 +388,7 @@ impl Player {
                 self.settings.update(cx, |settings, cx| settings.set_playback_status(Some(&status), cx));
                 self.native_graph = status.graph_generation;
                 self.native_lane_revision = status.lane_revision;
+                self.reset_voice_lane_for_song_graph();
                 self.native_carry_revision=status.carry_revision;
                 #[cfg(feature = "ui-tests")]
                 {

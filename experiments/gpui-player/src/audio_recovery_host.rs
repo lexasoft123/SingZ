@@ -206,6 +206,12 @@ impl Player {
                 let expected_lane_ids: Option<Vec<String>> = project.lanes.iter()
                     .map(|(slot, _)| project.lane_id(*slot).map(str::to_owned))
                     .collect();
+                let expected_lane_ids = expected_lane_ids.map(|mut ids| {
+                    if recovered.media.is_none() && self.has_native_take_lane() {
+                        ids.push(crate::voice::TAKE_LANE.into());
+                    }
+                    ids
+                });
                 if !expected_lane_ids.as_deref().is_some_and(|ids| integration::lane_ids_match(ids, &status.lane_ids)) {
                     let error = format!("Recovered playback lane IDs did not match the loaded project (expected {}, received {})", expected_lane_ids.as_ref().map_or(0, Vec::len), status.lane_ids.len());
                     self.settings.update(cx, |s, cx| s.route_failed(error.clone(), cx));
@@ -219,6 +225,9 @@ impl Player {
                 self.settings.update(cx, |settings, cx| settings.set_playback_status(Some(&status), cx));
                 self.native_graph = status.graph_generation;
                 self.native_lane_revision = status.lane_revision;
+                if recovered.media.is_some() {
+                    self.reset_voice_lane_for_song_graph();
+                }
                 self.native_carry_revision = status.carry_revision;
                 self.transport_flight.native_rate_generation_floor = 0;
                 self.native_rate = status.rate;

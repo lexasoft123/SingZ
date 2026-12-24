@@ -145,6 +145,7 @@ for line in sys.stdin:
         voice_events: None,
         voice_capable: false,
         voice_cleanup: None,
+        take_lane: None,
         provider: crate::audio_devices::Provider::platform_default(),
         pending_inventory: None,
         carry_revision: 0,

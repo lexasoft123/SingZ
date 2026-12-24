@@ -12,6 +12,7 @@ from pathlib import Path
 import platform
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -20,7 +21,13 @@ import wave
 parser = argparse.ArgumentParser()
 parser.add_argument('app', type=Path)
 parser.add_argument('out', type=Path)
+parser.add_argument('--voice-takes-helper', type=Path, help='Run the 15-locale Voice takes fit leg with a fake host.')
 args = parser.parse_args()
+if args.voice_takes_helper:
+    subprocess.run([sys.executable, str(Path(__file__).with_name('test_native_voice_takes_ui.py')),
+                    str(args.app), str(args.voice_takes_helper), str(args.out), '--locales-only'],
+                   check=True, timeout=110)
+    raise SystemExit(0)
 app, out = args.app.resolve(), args.out.resolve()
 out.mkdir(parents=True, exist_ok=True)
 sha = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()

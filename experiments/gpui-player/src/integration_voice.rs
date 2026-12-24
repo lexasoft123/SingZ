@@ -335,6 +335,22 @@ impl Session {
 
     pub(super) fn request(&mut self, child: &mut Connection, events: &mpsc::Sender<Event>, request: voice::Request) -> Result<voice::Response> {
         use voice::{Request, Response};
+        let request = match request {
+            Request::TakeLane { song, source, cancellation, mix } => {
+                let revision = child.lane_revision;
+                let omission = child.set_take_lane(&song, source, &cancellation, mix)?;
+                if child.lane_revision != revision {
+                    let status = Status::parse(&child.ownership).map_err(|error| take_lane::Fault(error.to_string()))?;
+                    let _ = events.send(Event::VoiceLane(child.epoch, status));
+                }
+                return Ok(Response::Lane(omission, child.lane_revision));
+            }
+            Request::TakeMix(mix) => {
+                child.set_take_mix(mix)?;
+                return Ok(Response::Done);
+            }
+            request => request,
+        };
         child.bind_voice(events)?;
         self.restore(child, events);
         match request {
@@ -353,9 +369,29 @@ impl Session {
                 self.armed = None;
                 Ok(Response::Done)
             }
-            Request::Start(take) => child.start_voice(take).map(|()| Response::Done),
-            Request::Stop => child.with_voice(|service| service.stop(None)).map(Response::Finished),
-            Request::Cancel => child.with_voice(|service| service.cancel()).map(|()| Response::Done),
+            Request::Start(take) => {
+                child.apply_take_mix(true)?;
+                if let Err(error) = child.start_voice(take) {
+                    if !child.voice_recording() {
+                        child.apply_take_mix(false)?;
+                    }
+                    return Err(error);
+                }
+                Ok(Response::Done)
+            }
+            Request::Stop => {
+                let result = child.with_voice(|service| service.stop(None));
+                if result.is_err() && !child.voice_recording() {
+                    child.apply_take_mix(false)?;
+                }
+                result.map(Response::Finished)
+            }
+            Request::Cancel => {
+                child.with_voice(|service| service.cancel())?;
+                child.apply_take_mix(false)?;
+                Ok(Response::Done)
+            }
+            Request::TakeLane { .. } | Request::TakeMix(_) => unreachable!(),
             Request::Native(command) => {
                 ensure!(!matches!(command, VoiceCommand::CaptureBegin {..} | VoiceCommand::CaptureEnd(_)
                     | VoiceCommand::TakeStart {..} | VoiceCommand::TakeFinish(_) | VoiceCommand::TakeCancel(_)),
