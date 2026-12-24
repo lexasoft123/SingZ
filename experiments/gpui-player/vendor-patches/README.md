@@ -21,7 +21,7 @@ entry has `"patch_pending": true` until its SingZ patch lands.
 | `gpui_platform_apple` | 0.3.0 | `gpui_platform_apple.patch` | `gpui-pre-apple.patch` |
 | `gpui_platform_linux` | 0.3.0 | Pending | `gpui-pre-linux.patch` |
 | `gpui_renderer_wgpu` | 0.3.0 | Pending | `gpui-pre-wgpu.patch` |
-| `gpui_platform_windows` | 0.3.0 | Pending | `gpui-pre-windows.patch` |
+| `gpui_platform_windows` | 0.3.0 | `gpui_platform_windows.patch` | `gpui-pre-windows.patch` |
 | `gpui-component` | 1.0.0 | `gpui-component.patch` | 0.9.0 patch in the parity branch history |
 
 The historical patches remain as source material for the ports. The Component
