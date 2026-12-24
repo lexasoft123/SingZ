@@ -29,6 +29,8 @@ pub struct Snapshot {
     pub cpu_only: bool,
     pub mode_reason: Option<String>,
     pub rows: Vec<Row>,
+    /// A Whisper model from an earlier SingZ is there and Qwen3-ASR is not.
+    pub old_speech_model: bool,
     pub running: Vec<String>,
     pub progress: BTreeMap<String, f32>,
     pub error: Option<String>,
@@ -230,12 +232,17 @@ fn refresh(config: &Config, state: &mut Snapshot) {
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
     state.cpu_only = mode.is_some();
     state.mode_reason = mode.and_then(|v| v["reason"].as_str().map(str::to_owned));
+    // Only a settled install may retire the old speech model: a running one
+    // shows all its files before it can still roll them back.
+    let mut speech = None;
     state.rows = config
         .entries
         .iter()
         .map(|entry| {
-            if let Err(error) = model_install::recover_entry(config, entry) {
-                state.error = Some(error.to_string());
+            match model_install::recover_entry(config, entry) {
+                Ok(present) if entry.id == "qwen-asr" => speech = Some(present),
+                Ok(_) => {}
+                Err(error) => state.error = Some(error.to_string()),
             }
             Row {
                 entry: entry.clone(),
@@ -244,6 +251,7 @@ fn refresh(config: &Config, state: &mut Snapshot) {
             }
         })
         .collect();
+    state.old_speech_model = crate::speech_model_offer::settle(&config.models, speech);
     state.loaded = true;
 }
 fn config() -> Config {
@@ -374,6 +382,54 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(2));
         }
+    }
+    #[test]
+    fn the_old_speech_model_outlives_an_unsettled_install_of_its_successor() {
+        use super::super::model_catalog::{FileKind, Part};
+        let root = std::env::temp_dir().join(format!(
+            "singz-model-speech-{}-{}",
+            std::process::id(),
+            super::super::training_store::now()
+        ));
+        let config = Config {
+            models: root.join("models"),
+            pack: root.join("pack"),
+            flavor: super::super::model_catalog::Flavor::Windows,
+            entries: vec![Entry {
+                id: "qwen-asr".into(),
+                label: "Speech".into(),
+                description: "Fixture".into(),
+                optional: true,
+                parts: vec![Part {
+                    file: "speech.gguf".into(),
+                    url: "https://example.invalid/speech.gguf".into(),
+                    mb: 1,
+                    min_bytes: 4,
+                    kind: FileKind::Gguf,
+                }],
+                archive: false,
+            }],
+            fixture: true,
+        };
+        std::fs::create_dir_all(&config.models).unwrap();
+        let old = config.models.join("ggml-large-v3-turbo.bin");
+        std::fs::write(&old, b"whisper").unwrap();
+        let mut state = Snapshot::default();
+        refresh(&config, &mut state);
+        assert!(state.old_speech_model && old.exists());
+
+        // Another service is publishing: every part is already in place.
+        let lock = model_install::cache_lock(&config, &config.entries[0]).unwrap();
+        std::fs::write(config.models.join("speech.gguf"), b"GGUFdata").unwrap();
+        refresh(&config, &mut state);
+        assert!(state.error.is_some() && !state.old_speech_model);
+        assert!(old.exists(), "removed while the new model could still roll back");
+
+        drop(lock);
+        refresh(&config, &mut state);
+        assert!(state.error.is_none() && !state.old_speech_model && state.rows[0].present);
+        assert!(!old.exists(), "the old model outlived a finished install");
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn mode_requests_wake_an_idle_worker_without_erasing_download_errors() {

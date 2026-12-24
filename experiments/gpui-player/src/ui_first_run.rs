@@ -57,6 +57,33 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
                 }
             }};}
             handle.update(cx, |_, w, _| w.resize(size(px(1280.), px(800.))))?;
+            // Launched with an old Whisper model and no Qwen: "ask" expects the offer, "asked" expects none.
+            if let Some(phase) = gated_env!("SINGZ_GPUI_SPEECH_OFFER") {
+                wait!("launch decision", |view: &Entity<Player>, _: &mut Window, cx: &mut App| view.read(cx).model_auto_checked);
+                let offer = |view: &Entity<Player>, w: &mut Window, cx: &mut App| {
+                    draw(w, cx);
+                    let p = view.read(cx);
+                    let mut state = wizard_state(p, w, cx);
+                    state["offer"] = serde_json::json!(p.models.read(cx).speech_offer);
+                    state["oldSpeechModel"] = serde_json::json!(p.models.read(cx).snapshot.old_speech_model);
+                    state
+                };
+                let state = handle.update(cx, |_, w, cx| offer(&view, w, cx))?;
+                save(&out, "offer", &state)?;
+                if phase == "ask" {
+                    handle.update(cx, |_, w, _| w.render_to_image().map(|i| i.save(out.join("offer.png"))))???;
+                    handle.update(cx, |_, w, cx| press_model(&view, w, cx, "model-close"))??;
+                    wait!("offer closed", |view: &Entity<Player>, _: &mut Window, cx: &mut App| view.read(cx).screen != Screen::Models);
+                    let saved = crate::audio_devices::directory();
+                    wait!("offer saved", |_: &Entity<Player>, _: &mut Window, _: &mut App| speech_model_offer::dismissed(&saved));
+                    // Opened by hand afterwards it is the ordinary list.
+                    handle.update(cx, |_, _, cx| view.update(cx, |p, cx| p.open_models(models::Origin::Manual, cx)))?;
+                    let again = handle.update(cx, |_, w, cx| offer(&view, w, cx))?;
+                    save(&out, "offer-reopened", &again)?;
+                }
+                std::fs::write(out.join("result.json"), b"{\"done\":true}")?;
+                return Ok(());
+            }
             wait!("model catalog", |view: &Entity<Player>, _: &mut Window, cx: &mut App| { let p = view.read(cx); p.models.read(cx).snapshot.loaded || p.model_service.as_ref().is_some_and(|s| s.snapshot().loaded) });
             handle.update(cx, |_, _, cx| view.update(cx, |p, cx| p.open_project(project.clone(), cx)))?;
             wait!("project open", |view: &Entity<Player>, _: &mut Window, cx: &mut App| { let p = view.read(cx); !p.loading && p.project.as_ref().is_some_and(|v| v.dir == project) });

@@ -171,6 +171,7 @@ mod microphone;
 mod model_catalog;
 mod model_install;
 mod model_service;
+mod speech_model_offer;
 mod models;
 mod overlay_gate;
 mod pitch_strip;
@@ -3789,6 +3790,22 @@ impl Player {
         }
         cx.notify();
     }
+    /// Once, and only after a required download has had its own launch.
+    fn offer_speech_model(&mut self, cx: &mut Context<Self>) {
+        let config = audio_devices::directory();
+        if speech_model_offer::dismissed(&config) {
+            return;
+        }
+        self.open_models(models::Origin::Manual, cx);
+        self.models.update(cx, |m, cx| m.offer_speech_model(cx));
+        cx.background_executor()
+            .spawn(async move {
+                if let Err(error) = speech_model_offer::dismiss(&config) {
+                    diagnostics::event("models", format!("Speech model offer not saved: {error:#}"), diagnostics::Level::Warn);
+                }
+            })
+            .detach();
+    }
     fn close_models(&mut self, cx: &mut Context<Self>) {
         if models::cancel_on_close(
             self.models.read(cx).origin,
@@ -3831,11 +3848,14 @@ impl Player {
         }
         if snapshot.loaded && !self.model_auto_checked && !self.engine_setup.read(cx).is_open() {
             self.model_auto_checked = true;
-            if std::env::var_os("SINGZ_GPUI_BACKGROUND").is_none()
-                && snapshot.error.is_none()
-                && !snapshot.required_done()
-            {
-                self.open_models(models::Origin::Auto, cx);
+            let automatic = std::env::var_os("SINGZ_GPUI_BACKGROUND").is_none()
+                || gated_env!("SINGZ_GPUI_SPEECH_OFFER").is_some();
+            if automatic && snapshot.error.is_none() {
+                if !snapshot.required_done() {
+                    self.open_models(models::Origin::Auto, cx);
+                } else if snapshot.old_speech_model {
+                    self.offer_speech_model(cx);
+                }
             }
         }
         if self.screen == Screen::Models && self.models.read(cx).auto_done() {

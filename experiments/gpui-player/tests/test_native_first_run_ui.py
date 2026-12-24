@@ -10,6 +10,8 @@ the ui_first_run hook through the same controls a singer uses:
   3. closing the wizard returns to the song that was open;
   4. Precise, with the aligner absent, shows a consent that names the aligner and its
      size and does not download.
+  5. with an old Whisper model and no speech model, a launch opens the wizard once with
+     the notice about the new one; the next launch does not, and the old file stays.
 
 "No install before consent" is enforced from outside the app: a `curl` shim first on
 PATH records every launch (any launch fails the run) and the model and pack
@@ -34,7 +36,7 @@ import tempfile
 import time
 
 TOTAL_DEADLINE = 240.0
-STEP_BUDGETS = {'fixtures': 60.0, 'app': 150.0}
+STEP_BUDGETS = {'fixtures': 60.0, 'app': 150.0, 'offer': 60.0}
 
 parser = argparse.ArgumentParser()
 parser.add_argument('app', type=Path)
@@ -206,6 +208,32 @@ with tempfile.TemporaryDirectory(prefix='singz-first-run-') as temporary, Step('
         (out / 'first-run.json').write_text(json.dumps({'rows': wizard['rows'], 'consent': side['details'], 'curlLaunches': 0,
             'note': 'Manual wizard origin; the Auto (first-launch) origin is suppressed in hidden mode and starts required downloads by design',
             'hidden': True, 'muted': True}, indent=2))
+
+        # ---- 5. an old Whisper model is offered its successor, once --------------------
+        config = root / 'offer-prefs'
+        (config / 'models').mkdir(parents=True)
+        whisper = config / 'models/ggml-large-v3-turbo.bin'
+        whisper.write_bytes(b'whisper')
+        shutil.copy(root / 'prefs/release-highlights.json', config)
+        part = {'file': 'speech.gguf', 'url': 'http://127.0.0.1:9/speech.gguf', 'mb': 1, 'minBytes': 16, 'kind': 'gguf'}
+        catalog = root / 'offer-catalog.json'
+        catalog.write_text(json.dumps({'flavor': 'windows' if os.name == 'nt' else 'apple-silicon', 'entries': [
+            {'id': 'qwen-asr', 'label': 'Speech model', 'description': 'Fixture', 'optional': True, 'archive': False, 'parts': [part]}]}))
+        shown = {}
+        for phase in ('ask', 'asked'):
+            folder = out / f'offer-{phase}'
+            shutil.rmtree(folder, ignore_errors=True)
+            with Step('offer') as step:
+                code = run_app({**environment, 'SINGZ_GPUI_FIRST_RUN_TEST': str(folder), 'SINGZ_GPUI_SPEECH_OFFER': phase,
+                    'SINGZ_GPUI_CONFIG_DIR': str(config), 'SINGZ_GPUI_MODEL_FIXTURE': str(catalog)}, folder, step)
+            assert code == 0 and (folder / 'result.json').is_file(), (folder / 'app.log').read_text()
+            shown[phase] = json.loads((folder / 'offer.json').read_text())
+            assert shown[phase]['oldSpeechModel'] is True, shown[phase]
+        assert shown['ask']['screen'] == 'models' and shown['ask']['offer'] is True, ('the offer did not open', shown['ask'])
+        assert shown['asked']['screen'] == 'other' and shown['asked']['offer'] is False, ('offered twice', shown['asked'])
+        assert json.loads((out / 'offer-ask/offer-reopened.json').read_text())['offer'] is False, 'the notice stayed for a list opened by hand'
+        assert whisper.is_file(), 'the old model was removed before its successor was installed'
+        assert not curl_log.read_text().strip(), 'the offer started a download: ' + curl_log.read_text()
     finally:
         kill_children()
         shutil.copytree(root, out / 'fixtures', dirs_exist_ok=True, ignore=shutil.ignore_patterns('*.flac', '*.gguf'))

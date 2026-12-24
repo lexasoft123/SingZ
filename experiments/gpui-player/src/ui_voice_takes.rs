@@ -247,6 +247,11 @@ async fn exercise(
         s["ready"] == true && s["count"] == 1
     })
     .await?;
+    let stopped = i18n::t("a11y.announce.recordingStopped");
+    ensure!(
+        first["announced"].as_str().is_some_and(|text| text.trim_end_matches('\u{200b}') == stopped),
+        "The end of the recording was not announced: {first}"
+    );
     let path = PathBuf::from(
         first["conformed"]
             .as_str()

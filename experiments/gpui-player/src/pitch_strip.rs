@@ -1360,13 +1360,14 @@ fn paint_native_notes(
                     rgba(0xfff4e0d9).into(),
                 );
             }
-            if let Some(warning) = &data.warning {
+            // Several failed stages arrive as one text, a line each.
+            for (row, warning) in data.warning.iter().flat_map(|text| text.lines()).enumerate() {
                 text(
                     w,
                     cx,
                     Label::Warning(warning),
                     x0 + px(10.),
-                    b.top() + px(20.),
+                    b.top() + px(20. + 14. * row as f32),
                     10.,
                     FAINT,
                     false,

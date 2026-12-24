@@ -1042,42 +1042,12 @@ fn a_partial_or_fresh_failed_write_is_never_retried() {
     }
 }
 
-// Public, synthetic RSA key: SChannel's native-tls identity importer requires
-// RSA PKCS#8. Generate fresh certificates at runtime so Secure Transport's
-// maximum validity rules and calendar expiry cannot make this fixture stale.
-fn tls_fixture_identity() -> (native_tls::Identity, ureq::tls::Certificate<'static>) {
-    let leaf_key = rcgen::KeyPair::from_pem(
-        r#"-----BEGIN PRIVATE KEY-----
-MIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQDO2G5zT2i/qVNI
-nilk46CFBvpydK0dFumMGhxuDZKAXZgGqT0jfGeqqgAgzxV5UXgC7cXtdlTZVlRx
-5AgawDIhA/S0IR48VlEnaURi79i5pcPd3MGwxEazYUqEIio0aqBx1cTQf3IuP9U3
-61Gtgda2wo3fHt8UVwy9uRSz8rVHBEwkwSdLHaHj/MciGB8v86Fg2RYsxbnF4mTN
-7NKP0eSUiNqTjFgmg1vteaXkU1Dkz9/37S/pEAC8d8NgmUnaiKKtk12Ta15ug7JR
-pwGuTKaoWAwDP8XQU+C4KG97FNOtLlh/b65TUklELOn1CHLushYGS01DFaM2F4F3
-gLblzhkRAgMBAAECggEAKMiv7niH1NKUI0tcKhJfwhsAIrUytPuhjQhQ9roiWsEZ
-iqav8WFEJ3hhkhaCy2ru2NT9I7cjP78v40zs9ClVOQFIrIOjLI5wbe7plwBnoSM4
-HXS7lBj/P7s9MBR0ceVcQVW++sVGRCw95Eq3zhg9t8dgpc+2eJI5ZucpV9nROHEb
-ueShbcWn3ZkCAm8p+IaCn6oruNDEW3WMG3qU3HZZCTz1m5hf8DffD61w43l2VMlO
-Ri3dKCfZmA1W9v3p7l1RL5czvFLHLjDFNJBfcNe3/GzEjKiEG61bgK4YUvPajfcG
-SE9DBRyI4aYuaJdh9SP319NvsgjLAAEtr2aWciTIgQKBgQDo8veBMfxMLi8FjfXm
-tjzMlAsCoyCv/pB+JQhtvsROjoZTzosXjcpdX4vXHUtcHqjg1bGv/1X+ZcoGvF7E
-YFWUnCnibH88sB/xBMzKlKJv/U2IhJT4dBEEmGjnFAl6A0fQlu9Z6PZLtMeeFRdm
-5aLr8bxsCfzx3d+3X5WWN36tuQKBgQDjUDXpF3HQoixh0o4k1DO83Vn0krVhBcRC
-e+g6/o4hgJn8ZbanFnzcpYiuJm9LisP/vP6c/tNLDCuOrEtNkI+zbwgukkntgJRs
-XPKLE1eLfyoIoyNlvn7dRbbgEObeKhZPf8nXrUpRrLwbmXUjFdGwzOVEF14/xWng
-0z9eKQkyGQKBgCvk5GhOv+im5ytXxZcUjb5KwwxbKqSfBiEO31i2kozu5DbUe3cT
-u6b+gv4kwfd4u3+qJJIyPcTy7y93vS+pq1aWWnoU0aDg2xPyQJiHi1go1bw8p0lt
-rWs9QL8SEnsQNS8D0dQSRp6bUOXjuYYlDR8CbOu6shPtJ+OIukoU6OTZAoGAAOX5
-QJGSJpPtfvl5DFY2WiG50EigJOED9ItO0KTe5O0ALsosHZ7uIWUaFC4ctHy455LU
-osQzC5Hhvi+aIJVYrAndS2nSlviyHXeEkd4is29uOBiE9Er7b15uKZaHgwtBiVDk
-+FA8AfSfzbAekWPtrzgwE8PP4IqkL3pGPtYErkkCgYA3hQ6DuILrTtfGSHD6L3tp
-y+fX8lutnBXJwbWd1DAD4A6/C9c0aBSoUPsLuvDqlbgpvCe38Ns3BuYab7ohMjBu
-BC14vY0atz7yKs8ow4dmSZ5wQPeNuGw5YcukhsQ9qsqpLGGaedWyd2Yr9Cr5UieG
-KYa4darlEF+99/56k+U57g==
------END PRIVATE KEY-----
-"#,
-    )
-    .unwrap();
+// The server keeps its key in memory: importing one through native-tls needs a
+// key container on Windows, which some accounts may not create. The client
+// under test still uses the platform's TLS. Fresh certificates keep Secure
+// Transport's maximum validity and the calendar from making this stale.
+fn tls_fixture() -> (Arc<rustls::ServerConfig>, ureq::tls::Certificate<'static>) {
+    let leaf_key = rcgen::KeyPair::generate().unwrap();
     let ca_key = rcgen::KeyPair::generate().unwrap();
     let now = std::time::SystemTime::now();
     let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
@@ -1101,13 +1071,19 @@ KYa4darlEF+99/56k+U57g==
         rcgen::KeyUsagePurpose::KeyEncipherment,
     ];
     let leaf = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
     // The client owns the root; the server needs no intermediate/root chain.
-    (
-        native_tls::Identity::from_pkcs8(
-            leaf.pem().as_bytes(),
-            leaf_key.serialize_pem().as_bytes(),
+    let server = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![leaf.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(leaf_key.serialize_der()).into(),
         )
-        .unwrap(),
+        .unwrap();
+    (
+        Arc::new(server),
         ureq::tls::Certificate::from_der(ca.der().as_ref()).to_owned(),
     )
 }
@@ -1117,8 +1093,8 @@ fn tls_observer_panics_unwind_and_remove_partial_files() {
     const CHILD: &str = "SINGZ_TEST_TLS_OBSERVER_PANIC";
     let Ok(mode) = std::env::var(CHILD) else {
         for mode in ["progress", "cancel"] {
-            // Own even native-tls's temporary keychain and a negative control's
-            // abandoned partial file when an unsafe callback aborts its child.
+            // Own a negative control's abandoned partial file when an unsafe
+            // callback aborts its child.
             let scratch = Scratch::new().unwrap();
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .arg("tls_observer_panics_unwind_and_remove_partial_files")
@@ -1138,8 +1114,7 @@ fn tls_observer_panics_unwind_and_remove_partial_files() {
         }
         return;
     };
-    let (identity, certificate) = tls_fixture_identity();
-    let acceptor = native_tls::TlsAcceptor::new(identity).unwrap();
+    let (config, certificate) = tls_fixture();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("https://{}/download", listener.local_addr().unwrap());
     let ready = Arc::new(AtomicBool::new(false));
@@ -1149,7 +1124,8 @@ fn tls_observer_panics_unwind_and_remove_partial_files() {
         socket
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
-        let mut stream = acceptor.accept(socket).unwrap();
+        let connection = rustls::ServerConnection::new(config).unwrap();
+        let mut stream = rustls::StreamOwned::new(connection, socket);
         let mut head = Vec::new();
         while !head.ends_with(b"\r\n\r\n") {
             let mut byte = [0];

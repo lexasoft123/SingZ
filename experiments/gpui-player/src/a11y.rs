@@ -252,7 +252,7 @@ pub fn announce_model_install(old: &crate::model_service::Snapshot, new: &crate:
     }
 }
 
-fn latest_status() -> Option<SharedString> {
+pub(crate) fn latest_status() -> Option<SharedString> {
     STATUS.with(|s| {
         let s = s.borrow();
         (s.1 > 0).then(|| announcement_text(&s.0, s.1))

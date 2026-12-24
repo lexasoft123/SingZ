@@ -1,5 +1,14 @@
 use super::*;
 #[test]
+fn a_stopped_speech_engine_says_why() {
+    let copy = |tail: &str| crate::i18n::presented(&anyhow::Error::new(server_stopped("exit status: 1", tail))).unwrap();
+    let why = copy("loading model\n\n  gguf_init: failed to read tensor data \nerror: could not load the projector\n\n");
+    assert!(why.ends_with("gguf_init: failed to read tensor data — error: could not load the projector"), "{why}");
+    assert!(!why.contains("loading model"), "{why}");
+    let silent = copy(" \n\n");
+    assert_eq!(silent, crate::i18n::t("main.error.llamaServerStopped"));
+}
+#[test]
 fn forced_word_packet_cannot_inject_huge_or_effectively_outside_anchors() {
     let chunk = Chunk {
         start: 10.,

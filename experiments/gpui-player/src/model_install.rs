@@ -984,9 +984,12 @@ pub fn cache_lock(config: &Config, entry: &Entry) -> Result<crate::file_lease::L
     crate::file_lease::Lease::acquire(file)
         .context("Another SingZ instance is installing this model")
 }
-pub fn recover_entry(config: &Config, entry: &Entry) -> Result<()> {
+/// Settles an interrupted install and says whether the entry is installed. An
+/// error means an install is running or unsettled: its files prove nothing yet.
+pub fn recover_entry(config: &Config, entry: &Entry) -> Result<bool> {
     let _lock = cache_lock(config, entry)?;
-    recover(config, entry)
+    recover(config, entry)?;
+    Ok(present(config, entry))
 }
 fn publish_pack(config: &Config, staging: &Path) -> Result<()> {
     if pack_complete(config, &config.pack) {

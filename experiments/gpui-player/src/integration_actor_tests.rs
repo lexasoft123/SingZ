@@ -732,13 +732,16 @@ fn quit_skips_a_queued_slow_probe_but_retains_preferences() {
     let cx = gpui_kit::TestAppContext::build(gpui_kit::TestDispatcher::new(420), None);
     let backend = Backend::new(cx.text_system().clone());
     backend.epoch.store(1, Ordering::Release);
+    // An adopted helper has always answered. Without this, a slow interpreter
+    // start spends the helper's whole quit bound inside the budget below.
+    let mut helper = fixture_connection(&backend, None);
+    helper
+        .raw_command_for("status", Duration::from_secs(10))
+        .unwrap();
     let (tx, rx) = mpsc::sync_channel(1);
     backend
         .requests
-        .send(Request::InstallTestConnection(
-            fixture_connection(&backend, None),
-            tx,
-        ))
+        .send(Request::InstallTestConnection(helper, tx))
         .unwrap();
     rx.recv_timeout(Duration::from_secs(5)).unwrap();
     let retired = backend.provider_retired.clone();
@@ -2687,17 +2690,18 @@ fn quarantine_expiry_case(name:&str,answers:bool) {
     let mut child=fixture_connection_mode(&backend,Some(&log),"voice-timeout-take");child.command("status").unwrap();let pid=child.helper.id().unwrap();
     let (ack,ready)=mpsc::sync_channel(1);backend.requests.send(Request::InstallTestConnection(child,ack)).unwrap();ready.recv_timeout(Duration::from_secs(5)).unwrap();
     backend.requests.send(Request::Region(1,1,crate::region_gesture::Target {selection:Some((1.,4.)),looping:false},600.)).unwrap();
-    let deadline=Instant::now()+Duration::from_secs(15);let mut failures=0;let mut replacement=false;let mut release=None;
+    let started=Instant::now();let deadline=started+Duration::from_secs(15);let mut failures=0;let mut replacement=false;let mut release=None;
+    let mut timed_out=None;
     while !replacement {
         for event in backend.drain() {match event {
             Event::TransportFailed(1,_)=>{
-                failures+=1;
+                failures+=1;timed_out.get_or_insert_with(||started.elapsed());
                 if answers&&release.is_none() {
                     let path=root.join("wedged.log.release");release=Some(thread::spawn(move||{thread::sleep(Duration::from_millis(2200));fs::write(path,b"release").unwrap();}));
                 }
             },Event::HelperExited(1,..)=>replacement=true,_=>{}
         }}
-        assert!(Instant::now()<deadline,"quarantined take owner was never retired");thread::sleep(Duration::from_millis(2));
+        assert!(Instant::now()<deadline,"quarantined take owner was never retired; the region command timed out after {timed_out:?}");thread::sleep(Duration::from_millis(2));
     }
     assert_eq!(failures,1,"quarantine must notify only once");assert_eq!(backend.provider_retired.load(Ordering::Acquire),0);
     if let Some(release)=release {release.join().unwrap();}

@@ -50,8 +50,7 @@ struct Record {
     version: u8,
     profile: String,
     items: BTreeMap<String, Entry>,
-    /// This Electron-only preference currently has no native feature/store.
-    /// Keep the boolean for its future owner; never copy arbitrary settings.
+    /// Whether Electron already offered the new speech model (`speech_model_offer`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     qwen_offer_dismissed: Option<bool>,
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -626,6 +625,13 @@ fn import_handover(
         Some(controls.is_some()),
         || crate::training_store::import_controls(config, controls.as_ref().unwrap()),
     );
+}
+pub(crate) fn qwen_offer_dismissed(config: &Path) -> bool {
+    source::read(&config.join("migration.json"), 4 * 1024 * 1024)
+        .ok()
+        .flatten()
+        .and_then(|raw| raw["qwen_offer_dismissed"].as_bool())
+        .unwrap_or(false)
 }
 pub(crate) fn imported_count() -> usize {
     SUMMARY.load(Ordering::Acquire)

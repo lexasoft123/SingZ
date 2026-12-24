@@ -1129,6 +1129,18 @@ fn curl(url: &str, data: Option<&Path>, cancel: &impl Fn() -> bool) -> Result<Ve
         }
     })
 }
+/// Names the engine's own last words, like Electron: they say which file or
+/// graphics driver failed.
+fn server_stopped(status: &str, tail: &str) -> UserError {
+    let lines: Vec<_> = tail.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    let why = lines[lines.len().saturating_sub(2)..].join(" — ");
+    let detail = format!("llama-server stopped ({status}): {tail}");
+    if why.is_empty() {
+        UserError::new("main.error.llamaServerStopped", detail)
+    } else {
+        UserError::new("main.error.llamaServerStoppedWithReason", detail).with_vars(vec![("why", why)])
+    }
+}
 struct Server {
     running: Running,
     port: u16,
@@ -1165,10 +1177,7 @@ impl Server {
         loop {
             input.check(cancel)?;
             if let Some(status) = server.running.child.try_wait()? {
-                anyhow::bail!(UserError::new(
-                    "main.error.llamaServerStopped",
-                    format!("llama-server stopped ({status}): {}", server.running.tail()),
-                ));
+                anyhow::bail!(server_stopped(&status.to_string(), &server.running.tail()));
             }
             if curl(&format!("http://127.0.0.1:{port}/health"), None, cancel).is_ok() {
                 return Ok(server);

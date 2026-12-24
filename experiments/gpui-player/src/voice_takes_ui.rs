@@ -269,6 +269,7 @@ impl Player {
             .and_then(|status| status.observed_lanes.as_array())
             .and_then(|lanes| lanes.iter().find(|lane| lane["id"] == voice::TAKE_LANE));
         serde_json::json!({
+            "announced": a11y::latest_status().map(|text| text.to_string()),
             "song": takes.song, "take": takes.selected, "count": takes.library.takes.len(),
             "interrupted": takes.library.interrupted.len(), "conformed": takes.conformed_path,
             "pitch": take.map(|t| pitch_label(t, self.transpose)), "shifted": take.is_some_and(|t| shifted(t, self.transpose)),
@@ -1177,6 +1178,7 @@ impl Player {
     fn finish_voice_take(&mut self, result: voice::StopResult, cx: &mut Context<Self>) {
         self.voice_takes.recording_at = None;
         if self.voice_takes.song.as_deref() == Some(result.take.song_id()) {
+            a11y::announce_recording(a11y::Recording::Stopped);
             self.voice_takes.selected = Some(result.take.take_id().into());
             self.voice_takes.focused = false;
             self.list_takes(None, cx);

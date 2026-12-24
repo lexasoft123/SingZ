@@ -27,6 +27,8 @@ pub struct ModelsScreen {
     pub origin: Origin,
     pub snapshot: Arc<crate::model_service::Snapshot>,
     pub error: Option<String>,
+    /// Opened to offer the new speech model, not by the user.
+    pub speech_offer: bool,
     last_targets: Option<Vec<String>>,
     ready_since: Option<Instant>,
     scroll: ScrollHandle,
@@ -46,6 +48,7 @@ impl ModelsScreen {
             origin: Origin::Manual,
             snapshot: Default::default(),
             error: None,
+            speech_offer: false,
             last_targets: None,
             ready_since: None,
             scroll: ScrollHandle::new(),
@@ -59,9 +62,15 @@ impl ModelsScreen {
     pub fn on_open(&mut self, origin: Origin, cx: &mut Context<Self>) {
         self.origin = origin;
         self.error = None;
+        self.speech_offer = false;
         self.ready_since = None;
         self.pending_focus = true;
         self.scroll.set_offset(point(px(0.), px(0.)));
+        cx.notify();
+    }
+    pub fn offer_speech_model(&mut self, cx: &mut Context<Self>) {
+        self.speech_offer = true;
+        crate::a11y::announce(t("app.wizard.qwenNotice"));
         cx.notify();
     }
     pub fn update_status(
@@ -249,6 +258,9 @@ impl Render for ModelsScreen {
                 }
             };
             div()
+                .when(self.speech_offer && id == "qwen-asr" && !row.present, |d| {
+                    d.border_l_2().border_color(rgba(0xe2a53eb3)).pl(px(10.))
+                })
                 .child(
                     model_head()
                         .child(
@@ -290,6 +302,13 @@ impl Render for ModelsScreen {
                     .line_height(px(22.275))
                     .mb(px(14.)),
             )
+            .when(self.speech_offer, |d| {
+                d.child(
+                    Self::text(t("app.wizard.qwenNotice"), 12., 0xe2a53e)
+                        .line_height(px(18.))
+                        .mb(px(14.)),
+                )
+            })
             .when(!state.loaded, |d| {
                 d.child(Self::text(t("main.model.checking"), 12., DIM))
             })
