@@ -77,7 +77,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             if query.get("nm") == ["redirect"]:
                 return self.redirect()
             if not connected or query.get("nm") == ["expired"]:
-                return self.page("Login required")
+                return self.page("""<form id=login-form-quick><input name=login_username id=top-login-uname>
+                  <input name=login_password id=top-login-pwd></form>""")
             if query.get("nm") == ["unknown"]:
                 return self.page(logged_in + "Unexpected layout")
             if query.get("nm") == ["popup"]:

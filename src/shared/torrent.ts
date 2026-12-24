@@ -9,19 +9,66 @@ export const TORRENT_FILENAME_SEARCH_ENABLED = false
 /** Torrent transport contracts shared by Electron and the phone bridges. */
 export type TorrentRequest =
   | {
-      op: 'account' | 'connect' | 'logout' | 'status' | 'queue' | 'pause' | 'resume' | 'cancel'
+      op: 'account' | 'logout' | 'status' | 'queue' | 'pause' | 'resume' | 'cancel'
     }
+  /** The sign-in or check sheet. `title` is already translated by the caller (at most 80 characters). */
+  | { op: 'connect'; purpose?: TorrentConnectPurpose; title?: string }
+  /** One real request to the site that says what state the session is in. A quiet one never navigates and takes no slot. */
+  | { op: 'verify'; quiet?: boolean }
   | {
       op: 'search'
       query: string
       offset?: number
       mode?: 'release' | 'filename'
     }
+  /** 1 to 3 title queries asked together; answered in the same order. */
+  | { op: 'searches'; queries: TorrentSearchQuery[] }
   | { op: 'consume'; release?: string; index?: number }
   | { op: 'remove'; release: string; index: number }
   | { op: 'files'; release: string }
+  /** 1 to 10 file lists read together; answered in the same order. */
+  | { op: 'filesMany'; releases: string[] }
   | { op: 'start'; release: string; index: number }
 export type TorrentResult<T = unknown> = { ok: true; data: T } | { ok: false; error: string }
+export type TorrentConnectPurpose = 'signIn' | 'check'
+export interface TorrentSearchQuery {
+  query: string
+  offset?: number
+}
+/** What the site browser last saw. `checking` is only ever set by TorrentFlow itself. */
+export type TorrentSiteState = 'checking' | 'signed-in' | 'signed-out' | 'challenge' | 'unknown'
+/** Field diagnostic of a classified page: which markers matched. No query text, no page content. */
+export interface TorrentSiteDiag {
+  marks: Record<string, boolean>
+  path: string
+  title: string
+}
+/** `data` of a `verify` result. */
+export interface TorrentVerifyData {
+  connected: boolean
+  state: TorrentSiteState
+  diag?: TorrentSiteDiag
+}
+/** `data` of a `connect` result. Older site browsers answer `{ connected }` only. */
+export interface TorrentConnectData {
+  connected: boolean
+  state?: TorrentSiteState
+  /** Hosts of navigations the sheet refused. */
+  blocked?: string[]
+}
+/** `data` of a `searches` result: one entry per query, in order. */
+export interface TorrentSearchesData {
+  results: Array<
+    { ok: true; data: TorrentSearch } | { ok: false; error: string; diag?: TorrentSiteDiag }
+  >
+}
+/** `data` of a `filesMany` result: one entry per release, in order. */
+export interface TorrentFilesManyData {
+  results: Array<
+    | { release: string; ok: true; data: TorrentFiles }
+    | { release: string; ok: false; error: string }
+  >
+}
 export interface TorrentRelease {
   id: string
   title: string
@@ -87,28 +134,55 @@ export function hasRuTrackerSession(
   )
 }
 
+const releaseId = /^[1-9][0-9]{0,11}$/
+const validOffset = (offset: unknown): boolean =>
+  offset === undefined || (Number.isInteger(offset) && Number(offset) >= 0 && Number(offset) <= 10000)
+const validQuery = (query: unknown): boolean =>
+  typeof query === 'string' && query.trim().length > 0 && query.length <= 200
+
 export function validTorrentRequest(input: unknown): input is TorrentRequest {
   if (!input || typeof input !== 'object') return false
   const r = input as Record<string, unknown>
   if (typeof r.op !== 'string') return false
-  if (
-    ['account', 'connect', 'logout', 'status', 'queue', 'pause', 'resume', 'cancel'].includes(r.op)
-  )
+  if (['account', 'logout', 'status', 'queue', 'pause', 'resume', 'cancel'].includes(r.op))
     return true
+  if (r.op === 'connect')
+    return (
+      (r.purpose === undefined || r.purpose === 'signIn' || r.purpose === 'check') &&
+      (r.title === undefined || (typeof r.title === 'string' && r.title.length <= 80))
+    )
+  if (r.op === 'verify') return r.quiet === undefined || typeof r.quiet === 'boolean'
   if (r.op === 'consume' && r.release === undefined && r.index === undefined) return true
   if (r.op === 'search')
     return (
       (r.mode === undefined || r.mode === 'release' || r.mode === 'filename') &&
-      typeof r.query === 'string' &&
-      r.query.trim().length > 0 &&
-      r.query.length <= 200 &&
-      (r.offset === undefined ||
-        (Number.isInteger(r.offset) && Number(r.offset) >= 0 && Number(r.offset) <= 10000))
+      validQuery(r.query) &&
+      validOffset(r.offset)
+    )
+  if (r.op === 'searches')
+    return (
+      Array.isArray(r.queries) &&
+      r.queries.length >= 1 &&
+      r.queries.length <= 3 &&
+      r.queries.every(
+        (q: unknown) =>
+          !!q &&
+          typeof q === 'object' &&
+          validQuery((q as Record<string, unknown>).query) &&
+          validOffset((q as Record<string, unknown>).offset)
+      )
+    )
+  if (r.op === 'filesMany')
+    return (
+      Array.isArray(r.releases) &&
+      r.releases.length >= 1 &&
+      r.releases.length <= 10 &&
+      r.releases.every((id: unknown) => typeof id === 'string' && releaseId.test(id))
     )
   if (r.op === 'files' || r.op === 'start' || r.op === 'remove' || r.op === 'consume')
     return (
       typeof r.release === 'string' &&
-      /^[1-9][0-9]{0,11}$/.test(r.release) &&
+      releaseId.test(r.release) &&
       (r.op === 'files' ||
         (Number.isInteger(r.index) && Number(r.index) >= 0 && Number(r.index) < 25000))
     )
@@ -130,18 +204,90 @@ export function ruTrackerSearchURL(query: string, offset = 0): string {
   }
   return RUTRACKER_ORIGIN + '/forum/tracker.php?nm=' + encoded + '&o=10&s=2&start=' + offset
 }
-// Runs only inside the site browser, where HTML entities, character encoding
-// and table recovery are handled by the browser's actual DOM parser.
-export const RUTRACKER_ACCOUNT_SCRIPT = 'Boolean(document.querySelector("#logged-in-username"))'
-export const RUTRACKER_SEARCH_SCRIPT = `(()=>{
- if(!document.querySelector('#logged-in-username'))return JSON.stringify({ok:false,error:'Your RuTracker session has expired. Sign in again.'});
- const table=document.querySelector('#tor-tbl');
- if(!table&&!/не найден|нет подходящ/i.test(document.body.textContent))return JSON.stringify({ok:false,error:'RuTracker returned an unfamiliar search page. Try again later.'});
- const seen=new Set();const releases=[];
- for(const row of document.querySelectorAll('#tor-tbl tbody tr')){
+/**
+ * The page every recovery navigation, check and verify uses. Cloudflare
+ * challenges login.php, tracker.php, viewtopic.php and dl.php for a client
+ * without `cf_clearance` and never challenges index.php, so only a gated page
+ * can earn the clearance, and only a gated page can say searches will work.
+ * Bare tracker.php: no query, the one gated page that also tells the session.
+ */
+export const RUTRACKER_GATE_URL = 'https://rutracker.org/forum/tracker.php'
+/** The navigable paths measured as challenged for a guest. A settled page on one of them proves Cloudflare was passed. */
+export const RUTRACKER_GATED_PATHS: readonly string[] = [
+  '/forum/tracker.php',
+  '/forum/login.php',
+  '/forum/viewtopic.php'
+]
+// ── The scripts that run inside the site browsers ─────────────────────────────
+// They run only there, where HTML entities, character encoding and table
+// recovery are handled by the browser's actual DOM parser. Native code owns no
+// error text: every message below is a literal here, and tests/unit/
+// torrent-i18n pins each entry of the error table to one of them.
+
+/** Raised by the scripts for a person to read; the error table translates them. */
+export const RUTRACKER_EXPIRED_MESSAGE = 'Your RuTracker session has expired. Sign in again.'
+export const RUTRACKER_CHALLENGE_MESSAGE =
+  'RuTracker is checking the browser. Open the check to continue.'
+const REDIRECTED = 'RuTracker redirected to another site.'
+const UNFAMILIAR_SEARCH = 'RuTracker returned an unfamiliar search page. Try again later.'
+const PAGE_FOR_TORRENT = 'RuTracker returned a page instead of the torrent file. Try again later.'
+const TOO_LARGE = 'RuTracker returned an unexpectedly large torrent file.'
+const UNREACHABLE = 'Could not reach RuTracker. Check your connection and try again.'
+
+/**
+ * While the answer is not final a navigation script returns one of these two
+ * exact strings and the native side polls again. Each is a valid failed
+ * TorrentResult, so a native side that gives up simply resolves the last one.
+ */
+export const RUTRACKER_WAIT_LOADING = `{"ok":false,"wait":"loading","error":${JSON.stringify(UNREACHABLE)}}`
+export const RUTRACKER_WAIT_CHALLENGE = `{"ok":false,"wait":"challenge","error":${JSON.stringify(RUTRACKER_CHALLENGE_MESSAGE)}}`
+
+const js = (value: string): string => JSON.stringify(value)
+
+/**
+ * Names every script shares. A "decision" is a fact about the session, not about
+ * one release: it settles a whole request.
+ */
+const SCRIPT_PRELUDE = `const szO=${js(RUTRACKER_ORIGIN)},szWL=${js(RUTRACKER_WAIT_LOADING)},szWC=${js(RUTRACKER_WAIT_CHALLENGE)};
+const szErr=m=>JSON.stringify({ok:false,error:m});
+const szDecide=k=>k==='challenge'?szWC:szErr(k==='expired'?${js(RUTRACKER_EXPIRED_MESSAGE)}:${js(REDIRECTED)});
+const szDiag=c=>({marks:c.marks,path:c.path,title:c.title});`
+
+/**
+ * Says what a page is. `d` is the document to look at: the live `document` of a
+ * navigated page, or one built with DOMParser from a fetched page (then `url` is
+ * the address it was fetched from, `cfOpt` is a text test for `_cf_chl_opt`, and
+ * `stale`/`loading` are false). Returns { state, marks, path, title }. A
+ * `/cdn-cgi/challenge-platform/` script is deliberately not a challenge marker:
+ * Cloudflare injects those into normal pages too. The title is cut to 60
+ * characters; nothing here holds query text or page content.
+ */
+export const RUTRACKER_CLASSIFY = String.raw`function szClassify(d,url){
+ const parsed=typeof url==='string',q=s=>!!d.querySelector(s);
+ const marks={
+  user:q('#logged-in-username'),
+  logout:q('a[href*="logout"],[onclick*="logout"],input[name="logout"]'),
+  login:q('input[name="login_username"],#top-login-uname,#login-form-quick,input[name="login_password"]'),
+  cfForm:q('#challenge-form,#challenge-running,#cf-challenge-running,#challenge-stage,#challenge-error-text'),
+  cfOpt:(!parsed&&typeof window._cf_chl_opt!=='undefined')||Array.from(d.querySelectorAll('script')).some(s=>/_cf_chl_opt/.test(s.textContent||'')),
+  cfFrame:q('iframe[src*="challenges.cloudflare.com"],.cf-turnstile'),
+  table:q('#tor-tbl'),
+  stale:!parsed&&!!window.__szStale,
+  loading:!parsed&&(d.readyState==='loading'||!!window.__szStale)};
+ const state=(marks.user||(marks.logout&&!marks.login))?'signed-in'
+  :marks.login?'signed-out'
+  :(marks.cfForm||marks.cfOpt||(marks.cfFrame&&!marks.table))?'challenge'
+  :'unknown';
+ let path='';try{path=new URL(parsed?url:location.href).pathname}catch(e){}
+ return {state,marks,path,title:String(d.title||'').slice(0,60)}}`
+
+/** The search-table reader, on a document and the address it came from. The offset and the base for relative links come from that address, never from `location`: a fetched page is not the page the browser holds. */
+const RUTRACKER_PARSE_RESULTS = `function szParseResults(d,url){
+ const seen=new Set(),releases=[];
+ for(const row of d.querySelectorAll('#tor-tbl tbody tr')){
   const title=row.querySelector('a.tLink'),download=row.querySelector('a.tr-dl');
   if(!title||!download)continue;
-  const id=new URL(title.getAttribute('href'),location.href).searchParams.get('t');
+  const id=new URL(title.getAttribute('href'),url).searchParams.get('t');
   if(!/^[1-9][0-9]{0,11}$/.test(id||'')||seen.has(id))continue;
   const seed=row.querySelector('td.seedmed b')||row.querySelector('td:nth-child(7) b');
   const size=row.querySelector('td.tor-size');
@@ -150,31 +296,200 @@ export const RUTRACKER_SEARCH_SCRIPT = `(()=>{
   seen.add(id);
  }
  releases.sort((a,b)=>b.seeders-a.seeders);
- const offset=Number(new URL(location.href).searchParams.get('start'))||0;
- const hasMore=Array.from(document.querySelectorAll('a[href*="start="]')).some(a=>{
-  try{const url=new URL(a.getAttribute('href'),location.href);return url.pathname.endsWith('/tracker.php')&&Number(url.searchParams.get('start'))>offset}catch{return false}
+ const offset=Number(new URL(url).searchParams.get('start'))||0;
+ const hasMore=Array.from(d.querySelectorAll('a[href*="start="]')).some(a=>{
+  try{const u=new URL(a.getAttribute('href'),url);return u.pathname.endsWith('/tracker.php')&&Number(u.searchParams.get('start'))>offset}catch(e){return false}
  });
- return JSON.stringify({ok:true,data:{releases,nextOffset:offset+50,hasMore}});
-})()`
+ return {releases,nextOffset:offset+50,hasMore}}`
 
-/** Body for WKWebView.callAsyncJavaScript or an async browser function.
- * "topic" is supplied by trusted native code after release-ID validation. */
-export const RUTRACKER_METADATA_BODY = `
- const response=await fetch('/forum/dl.php?t='+topic,{credentials:'same-origin'});
- if(!response.ok)throw new Error('RuTracker did not return the torrent file. Sign in again or try later.');
- if(new URL(response.url).origin!=='https://rutracker.org')throw new Error('RuTracker redirected to another site.');
- if(!response.body)throw new Error('RuTracker returned an empty torrent file.');
- const reader=response.body.getReader(),chunks=[];let size=0;
- try{for(;;){const next=await reader.read();if(next.done)break;size+=next.value.length;
-  if(size>16777216)throw new Error('RuTracker returned an unexpectedly large torrent file.');
-  chunks.push(next.value);
- }}finally{reader.cancel().catch(()=>{});}
- const bytes=new Uint8Array(size);let offset=0;for(const chunk of chunks){bytes.set(chunk,offset);offset+=chunk.length;}
- if(bytes[0]!==100)throw new Error('Your RuTracker session may have expired. Sign in again.');
- let binary='';for(let i=0;i<bytes.length;i+=8192)binary+=String.fromCharCode.apply(null,bytes.subarray(i,i+8192));
- return btoa(binary);
-`
+/** What a classified tracker.php page means. A decision settles the request; an item is that query's answer. */
+const RUTRACKER_JUDGE_SEARCH = `function szJudgeSearch(d,url,c){
+ if(c.state==='challenge')return {decide:'challenge'};
+ if(c.state==='signed-out')return {decide:'expired'};
+ const text=d.body?d.body.textContent:'';
+ if(c.marks.table||(c.state==='signed-in'&&/не найден|нет подходящ/i.test(text)))return {item:{ok:true,data:szParseResults(d,url)}};
+ return {item:{ok:false,error:${js(UNFAMILIAR_SEARCH)},diag:szDiag(c)}}}`
 
+/** The guard of every navigation script: a stamped document is the previous page, and another origin is not RuTracker. */
+const NAVIGATION_GUARD = `if(window.__szStale)return szWL;
+ if(location.origin!==szO)return szErr(${js(REDIRECTED)});`
+
+/** Fetching from the page the browser holds: bytes with a size cap and a 45 s limit, decoded as the site's charset. */
+const RUTRACKER_FETCH = String.raw`let szTotal=0;
+async function szGet(u,limit){
+ const ctl=new AbortController(),timer=setTimeout(()=>ctl.abort(),45000);
+ try{
+  const response=await fetch(u,{credentials:'same-origin',signal:ctl.signal});
+  const drop=()=>{try{if(response.body)response.body.cancel().catch(()=>{})}catch(e){}};
+  if(new URL(response.url||u).origin!==szO){drop();return {decide:'redirect'}}
+  if(response.headers.get('cf-mitigated')==='challenge'){drop();return {decide:'challenge'}}
+  const chunks=[];let size=0;
+  if(response.body){const reader=response.body.getReader();
+   try{for(;;){const next=await reader.read();if(next.done)break;size+=next.value.length;
+    if(size>limit)throw new Error(${js(TOO_LARGE)});
+    chunks.push(next.value);
+   }}finally{reader.cancel().catch(()=>{});}}
+  const bytes=new Uint8Array(size);let at=0;for(const chunk of chunks){bytes.set(chunk,at);at+=chunk.length;}
+  return {response,bytes}
+ }catch(e){return {error:e&&e.message===${js(TOO_LARGE)}?${js(TOO_LARGE)}:${js(UNREACHABLE)}}}
+ finally{clearTimeout(timer)}}
+function szDoc(response,bytes,u){
+ const m=/charset=["']?([^;"'\s]+)/i.exec(response.headers.get('content-type')||'');
+ let dec;try{dec=new TextDecoder(m?m[1]:'windows-1251')}catch(e){dec=new TextDecoder('windows-1251')}
+ const url=response.url||u,d=new DOMParser().parseFromString(dec.decode(bytes),'text/html');
+ return {d,url,c:szClassify(d,url)}}
+function szB64(bytes){let b='';for(let i=0;i<bytes.length;i+=8192)b+=String.fromCharCode.apply(null,bytes.subarray(i,i+8192));return btoa(b)}
+async function szSearchOne(u){
+ const r=await szGet(u,16777216);
+ if(r.decide)return r;
+ if(r.error)return {item:{ok:false,error:r.error}};
+ const p=szDoc(r.response,r.bytes,u);
+ return szJudgeSearch(p.d,p.url,p.c)}
+async function szFileOne(topic){
+ const u=szO+'/forum/dl.php?t='+topic;
+ const r=await szGet(u,16777216);
+ if(r.decide)return r;
+ if(r.error)return {item:{topic,error:r.error}};
+ if(r.response.ok&&r.bytes[0]===100){
+  szTotal+=r.bytes.length;
+  return szTotal>33554432?{item:{topic,error:${js(TOO_LARGE)}}}:{item:{topic,b64:szB64(r.bytes)}}}
+ const p=szDoc(r.response,r.bytes,u);
+ if(p.c.state==='challenge')return {decide:'challenge'};
+ if(p.c.state==='signed-out')return {decide:'expired'};
+ return {item:{topic,error:${js(PAGE_FOR_TORRENT)}}}}
+const szAllUnreachable=items=>items.every(x=>x.error===${js(UNREACHABLE)});`
+
+const bundle = (...parts: string[]): string => parts.join('\n')
+
+// ── Evaluated on a navigated page ─────────────────────────────────────────────
+export const RUTRACKER_ACCOUNT_SCRIPT = 'Boolean(document.querySelector("#logged-in-username"))'
+
+/**
+ * For the sign-in and check sheet: the classification of whatever page it shows,
+ * stale or not (`marks.stale`), plus `passed`. `passed` is true when the page is
+ * signed in or signed out, is neither loading nor stale, and sits on one of
+ * RUTRACKER_GATED_PATHS: a page Cloudflare gates, so it was passed to get there.
+ * A signed-in index.php is not that proof, and only the check sheet asks for it.
+ */
+export const RUTRACKER_PAGE_SCRIPT = `(()=>{
+${RUTRACKER_CLASSIFY}
+const c=szClassify(document);
+c.passed=(c.state==='signed-in'||c.state==='signed-out')&&!c.marks.loading&&!c.marks.stale&&${JSON.stringify(RUTRACKER_GATED_PATHS)}.includes(c.path);
+return JSON.stringify(c)})()`
+
+/**
+ * What a navigation script answers, after the guard: a challenge waits, a page
+ * still loading and not signed in waits, anything else is the session's state.
+ * `settledSignedOut` is spliced in before that state is returned.
+ */
+const navigatedAnswer = (settledSignedOut: string): string => `(()=>{
+${bundle(SCRIPT_PRELUDE, RUTRACKER_CLASSIFY)}
+${NAVIGATION_GUARD}
+const c=szClassify(document);
+if(c.state==='challenge')return szWC;
+if(c.marks.loading&&c.state!=='signed-in')return szWL;${settledSignedOut}
+return JSON.stringify({ok:true,data:{connected:c.state==='signed-in',state:c.state,diag:szDiag(c)}})})()`
+
+/**
+ * After a navigation to the gate (RUTRACKER_GATE_URL): a challenge waits, a page
+ * still loading and not signed in waits, anything else is the session's state.
+ * The answer to `verify` when a navigation was needed.
+ */
+export const RUTRACKER_ANCHOR_SCRIPT = navigatedAnswer('')
+
+/**
+ * The anchor script for every request that is not `verify`: the same, except
+ * that a settled signed-out page answers the expired failure at once, so no body
+ * runs and no native side owns the text.
+ */
+export const RUTRACKER_GATE_SCRIPT = navigatedAnswer(`\nif(c.state==='signed-out')return szDecide('expired');`)
+
+/** "ok" when the page the browser holds may be fetched from without navigating: on RuTracker, not stamped stale, not a challenge. Anything else: "no". */
+export const RUTRACKER_HELD_SCRIPT = `(()=>{
+${bundle(SCRIPT_PRELUDE, RUTRACKER_CLASSIFY)}
+try{
+ if(window.__szStale||location.origin!==szO)return 'no';
+ return szClassify(document).state==='challenge'?'no':'ok'
+}catch(e){return 'no'}})()`
+
+/** The title-search table on a navigated tracker.php page. Kept for site browsers that still navigate to it. */
+export const RUTRACKER_SEARCH_SCRIPT = `(()=>{
+${bundle(SCRIPT_PRELUDE, RUTRACKER_CLASSIFY, RUTRACKER_PARSE_RESULTS, RUTRACKER_JUDGE_SEARCH)}
+${NAVIGATION_GUARD}
+const c=szClassify(document);
+if(c.marks.loading&&c.state!=='challenge'&&c.state!=='signed-out')return szWL;
+const j=szJudgeSearch(document,location.href,c);
+return j.decide?szDecide(j.decide):JSON.stringify(j.item)})()`
+
+// ── Async bodies that fetch from the page the browser holds ───────────────────
+// Body for WKWebView.callAsyncJavaScript or an async browser function. The
+// argument is supplied by trusted native code after validation.
+
+/** Argument `urls` (1 to 3 tracker.php addresses). Returns `{"ok":true,"data":{"results":[…]}}`, one entry per URL, or a decision or failure for the whole request. */
+export const RUTRACKER_SEARCHES_BODY = bundle(
+  SCRIPT_PRELUDE,
+  RUTRACKER_CLASSIFY,
+  RUTRACKER_PARSE_RESULTS,
+  RUTRACKER_JUDGE_SEARCH,
+  RUTRACKER_FETCH,
+  `const items=await Promise.all(urls.map(szSearchOne));
+const decided=items.find(x=>x.decide);
+if(decided)return szDecide(decided.decide);
+const results=items.map(x=>x.item);
+if(szAllUnreachable(results))return szErr(${js(UNREACHABLE)});
+return JSON.stringify({ok:true,data:{results}});`
+)
+
+/** Argument `topics` (1 to 10 release ids), at most 5 fetched at a time. Returns `{"ok":true,"data":{"results":[{topic,b64}|{topic,error}]}}`, or a decision or failure for the whole request. */
+export const RUTRACKER_FILES_BODY = bundle(
+  SCRIPT_PRELUDE,
+  RUTRACKER_CLASSIFY,
+  RUTRACKER_FETCH,
+  `const items=new Array(topics.length);let at=0,stop=false;
+const lane=async()=>{while(!stop&&at<topics.length){const i=at++;const r=await szFileOne(String(topics[i]));items[i]=r;if(r.decide)stop=true}};
+await Promise.all(Array.from({length:Math.min(5,topics.length)},lane));
+const decided=items.find(x=>x&&x.decide);
+if(decided)return szDecide(decided.decide);
+const results=items.map(x=>x.item);
+if(szAllUnreachable(results))return szErr(${js(UNREACHABLE)});
+return JSON.stringify({ok:true,data:{results}});`
+)
+
+/**
+ * Fetches the gate and says what state the session is in: the same answer as the
+ * anchor script. A green answer therefore means both the session and the
+ * clearance are good, which is what a search needs.
+ */
+export const RUTRACKER_VERIFY_BODY = bundle(
+  SCRIPT_PRELUDE,
+  RUTRACKER_CLASSIFY,
+  RUTRACKER_FETCH,
+  `const szG=${js(RUTRACKER_GATE_URL)};
+const r=await szGet(szG,16777216);
+if(r.decide)return szDecide(r.decide);
+if(r.error)return szErr(r.error);
+const p=szDoc(r.response,r.bytes,szG);
+if(p.c.state==='challenge')return szWC;
+return JSON.stringify({ok:true,data:{connected:p.c.state==='signed-in',state:p.c.state,diag:szDiag(p.c)}});`
+)
+
+/**
+ * One release's torrent as base64, or a thrown error: the contract of site
+ * browsers that fetch one file at a time. "topic" is supplied by trusted native
+ * code after release-ID validation. A challenge and an expired session are
+ * thrown with their exact table messages.
+ */
+export const RUTRACKER_METADATA_BODY = bundle(
+  SCRIPT_PRELUDE,
+  RUTRACKER_CLASSIFY,
+  RUTRACKER_FETCH,
+  `const r=await szFileOne(topic);
+if(r.decide)throw new Error(r.decide==='challenge'?${js(RUTRACKER_CHALLENGE_MESSAGE)}:r.decide==='expired'?${js(RUTRACKER_EXPIRED_MESSAGE)}:${js(REDIRECTED)});
+if(r.item.error)throw new Error(r.item.error);
+return r.item.b64;`
+)
+
+const RELEASE_CHANGED = 'This release changed. Search for the song again before downloading.'
 export type TorrentFormat = 'mp3' | 'all'
 export interface TorrentViewState {
   searchKind: 'song' | 'release'
@@ -185,6 +500,8 @@ export interface TorrentViewState {
   format: TorrentFormat
   view: 'account' | 'search' | 'files' | 'download'
   connected: boolean
+  /** What the site browser last saw. Cookies say `connected`; this says whether a page proved it. */
+  site: TorrentSiteState
   mode: 'release' | 'filename'
   coverage: TorrentCoverage | null
   queue: TorrentQueue
@@ -207,6 +524,7 @@ export class TorrentFlow {
   private generation = 0
   private disposed = false
   private polling = false
+  private verifying = 0
   private timer: ReturnType<typeof setInterval> | null = null
   state: TorrentViewState = {
     view: 'search',
@@ -217,6 +535,7 @@ export class TorrentFlow {
     songProgress: null,
     format: 'all',
     connected: false,
+    site: 'unknown',
     mode: 'release',
     coverage: null,
     queue: { paused: false, downloads: [] },
@@ -326,21 +645,92 @@ export class TorrentFlow {
         })
     }
   }
-  connect = (): Promise<void> =>
+  /**
+   * Opens the site browser's sheet. `signIn` (the default) shows the sign-in page;
+   * `check` shows the check RuTracker asked for. A check that ends on a challenge
+   * or an unconfirmed page leaves `connected` as it was.
+   */
+  connect = (purpose?: TorrentConnectPurpose, title?: string): Promise<void> =>
     this.run(async () => {
-      const account = await this.call<{ connected: boolean }>({
-        op: 'connect'
-      })
+      // A press handler may hand this its event: only the two purposes and a text title go out.
+      const request: TorrentRequest = {
+        op: 'connect',
+        ...(purpose === 'signIn' || purpose === 'check' ? { purpose } : {}),
+        ...(typeof title === 'string' && title ? { title: title.slice(0, 80) } : {})
+      }
+      const account = await this.call<TorrentConnectData>(request)
+      const unsure = account.state === 'challenge' || account.state === 'unknown'
+      const connected = unsure ? this.state.connected : account.connected
+      const site: TorrentSiteState =
+        account.state && account.state !== 'checking'
+          ? account.state
+          : account.connected
+            ? 'signed-in'
+            : this.state.site
+      this.verifying++
       return {
-        connected: account.connected,
-        view: this.state.job ? 'download' : account.connected ? 'search' : 'account'
+        connected,
+        site,
+        view: this.state.job ? 'download' : connected ? 'search' : 'account'
       }
     })
   logout = (): Promise<void> =>
     this.run(async () => {
       await this.call({ op: 'logout' })
-      return { connected: false, view: 'account', releases: [] }
+      this.verifying++
+      return { connected: false, site: 'signed-out', view: 'account', releases: [] }
     })
+  /**
+   * Asks the site, with one real request, what state the session is in. It owns
+   * its own token and never takes the busy lock, so it can run beside a search.
+   * A quiet check never moves the dot to "checking" and never downgrades a
+   * proven session to "unknown".
+   */
+  verify = async (quiet = false): Promise<void> => {
+    if (this.disposed) return
+    const token = ++this.verifying
+    if (!quiet && this.state.site === 'unknown') this.update({ site: 'checking' })
+    const current = (): boolean => token === this.verifying && !this.disposed
+    const unconfirmed = (): void => {
+      if (!quiet || this.state.site === 'checking') this.update({ site: 'unknown' })
+    }
+    try {
+      const result = await this.call<TorrentVerifyData>({
+        op: 'verify',
+        ...(quiet ? { quiet: true } : {})
+      })
+      if (!current()) return
+      if (result.state === 'signed-in') this.update({ site: 'signed-in', connected: true })
+      else if (result.state === 'signed-out') this.signedOut()
+      else if (result.state === 'challenge')
+        this.update({ site: 'challenge', error: RUTRACKER_CHALLENGE_MESSAGE })
+      else unconfirmed()
+    } catch (error) {
+      if (!current()) return
+      const message = String(error instanceof Error ? error.message : error)
+      if (message === RUTRACKER_CHALLENGE_MESSAGE)
+        this.update({ site: 'challenge', error: RUTRACKER_CHALLENGE_MESSAGE })
+      else if (message === RUTRACKER_EXPIRED_MESSAGE) this.signedOut()
+      else unconfirmed()
+    }
+  }
+  private signedOut(): void {
+    this.update({
+      site: 'signed-out',
+      connected: false,
+      view: this.state.view === 'search' ? 'account' : this.state.view
+    })
+  }
+  /** A request that succeeded proves the session more recently than any check still in flight. */
+  markSite = (site: TorrentSiteState): void => {
+    this.verifying++
+    this.update({ site })
+  }
+  /** The state a request that read the site successfully leaves behind. */
+  private proved(): Pick<TorrentViewState, 'site'> {
+    this.verifying++
+    return { site: 'signed-in' }
+  }
   setSearchKind = (searchKind: 'song' | 'release'): void => {
     if (!this.state.busy && searchKind !== this.state.searchKind)
       this.update({
@@ -375,7 +765,7 @@ export class TorrentFlow {
         if (this.finder === current && !this.disposed)
           this.update({ songMatches: result.matches, songProgress: result.progress })
       })
-      return { songMatches: result.matches, songProgress: result.progress, view: 'search' }
+      return { songMatches: result.matches, songProgress: result.progress, view: 'search', ...this.proved() }
     })
   cancelSongSearch = (): void => {
     this.finder?.cancel()
@@ -393,15 +783,63 @@ export class TorrentFlow {
           file.size === match.file.size
       )
       if (!file)
-        throw new Error('This release changed. Search for the song again before downloading.')
+        throw new Error(RELEASE_CHANGED)
       const job = await this.call<TorrentJob>({
         op: 'start',
         release: match.release.id,
         index: file.index
       })
       const queue = await this.call<TorrentQueue>({ op: 'queue' })
-      return { job, queue, view: 'download' }
+      return { job, queue, view: 'download', ...this.proved() }
     })
+  /**
+   * Adds one found file to the queue without the busy lock, so polling, Pause,
+   * Remove and other adds stay live while a search runs. The engine stored the
+   * release's torrent when its file list was read, so `start` makes no site
+   * request. A remembered index must still be the same song: the entry the
+   * engine queued is read back from the queue and compared with the file list the
+   * match came from, and an entry that differs is removed again.
+   *
+   * The entry is looked up in the queue, not taken from `start`'s answer: that
+   * answer is the engine's current job, which is another download whenever one is
+   * already running, and removing it would cancel the wrong song.
+   */
+  addMatch = async (match: { release: TorrentRelease; file: TorrentFile }): Promise<boolean> => {
+    if (this.disposed) return false
+    try {
+      let job = await this.call<TorrentJob | null>({
+        op: 'start',
+        release: match.release.id,
+        index: match.file.index
+      })
+      let queue = await this.call<TorrentQueue | null>({ op: 'queue' })
+      const added = queue?.downloads.find(
+        (entry) => entry.release === match.release.id && entry.index === match.file.index
+      )
+      const changed = !added || added.name !== match.file.name || added.size !== match.file.size
+      if (added && changed) {
+        job = await this.call<TorrentJob | null>({
+          op: 'remove',
+          release: added.release,
+          index: added.index
+        })
+        queue = await this.call<TorrentQueue | null>({ op: 'queue' })
+      }
+      this.update({
+        job,
+        ...(queue ? { queue } : {}),
+        ...(changed ? { error: RELEASE_CHANGED } : {})
+      })
+      return !changed
+    } catch (error) {
+      this.update({ error: String(error instanceof Error ? error.message : error) })
+      return false
+    }
+  }
+  /** Opens the file picker from a file list the caller already holds: no site request. */
+  openListing = (release: TorrentRelease, listing: TorrentFiles): void => {
+    this.update({ release, listing, selected: null, view: 'files' })
+  }
   search = (query: string, more = false): Promise<void> =>
     this.run(async () => {
       if (this.state.format === 'mp3' && query.trim().length > 195)
@@ -426,7 +864,9 @@ export class TorrentFlow {
         listing: null,
         selected: null,
         nextOffset: result.nextOffset,
-        hasMore: result.hasMore
+        hasMore: result.hasMore,
+        // the filename index is not RuTracker: only a release search reads the site
+        ...(this.state.mode === 'filename' ? {} : this.proved())
       }
     })
   choose = (release: TorrentRelease): Promise<void> =>
@@ -443,7 +883,7 @@ export class TorrentFlow {
         throw new Error(
           'This release has no MP3 files. Choose another release or switch to All formats.'
         )
-      return { release, listing: { ...listing, files }, selected: null, view: 'files' }
+      return { release, listing: { ...listing, files }, selected: null, view: 'files', ...this.proved() }
     })
   browse = (): void => {
     if (!this.state.busy)

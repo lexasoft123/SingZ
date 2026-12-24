@@ -16,7 +16,7 @@ export const torrent: Translation<typeof en> = {
 
   // ── RuTracker account ──
   'torrent.account.connectedTitle': "Nakakonekta sa RuTracker",
-  'torrent.account.connectedBody': "Maghanap at mag-download gaya ng dati. Kung sabihin ng RuTracker na nag-expire na ang iyong session, mag-sign in ulit; mag-sign out para magpalit ng account.",
+  'torrent.account.connectedBody': "Maghanap at mag-download gaya ng dati. Mag-sign out para magpalit ng account.",
   'torrent.account.signInTitle': "Mag-sign in sa RuTracker",
   'torrent.account.signInBody': "Binubuksan ng SingZ ang website ng RuTracker sa sarili nitong window. Mag-sign in doon, kasama ang anumang pagsusuring hihingin nito. Nasa site lang ang iyong password.",
   'torrent.account.notFinished': "Hindi natapos ang pag-sign in. Subukan ulit kapag handa ka na.",
@@ -24,6 +24,11 @@ export const torrent: Translation<typeof en> = {
   'torrent.account.signInAgain': "Mag-sign in ulit",
   'torrent.account.back': "Bumalik sa paghahanap",
   'torrent.account.signOut': "Mag-sign out",
+  'torrent.account.openCheck': "Buksan ang pagsusuri",
+  'torrent.account.checkTitle': "Pagsusuri ng RuTracker",
+  'torrent.account.checkNotFinished': "Hindi natapos ang pagsusuri. Buksan ulit kapag handa ka na.",
+  'torrent.account.unconfirmedTitle': "Hindi nakumpirma ang session sa RuTracker",
+  'torrent.account.unconfirmedBody': "Hindi makumpirma ng SingZ ang session ngayon. Gumagana pa rin ang paghahanap kung naka-sign in ka.",
 
   // ── the two switches above every search ──
   'torrent.search.kindLabel': "Uri ng paghahanap",
@@ -110,6 +115,7 @@ export const torrent: Translation<typeof en> = {
 
   // ── what went wrong, in words ──
   'torrent.error.sessionExpired': "Nag-expire na ang iyong session sa RuTracker. Mag-sign in ulit para magpatuloy sa pag-download.",
+  'torrent.error.challenge': "Gustong tiyakin ng RuTracker na ikaw iyan bago ito sumagot.",
   'torrent.error.unfamiliarPage': "Nagbalik ang RuTracker ng page na hindi nakikilala ng SingZ. Subukan ulit mamaya.",
   'torrent.error.unreachable': "Hindi maabot ang RuTracker. Suriin ang iyong koneksyon at subukan ulit.",
   'torrent.error.redirected': "Nag-redirect ang RuTracker sa ibang site, kaya itinigil ang request.",

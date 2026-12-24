@@ -32,7 +32,7 @@ const inheritedOverrides = [
   'SINGZ_BOX_PLATFORM_SOCKET', 'SINGZ_MODELS_DIR', 'SINGZ_PACK_DIR', 'SINGZ_PROJECTS_ROOT',
   'SINGZ_CAPTURE_ADDON', 'SINGZ_GDRIVE_CONFIG', 'SINGZ_E2E_HOOKS', 'SINGZ_E2E_OZONE',
   'SINGZ_E2E_X11_SMOKE', 'SINGZ_BOX_AUDIO_HOST_EXECUTABLE', 'ELECTRON_RUN_AS_NODE',
-  'E2E_PACKAGED', 'SINGZ_E2E_PACKAGED', 'SINGZ_E2E_HIDDEN'
+  'E2E_PACKAGED', 'SINGZ_E2E_PACKAGED', 'SINGZ_E2E_HIDDEN', 'SINGZ_E2E_PRIVATE_DISPLAY'
 ]
 
 function launchEnvironment() {
@@ -47,6 +47,7 @@ function launchEnvironment() {
     SINGZ_NO_SYSTEM_ENGINES: '1'
   }
   for (const key of inheritedOverrides) delete env[key]
+  env.SINGZ_E2E_HIDDEN = '1'
   delete env.SINGZ_LANG
   return env
 }
@@ -83,11 +84,13 @@ async function identity(expected) {
       packaged: app.isPackaged,
       argv: process.argv,
       metadata,
-      remainingOverrides: keys.filter(key => key !== 'SINGZ_SURFACE' && process.env[key] !== undefined)
+      remainingOverrides: keys.filter(key => key !== 'SINGZ_SURFACE' && key !== 'SINGZ_E2E_HIDDEN' && process.env[key] !== undefined),
+      hiddenTest: process.env.SINGZ_E2E_HIDDEN
     }
   }, inheritedOverrides)
   const runtimeName = value.metadata.productName || value.metadata.name
   assert.equal(value.packaged, true)
+  assert.equal(value.hiddenTest, '1')
   assert.equal(value.metadata.name, expected.packageName)
   assert.equal(value.metadata.singzProduct, expected.product)
   if (expected.name) assert.equal(value.metadata.productName, expected.name)
@@ -167,9 +170,16 @@ async function run() {
     const focus = await page.evaluate(() => document.activeElement?.getAttribute('data-focus'))
     assert.equal(focus, 'journey-network', 'remote ArrowDown must move focus off Audio to Network')
     const window = await app.browserWindow(page)
-    assert.equal(await window.evaluate(browserWindow => browserWindow.isVisible()), true,
-      'the current Box BrowserWindow must be visible before its screenshot')
-    await page.screenshot({ path: path.join(evidence, 'box-settings-remote-focus.png') })
+    assert.equal(await window.evaluate(browserWindow => browserWindow.isVisible()), false,
+      'the isolated Box BrowserWindow stays hidden during automation')
+    // Chromium cannot capture a hidden Linux window. Show it only on an
+    // explicitly private virtual display, then hide it again immediately.
+    assert.equal(process.env.SINGZ_E2E_PRIVATE_DISPLAY, '1', 'screenshot requires a private virtual display')
+    await window.evaluate(browserWindow => browserWindow.showInactive())
+    try {
+      assert.equal(await window.evaluate(browserWindow => browserWindow.isVisible()), true)
+      await page.screenshot({ path: path.join(evidence, 'box-settings-remote-focus.png') })
+    } finally { await window.evaluate(browserWindow => browserWindow.hide()) }
 
     await audio.focus()
     await page.keyboard.press('Enter')

@@ -73,7 +73,7 @@ class Site(http.server.BaseHTTPRequestHandler):
                 query = urllib.parse.parse_qs(url.query).get('nm', [''])[0]
                 fixture.hit(f'search:{query}')
                 if not logged_in or query == 'Expired':
-                    self.send('<h1>Sign in</h1>')
+                    self.send('<h1>Sign in</h1><form id="login-form-quick"><input name="login_username"></form>')
                 elif query == 'Nothing':
                     self.send(f'{account}<p>Ничего не найдено</p>')
                 else:
