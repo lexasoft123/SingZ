@@ -163,6 +163,7 @@ export const native: Translation<typeof en> = {
   "downloads.error.searchStalled": "Hindi nabuksan ng RuTracker ang susunod na pahina. Subukan ulit mamaya.",
   "downloads.error.restarted": "Nag-restart ang katuwang sa pag-download. Ipagpatuloy ang pila kapag handa ka na.",
   "downloads.error.helperTimeout": "Hindi sumagot sa oras ang katuwang sa pag-download. Subukan ulit.",
+  "downloads.error.webview2Missing": "I-install ang Microsoft Edge WebView2 Runtime para maghanap ng mga kanta.",
   "downloads.error.unknown": "Nagkaroon ng problema habang inihahanda ang download.",
   "downloads.error.handover": "Hindi nakopya ang mga kasalukuyang download. I-restart ang SingZ para subukan ulit.",
   "downloads.error.unsupported": "Hindi suportado ang pag-download ng kanta sa platform na ito.",

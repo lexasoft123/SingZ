@@ -50,12 +50,13 @@ fn error(key: &'static str) -> Issue {
 }
 
 fn helpers(config: &std::path::Path) -> Result<TorrentFlow<Helpers>, Issue> {
-    if !cfg!(target_os = "macos") {
+    if !cfg!(any(target_os = "macos", windows)) {
         return Err(error("unsupported"));
     }
     let executable = std::env::current_exe().map_err(|_| error("engineMissing"))?;
-    let engine = executable.with_file_name("singz-gpui-torrent");
-    let site = executable.with_file_name("singz-gpui-site");
+    let suffix = std::env::consts::EXE_SUFFIX;
+    let engine = executable.with_file_name(format!("singz-gpui-torrent{suffix}"));
+    let site = executable.with_file_name(format!("singz-gpui-site{suffix}"));
     if !engine.is_file() || !site.is_file() {
         return Err(error("engineMissing"));
     }

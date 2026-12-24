@@ -405,15 +405,16 @@ def codec_payload(runtime: Path, platform: str) -> tuple[list[tuple[Path, Path, 
 
 def readme(platform: str, architecture: str) -> str:
     system = ('Windows on the recorded architecture, a working graphics driver and system audio devices. '
-              'Adjacent selected DLLs are included; other OS/runtime DLL prerequisites must already be installed.'
+              'Adjacent selected DLLs are included; other OS/runtime DLL prerequisites must already be installed. '
+              'Song search uses Microsoft Edge WebView2 Runtime when the download helpers are included.'
               if platform == 'windows' else
               'Linux on the recorded architecture, a working graphical desktop/graphics driver and audio stack. '
               'System shared libraries (including this build\'s graphics/audio/ONNX dependencies) must already be installed. '
               'Only explicitly staged FFmpeg shared libraries in ffmpeg/ are bundled; other system libraries are not discovered or bundled. ')
     return f'''SingZ native desktop portable preview — {platform} / {architecture}
 
-Launch {'singz-gpui-player.exe' if platform == 'windows' else './singz-gpui-player'} from this directory. Keep all four executables,
-pitch/, training-sounds/ and licenses/ together when moving the folder.
+Launch {'singz-gpui-player.exe' if platform == 'windows' else './singz-gpui-player'} from this directory.
+Keep the entire folder together when moving it.
 No Node/Electron runtime is used. This package does not install services, configure
 the operating system, or change audio devices. Normal application preferences and
 projects use the application's user configuration/data locations, not this folder.
@@ -578,6 +579,17 @@ def assemble(platform: str, runtime: Path, output: Path, *, uikit_dir: Path | No
     for name in FONT_LICENSES:
         selected.append((notices / name, Path('licenses') / name, 'embedded-font-notice', False))
     if platform == 'windows':
+        downloads = ('singz-gpui-torrent.exe', 'singz-gpui-site.exe')
+        download_notices = ('libtorrent.txt', 'boost.txt', 'openssl.txt', 'mozilla-ca.txt',
+                            'webview2-license.txt', 'webview2-notice.txt')
+        download_notice_dir = runtime / 'torrent-notices'
+        if any(os.path.lexists(runtime / name) for name in downloads) or os.path.lexists(download_notice_dir):
+            ordinary(download_notice_dir, True)
+            for name in downloads:
+                selected.append((runtime / name, Path(name), 'native-executable', True))
+            for name in download_notices:
+                relative = Path('torrent-notices') / name
+                selected.append((runtime / relative, relative, 'download-helper-notice', False))
         for path in sorted(runtime.iterdir()):
             if path.suffix.lower() == '.dll':
                 stem = path.name.split('.', 1)[0].upper()

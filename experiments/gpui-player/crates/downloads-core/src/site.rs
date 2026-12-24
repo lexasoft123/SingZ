@@ -433,6 +433,26 @@ impl Drop for SiteClient {
 fn command(executable: &Path, root: &Path) -> Command {
     let mut command = Command::new(executable);
     command.env_clear().arg("--root").arg(root);
+    // The WebView2 child uses Windows' standard system and known-folder
+    // locations even with an explicit browser data directory.
+    #[cfg(windows)]
+    for key in [
+        "SystemRoot",
+        "SystemDrive",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramW6432",
+        "ProgramData",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "TEMP",
+        "TMP",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
     command
 }
 

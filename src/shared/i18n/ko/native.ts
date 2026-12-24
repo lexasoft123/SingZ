@@ -163,6 +163,7 @@ export const native: Translation<typeof en> = {
   "downloads.error.searchStalled": "RuTracker가 다음 페이지를 열지 못했습니다. 나중에 다시 시도하세요.",
   "downloads.error.restarted": "다운로드 도우미가 다시 시작되었습니다. 준비가 되면 대기열을 다시 시작하세요.",
   "downloads.error.helperTimeout": "다운로드 도우미가 제시간에 응답하지 않았습니다. 다시 시도하세요.",
+  "downloads.error.webview2Missing": "곡을 검색하려면 Microsoft Edge WebView2 런타임을 설치하세요.",
   "downloads.error.unknown": "다운로드를 준비하는 중 문제가 발생했습니다.",
   "downloads.error.handover": "기존 다운로드를 복사하지 못했습니다. SingZ를 다시 시작한 뒤 시도하세요.",
   "downloads.error.unsupported": "이 플랫폼은 곡 다운로드를 지원하지 않습니다.",

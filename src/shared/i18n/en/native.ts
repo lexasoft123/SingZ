@@ -163,6 +163,7 @@ export const native = {
   "downloads.error.searchStalled": "RuTracker did not advance to the next page. Try again later.",
   "downloads.error.restarted": "The download helper restarted. Resume the queue when you are ready.",
   "downloads.error.helperTimeout": "The download helper did not answer in time. Try again.",
+  "downloads.error.webview2Missing": "Install Microsoft Edge WebView2 Runtime to search for songs.",
   "downloads.error.unknown": "Something went wrong while preparing your download.",
   "downloads.error.handover": "Existing downloads could not be copied. Restart SingZ to try again.",
   "downloads.error.unsupported": "Song downloads are not supported on this platform.",

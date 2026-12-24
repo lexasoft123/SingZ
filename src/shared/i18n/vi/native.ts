@@ -163,6 +163,7 @@ export const native: Translation<typeof en> = {
   "downloads.error.searchStalled": "RuTracker không mở được trang tiếp theo. Hãy thử lại sau.",
   "downloads.error.restarted": "Trình hỗ trợ tải xuống đã khởi động lại. Tiếp tục hàng đợi khi bạn sẵn sàng.",
   "downloads.error.helperTimeout": "Trình hỗ trợ tải xuống không phản hồi kịp. Hãy thử lại.",
+  "downloads.error.webview2Missing": "Hãy cài đặt Microsoft Edge WebView2 Runtime để tìm bài hát.",
   "downloads.error.unknown": "Đã xảy ra lỗi khi chuẩn bị tải xuống.",
   "downloads.error.handover": "Không thể sao chép các mục đã tải. Hãy khởi động lại SingZ để thử lại.",
   "downloads.error.unsupported": "Nền tảng này không hỗ trợ tải bài hát.",

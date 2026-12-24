@@ -93,6 +93,30 @@ class AssemblyTests(unittest.TestCase):
         for name in ('llama-server.exe', 'crispasr.exe'):
             self.assertTrue((self.output / 'engines' / name).is_file())
 
+    def test_windows_download_helpers_require_the_complete_payload_and_notices(self):
+        self.executables('windows')
+        helpers = ('singz-gpui-torrent.exe', 'singz-gpui-site.exe')
+        notices = self.runtime / 'torrent-notices'
+        notices.mkdir()
+        names = ('libtorrent.txt', 'boost.txt', 'openssl.txt', 'mozilla-ca.txt',
+                 'webview2-license.txt', 'webview2-notice.txt')
+        for name in names:
+            (notices / name).write_bytes(name.encode())
+        (self.runtime / helpers[0]).write_bytes(pe())
+        with self.assertRaisesRegex(package.PackageError, 'singz-gpui-site.exe'):
+            self.assemble('windows')
+        self.assert_clean()
+        (self.runtime / helpers[1]).write_bytes(pe())
+        (notices / names[-1]).unlink()
+        with self.assertRaisesRegex(package.PackageError, 'webview2-notice.txt'):
+            self.assemble('windows')
+        self.assert_clean()
+        (notices / names[-1]).write_bytes(names[-1].encode())
+        manifest = json.loads(self.assemble('windows').read_text())
+        self.assertTrue(set(helpers) <= {item['path'] for item in manifest['binaries']})
+        for name in names:
+            self.assertEqual((self.output / 'torrent-notices' / name).read_bytes(), name.encode())
+
     def test_installer_inputs_and_uninstall_are_payload_scoped(self):
         self.executables('windows')
         engines = self.base / 'engines'

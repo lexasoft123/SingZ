@@ -165,6 +165,7 @@ export const native: Translation<typeof en> = {
   "downloads.error.searchStalled": "RuTracker 未能打开下一页，请稍后重试。",
   "downloads.error.restarted": "下载助手已重启。准备好后可继续下载队列。",
   "downloads.error.helperTimeout": "下载助手未及时响应，请重试。",
+  "downloads.error.webview2Missing": "请安装 Microsoft Edge WebView2 运行时以搜索歌曲。",
   "downloads.error.unknown": "准备下载时出现问题。",
   "downloads.error.handover": "无法复制现有下载。请重启 SingZ 后重试。",
   "downloads.error.unsupported": "此平台不支持歌曲下载。",

@@ -163,6 +163,7 @@ export const native: Translation<typeof en> = {
   "downloads.error.searchStalled": "RuTracker tidak membuka halaman berikutnya. Coba lagi nanti.",
   "downloads.error.restarted": "Layanan unduhan dimulai ulang. Lanjutkan antrean saat siap.",
   "downloads.error.helperTimeout": "Layanan unduhan tidak merespons tepat waktu. Coba lagi.",
+  "downloads.error.webview2Missing": "Instal Microsoft Edge WebView2 Runtime untuk mencari lagu.",
   "downloads.error.unknown": "Terjadi masalah saat menyiapkan unduhan.",
   "downloads.error.handover": "Unduhan yang ada tidak dapat disalin. Mulai ulang SingZ untuk mencoba lagi.",
   "downloads.error.unsupported": "Unduhan lagu tidak didukung di platform ini.",

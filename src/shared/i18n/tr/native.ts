@@ -163,6 +163,7 @@ export const native: Translation<typeof en> = {
   "downloads.error.searchStalled": "RuTracker sonraki sayfayı açamadı. Daha sonra tekrar deneyin.",
   "downloads.error.restarted": "İndirme yardımcısı yeniden başlatıldı. Hazır olduğunuzda kuyruğu sürdürün.",
   "downloads.error.helperTimeout": "İndirme yardımcısı zamanında yanıt vermedi. Tekrar deneyin.",
+  "downloads.error.webview2Missing": "Şarkı aramak için Microsoft Edge WebView2 Runtime’ı yükleyin.",
   "downloads.error.unknown": "İndirme hazırlanırken bir sorun oluştu.",
   "downloads.error.handover": "Mevcut indirmeler kopyalanamadı. Tekrar denemek için SingZ’yi yeniden başlatın.",
   "downloads.error.unsupported": "Bu platformda şarkı indirme desteklenmiyor.",
