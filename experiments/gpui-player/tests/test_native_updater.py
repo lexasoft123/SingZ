@@ -193,7 +193,8 @@ class MacTarget(Target):
         for version, variant, source in ((N, "", runtime), (N1, "", runtime), (N1, "-broken", broken)):
             output = work / f"bundles-{version}{variant}" / "SingZ Preview.app"
             output.parent.mkdir()
-            pkg.assemble(source, output, version=version, engines=engines, font_license_dir=fonts, ad_hoc_sign=True)
+            pkg.assemble(source, output, version=version, engines=engines, font_license_dir=fonts,
+                         ad_hoc_sign=True, song_downloads=False)
             (output / "Contents/Resources/singz-test-version.txt").write_text(version)
             run_checked(["codesign", "--force", "--deep", "--sign", "-", str(output)])
             run_checked(["codesign", "--verify", "--deep", "--strict", str(output)])

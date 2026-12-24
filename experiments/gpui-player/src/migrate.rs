@@ -817,7 +817,9 @@ fn import_library(
 pub(crate) fn after_first_frame() {
     #[cfg(target_os = "macos")]
     if !DOWNLOADS_STARTED.swap(true, Ordering::AcqRel) {
-        if let Some((config, profiles)) = DEFERRED_AUDIO.get().cloned() {
+        if let Some((config, profiles)) = DEFERRED_AUDIO.get().cloned()
+            .filter(|_| crate::downloads_view::available())
+        {
             if std::thread::Builder::new().name("migration-downloads".into()).spawn(move || {
                 let mut result = DownloadHandoverResult(false);
                 let success = downloads::run(&config, &profiles).is_ok();

@@ -673,7 +673,9 @@ impl Render for Header {
                         }),
                 )
             })
-            .child(self.downloads_button(compact, tight, cx))
+            .when(crate::downloads_view::show_entries(), |d| {
+                d.child(self.downloads_button(compact, tight, cx))
+            })
             .when(self.loaded, |d| {
                 d.child(
                     div()

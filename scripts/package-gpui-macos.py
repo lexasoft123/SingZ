@@ -16,6 +16,7 @@ from pathlib import Path
 import plistlib
 import posixpath
 import re
+import runpy
 import secrets
 import shutil
 import stat
@@ -30,6 +31,7 @@ SAMPLES = tuple(f'{sound}-C{octave}.mp3' for sound in ('piano', 'electric', 'gui
 MAGICS = {bytes.fromhex(value) for value in ('feedface', 'cefaedfe', 'feedfacf', 'cffaedfe', 'cafebabe', 'bebafeca', 'cafebabf', 'bfbafeca')}
 BUNDLE_ID = 'com.lexasoft.singz.gpui.preview'
 FONT_LICENSES = ('Bricolage-OFL.txt', 'MartianMono-OFL.txt')
+DOWNLOADS = runpy.run_path(str(ROOT / 'scripts/gpui-downloads-payload.py'))
 
 class PackageError(RuntimeError):
     pass
@@ -307,7 +309,11 @@ def signing_configuration(env: dict, run=command, stack: contextlib.ExitStack | 
 
 
 def sign_bundle(bundle: Path, dependencies: list[dict], identity: str, run=command, keychain: str | None = None) -> None:
+    with ENTITLEMENTS.open('rb') as stream:
+        if plistlib.load(stream) != {'com.apple.security.device.audio-input': True}:
+            raise PackageError('Unexpected entitlements in the GPUI audio-input signing plist')
     paths = [record['path'] for record in dependencies if record['path'] != 'Contents/MacOS/singz-gpui-player']
+    download_paths = {'Contents/MacOS/' + name: name.removeprefix('singz-gpui-') for name in DOWNLOADS['HELPERS']}
     def stage(path):
         if path.startswith('Contents/MacOS/ffmpeg/'):
             return (0, path)
@@ -320,13 +326,12 @@ def sign_bundle(bundle: Path, dependencies: list[dict], identity: str, run=comma
         if path.endswith('/singz-gpui-input'):
             return (5, path)
         return (2, path)
-    def sign(path: Path, identifier: str | None = None, entitlement: bool = False):
+    def sign(path: Path, identifier: str | None = None, entitlement: bool = False, hardened: bool = False):
         args = ['/usr/bin/codesign', '--force', '--sign', identity]
+        if identity != '-' or hardened:
+            args += ['--options', 'runtime']
         if identity != '-':
-            # Hardened runtime only with a real identity: its library validation
-            # rejects ad-hoc dylibs (no Team ID), so an ad-hoc app could not load
-            # its own bundled FFmpeg libraries.
-            args += ['--options', 'runtime', '--timestamp']
+            args += ['--timestamp']
             if keychain:
                 args += ['--keychain', keychain]
         if identifier:
@@ -337,10 +342,22 @@ def sign_bundle(bundle: Path, dependencies: list[dict], identity: str, run=comma
     ids = {'singz-analyze': 'analyze', 'singz-gpui-audio': 'audio', 'singz-gpui-input': 'input'}
     for relative in sorted(paths, key=stage):
         path = bundle / relative
-        suffix = ids.get(path.name)
-        sign(path, BUNDLE_ID + '.' + suffix if suffix else None, suffix in ('input', 'audio'))
+        # The downloads helpers link only system libraries, so library validation
+        # works with ad-hoc signing too. The app and its FFmpeg dylibs lack a Team ID
+        # in local builds and retain their existing signing policy.
+        suffix = download_paths.get(relative) or ids.get(path.name)
+        sign(path, BUNDLE_ID + '.' + suffix if suffix else None,
+             suffix in ('input', 'audio'), hardened=relative in download_paths)
     sign(bundle, entitlement=True)
     run(['/usr/bin/codesign', '--verify', '--deep', '--strict', str(bundle)])
+    for record in dependencies:
+        relative = record['path']
+        if relative not in download_paths:
+            continue
+        for arch in record['architectures']:
+            result = run(['/usr/bin/codesign', '-d', '--arch', arch, '--xml', '--entitlements', '-', str(bundle / relative)])
+            if result.strip() and plistlib.loads(result.encode()) != {}:
+                raise PackageError(f'Unexpected entitlements on downloads helper: {relative} ({arch})')
 
 
 def release_artifacts(bundle: Path, dmg: Path, identity: str, credentials: dict | None, run=command) -> None:
@@ -433,7 +450,7 @@ def inspect_dependencies(path: Path, run=command) -> tuple[list[str], list[str],
              'minimumMacOS': max((image['minimumMacOS'] for image in slices.values()), key=version_key),
              'filetype': kinds.pop()})
 
-def dependency_inventory(bundle: Path, inspector=inspect_dependencies) -> list[dict]:
+def dependency_inventory(bundle: Path, inspector=inspect_dependencies, *, executables=EXECUTABLES) -> list[dict]:
     records = []
     binaries = [path for path in tree_files(bundle) if macho(path)]
     binary_paths = {path.resolve(): path for path in binaries}
@@ -452,13 +469,13 @@ def dependency_inventory(bundle: Path, inspector=inspect_dependencies) -> list[d
             raise PackageError(f'MH_EXECUTE payload lacks execute permission: {binary}')
         records.append({'path': binary.relative_to(bundle).as_posix(), 'dependencies': dependencies, 'rpaths': rpaths, 'contexts': [], **metadata})
     indexed = {record['path']: record for record in records}
-    for name in EXECUTABLES:
+    for name in executables:
         if f'Contents/MacOS/{name}' not in indexed:
             raise PackageError(f'Copied executable is no longer Mach-O: {name}')
         if indexed[f'Contents/MacOS/{name}']['filetype'] != 'EXECUTE':
             raise PackageError(f'Required binary must be MH_EXECUTE: {name}')
     app_architectures = set(indexed['Contents/MacOS/singz-gpui-player']['architectures'])
-    for record in (indexed[f'Contents/MacOS/{name}'] for name in EXECUTABLES):
+    for record in (indexed[f'Contents/MacOS/{name}'] for name in executables):
         if not app_architectures.issubset(record['architectures']):
             raise PackageError(f"Mach-O lacks application architectures {sorted(app_architectures)}: {record['path']}")
     reached, visited = set(), set()
@@ -574,7 +591,8 @@ def assemble(runtime: Path, output: Path, *, version: str | None = None, engines
              icon: Path | None = None, font_license_dir: Path | None = None,
              ad_hoc_sign: bool = False, inspector=inspect_dependencies,
              run=command, publisher=rename_exclusive, require_drive_config: bool = False,
-             build_info_file: Path | None = None, release: bool = False, env=None) -> Path:
+             build_info_file: Path | None = None, release: bool = False, env=None,
+             song_downloads: bool = True, require_developer_id: bool = False) -> Path:
     runtime, output = Path(runtime).absolute(), Path(output).absolute()
     if publisher is rename_exclusive and sys.platform != 'darwin':
         raise PackageError('Actual macOS bundle publication requires macOS')
@@ -592,7 +610,14 @@ def assemble(runtime: Path, output: Path, *, version: str | None = None, engines
             version = tomllib.load(stream)['package']['version']
     if not version or any(char not in '0123456789.' for char in version) or any(not part for part in version.split('.')):
         raise PackageError('Version must contain numeric components separated by dots')
-    required = [Path(name) for name in EXECUTABLES] + [Path('pitch') / name for name in ('crepe-tiny.bin', 'torchcrepe-LICENSE.txt')] + [Path('training-sounds') / name for name in SAMPLES]
+    download_helpers = DOWNLOADS['HELPERS'] if song_downloads else ()
+    download_notices = [DOWNLOADS['NOTICE_DIR'] / name for name in DOWNLOADS['NOTICES']] if song_downloads else []
+    if song_downloads:
+        ordinary(runtime / DOWNLOADS['NOTICE_DIR'], True)
+    elif DOWNLOADS['present'](runtime, ''):
+        raise PackageError('--without-song-downloads requires a runtime without downloads helpers or torrent notices')
+    executables = EXECUTABLES + download_helpers
+    required = [Path(name) for name in executables] + download_notices + [Path('pitch') / name for name in ('crepe-tiny.bin', 'torchcrepe-LICENSE.txt')] + [Path('training-sounds') / name for name in SAMPLES]
     # Validate every entry under copied trees, including otherwise unused extras.
     for directory in ('pitch', 'training-sounds'):
         tree_files(runtime / directory)
@@ -601,13 +626,13 @@ def assemble(runtime: Path, output: Path, *, version: str | None = None, engines
         ordinary(source)
         if source.stat().st_size == 0:
             raise PackageError(f'Empty required payload: {source}')
-    for name in EXECUTABLES:
+    for name in executables:
         source = runtime / name
         if not source.stat().st_mode & 0o111 or not macho(source):
             raise PackageError(f'Required executable must be executable Mach-O: {source}')
     # Every shipped executable, not only the player: a helper that ever reads a
     # gated name must be refused here too (the desktop packager does the same).
-    for name in EXECUTABLES:
+    for name in executables:
         reject_ui_tests_binary(runtime / name)
     font_license_dir = Path(font_license_dir) if font_license_dir is not None else ROOT / 'experiments/gpui-player/assets'
     try:
@@ -646,8 +671,18 @@ def assemble(runtime: Path, output: Path, *, version: str | None = None, engines
         licenses.mkdir()
         for name in FONT_LICENSES:
             copy_payload_file(font_license_dir / name, licenses / name)
-        for name in EXECUTABLES:
+        for relative in download_notices:
+            notice = licenses / relative.name
+            copy_payload_file(runtime / relative, notice)
+            if not notice.stat().st_size:
+                raise PackageError(f'Empty downloads notice: {relative}')
+        for name in executables:
             copy_payload_file(runtime / name, macos / name)
+        for name in download_helpers:
+            try:
+                DOWNLOADS['reject_test_hooks'](macos / name, name)
+            except ValueError as error:
+                raise PackageError(str(error)) from error
         for directory in ('pitch', 'training-sounds'):
             copy_payload_tree(runtime / directory, resources / directory)
         codec_runtime = copy_codec_runtime(runtime, macos, resources)
@@ -662,9 +697,14 @@ def assemble(runtime: Path, output: Path, *, version: str | None = None, engines
         if icon is not None:
             info['CFBundleIconFile'] = 'SingZ.icns'
         require_native_payload(bundle)
-        dependencies = dependency_inventory(bundle, inspector)
+        dependencies = dependency_inventory(bundle, inspector, executables=executables)
         indexed = {record['path']: record for record in dependencies}
         application_architectures = set(indexed['Contents/MacOS/singz-gpui-player']['architectures'])
+        for name in download_helpers:
+            record = indexed['Contents/MacOS/' + name]
+            if any(not load['resolved'].startswith(('/usr/lib/', '/System/Library/'))
+                   for context in record['contexts'] for load in context['resolvedDependencies']):
+                raise PackageError(f'Downloads helper must link only system libraries: {name}')
         for name in ('llama-server', 'crispasr'):
             relative = 'Contents/Resources/engines/' + name
             if (resources / 'engines' / name).exists():
@@ -689,6 +729,8 @@ def assemble(runtime: Path, output: Path, *, version: str | None = None, engines
             with contextlib.ExitStack() as signing_stack:
                 identity, credentials = ('-', None) if ad_hoc_sign else signing_configuration(os.environ if env is None else env, run, signing_stack)
                 if identity == '-':
+                    if require_developer_id:
+                        raise PackageError('Developer ID signing and notarization credentials are required')
                     print('Developer ID identity or notary credentials unavailable; using ad-hoc signing (not notarized).', file=sys.stderr)
                 sign_bundle(bundle, dependencies, identity, run, credentials.get('keychain') if credentials else None)
                 release_artifacts(bundle, staging / dmg_path.name, identity, credentials, run)
@@ -699,7 +741,8 @@ def assemble(runtime: Path, output: Path, *, version: str | None = None, engines
                      'sha256': hashlib.sha256(path.read_bytes()).hexdigest()} for path in tree_files(bundle)]
         manifest = staging / 'manifest.json'
         manifest.write_text(json.dumps({'schema': 1, 'nativeBuildInfo': build_info, 'driveConfigRequired': require_drive_config, 'bundle': output.name, 'bundleIdentifier': BUNDLE_ID,
-            'version': version, 'adHocSigned': ad_hoc_sign, 'machoDependencies': dependencies, 'files': contents, 'codecRuntime': codec_runtime}, indent=2) + '\n')
+            'version': version, 'adHocSigned': ad_hoc_sign, 'machoDependencies': dependencies, 'files': contents, 'codecRuntime': codec_runtime,
+            'optionalFeatures': {'songDownloads': song_downloads}}, indent=2) + '\n')
         # Reserve neither name by overwriting. Publish the manifest first, then
         # remove only our exact manifest if another process wins the bundle name.
         if release:
@@ -741,7 +784,10 @@ def main() -> None:
     parser.add_argument('--engines-dir', type=Path, required=True)
     parser.add_argument('--icon', type=Path, help='Optional existing .icns; no image generation')
     parser.add_argument('--font-license-dir', type=Path, help='Directory containing required Bricolage-OFL.txt and MartianMono-OFL.txt notices')
-    parser.add_argument('--ad-hoc-sign', action='store_true')
+    signing = parser.add_mutually_exclusive_group()
+    signing.add_argument('--ad-hoc-sign', action='store_true')
+    signing.add_argument('--require-developer-id', action='store_true', help='Require Developer ID signing and notarization')
+    parser.add_argument('--without-song-downloads', action='store_true', help='Package a runtime built without either downloads helper')
     parser.add_argument('--require-drive-config', action='store_true', help='Require configured baked Drive metadata bound to the unsigned source UI hash')
     parser.add_argument('--build-info-file', type=Path, help='Safe JSON previously emitted by the source UI --native-build-info; assembler never runs it')
     parser.add_argument('--allow-debug', action='store_true', help='Allow packaging a target/debug build for local qualification')
@@ -754,7 +800,7 @@ def main() -> None:
             ordinary(engine)
             if not engine.stat().st_mode & 0o111 or not macho(engine):
                 raise PackageError(f'Required engine must be executable Mach-O: {engine}')
-        result = assemble(args.runtime_dir, args.output, version=args.version, engines=args.engines_dir, icon=args.icon, font_license_dir=args.font_license_dir, ad_hoc_sign=args.ad_hoc_sign, require_drive_config=args.require_drive_config, build_info_file=args.build_info_file, release=True)
+        result = assemble(args.runtime_dir, args.output, version=args.version, engines=args.engines_dir, icon=args.icon, font_license_dir=args.font_license_dir, ad_hoc_sign=args.ad_hoc_sign, require_drive_config=args.require_drive_config, build_info_file=args.build_info_file, release=True, song_downloads=not args.without_song_downloads, require_developer_id=args.require_developer_id)
     except (PackageError, OSError, ValueError) as error:
         parser.exit(1, f'Packaging failed: {error}\n')
     print(result)

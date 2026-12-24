@@ -1038,10 +1038,12 @@ impl Player {
             });
         let header = cx.new(|cx| header::Header::new(window, cx));
         let downloads = cx.new(|cx| downloads_view::DownloadsView::new(audio_devices::directory(), window, cx));
-        let downloads_after_frame = downloads.downgrade();
-        window.on_next_frame(move |_, cx| {
-            let _ = downloads_after_frame.update(cx, |downloads, cx| downloads.schedule_probe(cx));
-        });
+        if downloads_view::available() {
+            let downloads_after_frame = downloads.downgrade();
+            window.on_next_frame(move |_, cx| {
+                let _ = downloads_after_frame.update(cx, |downloads, cx| downloads.schedule_probe(cx));
+            });
+        }
         let library = cx.new(|cx| library::LibraryScreen::new(window, cx));
         let project_delete = cx.new(|cx| project_delete_dialog::DeleteDialog::new(window,cx));
         let delete_subscription = cx.subscribe(&project_delete,|this,_,event,cx|match event {
@@ -6653,6 +6655,8 @@ fn main() {
         return;
     }
     updater_apply::run_if_requested();
+    // Resolve the packaged capability before constructing the UI.
+    let _ = downloads_view::available();
     updater_host::startup();
     migrate::startup();
     text_rendering::configure();

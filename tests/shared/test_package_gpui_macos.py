@@ -35,10 +35,14 @@ class AssemblyTests(unittest.TestCase):
         self.base = Path(self.temporary.name).resolve()
         self.runtime = self.base / 'runtime with spaces'
         self.runtime.mkdir()
-        for name in package.EXECUTABLES:
+        for name in package.EXECUTABLES + package.DOWNLOADS['HELPERS']:
             path = self.runtime / name
             path.write_bytes(bytes.fromhex('cffaedfe') + b'synthetic non-runnable test header')
             path.chmod(0o755)
+        torrent_notices = self.runtime / 'torrent-notices'
+        torrent_notices.mkdir()
+        for name in ('libtorrent.txt', 'boost.txt', 'openssl.txt', 'mozilla-ca.txt'):
+            (torrent_notices / name).write_text(f'Exact fixture notice: {name}\n')
         for directory, names in (('pitch', ('crepe-tiny.bin', 'torchcrepe-LICENSE.txt')),
                                  ('training-sounds', package.SAMPLES)):
             target = self.runtime / directory
@@ -94,11 +98,12 @@ class AssemblyTests(unittest.TestCase):
         self.assertIn('microphone', info['NSMicrophoneUsageDescription'])
         manifest = json.loads(manifest_path.read_text())
         self.assertFalse(manifest['adHocSigned'])
-        self.assertEqual(len(manifest['machoDependencies']), 4)
+        self.assertEqual(len(manifest['machoDependencies']), 6)
+        self.assertEqual(manifest['optionalFeatures'], {'songDownloads': True})
         for record in manifest['files']:
             payload = self.output / record['path']
             self.assertEqual(record['sha256'], hashlib.sha256(payload.read_bytes()).hexdigest())
-        for name in package.EXECUTABLES:
+        for name in (*package.EXECUTABLES, 'singz-gpui-torrent', 'singz-gpui-site'):
             self.assertTrue((self.output / 'Contents/MacOS' / name).stat().st_mode & 0o111)
         self.assertTrue((self.output / 'Contents/Resources/pitch/crepe-tiny.bin').is_file())
         self.assertTrue((self.output / 'Contents/Resources/training-sounds/guitar-C6.mp3').is_file())
@@ -107,6 +112,61 @@ class AssemblyTests(unittest.TestCase):
         for name in package.FONT_LICENSES:
             self.assertEqual((self.output / 'Contents/Resources/licenses' / name).read_bytes(), (self.font_licenses / name).read_bytes())
         self.assertEqual(self.commands, [])
+        for name in ('libtorrent.txt', 'boost.txt', 'openssl.txt', 'mozilla-ca.txt'):
+            self.assertEqual((self.output / 'Contents/Resources/licenses' / name).read_bytes(),
+                             (self.runtime / 'torrent-notices' / name).read_bytes())
+
+    def test_incomplete_downloads_payload_is_refused(self):
+        for relative in ('singz-gpui-site', 'singz-gpui-torrent', 'torrent-notices/mozilla-ca.txt'):
+            with self.subTest(relative=relative):
+                source = self.runtime / relative
+                saved = source.with_suffix('.saved')
+                source.rename(saved)
+                try:
+                    with self.assertRaisesRegex(package.PackageError, relative):
+                        self.assemble()
+                    self.assert_clean()
+                finally:
+                    saved.rename(source)
+
+    def test_downloads_can_be_deliberately_omitted(self):
+        with self.assertRaisesRegex(package.PackageError, '--without-song-downloads'):
+            self.assemble(song_downloads=False)
+        self.assert_clean()
+        for name in ('singz-gpui-torrent', 'singz-gpui-site'):
+            (self.runtime / name).unlink()
+        shutil.rmtree(self.runtime / 'torrent-notices')
+        result = json.loads(self.assemble(song_downloads=False).read_text())
+        self.assertEqual(result['optionalFeatures'], {'songDownloads': False})
+        self.assertFalse((self.output / 'Contents/MacOS/singz-gpui-site').exists())
+
+    def test_both_test_hooks_download_helpers_are_refused(self):
+        for name, marker in (('singz-gpui-torrent', b'test-connect'), ('singz-gpui-site', b'--test-origin')):
+            with self.subTest(helper=name):
+                source = self.runtime / name
+                original = source.read_bytes()
+                source.write_bytes(original + marker)
+                try:
+                    with self.assertRaisesRegex(package.PackageError, 'test-hooks downloads helper.*' + name):
+                        self.assemble()
+                    self.assert_clean()
+                finally:
+                    source.write_bytes(original)
+
+    def test_unexpected_downloads_entitlement_stops_publication(self):
+        def unexpected_entitlement(args):
+            if '-d' in args and args[-1].endswith('/singz-gpui-site'):
+                return plistlib.dumps({'com.apple.security.cs.allow-jit': True}).decode()
+            return ''
+        with self.assertRaisesRegex(package.PackageError, 'Unexpected entitlements.*singz-gpui-site'):
+            self.assemble(ad_hoc_sign=True, run=unexpected_entitlement)
+        self.assert_clean()
+
+    def test_required_developer_id_refuses_adhoc_fallback(self):
+        with self.assertRaisesRegex(package.PackageError, 'Developer ID signing and notarization credentials are required'):
+            self.assemble(release=True, require_developer_id=True, env={})
+        self.assertEqual(self.commands, [])
+        self.assert_clean()
 
     def test_mismatched_engine_architecture_is_refused(self):
         engines = self.base / 'engines'
@@ -305,11 +365,11 @@ class AssemblyTests(unittest.TestCase):
     def test_signing_order_and_failure_cleanup(self):
         self.assemble(ad_hoc_sign=True)
         signs = [args for args in self.commands if '--sign' in args]
-        self.assertEqual(len(signs), 4)
+        self.assertEqual(len(signs), 6)
         self.assertTrue(signs[-1][-1].endswith('.app'))
         self.assertTrue(all('/Contents/MacOS/' in args[-1] for args in signs[:-1]))
         self.assertFalse(any(args[-1].endswith('/singz-gpui-player') for args in signs))
-        self.assertIn('--verify', self.commands[-1])
+        self.assertTrue(any('--verify' in args for args in self.commands))
         shutil.rmtree(self.output)
         self.output.with_name(self.output.name + '.manifest.json').unlink()
         def fail(_):
@@ -321,17 +381,24 @@ class AssemblyTests(unittest.TestCase):
     def test_release_signing_order_entitlements_and_adhoc_fallback(self):
         paths = ['Contents/MacOS/singz-gpui-player', 'Contents/MacOS/singz-gpui-input',
                  'Contents/MacOS/singz-gpui-audio', 'Contents/MacOS/singz-analyze',
+                 'Contents/MacOS/singz-gpui-torrent', 'Contents/MacOS/singz-gpui-site',
                  'Contents/MacOS/ffmpeg/libav.dylib', 'Contents/Resources/engines/libengine.dylib',
                  'Contents/Resources/engines/llama-server']
-        package.sign_bundle(self.output, [{'path': p} for p in paths], '-', run=lambda a: self.commands.append(a) or '')
+        inventory = [{'path': p, 'architectures': ['arm64']} for p in paths]
+        package.sign_bundle(self.output, inventory, '-', run=lambda a: self.commands.append(a) or '')
         signs = [c for c in self.commands if '--sign' in c]
-        self.assertEqual([Path(c[-1]).name for c in signs], ['libav.dylib', 'libengine.dylib', 'llama-server', 'singz-analyze', 'singz-gpui-audio', 'singz-gpui-input', self.output.name])
-        # Ad-hoc: no hardened runtime, whose library validation would refuse the
-        # app's own ad-hoc FFmpeg and engine dylibs (no Team ID).
-        self.assertFalse(any('--options' in c for c in signs))
+        self.assertEqual([Path(c[-1]).name for c in signs], [
+            'libav.dylib', 'libengine.dylib', 'singz-gpui-site', 'singz-gpui-torrent', 'llama-server',
+            'singz-analyze', 'singz-gpui-audio', 'singz-gpui-input', self.output.name])
+        hardened = [c for c in signs if '--options' in c]
+        self.assertEqual([Path(c[-1]).name for c in hardened], ['singz-gpui-site', 'singz-gpui-torrent'])
+        for c, suffix in zip(hardened, ('site', 'torrent'), strict=True):
+            self.assertEqual(c[c.index('--options') + 1], 'runtime')
+            self.assertEqual(c[c.index('--identifier') + 1], package.BUNDLE_ID + '.' + suffix)
+            self.assertNotIn('--timestamp', c)
         self.assertEqual([Path(c[-1]).name for c in signs if '--entitlements' in c], ['singz-gpui-audio', 'singz-gpui-input', self.output.name])
         self.commands.clear()
-        package.sign_bundle(self.output, [{'path': p} for p in paths], 'A' * 40, run=lambda a: self.commands.append(a) or '')
+        package.sign_bundle(self.output, inventory, 'A' * 40, run=lambda a: self.commands.append(a) or '')
         signed = [c for c in self.commands if '--sign' in c]
         self.assertTrue(signed and all('--options' in c and c[c.index('--options') + 1] == 'runtime'
                                        and '--timestamp' in c for c in signed))

@@ -77,6 +77,44 @@ class AssemblyTests(unittest.TestCase):
     def assemble(self, platform=None, **kwargs):
         return package.assemble(platform or self.platform, self.runtime, self.output, uikit_dir=self.uikit, **kwargs)
 
+    def test_packages_declare_song_downloads_unavailable(self):
+        manifest = json.loads(self.assemble().read_text())
+        self.assertEqual(manifest['optionalFeatures'], {'songDownloads': False})
+        self.assertFalse(any('torrent' in entry['path'] or 'singz-gpui-site' in entry['path']
+                             for entry in manifest['files']))
+
+    def test_downloads_inputs_are_refused_with_specific_errors(self):
+        platforms = ('windows',) if os.name == 'nt' else ('linux', 'windows')
+        for platform in platforms:
+            with self.subTest(platform=platform):
+                self.executables(platform)
+                suffix = '.exe' if platform == 'windows' else ''
+                engine = self.runtime / ('singz-gpui-torrent' + suffix)
+                site = self.runtime / ('singz-gpui-site' + suffix)
+                image = pe() if platform == 'windows' else elf()
+                engine.write_bytes(image)
+                with self.assertRaisesRegex(package.PackageError, 'Missing required payload.*singz-gpui-site'):
+                    self.assemble(platform)
+                site.write_bytes(image)
+                notices = self.runtime / 'torrent-notices'
+                notices.mkdir()
+                for name in ('libtorrent.txt', 'boost.txt', 'openssl.txt'):
+                    (notices / name).write_text(name)
+                with self.assertRaisesRegex(package.PackageError, 'Missing required payload.*mozilla-ca.txt'):
+                    self.assemble(platform)
+                (notices / 'mozilla-ca.txt').write_text('Mozilla CA')
+                for helper, marker in ((engine, b'test-connect'), (site, b'--test-origin')):
+                    helper.write_bytes(image + marker)
+                    with self.assertRaisesRegex(package.PackageError, 'test-hooks downloads helper.*' + helper.name):
+                        self.assemble(platform)
+                    helper.write_bytes(image)
+                with self.assertRaisesRegex(package.PackageError, 'Song downloads are not yet supported'):
+                    self.assemble(platform)
+                self.assert_clean()
+                engine.unlink()
+                site.unlink()
+                shutil.rmtree(notices)
+
     def test_default_font_notices_are_packaged_from_repo(self):
         package.assemble(self.platform, self.runtime, self.output)
         for name in package.FONT_LICENSES:

@@ -5,6 +5,7 @@
 pub(crate) mod e2e;
 #[path = "downloads_host.rs"]
 mod host;
+pub(crate) use host::available;
 #[path = "downloads_import.rs"]
 mod imports;
 
@@ -178,6 +179,23 @@ pub struct DownloadsView {
 }
 
 impl EventEmitter<Event> for DownloadsView {}
+
+pub(crate) fn show_entries() -> bool {
+    #[cfg(feature = "ui-tests")]
+    {
+        // These shell fixtures exercise the presentation even with no native
+        // downloads processes staged beside the test player.
+        if [
+            "SINGZ_GPUI_ACCESSIBILITY_TEST",
+            "SINGZ_GPUI_ACCESSIBILITY_ROUTES_TEST",
+            "SINGZ_GPUI_SHELL_PARITY_TEST",
+            "SINGZ_GPUI_LOCALE_TEST",
+        ].iter().any(|name| std::env::var_os(name).is_some()) {
+            return true;
+        }
+    }
+    available()
+}
 
 impl DownloadsView {
     pub fn new(config: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
