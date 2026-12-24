@@ -235,11 +235,11 @@ numbers are taken on). Serialize it: `node scripts/with-native-build-lock.mjs --
 ```sh
 scripts/worktree-setup.sh --desktop-only          # once per fresh checkout
 cargo build --locked --profile qualify --features ui-tests --manifest-path $G/Cargo.toml
-# binaries: $G/target/qualify/singz-gpui-player (app), singz-gpui-audio, singz-gpui-input, the analyzer
+# binaries: $G/target/qualify/singz-gpui-player (app), singz-gpui-audio, the analyzer
 python3 $G/tests/test_native_<name>.py <args>     # one driver; the args are in the table
 ```
 
-A "helper" driver takes the audio or input helper binary, an "app" driver the `ui-tests` app
+A "helper" driver takes the audio helper binary, an "app" driver the `ui-tests` app
 binary; use a fresh `<out>` directory per run (run_windows_ui.ps1 refuses reuse; the Python
 drivers read their config from it). All run muted (`SINGZ_MUTE=1`) and hidden unless the Window column says
 otherwise; never unmute. Drivers needing real models, a real recording or the network take
@@ -311,9 +311,6 @@ drive_retirement 300 s, lyrics_live 1200 s, lyrics_real 3900 s, Qwen drivers 900
 | `test_native_metronome_ui.py` | <app> <out> | - | hidden | unmeasured |
 | `test_native_microphone.py` | sys.argv, see the driver and NATIVE_INTEGRATION.md "Verification" | - | hidden | unmeasured |
 | `test_native_models.py` | sys.argv, see the driver and NATIVE_INTEGRATION.md "Verification" | - | hidden | unmeasured |
-| `test_native_monitor.py` | sys.argv, see the driver and NATIVE_INTEGRATION.md "Verification" | - | hidden | unmeasured |
-| `test_native_monitor_publication.py` | <app> <out> | --held-output-adapter | hidden | unmeasured |
-| `test_native_monitor_ui.py` | sys.argv, see the driver and NATIVE_INTEGRATION.md "Verification" | - | hidden | unmeasured |
 | `test_native_open_steps_ui.py` | <app> <out> | --sample | hidden | unmeasured |
 | `test_native_playback_graph.py` | <app> <out> | --timeout | hidden | 240 s |
 | `test_native_played_edge_ui.py` | <app> <out> | --sample | hidden | unmeasured |
@@ -360,7 +357,7 @@ drive_retirement 300 s, lyrics_live 1200 s, lyrics_real 3900 s, Qwen drivers 900
 | `test_native_transport_timing_ui.py` | <app> <out> | - | hidden | unmeasured |
 | `test_native_updater.py` | sys.argv, see the driver and NATIVE_INTEGRATION.md "Verification" | --binary --audio-helper --runtime-dir --engines-dir --uikit-dir --keep --work-dir --only | visible muted window (desktop session) | unmeasured |
 | `test_native_voice_helper.py` | <helper> <out> | --baseline-helper, --master-only, --capture-contract-only, --file-contract-only | none (fake host) | 10 s per reply or file command, 750 ms for quit, 5 s per cleanup wait |
-| `test_native_voice_monitor_ui.py` | <app> <out> [run\|strip\|platform\|negative\|all] | - | hidden, muted, fake-host helper behind a logging proxy | 150 s per launch, 900 s overall |
+| `test_native_voice_monitor_ui.py` | <app> <out> [run\|strip\|platform\|negative\|all] [legacy app] | - | hidden, muted, fake-host helper behind a logging proxy | 150 s per launch, 900 s overall |
 | `test_native_voice_takes_ui.py` | <app> <helper> <out> | --negative placement\|bypass, --locales-only | hidden, muted, fake host | 100 s per launch, 5 s to reap a timed-out launch |
 | `test_native_whats_new.py` | <app> <out> | - | hidden | unmeasured |
 

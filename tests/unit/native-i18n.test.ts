@@ -47,6 +47,7 @@ describe('native-only strings', () => {
   })
 
   it('stay out of the dictionary the Electron renderer bundles eagerly', () => {
+    expect(Object.keys(enNative)).toEqual(expect.arrayContaining(['app.edit.cut', 'app.edit.paste']))
     const leaked = Object.keys(enNative).filter((k) => k in en)
     expect(leaked, 'native keys in the eager English dictionary').toEqual([])
   })

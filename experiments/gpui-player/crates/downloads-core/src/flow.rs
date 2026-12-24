@@ -123,6 +123,7 @@ impl Issue {
                 "select-one" => issue("selectOne"),
                 "root-busy" => issue("rootBusy"),
                 "unavailable" => issue("engineMissing"),
+                "webview2-missing" => issue("webview2Missing"),
                 "metadata-failed" => issue("sessionExpired"),
                 "invalid-search" => issue("invalidSearch"),
                 "search-stalled" => issue("searchStalled"),

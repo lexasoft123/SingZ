@@ -241,7 +241,7 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
             let title=format!("Renamed Drive {width}");let renamed=project.parent().unwrap().join(&title);let mut steps=vec![];
             macro_rules! wait {($seconds:expr,$p:ident,$w:ident,$app:ident=>$condition:expr)=>{{let deadline=Instant::now()+Duration::from_secs($seconds);loop{
                 cx.background_executor().timer(Duration::from_millis(20)).await;
-                if handle.update(cx,|_,$w,$app|->anyhow::Result<bool>{draw($w,$app);let $p=view.read($app);anyhow::ensure!(!$w.is_visible()&&!$w.is_window_active()&&$p.mic_view.owner==0&&$p.mic_intent.is_none()&&!$p.monitor_busy(),"Retirement focus/input invariant");anyhow::ensure!($p.notice.is_none(),"Retirement notice: {:?}",$p.notice);Ok($condition)})??{break;}
+                if handle.update(cx,|_,$w,$app|->anyhow::Result<bool>{draw($w,$app);let $p=view.read($app);anyhow::ensure!(!$w.is_visible()&&!$w.is_window_active()&&$p.mic_view.owner==0&&$p.mic_intent.is_none()&&!$p.settings.read($app).monitor_active_or_pending(),"Retirement focus/input invariant");anyhow::ensure!($p.notice.is_none(),"Retirement notice: {:?}",$p.notice);Ok($condition)})??{break;}
                 anyhow::ensure!(Instant::now()<deadline,"Retirement timeout {}: {}",stringify!($condition),handle.update(cx,|_,w,cx|state(view.read(cx),w,cx,"timeout"))?);
             }}};}
             macro_rules! act {($w:ident,$app:ident=>$body:expr)=>{handle.update(cx,|_,$w,$app|->anyhow::Result<()>{$body})??};}

@@ -77,11 +77,69 @@ class AssemblyTests(unittest.TestCase):
     def assemble(self, platform=None, **kwargs):
         return package.assemble(platform or self.platform, self.runtime, self.output, uikit_dir=self.uikit, **kwargs)
 
+    def test_packages_declare_song_downloads_unavailable(self):
+        manifest = json.loads(self.assemble().read_text())
+        self.assertEqual(manifest['optionalFeatures'], {'songDownloads': False})
+        self.assertFalse(any('torrent' in entry['path'] or 'singz-gpui-site' in entry['path']
+                             for entry in manifest['files']))
+
+    def test_linux_refuses_any_downloads_input(self):
+        if os.name == 'nt':
+            self.skipTest('Linux packages are assembled on POSIX hosts')
+        self.executables('linux')
+        for name in ('singz-gpui-torrent', 'singz-gpui-site', 'torrent-notices'):
+            with self.subTest(name=name):
+                path = self.runtime / name
+                path.mkdir() if name == 'torrent-notices' else path.write_bytes(elf())
+                with self.assertRaisesRegex(package.PackageError, 'Song downloads are not supported in linux'):
+                    self.assemble('linux')
+                self.assert_clean()
+                path.rmdir() if name == 'torrent-notices' else path.unlink()
+
+    def test_windows_refuses_test_hooks_download_helpers(self):
+        self.executables('windows')
+        notices = self.runtime / 'torrent-notices'
+        notices.mkdir()
+        for name in package.DOWNLOADS['WINDOWS_NOTICES']:
+            (notices / name).write_text(name)
+        helpers = {self.runtime / 'singz-gpui-torrent.exe': b'test-connect',
+                   self.runtime / 'singz-gpui-site.exe': b'--test-origin'}
+        for helper in helpers:
+            helper.write_bytes(pe())
+        for helper, marker in helpers.items():
+            for literal in (marker, marker.decode().encode('utf-16-le')):
+                helper.write_bytes(pe() + literal)
+                with self.assertRaisesRegex(package.PackageError, 'test-hooks downloads helper.*' + helper.name):
+                    self.assemble('windows')
+                self.assert_clean()
+            helper.write_bytes(pe())
+
     def test_default_font_notices_are_packaged_from_repo(self):
         package.assemble(self.platform, self.runtime, self.output)
         for name in package.FONT_LICENSES:
             self.assertEqual((self.output / 'licenses' / name).read_bytes(),
                              (package.ROOT / 'experiments/gpui-player/assets' / name).read_bytes())
+
+    def test_gpui_notices_are_packaged_and_recorded(self):
+        manifest = json.loads(self.assemble().read_text())
+        indexed = {record['path']: record for record in manifest['files']}
+        for name in ('NOTICE', 'THIRD-PARTY-NOTICES.txt'):
+            relative = 'licenses/' + name
+            expected = (package.ROOT / 'experiments/gpui-player/vendor-patches' / name).read_bytes()
+            self.assertEqual((self.output / relative).read_bytes(), expected)
+            self.assertEqual(indexed[relative]['sha256'], hashlib.sha256(expected).hexdigest())
+
+    def test_missing_or_changed_gpui_notice_refuses_publication(self):
+        for contents in (None, b'changed notice'):
+            with self.subTest(contents=contents):
+                notice = self.base / 'THIRD-PARTY-NOTICES.txt'
+                if contents is not None:
+                    notice.write_bytes(contents)
+                pins = {notice: hashlib.sha256(b'reviewed notice').hexdigest()}
+                with mock.patch.object(package, 'gpui_notice_inputs', return_value=pins):
+                    with self.assertRaisesRegex(package.PackageError, r'THIRD-PARTY-NOTICES\.txt'):
+                        self.assemble()
+                self.assertFalse(self.output.exists())
 
     def test_windows_packages_lyric_engines(self):
         self.executables('windows')
@@ -92,6 +150,31 @@ class AssemblyTests(unittest.TestCase):
         self.assemble('windows', engines=engines)
         for name in ('llama-server.exe', 'crispasr.exe'):
             self.assertTrue((self.output / 'engines' / name).is_file())
+
+    def test_windows_download_helpers_require_the_complete_payload_and_notices(self):
+        self.executables('windows')
+        helpers = ('singz-gpui-torrent.exe', 'singz-gpui-site.exe')
+        notices = self.runtime / 'torrent-notices'
+        notices.mkdir()
+        names = ('libtorrent.txt', 'boost.txt', 'openssl.txt', 'mozilla-ca.txt',
+                 'webview2-license.txt', 'webview2-notice.txt')
+        for name in names:
+            (notices / name).write_bytes(name.encode())
+        (self.runtime / helpers[0]).write_bytes(pe())
+        with self.assertRaisesRegex(package.PackageError, 'singz-gpui-site.exe'):
+            self.assemble('windows')
+        self.assert_clean()
+        (self.runtime / helpers[1]).write_bytes(pe())
+        (notices / names[-1]).unlink()
+        with self.assertRaisesRegex(package.PackageError, 'webview2-notice.txt'):
+            self.assemble('windows')
+        self.assert_clean()
+        (notices / names[-1]).write_bytes(names[-1].encode())
+        manifest = json.loads(self.assemble('windows').read_text())
+        self.assertTrue(set(helpers) <= {item['path'] for item in manifest['binaries']})
+        self.assertEqual(manifest['optionalFeatures'], {'songDownloads': True})
+        for name in names:
+            self.assertEqual((self.output / 'torrent-notices' / name).read_bytes(), name.encode())
 
     def test_installer_inputs_and_uninstall_are_payload_scoped(self):
         self.executables('windows')
@@ -109,6 +192,9 @@ class AssemblyTests(unittest.TestCase):
             self.assertIn(str(Path('engines', 'llama-server.exe')) + '"', generated)
             self.assertIn('SetOutPath "$INSTDIR\\pitch"', generated)
             self.assertIn(str(Path('pitch', 'crepe-tiny.bin')) + '"', generated)
+            self.assertIn('SetOutPath "$INSTDIR\\licenses"', generated)
+            self.assertIn(str(Path('licenses', 'NOTICE')) + '"', generated)
+            self.assertIn(str(Path('licenses', 'THIRD-PARTY-NOTICES.txt')) + '"', generated)
             self.assertNotIn('$APPDATA', generated.upper())
             self.assertNotIn('RMDir /r', generated)
             # No payload path is ever deleted by absolute path: the safe walker
@@ -143,6 +229,10 @@ class AssemblyTests(unittest.TestCase):
         self.assertIn('MUI_LANGUAGE "Hindi"', source)
         self.assertNotIn('MUI_LANGDLL_DISPLAY', source)
         self.assertNotIn('MUI_LANGUAGE "Filipino"', source)
+        (self.output / 'licenses/NOTICE').unlink()
+        with self.assertRaisesRegex(package.PackageError, r'licenses[/\\]NOTICE'):
+            package.build_installer(self.output, self.base / 'incomplete.exe', runner=runner, env={})
+        self.assertEqual(len(commands), 1)
 
     def test_unsigned_warning_and_signed_hashes_with_no_secret_logged(self):
         self.executables('windows')
@@ -194,7 +284,7 @@ class AssemblyTests(unittest.TestCase):
         self.output.rename(moved)
         self.assertEqual(manifest['architecture'], 'x86_64')
         self.assertEqual(manifest['platform'], 'linux')
-        self.assertEqual(len(manifest['binaries']), 4)
+        self.assertEqual(len(manifest['binaries']), 3)
         for record in manifest['files']:
             payload = moved / record['path']
             self.assertEqual(record['bytes'], payload.stat().st_size)
@@ -219,7 +309,7 @@ class AssemblyTests(unittest.TestCase):
         (nested / 'unselected.dll').write_bytes(b'not a native dependency')
         (self.runtime / 'unselected.log').write_text('do not package')
         manifest = json.loads(self.assemble('windows').read_text())
-        self.assertEqual(len(manifest['binaries']), 5)
+        self.assertEqual(len(manifest['binaries']), 4)
         self.assertTrue((self.output / 'onnxruntime.DLL').is_file())
         self.assertFalse((self.output / 'unused').exists())
         self.assertFalse((self.output / 'unselected.log').exists())

@@ -185,7 +185,7 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
                 loop {cx.background_executor().timer(Duration::from_millis(20)).await;
                     if handle.update(cx,|_,$w,$app|->anyhow::Result<bool>{draw($w,$app);let $p=view.read($app);
                         anyhow::ensure!(!$w.is_visible()&&!$w.is_window_active(),"Provider window became visible/active");
-                        anyhow::ensure!($p.mic_view.owner==0&&$p.mic_intent.is_none()&&!$p.monitor_busy(),"Provider journey acquired capture/monitor");
+                        anyhow::ensure!($p.mic_view.owner==0&&$p.mic_intent.is_none()&&!$p.settings.read($app).monitor_active_or_pending(),"Provider journey acquired capture/monitor");
                         Ok($condition)})?? {break;}
                     anyhow::ensure!(Instant::now()<deadline,"Provider timeout {}: {}",stringify!($condition),handle.update(cx,|_,w,cx|state(view.read(cx),w,cx,"timeout"))?);
                 }

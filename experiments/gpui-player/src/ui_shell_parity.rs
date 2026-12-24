@@ -49,11 +49,6 @@ pub(super) fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, c
             std::fs::create_dir_all(&out)?;
             let library = std::env::var_os("SINGZ_GPUI_PROJECTS_ROOT").map(PathBuf::from)
                 .ok_or_else(|| anyhow::anyhow!("An isolated project root is required"))?;
-            for id in 0..7 {
-                let dir = library.join(format!("Shell fixture {id}"));
-                std::fs::create_dir(&dir)?;
-                std::fs::write(dir.join("project.json"), br#"{"version":2,"settings":{"nativeEmptyTracks":true,"custom":[]}}"#)?;
-            }
             handle.update(cx, |_, window, cx| {
                 window.resize(size(px(1280.), px(800.)));
                 native_ax();
@@ -78,9 +73,9 @@ pub(super) fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, c
             settle_whats_new(handle, &view, cx).await?;
             let mut failures = Vec::new();
             let notices = handle.update(cx, |_, w, cx| -> anyhow::Result<()> {
-                for (notice, role) in [
-                    (Notice::error("Shell error specimen"), "Alert"),
-                    (Notice::information("Shell information specimen"), "Status"),
+                for (notice, role, setting) in [
+                    (Notice::error("Shell error specimen"), "Alert", "Assertive"),
+                    (Notice::information("Shell information specimen"), "Status", "Polite"),
                 ] {
                     view.update(cx, |p, cx| { p.notice = Some(notice.clone()); cx.notify(); });
                     draw(w, cx);
@@ -88,8 +83,11 @@ pub(super) fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, c
                     let tree: serde_json::Value = serde_json::from_str(&w.debug_a11y_tree_json().unwrap())?;
                     let live = tree["nodes"].as_object().unwrap().values()
                         .find(|node| node["aria"]["value"].as_str() == Some(&*notice));
-                    anyhow::ensure!(live.is_some_and(|node| node["aria"]["role"] == role),
-                        "{notice} should announce with {role}, got {live:?}");
+                    anyhow::ensure!(
+                        live.is_some_and(|node| node["aria"]["role"] == role
+                            && node["aria"]["live"] == setting),
+                        "{notice} should announce as {role} with {setting} live setting, got {live:?}"
+                    );
                 }
                 view.update(cx, |p, cx| { p.notice = None; cx.notify(); });
                 Ok(())

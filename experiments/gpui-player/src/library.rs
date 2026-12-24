@@ -1060,7 +1060,7 @@ impl Render for LibraryScreen {
                     )
                     .child(div().flex().flex_wrap().justify_center().gap_2()
                         .child(self.guides.track_box(browse, "browse", [1.; 4]))
-                        .child({
+                        .when(crate::downloads_view::show_entries(), |row| row.child({
                             let weak = cx.weak_entity();
                             let downloads = singz_uikit::settings_control_with_focus(
                                 ghost_pill("library-downloads", t("library.dropScreen.getSongs"))
@@ -1069,7 +1069,7 @@ impl Render for LibraryScreen {
                                 move |_, cx| { let _ = weak.update(cx, |_, cx| cx.emit(LibraryEvent::Downloads)); },
                             );
                             self.guides.track_box(downloads, "downloads", [1.; 4])
-                        })
+                        }))
                     )
                     .child(
                         div()

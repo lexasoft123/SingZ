@@ -18,6 +18,7 @@ impl Notice {
         matches!(self, Self::Error(_))
     }
 
+    #[cfg(feature = "ui-tests")]
     pub fn as_str(&self) -> &str {
         self
     }

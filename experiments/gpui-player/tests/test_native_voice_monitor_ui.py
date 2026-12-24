@@ -15,10 +15,10 @@ written to a log and asserted on here.
   platform  Every platform. The monitor and buffer controls are disabled with the typed text
             and the app sends the helper nothing. On Linux and Windows this is the real
             platform; on the Mac a test-only override forces the same branch.
-  negative  Mac only. Today's park flow (the retired Settings "Start monitor") driven through
+  negative  Mac only. The pre-WP7 park flow (the retired Settings "Start monitor") driven through
             the same proxy must FAIL the very assertions `run` passes. Its output is recorded.
 
-Usage: test_native_voice_monitor_ui.py <app> <out> [run|strip|platform|negative|all]
+Usage: test_native_voice_monitor_ui.py <app> <out> [run|strip|platform|negative|all] [legacy app]
 """
 import hashlib
 import json
@@ -37,6 +37,9 @@ import wave
 app = Path(sys.argv[1]).resolve()
 out = Path(sys.argv[2]).resolve()
 which = sys.argv[3] if len(sys.argv) > 3 else 'all'
+legacy = Path(sys.argv[4]).resolve() if len(sys.argv) > 4 else None
+assert which in ('run', 'strip', 'platform', 'negative', 'all'), which
+assert which != 'negative' or (legacy and legacy.is_file() and legacy != app), 'Negative control requires a pre-WP7 runtime'
 out.mkdir(parents=True, exist_ok=True)
 mac = platform.system() == 'Darwin'
 DEADLINE = time.monotonic() + 900
@@ -158,7 +161,7 @@ CHECKS = [no_park, keeps_advancing, same_generation]
 
 
 def evaluate(result, rows):
-    """The WP5 monitoring assertions. `run` passes them; today's park flow must not."""
+    """The WP5 monitoring assertions. `run` passes them; the pre-WP7 park flow must not."""
     for check in CHECKS:
         check(result, rows)
 
@@ -174,6 +177,7 @@ with tempfile.TemporaryDirectory(prefix='singz-voice-monitor-') as folder:
     if which in ('run', 'all') and mac:
         result, rows, config = launch(root, 'run', 'run')
         evaluate(result, rows)
+        assert result['keyboardGain'] is True, result
         sent = verbs(rows)
         pids = {row['pid'] for row in rows if 'cmd' in row and row['cmd'].split()[0] in ('play', 'monitor-begin', 'monitor-gain', 'monitor-end')}
         assert len(pids) == 1, f'monitoring ran on a different helper process than playback: {pids}'
@@ -259,29 +263,31 @@ with tempfile.TemporaryDirectory(prefix='singz-voice-monitor-') as folder:
         assert not [v for v in sent if v.startswith(('monitor-', 'buffers'))], f'a disabled control sent {sent}'
         print('PASS platform: disabled Speaker and buffer select with typed text, nothing sent')
 
-    if which in ('negative', 'all') and mac:
+    if which in ('negative', 'all') and mac and legacy:
         # Today's flow: the retired Settings "Start monitor" parks playback and takes the input.
         # The same assertions, over the same proxy, must reject it.
-        result_old = None
         old = out / 'negative'
         old.mkdir(parents=True, exist_ok=True)
-        old_project = root / 'old-project'
+        old_library = root / 'library-negative'
+        old_library.mkdir()
+        old_project = old_library / 'Old monitor fixture'
         shutil.copytree(fixture_project, old_project)
+        assert old_project.resolve().parent == old_library and (old_project / 'project.json').is_file()
         fixture_wav = root / 'microphone.wav'
         tone(fixture_wav, 16000, 1)
         log = old / 'helper-commands.jsonl'
         log.write_text('')
-        helper = app.with_name('singz-gpui-audio')
+        helper = legacy.with_name('singz-gpui-audio')
         wrapper = root / 'audio-helper-negative'
         wrapper.write_text(PROXY.format(python=sys.executable, log=str(log), helper=str(helper)))
         wrapper.chmod(0o700)
         env = {k: v for k, v in os.environ.items() if not k.startswith('SINGZ_')}
-        env.update(SINGZ_MUTE='1', SINGZ_GPUI_BACKGROUND='1', SINGZ_GPUI_CONFIG_DIR=str(root / 'config-negative'),
-            SINGZ_GPUI_PROJECTS_ROOT=str(root / 'library-negative'), SINGZ_GPUI_TEST_PROJECT=str(old_project),
+        env.update(SINGZ_MUTE='1', SINGZ_NO_SYNC='1', SINGZ_NO_SYSTEM_ENGINES='1', SINGZ_GPUI_BACKGROUND='1', SINGZ_GPUI_CONFIG_DIR=str(root / 'config-negative'),
+            SINGZ_GPUI_PROJECTS_ROOT=str(old_library), SINGZ_GPUI_TEST_PROJECT=str(old_project),
             SINGZ_GPUI_CAPTURE_FIXTURE=str(fixture_wav), SINGZ_GPUI_MONITOR_TEST=str(old),
             SINGZ_GPUI_MONITOR_OTHER_PROJECT=str(old_project), SINGZ_GPUI_AUDIO_HELPER=str(wrapper))
         with (old / 'app.log').open('w') as app_log:
-            child = subprocess.Popen([str(app)], env=env, stdout=app_log, stderr=subprocess.STDOUT)
+            child = subprocess.Popen([str(legacy)], env=env, stdout=app_log, stderr=subprocess.STDOUT)
             try:
                 child.wait(timeout=120)
             finally:

@@ -33,10 +33,6 @@ pub struct RulerElement {
     tick: Option<String>,
     column_right: Pixels,
 }
-impl IntoElement for RulerElement {
-    type Element = Self;
-    fn into_element(self) -> Self { self }
-}
 impl Element for RulerElement {
     type RequestLayoutState = ();
     type PrepaintState = bool;

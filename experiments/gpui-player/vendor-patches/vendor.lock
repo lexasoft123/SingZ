@@ -3,46 +3,43 @@
   "registry": "https://static.crates.io/crates",
   "crates": [
     {
-      "name": "gpui-pre",
-      "version": "0.3.11",
-      "archive_sha256": "9303c771abf2acff2a96d706f69d9a82088c4770173a07cce88f0002431d887d",
-      "patch": "gpui-pre.patch",
-      "patch_sha256": "d56e3a110fef4dfe5b5637989c3369c45e153cc2c36ca03ac906c2956785878d"
+      "name": "gpui",
+      "version": "0.3.0",
+      "archive_sha256": "92c8921628e3982138048a3f759d156040a440ca299c99977a8472e4c311035c",
+      "patch": "gpui.patch",
+      "patch_sha256": "954f69df5cb0b15e78831fea6529f6d722b26f79e0d2c6de3bbd1b029a797357"
     },
     {
-      "name": "gpui-pre-apple",
-      "version": "0.3.11",
-      "archive_sha256": "8c0bea8ffa563d3a1ada533e148bb55be7fb873c178979e889a3d1204f8e1b91",
-      "patch": "gpui-pre-apple.patch",
-      "patch_sha256": "0880518d5ce4c6981981e967de6cd768d39f058499f39fea3c50bfeb1c53cc89"
+      "name": "gpui_platform_apple",
+      "version": "0.3.0",
+      "archive_sha256": "40c66e5c761edd470af0006b280667165bc660767e4baf1f426eed6315ee7c52",
+      "patch": "gpui_platform_apple.patch",
+      "patch_sha256": "d35102209c7fb01a0c78704bc93eaced87e999191ecf6c121e99a83cef084f0b"
     },
     {
-      "name": "gpui-pre-linux",
-      "version": "0.3.11",
-      "archive_sha256": "79cac5cbd3485c1e3db8eafd5dc69019188f5cb0a39846946af772efa386f624",
-      "patch": "gpui-pre-linux.patch",
-      "patch_sha256": "04059c3323daf2dc0f20382d2e87f733e1ce28f9bda9006f353cd1923cbfea3d"
+      "name": "gpui_platform_linux",
+      "version": "0.3.0",
+      "archive_sha256": "661f1ddbc3dd778f083f4bdffc931dfc13ad02c6d4c1b6b434c4b85dbcf12f51",
+      "patch_pending": true
     },
     {
-      "name": "gpui-pre-wgpu",
-      "version": "0.3.11",
-      "archive_sha256": "211cf352de1a0b0c9bea3f105df5572ce1d2c899389b924a888e5af36b50f93d",
-      "patch": "gpui-pre-wgpu.patch",
-      "patch_sha256": "5d95657326756611bd275096df9a7412bb5433e143a487c83fb7b7ebde76777b"
+      "name": "gpui_renderer_wgpu",
+      "version": "0.3.0",
+      "archive_sha256": "4e18c61ed6fc8c58788a14d847138a601f80e35298c7a51c03e5063624ab1a60",
+      "patch_pending": true
     },
     {
-      "name": "gpui-pre-windows",
-      "version": "0.3.11",
-      "archive_sha256": "5141a3db59bab761a16ab19529fe4117a86e91922e8fc00af6dfc4829cb1744d",
-      "patch": "gpui-pre-windows.patch",
-      "patch_sha256": "ad700d269a28694e29bbd9623df885de25bc8091080c83f63f2fc69c7670d009"
+      "name": "gpui_platform_windows",
+      "version": "0.3.0",
+      "archive_sha256": "95287a8a84146797f782a341fabb59650cb433cb24c5b02711406c3a5b30b700",
+      "patch_pending": true
     },
     {
       "name": "gpui-component",
-      "version": "0.9.0",
-      "archive_sha256": "45bbfdba0efa392190f2fd446ec311325302eb047d5ce45dc1bcf189cb18f5eb",
+      "version": "1.0.0",
+      "archive_sha256": "9f7120d6584a1008974c4cd47085dc7e3a418db22dc499fa2fac062961300339",
       "patch": "gpui-component.patch",
-      "patch_sha256": "b6b664c4917be4e20b764c47deba3957a0c325af2089ed9605586b2796ef24de"
+      "patch_sha256": "67c20c6b8f7b2f435fbe64f54abf3e07813c503bddaf488274bada0a507e80c8"
     }
   ]
 }

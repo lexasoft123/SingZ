@@ -43,7 +43,6 @@ impl Player {
             && (self.screen == Screen::Training
                 || matches!(self.screen, Screen::Settings | Screen::Log | Screen::Models)
                     && self.previous_screen == Screen::Training);
-        self.monitor_flight.monitor_publication_epoch = None;
         let queued_save = self.transport_flight.native_rate_save_requested
             || self.metronome_flight.metronome_save_requested
             || self.carry_flight.carry_save_requested;
@@ -298,7 +297,6 @@ impl Player {
     }
 
     pub(super) fn cancel_source_publication(&mut self, cx: &mut Context<Self>) {
-        self.monitor_flight.monitor_publication_epoch = None;
         if self
             .source_publication
             .take()
@@ -441,14 +439,7 @@ impl Player {
                     .route
                     .or_else(|| pending.recover.then(|| self.settings.read(cx).output_uid()))
                 {
-                    if self.monitor_busy() {
-                        // Reading/adopting storage does not own monitoring.
-                        // Keep its generation alive and prepare published media
-                        // only after the matching clean release acknowledgment.
-                        self.monitor_flight.monitor_publication_epoch = Some(self.native_epoch);
-                    } else {
-                        self.begin_audio_recovery(uid, cx);
-                    }
+                    self.begin_audio_recovery(uid, cx);
                 }
             }
             Err(error) => {
@@ -465,35 +456,5 @@ impl Player {
             }
         }
         cx.notify();
-    }
-
-    pub(super) fn restore_monitor_publication(&mut self, cx: &mut Context<Self>) {
-        if self.monitor_busy() {
-            return;
-        }
-        let Some(epoch) = self.monitor_flight.monitor_publication_epoch else { return; };
-        if epoch != self.native_epoch || self.project.is_none() || !self.tracks_audio_failed {
-            self.monitor_flight.monitor_publication_epoch = None;
-            return;
-        }
-        // A second storage Save may still be writing when Stop completes.
-        // Keep this intent (and the command queue) until that writer settles,
-        // including when an explicit queued route will own the preparation.
-        if self.saving || self.source_job.is_some() || self.tracks_flight.tracks_pending.is_some()
-            || self.carry_flight.carry.is_some() || self.metronome_flight.metronome.is_some()
-            || self.rate_busy() || self.loading || self.audio_recovery.is_some()
-        { return; }
-        // Only the next queued owner can supersede this preparation. A later
-        // route/Open must not cause an earlier Play to be silently discarded.
-        let replacement = self.monitor_flight.monitor_actions.front().is_some_and(|action| matches!(
-            action, DeferredAudio::Open(_) | DeferredAudio::SourceOutput(_, _, _) | DeferredAudio::Output(_)
-        ));
-        if replacement {
-            self.monitor_flight.monitor_publication_epoch = None;
-            return;
-        }
-        self.monitor_flight.monitor_publication_epoch = None;
-        let uid = self.settings.read(cx).output_uid();
-        self.begin_audio_recovery(uid, cx);
     }
 }

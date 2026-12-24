@@ -100,8 +100,6 @@ export const app = {
   'app.training.saveError': 'Training profile or session history was not saved: {error}',
 
   // ── drag & drop ──
-  'app.edit.cut': 'Cut',
-  'app.edit.paste': 'Paste',
   'app.drop.release': 'Release to load',
 
   // ── analysis progress labels (HUD) ──

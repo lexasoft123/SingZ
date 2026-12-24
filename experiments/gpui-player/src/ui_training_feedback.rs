@@ -58,8 +58,8 @@ fn default_native_fields(view:&microphone::View)->bool {
     view.sequence==0&&view.capture_host_ns==0&&view.detector_resets==0&&view.frame_age==Duration::ZERO
         &&view.sample_rate==0.&&view.buffer_frames==0&&view.channel==0&&view.channels==0
         &&view.label.is_empty()&&view.device.is_empty()&&view.frequency==0.&&view.clarity==0.
-        &&view.rms==0.&&view.peak==0.&&view.post_rms==0.&&view.post_peak==0.&&view.gain==0.
-        &&!view.monitor_enabled&&view.error.is_none()
+        &&view.rms==0.&&view.peak==0.
+        &&view.error.is_none()
 }
 fn pending_replay_transition(view:&microphone::View)->bool {
     // Service::start uses the requested owner4, worker Start uses owner0, and
@@ -74,7 +74,7 @@ fn pending_replay_transition(view:&microphone::View)->bool {
 }
 fn validate_replay_capture(view:&microphone::View)->anyhow::Result<()> {
     if pending_replay_transition(view)||(view.phase==microphone::Phase::Off&&view.owner==0&&!view.fixture&&default_native_fields(view)){return Ok(());}
-    anyhow::ensure!(view.fixture&&view.owner==4&&!view.monitor_enabled
+    anyhow::ensure!(view.fixture&&view.owner==4
         &&matches!(view.phase,microphone::Phase::Off|microphone::Phase::Starting|microphone::Phase::Live|microphone::Phase::Stopping),
         "Capture state lacks confirmed training replay-source proof: phase {:?}, owner {}, sequence {}, fixture {}, sampleRate {}, channels {}, device {:?}, error {:?}",
         view.phase,view.owner,view.sequence,view.fixture,view.sample_rate,view.channels,view.device,view.error);

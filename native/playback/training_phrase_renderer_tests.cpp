@@ -108,6 +108,20 @@ int main(int argc, char** argv) {
     require(organ.planes[0] == organ.planes[1], "Organ must be centered");
     require(energy(organ.planes[0], 0, 480) < energy(organ.planes[0], 10000, 10480) * .1, "Organ attack lost");
     require(energy(organ.planes[0], 25920, 26400) < energy(organ.planes[0], 10000, 10480) * .02, "Organ release lost");
+    // The context override must extend PCM through the release, as well as
+    // advancing the next cue. Check both the sample and oscillator paths.
+    TrainingPhraseTiming melody;
+    melody.noteDuration = .65;
+    melody.contextGap = .18;
+    const std::vector<TrainingCue> melodyCues{
+        {TrainingPurpose::Context, true, {60, 64, 67}, .7},
+        {TrainingPurpose::Answer, false, {60}}};
+    for (auto instrument : {TrainingInstrument::Piano, TrainingInstrument::Organ}) {
+      const auto rendered = renderTrainingPhrase(instrument, melodyCues, melody, Samples::lookup, &samples);
+      validPcm(rendered);
+      require(energy(rendered.planes[0], 31680, 33120) > 1e-10, "Context PCM ended at the phrase default");
+      require(energy(rendered.planes[0], 34080, 41760) < 1e-12, "Context gap contains PCM");
+    }
     // The produced PCM feeds the existing native callback mixer unchanged.
     // A future cue stays silent, starts on the callback clock, then advances
     // by frames despite callback wall-clock jitter. Cancellation retires it.

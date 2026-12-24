@@ -13,7 +13,7 @@ app's own counters:
   * 0 lyric shape-cache misses, 0 pitch label misses, 0 trace rebuilds;
   * 0 heap allocations inside lyric and pitch paint (counting allocator scoped to
     those two paints; GPUI's own `paint_path` and animation-frame requests are
-    counted apart, `paint_path` at exactly 3 per trace paint);
+    counted apart, `paint_path` at exactly 9 per trace paint: official gpui bins the path into tiles);
   * advancing words and advancing-glow draws equal what the fixture timings predict
     for those positions (12 glow draws per advancing frame; none in the intro or gap);
   * the caches stay within bounds and a project change clears them.
@@ -41,7 +41,15 @@ LINE_STARTS = (12.0, 27.5)  # a 12 s intro, then a gap of 8 s between the lines
 WORDS_PER_LINE, WORD_STEP, WORD_LENGTH = 24, 0.3, 0.28
 ANTICIPATION = 0.15  # the lyric panel paints this far ahead of the playhead
 GLOW_DRAWS_PER_ADVANCING_FRAME = 12
-TRACE_ALLOCATIONS_PER_PAINT = 3  # GPUI's paint_path: clone, scale, scene copy
+# Official gpui 0.3.0's paint_path bins the path into tiles on every paint: 9 allocations (the gpui-pre
+# engine made 3: clone, scale, scene copy). Raised from 3 by the owner's decision of 2026-12-24, on the
+# condition that paint and frame time show no regression against the gpui-pre build. Measured on the
+# branch base vs this tree, interleaved, 9 runs each at load <= 20: lyric/pitch sweep per-frame p50/p95/p99
+# 1.27/1.73/2.44 ms (old) vs 0.97/1.37/2.45 ms (new), offscreen frame scenario prepare+draw p99 4.9 vs 2.9 ms,
+# 120 Hz budget (8.33 ms) held. Evidence: report-gpui-upstream-G.md "Round 2" and
+# gpui-upstream-G-evidence/round2/perf/ (in the gpui-port notes). The player's own budget, exact 0
+# allocations inside lyric and pitch paint (lyricPitchPaintAllocations), is unchanged.
+TRACE_ALLOCATIONS_PER_PAINT = 9
 LYRIC_CACHE_BOUND = 24576
 PITCH_LABEL_BOUND = 512
 ALLOCATION_FAILURE = 'heap allocations in lyric and pitch paint'

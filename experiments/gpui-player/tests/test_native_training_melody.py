@@ -83,11 +83,14 @@ def validate_grid(out, tag, matched):
     assert len(interval_labels) == len(notes) - 1, grid
     assert len(note_labels) == len(notes), grid
     # Each label is a single line whose line height equals its font size.
-    assert all(width > 0 and height >= 9 for _, _, width, height in row_labels + interval_labels + note_labels), grid
+    labels = row_labels + interval_labels + note_labels
+    assert all(width > 0 and abs(height - 9.0) <= 0.1 for _, _, width, height in labels), grid
     assert all(a[1] < b[1] for a, b in zip(rows, rows[1:])), grid
     assert all(a[0] < b[0] for a, b in zip(dots, dots[1:])), grid
     fx, fy, fw, fh = grid['figure']
     assert 0 < fx < fx + fw <= grid['viewport'][0] and 52 <= fy < fy + fh <= grid['viewport'][1], grid
+    interval_center = fy + 15.5 * fw / 568
+    assert all(abs(y + height / 2 - interval_center) <= 0.1 for _, y, _, height in interval_labels), grid
     assert all(rows[-1][1] < y and y + height <= fy + fh for _, y, _, height in note_labels), grid
 
     def close(color, expected):

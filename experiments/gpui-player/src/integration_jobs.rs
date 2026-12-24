@@ -96,7 +96,6 @@ pub(super) enum Job {
         provider_control::ProviderState,
         bool,
         bool,
-        bool,
     ),
     OutputProbe(String),
     Shutdown,

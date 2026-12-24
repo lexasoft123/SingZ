@@ -55,7 +55,7 @@ $foregroundBefore=ForegroundIdentity
 $before=$foregroundBefore.hwnd
 $foregroundFailure=$null
 $folder=Split-Path $App
-$paths=@($App,(Join-Path $folder 'singz-gpui-audio.exe'),(Join-Path $folder 'singz-gpui-input.exe'),(Join-Path $folder 'singz-analyze.exe'))
+$paths=@($App,(Join-Path $folder 'singz-gpui-audio.exe'),(Join-Path $folder 'singz-analyze.exe'))
 # Keep optional driver flags as separate, fixed arguments. ProcessStartInfo
 # launches Python directly with UseShellExecute=false; no shell command is built.
 $driverExtraArguments=@()
@@ -116,8 +116,7 @@ function Read-NativeDriveResult([string]$Folder,[int]$Width,[string]$Role) {
  }
 }
 function Read-DriveWorkflowResult {
- $inputHelper=Join-Path (Split-Path -Parent $App) 'singz-gpui-input.exe'
- if(@($owned.Values|Where-Object{$_.path-eq$inputHelper}).Count-ne0){throw 'Drive workflow opened an input helper'}
+ if(@($owned.Values|Where-Object{$paths -notcontains $_.path}).Count-ne0){throw 'Drive workflow opened an unexpected helper'}
  $value=Get-Content -LiteralPath (Join-Path $driverOut 'result.json') -Raw|ConvertFrom-Json
  if($value.passed-ne$true -or $value.noNode-ne$true -or $value.liveFps-ne'unmeasured' -or $value.appSha256-ne(Get-FileHash -Algorithm SHA256 $App).Hash.ToLowerInvariant()){throw 'Invalid Drive workflow result scope or app identity'}
  $audioHelper=Join-Path (Split-Path -Parent $App) 'singz-gpui-audio.exe'
@@ -141,8 +140,9 @@ $arguments=@(('"'+$driver+'"'),('"'+$App+'"'),('"'+$driverOut+'"'))+@($driverExt
 $run=$null;$stdout=$null;$stderr=$null
 $clock=[Diagnostics.Stopwatch]::StartNew();$owned=@{};$previous=@{};$frames=@{};$frameHistory=@();$resizingSamples=@();$samples=@();$foregroundSamples=@();$failure=$null
 function Processes {
- foreach($candidate in (Get-Process -Name 'singz-gpui-player','singz-gpui-audio','singz-gpui-input','singz-analyze' -ErrorAction SilentlyContinue)) {
-  if(!$candidate.HasExited -and $paths -contains $candidate.Path){[pscustomobject]@{ProcessId=$candidate.Id;ExecutablePath=$candidate.Path}}
+ foreach($candidate in (Get-Process -Name 'singz-gpui-*','singz-analyze' -ErrorAction SilentlyContinue)) {
+  $path=$candidate.Path
+  if(!$candidate.HasExited -and $path -and ($paths -contains $path -or ((Split-Path -Parent $path) -eq $folder -and $candidate.ProcessName -like 'singz-gpui-*'))){[pscustomobject]@{ProcessId=$candidate.Id;ExecutablePath=$path}}
  }
 }
 # WMI GPU queries can take seconds. Keep them off the window/focus sampler so

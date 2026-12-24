@@ -647,8 +647,8 @@ fn windows_audio_fixture_imports_scoped_playback_and_raw_capture() {
     let audio = f.raw("audio.json");
     assert_eq!(audio["outputUid"], "wasapi:speaker");
     assert_eq!(audio["inputUid"], "mic");
-    assert_eq!(audio["monitorOutputUid"], "speaker");
-    assert_eq!(audio["monitorOutputChannels"], json!([1, 0]));
+    assert!(audio.get("monitorOutputUid").is_none());
+    assert!(audio.get("monitorOutputChannels").is_none());
 }
 fn bytes(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     fn visit(root: &Path, p: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
@@ -1282,9 +1282,9 @@ fn electron_writer_export_is_imported_with_its_exact_values() {
     let audio = f.raw("audio.json");
     assert_eq!(audio["inputUid"], "mic");
     assert_eq!(audio["inputChannel"], 1);
-    assert_eq!(audio["monitorOutputUid"], "speaker");
-    assert_eq!(audio["monitorOutputChannels"], json!([1, 0]));
-    assert_eq!(audio["monitorGainDb"], -12.0);
+    assert!(audio.get("monitorOutputUid").is_none());
+    assert!(audio.get("monitorOutputChannels").is_none());
+    assert!(audio.get("voiceMonitorGainDb").is_none());
     assert_eq!(audio["karaoke"], true);
     let met = f.raw("metronome.json");
     assert_eq!(

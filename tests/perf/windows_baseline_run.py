@@ -51,8 +51,7 @@ def environment(args: argparse.Namespace, reference: dict, fresh: Path) -> tuple
     config.mkdir(parents=True)
     env.update(SINGZ_GPUI_CONFIG_DIR=str(config), SINGZ_GPUI_PROJECTS_ROOT=reference["library"],
                SINGZ_GPUI_TEST_PROJECT=reference["projects"][0], SINGZ_GPUI_PERF_SECOND_PROJECT=reference["projects"][1],
-               SINGZ_GPUI_AUDIO_HELPER=str(runtime / "singz-gpui-audio.exe"), SINGZ_GPUI_ANALYZER=str(runtime / "singz-analyze.exe"),
-               SINGZ_GPUI_INPUT_HELPER=str(runtime / "singz-gpui-input.exe"))
+               SINGZ_GPUI_AUDIO_HELPER=str(runtime / "singz-gpui-audio.exe"), SINGZ_GPUI_ANALYZER=str(runtime / "singz-analyze.exe"))
     return env, slash(runtime / "singz-gpui-player.exe")
 
 

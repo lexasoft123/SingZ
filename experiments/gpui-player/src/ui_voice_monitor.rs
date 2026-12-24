@@ -69,7 +69,7 @@ fn open_settings(handle: AnyWindowHandle, view: &Entity<Player>, cx: &mut AsyncA
             p.notice = None;
             p.settings.update(cx, |s, cx| {
                 s.on_open(cx);
-                s.set_inventory(Ok(super::ui_monitor::fixture_inventory()), cx);
+                s.set_inventory(Ok(fixture_inventory()), cx);
                 cx.emit(settings::SettingsEvent::InputPrefs(microphone::Prefs { input: DUPLEX.into(), ..Default::default() }));
             });
         });
@@ -166,7 +166,7 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
                     w.resize(size(px(1280.), px(800.)));
                     view.update(cx, |p, cx| {
                         p.settings.update(cx, |s, cx| {
-                            s.set_inventory(Ok(super::ui_monitor::fixture_inventory()), cx);
+                            s.set_inventory(Ok(fixture_inventory()), cx);
                             cx.emit(settings::SettingsEvent::InputPrefs(microphone::Prefs { input: DUPLEX.into(), ..Default::default() }));
                         });
                     });
@@ -282,6 +282,36 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
             cx.background_executor().timer(Duration::from_millis(300)).await;
             result["gain"] = json!({"before": gain_before, "after": moved["monitor"]["gainDb"], "generationBefore": monitor_generation, "generationAfter": moved["monitor"]["generation"]});
 
+            // The common monitor replaces the old Settings slider. Retain the
+            // keyboard checks for the same control behavior on its new range.
+            handle.update(cx, |_, w, cx| -> anyhow::Result<()> {
+                let key = |w: &mut Window, cx: &mut App, name: &'static str| {
+                    let keystroke = Keystroke::parse(name).unwrap();
+                    w.dispatch_keystroke(keystroke.clone(), cx);
+                    w.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+                };
+                let settings = view.read(cx).settings.clone();
+                for _ in 0..32 {
+                    if settings.read(cx).focused_control(w, cx) == Some("settings-voice-gain") { break; }
+                    key(w, cx, "tab");
+                    draw_settings(w, cx);
+                }
+                anyhow::ensure!(settings.read(cx).focused_control(w, cx) == Some("settings-voice-gain"),
+                    "Tab could not reach the live voice level");
+                let gain = |cx: &App| settings.read(cx).voice_snapshot()["monitor"]["gainDb"].as_f64();
+                key(w, cx, "end");
+                anyhow::ensure!(gain(cx) == Some(36.), "End did not select the maximum voice level");
+                for _ in 0..4 { key(w, cx, "left"); }
+                anyhow::ensure!(gain(cx) == Some(32.), "Repeated Left lost voice level steps");
+                key(w, cx, "home");
+                anyhow::ensure!(gain(cx) == Some(-60.), "Home did not select the minimum voice level");
+                Ok(())
+            })??;
+            let keyboard = until(handle, &view, cx, 15, "keyboard voice gain", |s| s["monitor"]["on"] == true
+                && s["monitor"]["gainDb"].as_f64() == Some(-60.)).await?;
+            anyhow::ensure!(keyboard["monitor"]["generation"] == monitor_generation, "Keyboard gain restarted monitoring");
+            result["keyboardGain"] = true.into();
+
             // Speaker off.
             handle.update(cx, |_, w, cx| -> anyhow::Result<()> { let b = field(&view, w, cx, "settings-voice-monitor")?; click(w, cx, b.center()); Ok(()) })??;
             let off = until(handle, &view, cx, 15, "monitor off", |s| s["monitor"]["on"] == false && s["monitor"]["stopping"] == false).await?;
@@ -331,4 +361,21 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
         let _ = cx.update(|cx| cx.quit());
     })
     .detach();
+}
+
+pub(super) fn fixture_inventory() -> audio_devices::Inventory {
+    audio_devices::Inventory {
+        devices: vec![audio_devices::Device {
+            uid: "singz:fake-duplex".into(),
+            label: "Native muted duplex fixture".into(),
+            inputs: 8,
+            outputs: 8,
+            input_probe_busy: false,
+            output_probe_busy: false,
+            sample_rate: 48000.,
+            buffer: crate::audio_buffer::Range { minimum: 16, maximum: 4096, fundamental: 0 },
+        }],
+        default_input: "singz:fake-duplex".into(),
+        default_output: "singz:fake-duplex".into(),
+    }
 }

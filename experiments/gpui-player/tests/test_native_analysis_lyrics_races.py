@@ -181,8 +181,7 @@ def main():
     budget = Budget()
     env_base = {k: v for k, v in os.environ.items() if not k.startswith('SINGZ_')}
     env_base.update(SINGZ_MUTE='1', SINGZ_NO_SYNC='1', SINGZ_GPUI_BACKGROUND='1',
-                    SINGZ_GPUI_TEST_NO_CAPTURE='1', SINGZ_GPUI_AUDIO_HELPER=str(tools / 'singz-gpui-audio'),
-                    SINGZ_GPUI_INPUT_HELPER=str(tools / 'singz-gpui-input'))
+                    SINGZ_GPUI_TEST_NO_CAPTURE='1', SINGZ_GPUI_AUDIO_HELPER=str(tools / 'singz-gpui-audio'))
     analyzer = tools / 'singz-analyze'
     sample = REPO / 'mobile/assets/sample'
     assert (sample / 'stems/vocals.flac').is_file(), 'Copy main checkout mobile/assets/sample into this worktree first'

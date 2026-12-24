@@ -261,7 +261,7 @@ jobs:
       # No rust-toolchain file exists, so the toolchain is pinned here and in
       # the cache keys. Edition 2024 needs >= 1.85; this is what the crate is
       # developed against.
-      RUST_TOOLCHAIN: '1.99.1'
+      RUST_TOOLCHAIN: '1.100.0'
       # Ordinary native builds allow at most four compile edges (AGENTS.md).
       # cargo reads this; the helper build gets --jobs 4.
       CARGO_BUILD_JOBS: '4'
@@ -392,7 +392,7 @@ jobs:
       # has no ctest targets. The helpers' session tests (D-07, C-80a) are
       # native_playback_session_tests (the playback session singz-gpui-audio
       # drives, with its three failure-mode runs) and shared_audio_service_tests
-      # (the service singz-gpui-input shares), plus the cue-plan and contract
+      # (the common audio service), plus the cue-plan and contract
       # tests that read the same session. A second, tests-on configure builds
       # those targets and the real helper for the macOS voice actor test.
       - name: Helper session tests (ctest)
@@ -449,7 +449,7 @@ jobs:
         shell: bash
     env:
       G: experiments/gpui-player
-      RUST_TOOLCHAIN: '1.99.1'
+      RUST_TOOLCHAIN: '1.100.0'
       CARGO_BUILD_JOBS: '4'
       # Empty or 0 outside a manual dispatch. Only the ui-tests build reads it.
       SINGZ_PERF_INJECT_FRAME_SLEEP_MS: ${{ inputs.perf_inject_frame_sleep_ms }}

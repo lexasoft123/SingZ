@@ -1154,6 +1154,20 @@ index 1eea420..84798c6 100644
          self.subpixel_rendering.hash(state);
          self.dilation.hash(state);
      }
+diff --git a/src/window/a11y/debug.rs b/src/window/a11y/debug.rs
+index ae98aa5..641be12 100644
+--- a/src/window/a11y/debug.rs
++++ b/src/window/a11y/debug.rs
+@@ -271,6 +271,9 @@ fn node_to_json(
+     if let Some(v) = node.orientation() {
+         aria.insert("orientation".into(), json!(format!("{v:?}")));
+     }
++    if let Some(v) = node.live() {
++        aria.insert("live".into(), json!(format!("{v:?}")));
++    }
+ 
+     // Numeric properties.
+     if let Some(v) = node.numeric_value() {
 diff --git a/src/window.rs b/src/window.rs
 index c2ba13d..36a81c8 100644
 --- a/src/window.rs

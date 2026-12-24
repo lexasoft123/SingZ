@@ -17,12 +17,10 @@
 #include <unistd.h>
 
 namespace {
-constexpr size_t requestLimit = 64 * 1024;
-constexpr size_t replyLimit = 1024 * 1024;
-constexpr size_t metadataLimit = 16 * replyLimit;
-constexpr size_t metadataFrameLimit = 24 * replyLimit;
-NSString *const productionOrigin = @"https://rutracker.org";
-NSString *const productionChallenge = @"https://challenges.cloudflare.com";
+using singz::site::requestLimit;
+using singz::site::replyLimit;
+using singz::site::metadataLimit;
+using singz::site::metadataFrameLimit;
 NSString *const sourceStamp = @SINGZ_SITE_SOURCE_STAMP;
 
 bool unsignedNumber(id value, uint64_t &result) {
@@ -44,17 +42,8 @@ bool fieldsAllowed(NSDictionary *request, NSArray<NSString *> *extra) {
 }
 
 bool releaseAllowed(id release) {
-  if (![release isKindOfClass:NSString.class] || [release length] == 0 || [release length] > 12)
-    return false;
-  NSString *text = release;
-  if ([text characterAtIndex:0] == '0')
-    return false;
-  for (NSUInteger index = 0; index < text.length; ++index) {
-    unichar character = [text characterAtIndex:index];
-    if (character < '0' || character > '9')
-      return false;
-  }
-  return true;
+  return [release isKindOfClass:NSString.class] &&
+         singz::site::releaseAllowed(singz::site::utf8(release));
 }
 
 void emitReply(NSNumber *identifier, NSDictionary *data, NSString *code, NSString *message,
@@ -592,8 +581,8 @@ int main(int argc, char **argv) {
         [path isEqualToString:@"/"])
       return 2;
     NSURL *root = [NSURL fileURLWithPath:path isDirectory:YES];
-    NSURL *origin = [NSURL URLWithString:productionOrigin];
-    NSURL *challenge = [NSURL URLWithString:productionChallenge];
+    NSURL *origin = [NSURL URLWithString:@(singz::site::productionOrigin.data())];
+    NSURL *challenge = [NSURL URLWithString:@(singz::site::productionChallenge.data())];
 #ifdef SINGZ_SITE_TEST_HOOKS
     bool testBackground = argc > 3 && !std::strcmp(argv[argc - 1], "--test-background");
     if (testBackground)

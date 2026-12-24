@@ -20,7 +20,7 @@ previous = events.read_text().splitlines() if events.exists() else []
 instance = previous.count('spawn') + 1
 
 def event(value):
-    with events.open('a') as log:
+    with events.open('a', newline='\n') as log:
         log.write(value + '\n')
 
 event('spawn')

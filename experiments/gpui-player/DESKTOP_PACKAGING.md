@@ -2,7 +2,11 @@
 
 The native runtime uses Rust/GPUI and three standalone C++ tools. Packaging runs
 without Node or Electron, and copies an already-built runtime. Shared UI fonts
-are embedded by UIKit; both OFL notices travel with the package.
+are embedded by UIKit and both OFL notices travel with the package. The
+[GPUI dependency review](vendor-patches/DEPENDENCY-REVIEW.md) documents the
+upstream license and modification notices included under `licenses/` (macOS
+`Contents/Resources/licenses/`). Assembly checks the notices against the
+reviewed digests and rejects a receipt for different Cargo or vendor locks.
 
 The crate release profile uses `opt-level = 3`, thin LTO, 16 codegen units,
 line-table-only debug information, and symbol stripping: this favours runtime
@@ -15,12 +19,13 @@ and any other profile path is refused as unknowable.
 From the checkout root:
 
 ```sh
-python3 scripts/package-gpui-desktop.py --platform linux \
+python3 scripts/package-gpui-desktop.py --platform linux --engines-dir vendor/native-engines \
   --runtime-dir experiments/gpui-player/target/release --output-dir /tmp/SingZ-Linux
-python3 scripts/package-gpui-desktop.py --platform windows \
+python3 scripts/package-gpui-desktop.py --platform windows --engines-dir vendor/native-engines \
   --runtime-dir experiments/gpui-player/target/release --output-dir /tmp/SingZ-Windows
 python3 scripts/package-gpui-macos.py \
   --runtime-dir experiments/gpui-player/target/release \
+  --engines-dir vendor/native-engines \
   --output '/tmp/SingZ Preview.app' --version 0.26.5 --ad-hoc-sign
 ```
 
@@ -31,6 +36,11 @@ snapshots the output parent's authorized access rights before publication; ZIP
 distribution omits machine-specific ACLs. Required assets, native platform and
 architecture are checked before exclusive publication. Source path/handle
 identities and final payload hashes are recorded.
+
+The Windows and Linux manifests declare `optionalFeatures.songDownloads`
+false. Use a runtime without downloads inputs for those platforms. The macOS
+packager takes both release helpers and all four torrent notices by default.
+See the native GPUI section for helper staging and signing. [macOS signing](../../docs/MACOS-SIGNING.md#native-gpui-package)
 
 ## Verified preview checkpoint, 2026-11-08
 

@@ -5,10 +5,8 @@ use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
     fs,
-    io::{BufRead, BufReader, Read, Write},
     path::Path,
     path::PathBuf,
-    process::{Child, ChildStdin, Command, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -17,75 +15,32 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Prefs {
     pub input: String,
     pub channel: usize,
-    pub monitor_output: String,
-    pub outputs: [usize; 2],
-    pub gain: f32,
-    pub headphones: bool,
-}
-impl Default for Prefs {
-    fn default() -> Self {
-        Self {
-            input: String::new(),
-            channel: 0,
-            monitor_output: String::new(),
-            outputs: [0, 1],
-            gain: -18.,
-            headphones: false,
-        }
-    }
 }
 impl Prefs {
     pub fn read(raw: &Value) -> Result<Self> {
-        let mut p = Self::default();
-        for (key, target) in [
-            ("inputUid", &mut p.input),
-            ("monitorOutputUid", &mut p.monitor_output),
-        ] {
-            if let Some(v) = raw.get(key) {
-                let uid = v.as_str().context("Invalid microphone device preference")?;
-                ensure!(
-                    uid.len() <= 2000 && !uid.contains('\0'),
-                    "Invalid microphone device preference"
-                );
-                *target = uid.into();
-            }
+        let mut prefs = Self::default();
+        if let Some(value) = raw.get("inputUid") {
+            let uid = value.as_str().context("Invalid microphone device preference")?;
+            ensure!(
+                uid.len() <= 2000 && !uid.contains('\0'),
+                "Invalid microphone device preference"
+            );
+            prefs.input = uid.into();
         }
-        if let Some(v) = raw.get("inputChannel") {
-            p.channel = v
+        if let Some(value) = raw.get("inputChannel") {
+            prefs.channel = value
                 .as_u64()
-                .filter(|v| *v < 1024)
+                .filter(|value| *value < 1024)
                 .context("Invalid microphone channel")? as usize;
         }
-        if let Some(v) = raw.get("monitorOutputChannels") {
-            let list = v.as_array().context("Invalid monitor channel map")?;
-            ensure!(list.len() == 2, "Invalid monitor channel map");
-            for (i, n) in list.iter().enumerate() {
-                p.outputs[i] =
-                    n.as_u64()
-                        .filter(|n| *n < 1024)
-                        .context("Invalid monitor output channel")? as usize;
-            }
-            ensure!(
-                p.outputs[0] != p.outputs[1],
-                "Monitor output channels must differ"
-            );
-        }
-        if let Some(v) = raw.get("monitorGainDb") {
-            p.gain = v
-                .as_f64()
-                .filter(|v| v.is_finite() && (-60. ..=0.).contains(v))
-                .context("Invalid monitor gain")? as f32;
-        }
-        // Headphone confirmation is transient, as in SettingsModal. Never trust
-        // a saved confirmation after reopening or changing a physical route.
-        Ok(p)
+        Ok(prefs)
     }
     pub fn patch(&self) -> Value {
-        json!({"inputUid":self.input,"inputChannel":self.channel,"monitorOutputUid":self.monitor_output,"monitorOutputChannels":self.outputs,"monitorGainDb":self.gain})
+        json!({"inputUid": self.input, "inputChannel": self.channel})
     }
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -96,7 +51,6 @@ pub enum Phase {
     Live,
     Permission,
     Error,
-    Monitoring,
 }
 #[derive(Clone, Debug)]
 pub struct View {
@@ -116,12 +70,8 @@ pub struct View {
     pub clarity: f32,
     pub rms: f32,
     pub peak: f32,
-    pub post_rms: f32,
-    pub post_peak: f32,
     pub sample_rate: f32,
     pub buffer_frames: usize,
-    pub gain: f32,
-    pub monitor_enabled: bool,
     pub sequence: u64,
     pub sampled_at: Instant,
     pub fixture: bool,
@@ -145,12 +95,8 @@ impl Default for View {
             clarity: 0.,
             rms: 0.,
             peak: 0.,
-            post_rms: 0.,
-            post_peak: 0.,
             sample_rate: 0.,
             buffer_frames: 0,
-            gain: 0.,
-            monitor_enabled: false,
             sequence: 0,
             sampled_at: Instant::now(),
             fixture: false,
@@ -185,7 +131,7 @@ impl View {
             Some(age) if host_ns != 0 && age.is_finite() && age >= 0. => age.min(3_600_000.),
             _ => 3_600_000.,
         };
-        // Keep the same route, scalar and meter bounds as the legacy packets.
+        // Apply the route, scalar and meter bounds before publishing telemetry.
         let mut view = Self::parse(&json!({
             "protocol": 1, "ok": true, "active": true,
             "deviceUid": value["deviceUid"], "deviceLabel": value["deviceLabel"],
@@ -249,11 +195,7 @@ impl View {
             detector_resets: v["resets"].as_u64().unwrap_or(0),
             frame_age: Duration::from_secs_f64(number("frameAgeMs", 3_600_000.)? as f64 / 1000.),
             phase: if v["active"] == true {
-                if v["monitoring"] == true {
-                    Phase::Monitoring
-                } else {
-                    Phase::Live
-                }
+                Phase::Live
             } else {
                 Phase::Off
             },
@@ -265,22 +207,15 @@ impl View {
             clarity: number("clarity", 1.)?,
             rms: number("rms", 32.)?,
             peak: number("peak", 32.)?,
-            post_rms: number("postRms", 32.)?,
-            post_peak: number("postPeak", 32.)?,
             sample_rate: number("sampleRate", 384000.)?,
             buffer_frames: number("bufferFrames", 65536.)? as usize,
-            gain: v["gainDb"]
-                .as_f64()
-                .filter(|g| g.is_finite() && (-60. ..=12.).contains(g))
-                .unwrap_or(0.) as f32,
-            monitor_enabled: v["monitorEnabled"] == true,
             sequence: v["sequence"].as_u64().unwrap_or(0),
             fixture: v["fixture"] == true,
             ..Self::default()
         })
     }
     pub fn fresh(&self) -> bool {
-        matches!(self.phase, Phase::Live | Phase::Monitoring)
+        self.phase == Phase::Live
             && self.sequence > 0
             && self.sampled_at.elapsed() + self.frame_age < Duration::from_millis(500)
     }
@@ -298,7 +233,6 @@ pub struct Intent {
     pub request_permission: bool,
     pub owner: u8,
     pub serial: u64,
-    pub monitor: bool,
 }
 #[derive(Clone, Debug)]
 pub enum RecordingState {
@@ -330,9 +264,9 @@ pub struct RecordingEvent {
     pub state: RecordingState,
 }
 type RecordingEvents = Arc<Mutex<VecDeque<RecordingEvent>>>;
-fn recording_owner(ready: bool, monitor: bool, owner: u8) -> Result<()> {
+fn recording_owner(ready: bool, owner: u8) -> Result<()> {
     ensure!(
-        ready && !monitor && owner == crate::training_capture::TRAINING_OWNER,
+        ready && owner == crate::training_capture::TRAINING_OWNER,
         "Recording requires the live training microphone owner"
     );
     Ok(())
@@ -350,7 +284,6 @@ fn recording_event(events: &RecordingEvents, generation: u64, take_id: u64, stat
 enum Request {
     Start(u64, Intent),
     Stop(u64),
-    Gain(u64, f32),
     Record(u64, u64, PathBuf),
     Finish(u64, u64),
     #[cfg(feature = "ui-tests")]
@@ -478,15 +411,6 @@ impl Service {
             .try_send(Request::Stop(generation))
             .context("Native microphone command queue is full")
     }
-    pub fn gain(&self, gain: f32) -> Result<()> {
-        ensure!(
-            gain.is_finite() && (-60. ..=0.).contains(&gain),
-            "Invalid monitor gain"
-        );
-        self.requests
-            .try_send(Request::Gain(self.latest.load(Ordering::Acquire), gain))
-            .context("Native microphone command queue is full")
-    }
     pub fn record(&self, expected_generation: u64, take_id: u64, directory: PathBuf) -> Result<()> {
         ensure!(
             expected_generation > 0 && take_id > 0,
@@ -502,11 +426,7 @@ impl Service {
             view.generation == expected_generation,
             "Microphone request superseded"
         );
-        recording_owner(
-            view.phase == Phase::Live,
-            view.phase == Phase::Monitoring,
-            view.owner,
-        )?;
+        recording_owner(view.phase == Phase::Live, view.owner)?;
         ensure!(
             self.recordings
                 .lock()
@@ -771,188 +691,8 @@ impl FinishProof {
         }
     }
 }
-// The park/restore monitor still uses its duplex endpoint until the monitor port.
-struct LegacyMonitor {
-    ready: bool,
-    child: Child,
-    registration: super::process_registry::Registration,
-    input: ChildStdin,
-    replies: Receiver<Result<Value>>,
-    generation: u64,
-    owner: u8,
-    latest: Arc<AtomicU64>,
-    alive: Arc<AtomicBool>,
-}
-impl Drop for LegacyMonitor {
-    fn drop(&mut self) {
-        if self.ready {
-            let _ = writeln!(self.input, "stop");
-            let _ = self.input.flush();
-            let deadline = Instant::now() + Duration::from_millis(750);
-            while Instant::now() < deadline {
-                match self.registration.try_wait(&mut self.child) {
-                    Ok(Some(_)) => return,
-                    Err(_) => break,
-                    _ => {}
-                }
-                let _ = self.replies.recv_timeout(Duration::from_millis(20));
-            }
-        }
-        let _ = self.child.kill();
-        let _ = self.registration.wait(&mut self.child);
-    }
-}
-impl LegacyMonitor {
-    fn open(
-        generation: u64,
-        intent: &Intent,
-        latest: Arc<AtomicU64>,
-        alive: Arc<AtomicBool>,
-    ) -> Result<(Self, View)> {
-        let exe = gated_env!("SINGZ_GPUI_INPUT_HELPER")
-            .map(PathBuf::from)
-            .unwrap_or(std::env::current_exe()?.with_file_name(if cfg!(windows) {
-                "singz-gpui-input.exe"
-            } else {
-                "singz-gpui-input"
-            }));
-        let mut command = Command::new(exe);
-        command
-            .arg("--generation")
-            .arg(generation.to_string())
-            .arg("--device")
-            .arg(&intent.prefs.input)
-            .arg("--channel")
-            .arg(intent.prefs.channel.to_string())
-            .arg("--monitor")
-            .arg("--output")
-            .arg(&intent.prefs.monitor_output)
-            .arg("--left")
-            .arg(intent.prefs.outputs[0].to_string())
-            .arg("--right")
-            .arg(intent.prefs.outputs[1].to_string());
-        if intent.request_permission {
-            command.arg("--request-permission");
-        }
-        #[cfg(feature = "ui-tests")]
-        if std::env::var_os("SINGZ_GPUI_CAPTURE_FIXTURE").is_some() {
-            ensure!(
-                std::env::var("SINGZ_MUTE").as_deref() == Ok("1"),
-                "Capture fixtures must be silent"
-            );
-            command.arg("--test-fake-host");
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(0x08000000);
-        }
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("Cannot start native microphone service")?;
-        let mut registration = match super::process_registry::Registration::new(&child) {
-            Ok(registration) => registration,
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(error.into());
-            }
-        };
-        let (input, stdout) = match (child.stdin.take(), child.stdout.take()) {
-            (Some(input), Some(stdout)) => (input, stdout),
-            _ => {
-                let _ = child.kill();
-                let _ = registration.wait(&mut child);
-                anyhow::bail!("Missing microphone pipes");
-            }
-        };
-        let (tx, rx) = mpsc::sync_channel(1);
-        thread::spawn(move || {
-            let mut reader = BufReader::new(stdout);
-            loop {
-                let mut bytes = vec![];
-                let result = reader.by_ref().take(65537).read_until(b'\n', &mut bytes);
-                let value = match result {
-                    Ok(0) => Err(anyhow::anyhow!("Native microphone disconnected")),
-                    Ok(_) if bytes.len() > 65536 || bytes.last() != Some(&b'\n') => {
-                        Err(anyhow::anyhow!("Invalid native microphone packet"))
-                    }
-                    Ok(_) => serde_json::from_slice(&bytes).map_err(Into::into),
-                    Err(e) => Err(e.into()),
-                };
-                let failed = value.is_err();
-                if tx.send(value).is_err() || failed {
-                    break;
-                }
-            }
-        });
-        let mut session = Self {
-            ready: false,
-            child,
-            registration,
-            input,
-            replies: rx,
-            generation,
-            owner: intent.owner,
-            latest,
-            alive,
-        };
-        let value = session.read(Duration::from_secs(if intent.request_permission {
-            125
-        } else {
-            15
-        }))?;
-        let mut view = View::parse(&value)?;
-        view.generation = generation;
-        view.owner = intent.owner;
-        session.ready = matches!(view.phase, Phase::Live | Phase::Monitoring);
-        if matches!(view.phase, Phase::Monitoring) {
-            let view = session.command(&format!("gain {}", intent.prefs.gain))?;
-            Ok((session, view))
-        } else {
-            Ok((session, view))
-        }
-    }
-    fn read(&mut self, timeout: Duration) -> Result<Value> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            ensure!(
-                self.alive.load(Ordering::Acquire)
-                    && self.latest.load(Ordering::Acquire) == self.generation,
-                "Microphone request superseded"
-            );
-            match self.replies.recv_timeout(Duration::from_millis(20)) {
-                Ok(value) => return value,
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    bail!("Native microphone disconnected")
-                }
-                Err(_) => {}
-            }
-            ensure!(
-                Instant::now() < deadline,
-                "Native microphone command timed out"
-            );
-        }
-    }
-    fn command(&mut self, command: &str) -> Result<View> {
-        writeln!(self.input, "{command}")?;
-        self.input.flush()?;
-        let mut view = View::parse(&self.read(Duration::from_secs(3))?)?;
-        view.generation = self.generation;
-        view.owner = self.owner;
-        Ok(view)
-    }
-}
-enum Input<'a> {
-    Shared(&'a Transport),
-    Legacy(LegacyMonitor),
-}
-
 struct Session<'a> {
-    input: Input<'a>,
+    transport: &'a Transport,
     generation: u64,
     owner: u8,
     latest: Arc<AtomicU64>,
@@ -964,9 +704,7 @@ struct Session<'a> {
 impl Drop for Session<'_> {
     fn drop(&mut self) {
         self.finish_take();
-        if let Input::Shared(transport) = self.input {
-            let _ = transport.call(CaptureCommand::End(self.generation));
-        }
+        let _ = self.transport.call(CaptureCommand::End(self.generation));
     }
 }
 
@@ -979,68 +717,58 @@ impl<'a> Session<'a> {
         alive: Arc<AtomicBool>,
         recording_events: RecordingEvents,
     ) -> Result<(Option<Self>, View)> {
-        let (input, initial) = if intent.monitor {
-            let (monitor, view) =
-                LegacyMonitor::open(generation, intent, latest.clone(), alive.clone())?;
-            if view.phase != Phase::Monitoring {
-                return Ok((None, view));
-            }
-            (Input::Legacy(monitor), Some(view))
-        } else {
-            let deadline = Instant::now()
-                + Duration::from_secs(if intent.request_permission { 125 } else { 15 });
-            let mut probe = intent.clone();
-            let mut permission_pending = false;
-            let reply = loop {
-                ensure!(
-                    alive.load(Ordering::Acquire) && latest.load(Ordering::Acquire) == generation,
-                    "Microphone request superseded"
-                );
-                let reply = transport.call(CaptureCommand::Begin(
-                    generation,
-                    probe.clone(),
-                    latest.clone(),
-                    deadline,
-                ))?;
-                let permission = reply.packet["permission"].as_str();
-                if permission != Some("pending")
-                    && !(permission_pending && permission == Some("required"))
-                {
-                    break reply;
-                }
-                permission_pending = true;
-                probe.request_permission = false;
-                // Ask once, then poll passively from this worker. The actor is
-                // available for transport and does not wait on the OS dialog.
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining <= Duration::from_millis(100) {
-                    return Ok((
-                        None,
-                        View {
-                            phase: Phase::Permission,
-                            error: Some("Microphone permission request timed out".into()),
-                            ..View::default()
-                        },
-                    ));
-                }
-                thread::sleep(Duration::from_millis(100));
-            };
-            if reply.packet["permission"].is_string() && reply.packet["permission"] != "granted" {
-                let view = View::parse(&json!({
-                    "protocol": 1, "ok": false, "permission": reply.packet["permission"],
-                    "error": native_capture_error(&reply.packet),
-                }))?;
-                return Ok((None, view));
-            }
+        let deadline = Instant::now()
+            + Duration::from_secs(if intent.request_permission { 125 } else { 15 });
+        let mut probe = intent.clone();
+        let mut permission_pending = false;
+        let reply = loop {
             ensure!(
-                reply.packet["ok"] == true,
-                "{}",
-                native_capture_error(&reply.packet)
+                alive.load(Ordering::Acquire) && latest.load(Ordering::Acquire) == generation,
+                "Microphone request superseded"
             );
-            (Input::Shared(transport), None)
+            let reply = transport.call(CaptureCommand::Begin(
+                generation,
+                probe.clone(),
+                latest.clone(),
+                deadline,
+            ))?;
+            let permission = reply.packet["permission"].as_str();
+            if permission != Some("pending")
+                && !(permission_pending && permission == Some("required"))
+            {
+                break reply;
+            }
+            permission_pending = true;
+            probe.request_permission = false;
+            // Ask once, then poll passively from this worker. The actor is
+            // available for transport and does not wait on the OS dialog.
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining <= Duration::from_millis(100) {
+                return Ok((
+                    None,
+                    View {
+                        phase: Phase::Permission,
+                        error: Some("Microphone permission request timed out".into()),
+                        ..View::default()
+                    },
+                ));
+            }
+            thread::sleep(Duration::from_millis(100));
         };
-        let mut session = Self {
-            input,
+        if reply.packet["permission"].is_string() && reply.packet["permission"] != "granted" {
+            let view = View::parse(&json!({
+                "protocol": 1, "ok": false, "permission": reply.packet["permission"],
+                "error": native_capture_error(&reply.packet),
+            }))?;
+            return Ok((None, view));
+        }
+        ensure!(
+            reply.packet["ok"] == true,
+            "{}",
+            native_capture_error(&reply.packet)
+        );
+        let session = Self {
+            transport,
             generation,
             owner: intent.owner,
             latest,
@@ -1048,42 +776,22 @@ impl<'a> Session<'a> {
             recording: None,
             recording_events,
         };
-        if initial.is_none() {
-            // Validate the begin receipt before accepting this lease. Session
-            // cleanup still releases it if the helper returned malformed data.
-            let frame = session.status()?;
-            return Ok((Some(session), frame));
-        }
-        Ok((Some(session), initial.unwrap()))
+        // Validate the begin receipt before accepting this lease. Session
+        // cleanup still releases it if the helper returned malformed data.
+        let frame = session.status()?;
+        Ok((Some(session), frame))
     }
 
-    fn shared(&self) -> Result<&Transport> {
-        match self.input {
-            Input::Shared(transport) => Ok(transport),
-            Input::Legacy(_) => bail!("Recording requires the live training microphone owner"),
-        }
-    }
-
-    fn status(&mut self) -> Result<View> {
-        match &mut self.input {
-            Input::Shared(transport) => View::parse_capture(
-                transport.call(CaptureCommand::Stats(self.generation))?,
-                self.generation,
-                self.owner,
-            ),
-            Input::Legacy(monitor) => monitor.command("status"),
-        }
-    }
-
-    fn gain(&mut self, gain: f32) -> Result<View> {
-        let Input::Legacy(monitor) = &mut self.input else {
-            bail!("No legacy monitor is active");
-        };
-        monitor.command(&format!("gain {gain}"))
+    fn status(&self) -> Result<View> {
+        View::parse_capture(
+            self.transport.call(CaptureCommand::Stats(self.generation))?,
+            self.generation,
+            self.owner,
+        )
     }
 
     fn start_take(&mut self, take_id: u64, directory: PathBuf) -> Result<()> {
-        recording_owner(true, matches!(self.input, Input::Legacy(_)), self.owner)?;
+        recording_owner(true, self.owner)?;
         ensure!(
             self.recording.is_none(),
             "A microphone recording is already active"
@@ -1096,7 +804,7 @@ impl<'a> Session<'a> {
         );
         let path = quote_path(&take.staged)?;
         self.recording = Some(take);
-        let reply = self.shared()?.call(CaptureCommand::Record(
+        let reply = self.transport.call(CaptureCommand::Record(
             self.generation,
             take_id,
             path,
@@ -1138,7 +846,7 @@ impl<'a> Session<'a> {
         let result = (|| {
             // A lease transition or app quit revokes telemetry before asking
             // this worker to stop. It never revokes an accepted recording.
-            let transport = self.shared()?;
+            let transport = self.transport;
             let deadline = Instant::now() + Duration::from_secs(8);
             let reply = loop {
                 match transport.call(CaptureCommand::Finish(self.generation, take.id, deadline)) {
@@ -1229,7 +937,7 @@ fn publish(slot: &Mutex<View>, latest: &AtomicU64, generation: u64, mut value: V
         && value.phase == current.phase
         && value.sequence == current.sequence
         && value.device == current.device
-        && matches!(value.phase, Phase::Live | Phase::Monitoring)
+        && value.phase == Phase::Live
     {
         value.sampled_at = current.sampled_at;
         value.frame_age = current.frame_age;
@@ -1271,7 +979,6 @@ fn worker(
                         .filter(|child| {
                             child.generation == generation
                                 && child.owner == super::training_capture::TRAINING_OWNER
-                                && matches!(child.input, Input::Shared(_))
                         })
                         .context("No owned training capture")?;
                     transport.call(CaptureCommand::Owned(generation, false))?;
@@ -1301,7 +1008,6 @@ fn worker(
                         .filter(|child| {
                             child.generation == generation
                                 && child.owner == super::training_capture::TRAINING_OWNER
-                                && matches!(child.input, Input::Shared(_))
                         })
                         .context("No owned training capture")?;
                     Ok(transport.call(CaptureCommand::Owned(generation, fail))?.pid)
@@ -1346,26 +1052,6 @@ fn worker(
                             ..View::default()
                         },
                     ),
-                }
-            }
-            Ok(Request::Gain(g, gain)) if g == latest.load(Ordering::Acquire) => {
-                if let Some(child) = session.as_mut().filter(|s| s.generation == g) {
-                    match child.gain(gain) {
-                        Ok(frame) => publish(&view, &latest, g, frame),
-                        Err(error) => {
-                            drop(session.take());
-                            publish(
-                                &view,
-                                &latest,
-                                g,
-                                View {
-                                    phase: Phase::Error,
-                                    error: Some(format!("{error:#}")),
-                                    ..Default::default()
-                                },
-                            );
-                        }
-                    }
                 }
             }
             Ok(Request::Stop(g)) if g == latest.load(Ordering::Acquire) => {
@@ -1423,7 +1109,7 @@ fn worker(
             if let Some(child) = session.as_mut() {
                 match child.status() {
                     Ok(frame) => {
-                        let running = matches!(frame.phase, Phase::Live | Phase::Monitoring);
+                        let running = frame.phase == Phase::Live;
                         publish(&view, &latest, child.generation, frame);
                         if !running {
                             drop(session.take());
@@ -1572,14 +1258,11 @@ mod tests {
     #[test]
     fn input_preferences_and_scalar_frames_are_bounded() {
         let prefs = Prefs::read(
-            &json!({"inputUid":"opaque uid","inputChannel":7,"monitorOutputChannels":[2,3]}),
+            &json!({"inputUid":"opaque uid","inputChannel":7}),
         )
         .unwrap();
         assert_eq!(Prefs::read(&prefs.patch()).unwrap(), prefs);
-        assert!(!Prefs::read(&json!({"headphones":true})).unwrap().headphones);
-        assert!(prefs.patch().get("headphones").is_none());
         assert!(Prefs::read(&json!({"inputChannel":-1})).is_err());
-        assert!(Prefs::read(&json!({"monitorOutputChannels":[1,1]})).is_err());
         assert!(View::parse(&json!({"protocol":1,"ok":true,"frequency":-1})).is_err());
         let permission = View::parse(
             &json!({"protocol":1,"ok":false,"permission":"required","error":"permission needed"}),
@@ -1852,12 +1535,11 @@ mod tests {
         ));
     }
     #[test]
-    fn recording_admission_refuses_player_settings_and_monitor_owners() {
+    fn recording_admission_requires_live_training_owner() {
         for owner in [0, 1, 2, 3, 5] {
-            assert!(recording_owner(true, false, owner).is_err());
+            assert!(recording_owner(true, owner).is_err());
         }
-        assert!(recording_owner(true, false, crate::training_capture::TRAINING_OWNER).is_ok());
-        assert!(recording_owner(false, false, crate::training_capture::TRAINING_OWNER).is_err());
-        assert!(recording_owner(true, true, crate::training_capture::TRAINING_OWNER).is_err());
+        assert!(recording_owner(true, crate::training_capture::TRAINING_OWNER).is_ok());
+        assert!(recording_owner(false, crate::training_capture::TRAINING_OWNER).is_err());
     }
 }

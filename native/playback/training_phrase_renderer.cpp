@@ -13,6 +13,11 @@ constexpr size_t kMaximumNotes = 256;
 bool bounded(double value, double minimum, double maximum) {
   return std::isfinite(value) && value >= minimum && value <= maximum;
 }
+bool validEnvelope(double duration, const TrainingPhraseTiming& timing) {
+  const double settle = std::min(.18, duration * .55);
+  return bounded(duration, .01, 10) && bounded(timing.attack, 0, settle) &&
+      bounded(timing.release, 0, duration - settle);
+}
 TrainingPhraseResult failure(TrainingRenderStatus status) {
   TrainingPhraseResult result;
   result.status = status;
@@ -59,27 +64,26 @@ TrainingPhraseResult renderTrainingPhrase(
     void* lookupContext, DecodeCancellation cancellation) noexcept {
   try {
     const auto instrumentIndex = static_cast<unsigned>(instrument);
-    const double settle = std::min(.18, timing.noteDuration * .55);
     if (instrumentIndex > 3 || cues.empty() || cues.size() > 128 ||
-        !bounded(timing.noteDuration, .01, 10) || !bounded(timing.sequenceGap, 0, 10) ||
+        !validEnvelope(timing.noteDuration, timing) || !bounded(timing.sequenceGap, 0, 10) ||
         !bounded(timing.contextGap, 0, 10) || !bounded(timing.questionGap, 0, 10) ||
-        !bounded(timing.answerGap, 0, 10) || !bounded(timing.peakGain, 0, 8) ||
-        !bounded(timing.attack, 0, settle) || !bounded(timing.release, 0, timing.noteDuration - settle))
+        !bounded(timing.answerGap, 0, 10) || !bounded(timing.peakGain, 0, 8))
       return failure(TrainingRenderStatus::InvalidArgument);
     if (cancellation.isRequested()) return failure(TrainingRenderStatus::Cancelled);
     TrainingPhraseResult result;
     double cursor = 0;
     for (size_t cueIndex = 0; cueIndex < cues.size(); ++cueIndex) {
       const auto& cue = cues[cueIndex];
-      if (cue.notes.empty() || cue.notes.size() > 32 ||
+      const double duration = cue.noteDuration.value_or(timing.noteDuration);
+      if (!validEnvelope(duration, timing) || cue.notes.empty() || cue.notes.size() > 32 ||
           result.notes.size() + cue.notes.size() > kMaximumNotes ||
           static_cast<unsigned>(cue.purpose) > 2)
         return failure(TrainingRenderStatus::InvalidArgument);
       double end = cursor;
       for (size_t i = 0; i < cue.notes.size(); ++i) {
         if (cue.notes[i] < 0 || cue.notes[i] > 127) return failure(TrainingRenderStatus::InvalidArgument);
-        const double start = cursor + (cue.together ? 0 : i * (timing.noteDuration + timing.sequenceGap));
-        end = start + timing.noteDuration;
+        const double start = cursor + (cue.together ? 0 : i * (duration + timing.sequenceGap));
+        end = start + duration;
         if (end > 120) return failure(TrainingRenderStatus::InvalidArgument);
         result.notes.push_back({cue.notes[i], cueIndex, start, end});
       }
@@ -114,8 +118,9 @@ TrainingPhraseResult renderTrainingPhrase(
             !sample->frameCount() || sample->frameCount() > sample->sampleRate() * 30ull)
           return failure(TrainingRenderStatus::MissingSample);
         const double rate = std::exp2((note.midi - (36 + static_cast<int>(root) * 12)) / 12.);
-        const double duration = std::min(timing.noteDuration, sample->frameCount() / (sample->sampleRate() * rate));
         const auto& cue = cues[note.cueIndex];
+        const double duration = std::min(cue.noteDuration.value_or(timing.noteDuration),
+            sample->frameCount() / (sample->sampleRate() * rate));
         const double level = .6 * kTrainingLevels[instrumentIndex][std::clamp(note.midi - 36, 0, 48)] *
             timing.peakGain * kTrainingBoost / (cue.together ? cue.notes.size() : 1);
         const size_t first = static_cast<size_t>(std::ceil(note.start * result.sampleRate));
@@ -145,6 +150,7 @@ TrainingPhraseResult renderTrainingPhrase(
       constexpr std::array<double, 7> levels{.36, .09, .018, .009, .003, .0015, .0005};
       for (const auto& note : result.notes) {
         const auto& cue = cues[note.cueIndex];
+        const double duration = cue.noteDuration.value_or(timing.noteDuration);
         const double fundamental = 440 * std::exp2((note.midi - 69) / 12.);
         const double gain = kTrainingLevels[instrumentIndex][std::clamp(note.midi - 36, 0, 48)] *
             timing.peakGain / (cue.together ? cue.notes.size() : 1);
@@ -158,7 +164,7 @@ TrainingPhraseResult renderTrainingPhrase(
             if ((frame - first) % 512 == 0 && cancellation.isRequested()) return failure(TrainingRenderStatus::Cancelled);
             const double time = frame / 96000. - note.start;
             oversampled[frame] += static_cast<float>(std::sin(time * frequency * 2 * std::numbers::pi) *
-                level * organEnvelope(time, timing.noteDuration, timing));
+                level * organEnvelope(time, duration, timing));
           }
         }
       }

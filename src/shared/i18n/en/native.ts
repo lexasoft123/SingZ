@@ -1,6 +1,8 @@
 /* English strings used only by the native GPUI app. The Electron renderer never
  * imports this file; the native build reads it through build_i18n.rs. */
 export const native = {
+  'app.edit.cut': 'Cut',
+  'app.edit.paste': 'Paste',
   "app.crash.previous": "SingZ closed unexpectedly last time. Details were saved to the log.",
   "app.crash.internal": "An internal error occurred. Please restart SingZ after your saves finish.",
   "library.progress.updatingLyrics": "Updating lyrics…",
@@ -46,7 +48,6 @@ export const native = {
   "diagnostics.notice.sessionGone": "That session log is no longer kept.",
   "player.pitch.micStopping": "Stopping…",
   "player.pitch.micUnavailableShort": "Mic unavailable",
-  "player.pitch.micMonitoringOwns": "Monitoring owns microphone",
   "player.pitch.warning.invalid": "Saved pitch data is invalid.",
   "player.pitch.warning.invalidDuration": "Saved pitch has an invalid source duration.",
   "player.pitch.warning.differentDuration": "Saved pitch belongs to a different song duration.",
@@ -95,7 +96,6 @@ export const native = {
   "settings.mic.previewOff": "Microphone preview is off.",
   "settings.mic.enable": "Enable microphone",
   "settings.mic.retry": "Retry microphone",
-  "settings.monitor.startPausesPlayback": "Starting monitoring pauses song playback. Stop restores it paused.",
   "settings.route.applying": "Applying output route… Playback will stay paused.",
   "settings.dsp.alwaysOn": "Native DSP playback is always enabled.",
   "microphone.recording.noActive": "No matching microphone recording is active",
@@ -113,7 +113,6 @@ export const native = {
   "update.state.ready": "Version {version} is ready. Restart to install it.",
   "update.state.error": "Update failed: {message}",
   "update.state.rolledBack": "Version {version} did not start and was rolled back.",
-  "a11y.monitor.stop": "Stop headphone monitoring",
   "a11y.announce.splitDone": "Splitting finished",
   "a11y.announce.analysisDone": "Analysis finished",
   "a11y.announce.driveSignedIn": "Signed in to Google Drive",
@@ -129,20 +128,8 @@ export const native = {
   // Retained native controls and diagnostics retired from the Electron renderer.
   'settings.playback.useNativeLabel': 'Use native DSP playback',
   'settings.playback.hint': "Uses the selected native provider when the song's features exactly match the native graph.",
-  'settings.monitor.heading': 'Headphone monitoring',
-  'settings.monitor.subheading': 'Hear this mic through the native DSP graph',
-  'settings.monitor.outputLabel': 'Audio interface playback',
-  'settings.monitor.choosePlaybackDevice': 'Choose playback device…',
-  'settings.monitor.playbackLeft': 'Playback L',
-  'settings.monitor.playbackRight': 'Playback R',
-  'settings.monitor.gainLabel': 'Monitor gain',
-  'settings.monitor.headphonesConfirmLabel': 'Wired headphones are connected to this device',
-  'settings.monitor.startButton': 'Start monitoring',
-  'settings.monitor.stopButton': 'Stop monitoring',
-  'settings.monitor.routePlatformUnavailable': 'Headphone monitoring is not available on this desktop platform yet.',
-  'settings.monitor.audioSafetyBlocked':
+  'training.audioSafetyBlocked':
     '{subject} is unavailable while another audio owner or route change is active. Open Settings to review the audio owner or retry the output route.',
-  'settings.monitorCoordinator.idle': 'Monitoring is off.',
   'settings.subject.trainingAudio': 'Training audio',
   'player.dspGraph.runtimeGraph': 'Runtime graph',
   'player.dspGraph.songAndReference': 'Native song and reference graph',
@@ -163,6 +150,7 @@ export const native = {
   "downloads.error.searchStalled": "RuTracker did not advance to the next page. Try again later.",
   "downloads.error.restarted": "The download helper restarted. Resume the queue when you are ready.",
   "downloads.error.helperTimeout": "The download helper did not answer in time. Try again.",
+  "downloads.error.webview2Missing": "Install Microsoft Edge WebView2 Runtime to search for songs.",
   "downloads.error.unknown": "Something went wrong while preparing your download.",
   "downloads.error.handover": "Existing downloads could not be copied. Restart SingZ to try again.",
   "downloads.error.unsupported": "Song downloads are not supported on this platform.",

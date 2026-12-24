@@ -530,7 +530,7 @@ fn import_handover(
         fields_nondefault(
             config,
             "audio.json",
-            &json!({"outputUid":"","inputUid":"","inputChannel":0,"monitorOutputUid":"","monitorOutputChannels":[0,1],"monitorGainDb":-18,"nativeAudioProvider":crate::audio_devices::Provider::platform_default().as_str()}),
+            &json!({"outputUid":"","inputUid":"","inputChannel":0,"voiceMonitorGainDb":crate::voice_monitor_ui::GAIN_DEFAULT_DB,"nativeAudioProvider":crate::audio_devices::Provider::platform_default().as_str()}),
         ),
         Some(audio.is_object()),
         || {
@@ -557,9 +557,8 @@ fn import_handover(
                 }
             }
             // Chromium outputId/inputId are origin-scoped hashes, never native IDs.
-            // Monitor and input UIDs are OS IDs and can be matched in this inventory.
+            // Native input UIDs are OS IDs and can be matched in this inventory.
             let input = audio["nativeInputUid"].as_str().unwrap_or_default();
-            let monitor = audio["nativeMonitorOutputUid"].as_str().unwrap_or_default();
             if let Some(device) = devices
                 .devices
                 .iter()
@@ -573,30 +572,8 @@ fn import_handover(
                         .unwrap_or(0)
                 );
             }
-            if let Some(device) = devices
-                .devices
-                .iter()
-                .find(|d| d.uid == monitor && d.outputs >= 2)
-            {
-                let channels = audio["nativeMonitorOutputChannels"].as_array();
-                if let Some(c) = channels.filter(|c| {
-                    c.len() == 2
-                        && c[0] != c[1]
-                        && c.iter()
-                            .all(|n| n.as_u64().is_some_and(|n| n < device.outputs as u64))
-                }) {
-                    patch["monitorOutputUid"] = json!(monitor);
-                    patch["monitorOutputChannels"] = json!(c);
-                }
-            }
-            if let Some(gain) = audio["monitorGainDb"]
-                .as_f64()
-                .filter(|n| n.is_finite() && (-60. ..=0.).contains(n))
-            {
-                patch["monitorGainDb"] = json!(gain);
-            }
-            // No monitor enable/headphone confirmation, provider change or device probe
-            // that opens the microphone is imported.
+            // Import routing only. The shared monitor uses a separate level
+            // preference and starts off.
             crate::audio_devices::import_preferences(config, patch)
         },
     );
@@ -817,7 +794,9 @@ fn import_library(
 pub(crate) fn after_first_frame() {
     #[cfg(target_os = "macos")]
     if !DOWNLOADS_STARTED.swap(true, Ordering::AcqRel) {
-        if let Some((config, profiles)) = DEFERRED_AUDIO.get().cloned() {
+        if let Some((config, profiles)) = DEFERRED_AUDIO.get().cloned()
+            .filter(|_| crate::downloads_view::available())
+        {
             if std::thread::Builder::new().name("migration-downloads".into()).spawn(move || {
                 let mut result = DownloadHandoverResult(false);
                 let success = downloads::run(&config, &profiles).is_ok();

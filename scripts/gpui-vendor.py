@@ -8,11 +8,20 @@ verifies its SHA256, unpacks it, applies the patch and writes the tree to --out
 dependencies expect it. Re-running is a no-op while archive and patch are unchanged.
 
   scripts/gpui-vendor.py            materialize / refresh
-  scripts/gpui-vendor.py --check    exit 1 if any tree is missing, stale or hand-edited
-                                    (no network; the stamp carries a content hash of the tree)
-  scripts/gpui-vendor.py --update-patch gpui-pre
-                                    regenerate vendor-patches/gpui-pre.patch from the
+  scripts/gpui-vendor.py --check    exit 1 if any tree is missing, stale, hand-edited or
+                                    still "patch pending" (no network; the stamp carries a
+                                    content hash of the tree). This is the release gate: the
+                                    package scripts and CI call it in exactly this form.
+  scripts/gpui-vendor.py --check --allow-pending
+                                    development form: a pending crate is not an error
+  scripts/gpui-vendor.py --update-patch gpui
+                                    regenerate vendor-patches/gpui.patch from the
                                     edited tree in --out (and refresh vendor.lock)
+
+A vendor.lock entry with "patch_pending": true (and no patch/patch_sha256) is a crate whose
+SingZ patch has not been ported to this archive yet. It is extracted unpatched, stamped
+"pending" and refused by the plain --check, so no release build or package can use it.
+--update-patch on such a crate writes its first patch and clears the flag.
 
 A tree edited since it was materialized is never overwritten without --force: keep the
 edits with --update-patch, which regenerates the patch and re-stamps the tree.
@@ -48,8 +57,19 @@ def tree_hash(tree: Path) -> str:
     return h.hexdigest()
 
 
+def is_pending(c) -> bool:
+    return bool(c.get("patch_pending"))
+
+
+def check_entry(c):
+    """A lock entry is either patched (patch + patch_sha256) or pending (neither), never both."""
+    has_patch = "patch" in c or "patch_sha256" in c
+    if is_pending(c) == has_patch or ("patch" in c) != ("patch_sha256" in c):
+        sys.exit(f"vendor.lock: {c['name']} must have either patch + patch_sha256 or patch_pending: true")
+
+
 def stamp_of(c, tree: Path | None = None) -> str:
-    base = f"{c['archive_sha256']}:{c['patch_sha256']}"
+    base = f"{c['archive_sha256']}:{'pending' if is_pending(c) else c['patch_sha256']}"
     return base + (f":{tree_hash(tree)}" if tree else "") + "\n"
 
 
@@ -98,14 +118,27 @@ def extract(data: bytes, dest: Path, prefix: str):
         (dest / prefix / junk).unlink(missing_ok=True)
 
 
-def materialize(c, lock, out: Path, cache, force: bool):
-    target = out / c["name"]
+def verified_patch(c) -> Path | None:
+    if is_pending(c):
+        return None
     patch = PATCHES / c["patch"]
-    if sha256(patch.read_bytes()) != c["patch_sha256"]:
+    try:
+        digest = sha256(patch.read_bytes())
+    except FileNotFoundError:
+        sys.exit(f"Missing pinned GPUI patch: {patch.name}; restore it or run --update-patch {c['name']}")
+    if digest != c["patch_sha256"]:
         sys.exit(f"{patch.name} does not match vendor.lock; run --update-patch {c['name']}")
+    return patch
+
+
+def materialize(c, lock, out: Path, cache, force: bool):
+    check_entry(c)
+    target = out / c["name"]
+    pending = is_pending(c)
+    patch = verified_patch(c)
     state = stamp_state(c, target)
     if state == "fresh" and not force:
-        print(f"{c['name']}: up to date")
+        print(f"{c['name']}: up to date" + (" (PATCH PENDING)" if pending else ""))
         return
     if state == "edited" and not force:
         sys.exit(f"{c['name']}: tree was edited after materializing; run --update-patch {c['name']} "
@@ -118,27 +151,65 @@ def materialize(c, lock, out: Path, cache, force: bool):
         tree = tmp / prefix
         # Inside a surrounding repository `git apply` silently SKIPS paths (exit 0), so hide
         # the repo from it and refuse any skipped hunk.
-        env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(tmp.parent)}
-        r = subprocess.run(["git", "apply", "--verbose", "--whitespace=nowarn", str(patch)], cwd=tree,
-                           env=env, capture_output=True, text=True)
-        if r.returncode != 0 or "Skipped patch" in r.stdout + r.stderr:
-            sys.exit(f"{patch.name}: git apply failed or skipped files:\n{r.stdout}{r.stderr}")
+        if patch:
+            env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(tmp.parent)}
+            r = subprocess.run(["git", "apply", "--verbose", "--whitespace=nowarn", str(patch)], cwd=tree,
+                               env=env, capture_output=True, text=True)
+            if r.returncode != 0 or "Skipped patch" in r.stdout + r.stderr:
+                sys.exit(f"{patch.name}: git apply failed or skipped files:\n{r.stdout}{r.stderr}")
         (tree / STAMP).write_bytes(stamp_of(c, tree).encode())
         out.mkdir(parents=True, exist_ok=True)
         if target.exists():
             shutil.rmtree(target)
         shutil.move(str(tree), str(target))
-    print(f"{c['name']}: materialized {c['version']}")
+    print(f"{c['name']}: materialized {c['version']}" + (" (PATCH PENDING: unpatched archive)" if pending else ""))
 
 
-def check(lock, out: Path) -> int:
+def orphans(lock, out: Path):
+    """Trees this tool materialized earlier (they carry its stamp) that vendor.lock no longer lists."""
+    known = {c["name"] for c in lock["crates"]}
+    if not out.is_dir():
+        return []
+    # A symlink is never ours (we write real trees); never follow or remove one.
+    return sorted(d for d in out.iterdir()
+                  if d.is_dir() and not d.is_symlink() and d.name not in known and (d / STAMP).is_file())
+
+
+def orphan_edited(tree: Path) -> bool:
+    return (tree / STAMP).read_text().strip().rsplit(":", 1)[-1] != tree_hash(tree)
+
+
+def prune_orphans(lock, out: Path, force: bool):
+    """Drop trees left by another lock (e.g. the previous GPUI crate set after a branch switch).
+
+    Cargo only follows the paths in Cargo.toml, so a stale tree is harmless to a build but it
+    would make a vendor/ directory lie about what is vendored. A hand-edited one is kept."""
+    for tree in orphans(lock, out):
+        if orphan_edited(tree) and not force:
+            print(f"{tree.name}: not in vendor.lock and edited; kept (remove it by hand or use --force)")
+            continue
+        shutil.rmtree(tree)
+        print(f"{tree.name}: not in vendor.lock; removed")
+
+
+def check(lock, out: Path, allow_pending: bool = False) -> int:
     bad = 0
+    for tree in orphans(lock, out):
+        print(f"{tree.name}: orphan, not in vendor.lock (run scripts/gpui-vendor.py to remove it)")
+        bad = 1
     for c in lock["crates"]:
+        check_entry(c)
+        verified_patch(c)
         state = stamp_state(c, out / c["name"])
         if state != "fresh":
             hint = "run --update-patch" if state == "edited" else "run scripts/gpui-vendor.py"
             print(f"{c['name']}: {state} ({hint})")
             bad = 1
+        elif is_pending(c):
+            # Honest by default: an unpatched crate lacks the SingZ behavior, so it must not ship.
+            print(f"{c['name']}: patch pending (port the SingZ patch with --update-patch"
+                  + ("; allowed by --allow-pending)" if allow_pending else "; release gate refuses this)"))
+            bad = bad or (0 if allow_pending else 1)
     return bad
 
 
@@ -146,6 +217,9 @@ def update_patch(name, lock, out: Path, cache):
     c = next((x for x in lock["crates"] if x["name"] == name), None)
     if not c:
         sys.exit(f"unknown crate {name}")
+    check_entry(c)
+    if not (out / name).is_dir():
+        sys.exit(f"{name}: no tree at {out / name}; run scripts/gpui-vendor.py first")
     data = find_archive(c, lock, cache)
     prefix = f"{c['name']}-{c['version']}"
     with tempfile.TemporaryDirectory() as tmp:
@@ -164,8 +238,14 @@ def update_patch(name, lock, out: Path, cache):
         text = re.sub(rb"^diff --git a/[ab]/(\S+) b/b/(\S+)$", rb"diff --git a/\1 b/\2", text, flags=re.M)
         text = re.sub(rb"^--- a/a/", b"--- a/", text, flags=re.M)
         text = re.sub(rb"^\+\+\+ b/b/", b"+++ b/", text, flags=re.M)
-    patch = PATCHES / c["patch"]
+    if not text.strip():
+        sys.exit(f"{name}: the tree in {out / name} is identical to the {c['version']} archive; "
+                 f"there is no patch to record" + (" (it stays pending)" if is_pending(c) else ""))
+    patch = PATCHES / (c.get("patch") or f"{name}.patch")
     patch.write_bytes(text)
+    # Rebuild the entry so a formerly pending crate gains patch fields in the canonical order.
+    c.pop("patch_pending", None)
+    c["patch"] = patch.name
     c["patch_sha256"] = sha256(patch.read_bytes())
     (PATCHES / "vendor.lock").write_bytes((json.dumps(lock, indent=2) + "\n").encode())
     (out / name / STAMP).write_bytes(stamp_of(c, out / name).encode())
@@ -181,18 +261,27 @@ def main():
     ap.add_argument("--patches", type=Path, default=PATCHES, help="directory with vendor.lock and *.patch")
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--check", action="store_true")
+    ap.add_argument("--allow-pending", action="store_true",
+                    help="with --check: do not fail on crates whose patch is still pending (development only)")
     ap.add_argument("--update-patch", metavar="CRATE")
     a = ap.parse_args()
+    if a.allow_pending and not a.check:
+        ap.error("--allow-pending only applies to --check")
     PATCHES = a.patches.resolve()
     lock = load_lock()
     out = a.out.resolve()
     if a.check:
-        sys.exit(check(lock, out))
+        sys.exit(check(lock, out, a.allow_pending))
     if a.update_patch:
         return update_patch(a.update_patch, lock, out, a.cache)
     out.mkdir(parents=True, exist_ok=True)
     for c in lock["crates"]:
         materialize(c, lock, out, a.cache, a.force)
+    prune_orphans(lock, out, a.force)
+    pending = [c["name"] for c in lock["crates"] if is_pending(c)]
+    if pending:
+        print(f"WARNING: patch pending for {', '.join(pending)}: unpatched upstream sources, fine for "
+              f"development, refused by --check and so by packaging and CI release steps.")
 
 
 if __name__ == "__main__":

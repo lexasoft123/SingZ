@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build/stage the three native GPUI helpers with the pinned desktop codecs.
+"""Build and stage the native GPUI audio and analyzer helpers.
 
 No Node, downloads or machine installation. Provision a verified codec SDK first
 with gpui-codec-runtime.py; --basic-only explicitly selects WAV/FLAC/MP3 only.
@@ -20,7 +20,7 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-HELPERS = ('singz-gpui-audio', 'singz-analyze', 'singz-gpui-input')
+HELPERS = ('singz-gpui-audio', 'singz-analyze')
 RECEIPT = 'codec-runtime-manifest.json'
 
 

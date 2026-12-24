@@ -1,0 +1,8 @@
+{
+  "cargoLockSha256": "9a61bec23e89949d778d523c4c8977661f5d3f0f750febb5d13077e70782b50c",
+  "vendorLockSha256": "ff27343060f0fb9ab42f91139b398f52b6ca8ee792897bd6b3f982f06b19c6dd",
+  "files": {
+    "NOTICE": "ecf26eb519d3b27ff062acd7293510d69c631dc980e389e347325ffd318c4687",
+    "THIRD-PARTY-NOTICES.txt": "2ab56b0155a5c7a82e16a91a5fa0b8acfed0ac9ea47651826b9e8bfd5a5b401e"
+  }
+}

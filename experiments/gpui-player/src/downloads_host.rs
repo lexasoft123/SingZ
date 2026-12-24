@@ -4,8 +4,8 @@ use downloads_core::flow::{Action, Helpers, Issue, State, TorrentFlow};
 use downloads_core::site::{Cancellation, SiteClient};
 use downloads_core::{DownloadState, EngineClient, Queue, ReadyFile};
 use std::{
-    path::PathBuf,
-    sync::mpsc::{self, RecvTimeoutError},
+    path::{Path, PathBuf},
+    sync::{OnceLock, mpsc::{self, RecvTimeoutError}},
     time::{Duration, Instant},
 };
 
@@ -49,16 +49,27 @@ fn error(key: &'static str) -> Issue {
     }
 }
 
-fn helpers(config: &std::path::Path) -> Result<TorrentFlow<Helpers>, Issue> {
-    if !cfg!(target_os = "macos") {
+const SUPPORTED: bool = cfg!(any(target_os = "macos", windows));
+
+fn helper_paths(executable: &Path) -> Option<(PathBuf, PathBuf)> {
+    let suffix = std::env::consts::EXE_SUFFIX;
+    let engine = executable.with_file_name(format!("singz-gpui-torrent{suffix}"));
+    let site = executable.with_file_name(format!("singz-gpui-site{suffix}"));
+    (engine.is_file() && site.is_file()).then_some((engine, site))
+}
+
+pub(crate) fn available() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| SUPPORTED
+        && std::env::current_exe().ok().and_then(|path| helper_paths(&path)).is_some())
+}
+
+fn helpers(config: &Path) -> Result<TorrentFlow<Helpers>, Issue> {
+    if !SUPPORTED {
         return Err(error("unsupported"));
     }
     let executable = std::env::current_exe().map_err(|_| error("engineMissing"))?;
-    let engine = executable.with_file_name("singz-gpui-torrent");
-    let site = executable.with_file_name("singz-gpui-site");
-    if !engine.is_file() || !site.is_file() {
-        return Err(error("engineMissing"));
-    }
+    let (engine, site) = helper_paths(&executable).ok_or_else(|| error("engineMissing"))?;
     #[cfg(target_os = "macos")]
     if !crate::migrate::await_download_handover() {
         return Err(error("handover"));

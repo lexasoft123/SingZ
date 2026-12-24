@@ -8,9 +8,12 @@ pub(super) enum DesktopExit {
 }
 
 impl DesktopExit {
-    fn apply(self, cx: &mut App) {
+    pub(super) fn apply(self, cx: &mut App) {
         match self {
-            Self::Quit => cx.quit(),
+            Self::Quit => {
+                desktop_lifecycle::cancel_open(cx);
+                cx.quit();
+            }
             Self::Close(window) => { let _ = window.update(cx, |_, window, _| window.remove_window()); }
         }
     }
@@ -105,11 +108,6 @@ impl Player {
         if self.screen == Screen::Settings {
             self.screen = self.previous_screen;
         } else {
-            // Active monitoring retains its explicit headphone consent while the
-            // persistent header continues to own Stop outside Settings.
-            if !self.monitor_busy() {
-                self.mic_prefs.headphones = false;
-            }
             self.settings
                 .update(cx, |settings, cx| settings.on_open(cx));
             self.previous_screen = self.screen;

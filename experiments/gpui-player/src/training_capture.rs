@@ -114,10 +114,10 @@ mod tests {
         assert!(gate.ingest(&view).unwrap().detector_reset);
     }
     #[test]
-    fn physical_monitoring_and_unknown_clocks_never_score() {
+    fn starting_capture_and_unknown_clocks_never_score() {
         let mut gate = Gate::new(1, 100);
         let mut view = View {
-            phase: Phase::Monitoring,
+            phase: Phase::Starting,
             owner: TRAINING_OWNER,
             generation: 1,
             sequence: 1,

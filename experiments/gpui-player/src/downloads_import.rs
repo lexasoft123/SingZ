@@ -1,18 +1,19 @@
 //! Private, independent copies for the ordinary player source-import path.
 //! Every method runs on the downloads worker.
-use anyhow::Result;
 #[cfg(target_os = "macos")]
-use anyhow::{Context, ensure};
+use anyhow::Context;
+use anyhow::Result;
+#[cfg(any(target_os = "macos", windows))]
+use anyhow::ensure;
 use downloads_core::{ReadyFile, site::Cancellation};
+#[cfg(windows)]
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 #[cfg(target_os = "macos")]
-use std::path::PathBuf;
-
-#[cfg(target_os = "macos")]
 use std::{
-    ffi::{CStr, OsStr},
-    fs::{self, DirBuilder, File, OpenOptions},
-    io::{self, Read, Write},
+    ffi::CStr,
+    fs::DirBuilder,
+    io,
     os::{
         fd::AsRawFd,
         unix::{
@@ -21,13 +22,20 @@ use std::{
         },
     },
 };
+#[cfg(any(target_os = "macos", windows))]
+use std::{
+    ffi::OsStr,
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    path::PathBuf,
+};
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 struct CopyDirectory {
     path: PathBuf,
     _lease: crate::file_lease::Lease,
 }
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 impl Drop for CopyDirectory {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
@@ -35,19 +43,19 @@ impl Drop for CopyDirectory {
 }
 
 pub(super) struct Copies {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     root: PathBuf,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     owned: Vec<CopyDirectory>,
 }
 
 impl Copies {
     pub(super) fn new(config: &Path) -> Self {
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", windows)))]
         let _ = config;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         let root = config.join("torrent-imports");
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         if let Ok(entries) = check_private(&root).and_then(|_| Ok(fs::read_dir(&root)?)) {
             for entry in entries.flatten() {
                 let name = entry.file_name();
@@ -68,19 +76,19 @@ impl Copies {
             }
         }
         Self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             root,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             owned: Vec::new(),
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     pub(super) fn copy(&mut self, _ready: ReadyFile, _cancel: &Cancellation) -> Result<ReadyFile> {
         anyhow::bail!("Downloads import is unavailable on this platform")
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub(super) fn copy(&mut self, ready: ReadyFile, cancel: &Cancellation) -> Result<ReadyFile> {
         ensure!(!cancel.cancelled(), "Cancelled downloads import");
         ensure!(
@@ -100,7 +108,7 @@ impl Copies {
         let path = self
             .root
             .join(format!("{:032x}", u128::from_ne_bytes(bytes)));
-        DirBuilder::new().mode(0o700).create(&path)?;
+        create_unique(&path)?;
         let _lease = match lease(&path) {
             Ok(lease) => lease,
             Err(error) => {
@@ -110,16 +118,76 @@ impl Copies {
         };
         let directory = CopyDirectory { path, _lease };
         let path = directory.path.join(&ready.name);
-        let output = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)?;
+        let mut output = OpenOptions::new();
+        output.write(true).create_new(true);
+        #[cfg(target_os = "macos")]
+        output.mode(0o600);
+        let output = output.open(&path)?;
         copy_exact(input, &output, &original, cancel)?;
         output.sync_all()?;
         self.owned.push(directory);
         Ok(ReadyFile { path, ..ready })
     }
+}
+
+#[cfg(target_os = "macos")]
+fn create_unique(path: &Path) -> Result<()> {
+    DirBuilder::new().mode(0o700).create(path)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn create_unique(path: &Path) -> Result<()> {
+    crate::updater_winsec::create_private_dir(path)
+}
+
+#[cfg(windows)]
+fn check_private(path: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    ensure!(
+        meta.is_dir() && meta.file_attributes() & 0x400 == 0,
+        "Unsafe downloads import directory"
+    );
+    crate::updater_winsec::verify_private_dir(path)
+}
+
+#[cfg(windows)]
+fn create_private(directory: &Path) -> Result<()> {
+    crate::updater_state::secure_dir(directory)
+}
+
+#[cfg(windows)]
+fn lease(directory: &Path) -> Result<crate::file_lease::Lease> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    let file = crate::updater_state::no_follow(&mut options).open(directory.join("owner.lock"))?;
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file() && meta.file_attributes() & 0x400 == 0,
+        "Unsafe downloads import lease"
+    );
+    // The Windows movable lease owns no file handle during directory cleanup.
+    Ok(crate::file_lease::Lease::movable(file)?)
+}
+
+#[cfg(windows)]
+fn secure_open(path: &Path) -> Result<File> {
+    use std::ffi::OsString;
+    let mut options = OpenOptions::new();
+    // A completed original can be read concurrently. Deny writes until the
+    // copy completes, including an already-open writer.
+    options.read(true).share_mode(1);
+    let file = crate::updater_state::no_follow(&mut options).open(path)?;
+    let meta = file.metadata()?;
+    let mut expected = OsString::from(r"\\?\");
+    expected.push(path);
+    ensure!(
+        meta.is_file()
+            && meta.file_attributes() & 0x400 == 0
+            && crate::project_library::opened_windows_path(&file)? == PathBuf::from(expected),
+        "Download path changed before import"
+    );
+    Ok(file)
 }
 
 #[cfg(target_os = "macos")]
@@ -180,7 +248,7 @@ fn secure_open(path: &Path) -> Result<File> {
     Ok(file)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn copy_exact(
     mut input: File,
     mut output: &File,
@@ -198,16 +266,18 @@ fn copy_exact(
     }
     let after = input.metadata()?;
     ensure!(
-        original.len() == after.len()
-            && original.modified()? == after.modified()?
-            && original.ctime() == after.ctime()
-            && original.ctime_nsec() == after.ctime_nsec(),
+        original.len() == after.len() && original.modified()? == after.modified()?,
+        "Download changed during import"
+    );
+    #[cfg(target_os = "macos")]
+    ensure!(
+        original.ctime() == after.ctime() && original.ctime_nsec() == after.ctime_nsec(),
         "Download changed during import"
     );
     Ok(())
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", windows)))]
 mod tests {
     use super::*;
 
@@ -217,6 +287,8 @@ mod tests {
             std::env::temp_dir().join(format!("singz-downloads-copy-{}", std::process::id()));
         fs::create_dir(&path).unwrap();
         let path = path.canonicalize().unwrap();
+        #[cfg(windows)]
+        let path = PathBuf::from(path.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
         let ready = path.join("retained.wav");
         fs::write(&ready, b"fixture sound").unwrap();
         let original = fs::metadata(&ready).unwrap().modified().unwrap();

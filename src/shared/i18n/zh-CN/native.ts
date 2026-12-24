@@ -3,6 +3,8 @@ import type { native as en } from '../en/native'
 import type { Translation } from '../types'
 
 export const native: Translation<typeof en> = {
+  'app.edit.cut': '剪切',
+  'app.edit.paste': '粘贴',
   "app.crash.previous": "SingZ 上次意外退出。详细信息已保存到日志。",
   "app.crash.internal": "发生内部错误。保存完成后请重新启动 SingZ。",
   "library.progress.updatingLyrics": "正在更新歌词…",
@@ -48,7 +50,6 @@ export const native: Translation<typeof en> = {
   "diagnostics.notice.sessionGone": "该会话的日志已不再保留。",
   "player.pitch.micStopping": "正在停止…",
   "player.pitch.micUnavailableShort": "麦克风不可用",
-  "player.pitch.micMonitoringOwns": "麦克风正用于监听",
   "player.pitch.warning.invalid": "已保存的音高数据无效。",
   "player.pitch.warning.invalidDuration": "已保存的音高数据包含无效的源时长。",
   "player.pitch.warning.differentDuration": "已保存的音高数据对应的歌曲时长不同。",
@@ -97,7 +98,6 @@ export const native: Translation<typeof en> = {
   "settings.mic.previewOff": "麦克风预览已关闭。",
   "settings.mic.enable": "启用麦克风",
   "settings.mic.retry": "重试麦克风",
-  "settings.monitor.startPausesPlayback": "开启监听会暂停歌曲播放，停止监听后歌曲仍保持暂停。",
   "settings.route.applying": "正在应用输出路由…播放将保持暂停。",
   "settings.dsp.alwaysOn": "原生 DSP 播放始终处于启用状态。",
   "microphone.recording.noActive": "没有正在进行的匹配麦克风录音",
@@ -115,7 +115,6 @@ export const native: Translation<typeof en> = {
   "update.state.ready": "版本 {version} 已就绪，重启即可安装。",
   "update.state.error": "更新失败：{message}",
   "update.state.rolledBack": "版本 {version} 无法启动，已回滚。",
-  "a11y.monitor.stop": "停止耳机监听",
   "a11y.announce.splitDone": "分离已完成",
   "a11y.announce.analysisDone": "分析已完成",
   "a11y.announce.driveSignedIn": "已登录 Google Drive",
@@ -131,20 +130,8 @@ export const native: Translation<typeof en> = {
   // Retained native controls and diagnostics retired from the Electron renderer.
   'settings.playback.useNativeLabel': '使用原生 DSP 播放',
   'settings.playback.hint': '仅当歌曲的特性与原生图完全匹配时，才会使用所选的原生提供方。',
-  'settings.monitor.heading': '耳机返听',
-  'settings.monitor.subheading': '通过原生 DSP 图听这个麦克风',
-  'settings.monitor.outputLabel': '音频接口播放',
-  'settings.monitor.choosePlaybackDevice': '选择播放设备…',
-  'settings.monitor.playbackLeft': '播放左',
-  'settings.monitor.playbackRight': '播放右',
-  'settings.monitor.gainLabel': '返听增益',
-  'settings.monitor.headphonesConfirmLabel': '有线耳机已连接到此设备',
-  'settings.monitor.startButton': '开始返听',
-  'settings.monitor.stopButton': '停止返听',
-  'settings.monitor.routePlatformUnavailable': '此桌面平台暂不支持耳机返听。',
-  'settings.monitor.audioSafetyBlocked':
+  'training.audioSafetyBlocked':
     '{subject} 在另一个音频占用方或路径变更进行时不可用。请打开设置查看音频占用方，或重试播放路径。',
-  'settings.monitorCoordinator.idle': '返听已关闭。',
   'settings.subject.trainingAudio': '训练音频',
   'player.dspGraph.runtimeGraph': '运行时图',
   'player.dspGraph.songAndReference': '原生歌曲与参考图',
@@ -165,6 +152,7 @@ export const native: Translation<typeof en> = {
   "downloads.error.searchStalled": "RuTracker 未能打开下一页，请稍后重试。",
   "downloads.error.restarted": "下载助手已重启。准备好后可继续下载队列。",
   "downloads.error.helperTimeout": "下载助手未及时响应，请重试。",
+  "downloads.error.webview2Missing": "请安装 Microsoft Edge WebView2 运行时以搜索歌曲。",
   "downloads.error.unknown": "准备下载时出现问题。",
   "downloads.error.handover": "无法复制现有下载。请重启 SingZ 后重试。",
   "downloads.error.unsupported": "此平台不支持歌曲下载。",

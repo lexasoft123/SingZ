@@ -6,7 +6,6 @@ impl Player {
         self.screen == Screen::Training
             && self.notice.is_none()
             && !self.loading
-            && !self.monitor_busy()
             && self.practice.as_ref().is_some_and(|run| {
                 run.session.config().task != training_domain::Task::Identify
                     && matches!(

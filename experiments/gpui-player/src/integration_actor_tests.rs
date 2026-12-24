@@ -358,7 +358,7 @@ fn measure_transport_load(catalog: bool) {
     backend.adopt_metronome_preferences(1, met.clone()).unwrap();
     backend.karaoke_pref(1, true).unwrap();
     let input = crate::microphone::Prefs {
-        gain: -21.,
+        channel: 2,
         ..Default::default()
     };
     backend.input_prefs(1, input.clone()).unwrap();
@@ -372,9 +372,8 @@ fn measure_transport_load(catalog: bool) {
     ));
     assert_eq!(
         crate::microphone::Prefs::read(&crate::audio_devices::load().unwrap())
-            .unwrap()
-            .gain,
-        input.gain
+            .unwrap(),
+        input
     );
 }
 
@@ -676,6 +675,7 @@ fn cancelled_pending_training_settles_with_a_retained_helper() {
             purpose: crate::training_audio::Purpose::Question,
             together: false,
             notes: vec![60],
+            duration: None,
         }],
     };
     backend.training_phrase(1, &phrase).unwrap();
@@ -1568,7 +1568,7 @@ fn failed_lane_transaction_cannot_restore_an_old_metronome() {
 }
 
 #[cfg(feature = "ui-tests")]
-fn failed_open_notice(name: &str, monitoring: bool) {
+fn failed_open_notice(name: &str) {
     let Some(_root) = isolated(name) else {
         return;
     };
@@ -1580,25 +1580,11 @@ fn failed_open_notice(name: &str, monitoring: bool) {
     backend.control(epoch, "seek 8".into()).unwrap();
     backend.rate(epoch, 2, 1.1, 0).unwrap();
     actor_barrier(&backend);
-    let error = if monitoring {
-        let (tx, rx) = mpsc::sync_channel(1);
-        backend
-            .requests
-            .send(Request::SetTestMonitor(true, tx))
-            .unwrap();
-        rx.recv_timeout(Duration::from_secs(1)).unwrap();
-        release.send(()).unwrap();
-        "Stop microphone monitoring before opening a project"
-    } else {
-        backend
-            .requests
-            .send(Request::OpenPreparationFailed(
-                epoch,
-                "fixture Open preparation failure".into(),
-            ))
-            .unwrap();
-        "fixture Open preparation failure"
-    };
+    let error = "fixture Open preparation failure";
+    backend
+        .requests
+        .send(Request::OpenPreparationFailed(epoch, error.into()))
+        .unwrap();
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut messages = Vec::new();
     let mut rate_errors = Vec::new();
@@ -1640,24 +1626,13 @@ fn failed_open_notice(name: &str, monitoring: bool) {
         vec![error.to_owned()],
         "failed Open must report its actual error once"
     );
-    if !monitoring {
-        let _ = release.send(());
-    }
+    let _ = release.send(());
 }
 #[cfg(feature = "ui-tests")]
 #[test]
 #[ignore = "requires real muted native helpers; run explicitly with SINGZ_C17_NATIVE_LATENCY=1"]
 fn failed_open_reports_one_notice_for_all_deferred_commands() {
-    failed_open_notice(
-        "failed_open_reports_one_notice_for_all_deferred_commands",
-        false,
-    );
-}
-#[cfg(feature = "ui-tests")]
-#[test]
-#[ignore = "requires real muted native helpers; run explicitly with SINGZ_C17_NATIVE_LATENCY=1"]
-fn monitor_refused_open_reports_the_real_error_once() {
-    failed_open_notice("monitor_refused_open_reports_the_real_error_once", true);
+    failed_open_notice("failed_open_reports_one_notice_for_all_deferred_commands");
 }
 
 
@@ -1704,7 +1679,8 @@ fn c18_refusal_row(name: &str, row: &str) {
                                 crate::training_audio::Cue {
                                     purpose: crate::training_audio::Purpose::Question,
                                     together: false,
-                                    notes: vec![60; 32]
+                                    notes: vec![60; 32],
+                                    duration: None,
                                 };
                                 8
                             ],

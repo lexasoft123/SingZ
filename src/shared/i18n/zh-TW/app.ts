@@ -80,8 +80,6 @@ export const app: Translation<AppStrings> = {
   "app.training.unavailableBody": "你儲存的訓練資料未被更改。等儲存可用後重試。",
   "app.retry": "重試",
   "app.training.saveError": "訓練檔案或歷史記錄未儲存：{error}",
-  "app.edit.cut": "剪下",
-  "app.edit.paste": "貼上",
   "app.drop.release": "鬆開以載入",
   "app.analysis.readingMelody": "正在讀取旋律",
   "app.analysis.findingBeat": "正在尋找節拍",

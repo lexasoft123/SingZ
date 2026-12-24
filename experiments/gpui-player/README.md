@@ -27,8 +27,9 @@ releases input while restoring the paused song. The healthy playback output
 route is no longer shown as a monitoring owner. Active-monitor/narrow header
 titles and physical microphone/audible monitoring still need qualification.
 
-Requires Rust and GPUI Kit's native platform prerequisites (macOS 15+ for this Mac setup).
-Cargo fetches `singz-uikit` at the revision pinned in `Cargo.toml`. The patched GPUI crates
+Requires Rust 1.100.0 (the toolchain CI pins in `.github/workflows/checks.yml`) and GPUI Kit's native
+platform prerequisites (macOS 15+ for this Mac setup).
+Cargo fetches `singz-uikit` at the published revision pinned in `Cargo.toml`. The patched GPUI crates
 are not committed: `scripts/worktree-setup.sh` materializes them into `vendor/`, or run
 `scripts/gpui-vendor.py` yourself (see `vendor-patches/README.md`).
 
@@ -182,7 +183,7 @@ input lets the singer read elsewhere until the next line. Geometry/shaped text a
 images are cached. Rendering and
 Chromium rasterization differences remain under review; no screen is certified pixel-perfect.
 
-The macOS renderer has an opt-in [GPU grain extension](vendor/gpui-pre-apple/GRAIN_EXTENSION.md).
+The macOS renderer has an opt-in [GPU grain extension](vendor/gpui_platform_apple/GRAIN_EXTENSION.md).
 It composites the source SVG noise above the whole scene in one GPU pass, shared by live
 windows and hidden captures. Runtime shaders avoid requiring Xcode's separate Metal
 compiler toolchain. The hidden smoke suite validates its output against an independent

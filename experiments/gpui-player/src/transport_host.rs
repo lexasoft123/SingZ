@@ -17,10 +17,10 @@ fn normalized_rate(value: f32) -> Option<f32> {
 }
 impl Player {
     pub(super) fn rate_busy(&self) -> bool {
-        self.transport_flight.native_rate_pending.is_some() || self.transport_flight.native_rate_queued.is_some() || self.transport_flight.native_rate_deferred.is_some()
+        self.transport_flight.native_rate_pending.is_some() || self.transport_flight.native_rate_queued.is_some()
     }
     pub(super) fn requested_rate(&self) -> (f32, i32) {
-        self.transport_flight.native_rate_deferred.or(self.transport_flight.native_rate_queued)
+        self.transport_flight.native_rate_queued
             .or_else(|| {
                 self.transport_flight.native_rate_pending.payload().copied()
             })
@@ -33,9 +33,7 @@ impl Player {
         self.metronome_ui.update(cx, |s, cx| s.reset_taps(cx));
         self.transport_flight.native_rate_pending.cancel();
         self.transport_flight.native_rate_queued = None;
-        self.transport_flight.native_rate_deferred = None;
         self.transport_flight.native_play.cancel();
-        self.monitor_flight.monitor_actions.retain(|action| !matches!(action, DeferredAudio::Rate(_, _)));
         self.transport_flight.native_rate_save_requested = false;
         self.transport_flight.native_rate_navigation = None;
         self.transport_flight.native_rate_generation_floor = 0;
@@ -68,18 +66,7 @@ impl Player {
         if self.requested_rate() == (rate, transpose) {
             return;
         }
-        if self.monitor_busy() || self.transport_flight.native_rate_deferred.is_some() {
-            // One latest target is a barrier ahead of commands awaiting output
-            // release. The accepted document remains unchanged until Rate.
-            self.monitor_flight.monitor_requested = false;
-            self.monitor_flight.monitor_actions.retain(|action| !matches!(action, DeferredAudio::Rate(_, _)));
-            if self.monitor_flight.monitor_actions.len() >= 128 {
-                self.cancel_deferred_rate("Native handoff command queue is full".into(), cx);
-                return;
-            }
-            self.transport_flight.native_rate_deferred = Some((rate, transpose));
-            self.monitor_flight.monitor_actions.push_front(DeferredAudio::Rate(rate, transpose));
-        } else if self.transport_flight.native_rate_pending.is_some() {
+        if self.transport_flight.native_rate_pending.is_some() {
             self.transport_flight.native_rate_queued = Some((rate, transpose));
         } else {
             self.dispatch_rate(rate, transpose, cx);
@@ -89,23 +76,6 @@ impl Player {
         let requested = self.requested_rate().0;
         self.transport
             .update(cx, |t, cx| t.set_tempo(requested, cx));
-        cx.notify();
-    }
-    pub(super) fn dispatch_deferred_rate(&mut self, rate: f32, transpose: i32, cx: &mut Context<Self>) {
-        if self.transport_flight.native_rate_deferred != Some((rate, transpose)) {return;}
-        self.transport_flight.native_rate_deferred = None;
-        if self.loading || self.project.is_none() || self.monitor_busy() {
-            self.cancel_deferred_rate("Playback speed could not follow microphone cleanup".into(), cx);
-            return;
-        }
-        self.dispatch_rate(rate, transpose, cx);
-    }
-    pub(super) fn cancel_deferred_rate(&mut self, error: String, cx: &mut Context<Self>) {
-        self.cancel_deferred_region();
-        self.transport_flight.native_rate_deferred = None;
-        self.monitor_flight.monitor_actions.retain(|action| !matches!(action, DeferredAudio::Rate(_, _)));
-        let save = std::mem::take(&mut self.transport_flight.native_rate_save_requested);
-        self.notice = Some(Notice::error(format!("{error}{}",if save {" Queued Save did not run."} else {""})));
         cx.notify();
     }
     fn dispatch_rate(&mut self, rate: f32, transpose: i32, cx: &mut Context<Self>) {
@@ -180,9 +150,7 @@ impl Player {
             return;
         }
         self.transport_flight.native_rate_queued = None;
-        self.transport_flight.native_rate_deferred = None;
         self.transport_flight.native_play.cancel();
-        self.monitor_flight.monitor_actions.retain(|action| !matches!(action, DeferredAudio::Rate(_, _)));
         self.transport_flight.queued_loop.take();
         let queued_save = std::mem::take(&mut self.transport_flight.native_rate_save_requested);
         self.analysis_progress = None;
@@ -212,19 +180,6 @@ impl Player {
             || self.transport_flight.native_rate_save_requested
             || self.transport_flight.native_rate_navigation.is_some()
         {
-            // New navigation supersedes older destinations still waiting for
-            // microphone release; they must not overwrite this newer intent.
-            if let Some(index)=self.monitor_flight.monitor_actions.iter().position(|action|matches!(action,DeferredAudio::Open(_))) {
-                // Commands after that Open belong to its arriving project.
-                // Cancel the superseded segment rather than rebinding it here.
-                let cancels_play=self.monitor_flight.monitor_actions.iter().skip(index).any(|action|matches!(action,DeferredAudio::Command(command, _) if matches!(command.as_str(),"play"|"pause"|"play-flat")));
-                self.monitor_flight.monitor_actions.truncate(index);
-                if cancels_play {
-                    // The removed command has no future native receipt.
-                    self.transport_flight.native_play.cancel();
-                    if self.monitor_flight.monitor_parked {self.playing=false;}
-                }
-            }
             self.transport_flight.native_rate_navigation = Some((path, source));
             self.carry_open = false;
             self.metronome_open = false;
@@ -246,7 +201,7 @@ impl Player {
     }
     pub(super) fn flush_rate_intents(&mut self, cx: &mut Context<Self>) {
         if self.audio_recovery.is_some() || self.source_publication.is_some() { return; }
-        if self.rate_busy() || self.region_busy() || !self.monitor_flight.monitor_actions.is_empty() || self.loading || self.saving || self.notice.is_some() {
+        if self.rate_busy() || self.region_busy() || self.loading || self.saving || self.notice.is_some() {
             return;
         }
         self.flush_queued_loop(cx);
@@ -352,7 +307,6 @@ pub(super) struct TransportFlight {
     pub(super) play_started_by_user: bool,
     pub(super) native_rate_pending: inflight::Inflight<(f32,i32)>,
     pub(super) native_rate_queued: Option<(f32,i32)>,
-    pub(super) native_rate_deferred: Option<(f32,i32)>,
     pub(super) native_rate_generation_floor: u64,
     pub(super) native_rate_save_requested: bool,
     pub(super) native_rate_navigation: Option<(std::path::PathBuf,bool)>,

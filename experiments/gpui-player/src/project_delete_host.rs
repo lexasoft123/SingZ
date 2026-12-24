@@ -85,7 +85,7 @@ impl Player {
         cx.notify();
     }
     pub(super) fn close_project_delete(&mut self, cx: &mut Context<Self>) {
-        if self.delete_flight.delete.is_some() || self.delete_flight.delete_waiting_monitor.is_some() {
+        if self.delete_flight.delete.is_some() {
             return;
         }
         self.cancel_delete_inspection();
@@ -133,7 +133,7 @@ impl Player {
         cx.notify();
     }
     pub(super) fn confirm_project_delete(&mut self, cx: &mut Context<Self>) {
-        if self.delete_flight.delete.is_some() || self.delete_flight.delete_waiting_monitor.is_some() {
+        if self.delete_flight.delete.is_some() {
             return;
         }
         let Some(target) = self.delete_target.as_ref() else {
@@ -156,12 +156,6 @@ impl Player {
             return;
         }
         self.project_delete.update(cx, |d, cx| d.set_busy(true, cx));
-        if self.delete_target_loaded(&target.dir) && self.monitor_busy() {
-            self.monitor_flight.monitor_requested = false;
-            self.delete_flight.delete_waiting_monitor = Some(Instant::now());
-            cx.notify();
-            return;
-        }
         self.dispatch_project_delete(cx);
     }
     fn dispatch_project_delete(&mut self, cx: &mut Context<Self>) {
@@ -227,24 +221,6 @@ impl Player {
             }
         }
         cx.notify();
-    }
-    pub(super) fn poll_project_delete(&mut self, cx: &mut Context<Self>) {
-        if let Some(started) = self.delete_flight.delete_waiting_monitor {
-            if !self.monitor_busy() {
-                self.delete_flight.delete_waiting_monitor = None;
-                self.dispatch_project_delete(cx);
-            } else if started.elapsed() > Duration::from_secs(8) {
-                self.delete_flight.delete_waiting_monitor = None;
-                self.project_delete
-                    .update(cx, |d, cx| d.set_busy(false, cx));
-                self.close_project_delete(cx);
-                self.delete_error(
-                    "Could not finish microphone monitoring cleanup. The project was not deleted."
-                        .into(),
-                    cx,
-                );
-            }
-        }
     }
     pub(super) fn deleted_project(
         &mut self,
@@ -382,5 +358,4 @@ impl Player {
 pub(super) struct DeleteFlight {
     pub(super) delete_inspect: inflight::Inflight<std::path::PathBuf>,
     pub(super) delete: inflight::Inflight<DeletePending>,
-    pub(super) delete_waiting_monitor: Option<Instant>,
 }

@@ -3,6 +3,7 @@
 //! output latency are separate facts. This module performs no synthesis or DSP.
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
+use std::time::Duration;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Instrument {
@@ -22,6 +23,8 @@ pub struct Cue {
     pub purpose: Purpose,
     pub together: bool,
     pub notes: Vec<u8>,
+    /// Per-note duration for this cue. By default the phrase timing applies.
+    pub duration: Option<Duration>,
 }
 #[derive(Clone, Debug)]
 pub struct Phrase {
@@ -56,6 +59,14 @@ impl Default for Timing {
         }
     }
 }
+impl Timing {
+    fn valid_envelope(&self, duration: f32) -> bool {
+        let settle = 0.18f32.min(duration * 0.55);
+        (0.01..=10.).contains(&duration)
+            && (0.0..=settle).contains(&self.attack)
+            && (0.0..=duration - settle).contains(&self.release)
+    }
+}
 impl Phrase {
     pub fn command(&self) -> Result<String> {
         ensure!(
@@ -83,15 +94,11 @@ impl Phrase {
                 t.note_duration.is_finite() && (0.01..=10.).contains(&t.note_duration),
                 "Invalid training note duration"
             );
-            let settle = 0.18f32.min(t.note_duration * 0.55);
             ensure!(
                 [t.sequence_gap, t.context_gap, t.question_gap, t.answer_gap]
                     .iter()
                     .all(|v| v.is_finite() && (0.0..=10.).contains(v))
-                    && t.attack.is_finite()
-                    && (0.0..=settle).contains(&t.attack)
-                    && t.release.is_finite()
-                    && (0.0..=t.note_duration - settle).contains(&t.release)
+                    && t.valid_envelope(t.note_duration)
                     && t.peak_gain.is_finite()
                     && (0.0..=8.).contains(&t.peak_gain),
                 "Invalid training cue timing"
@@ -126,6 +133,18 @@ impl Phrase {
             ));
             for note in &cue.notes {
                 command.push_str(&format!(" {note}"));
+            }
+        }
+        if self.cues.iter().any(|cue| cue.duration.is_some()) {
+            let timing = self.timing.context("Per-cue duration requires cue-timed")?;
+            command.push_str(" durations");
+            for cue in &self.cues {
+                let seconds = cue.duration.as_ref().map_or(timing.note_duration, Duration::as_secs_f32);
+                ensure!(
+                    timing.valid_envelope(seconds),
+                    "Invalid per-cue training duration"
+                );
+                command.push_str(&format!(" {seconds}"));
             }
         }
         ensure!(
@@ -242,6 +261,7 @@ mod tests {
                 purpose: Purpose::Question,
                 together: false,
                 notes: vec![60],
+                duration: None,
             }],
         };
         assert_eq!(phrase.command().unwrap(), "cue 1 0 0.65 1 1 0 1 60");
@@ -259,7 +279,8 @@ mod tests {
             Cue {
                 purpose: Purpose::Answer,
                 together: true,
-                notes: vec![60, 64, 67]
+                notes: vec![60, 64, 67],
+                duration: None,
             };
             86
         ];
@@ -281,12 +302,21 @@ mod tests {
                 purpose: Purpose::Answer,
                 together: false,
                 notes: vec![60],
+                duration: None,
             }],
         };
         assert_eq!(
             phrase.command().unwrap(),
             "cue-timed 9 0 0.65 2.75 0.1 0.35 0.45 0.25 0.032 0.22 1 1 2 0 1 60"
         );
+        phrase.cues[0].duration = Some(Duration::from_millis(700));
+        assert_eq!(
+            phrase.command().unwrap(),
+            "cue-timed 9 0 0.65 2.75 0.1 0.35 0.45 0.25 0.032 0.22 1 1 2 0 1 60 durations 0.7"
+        );
+        phrase.cues[0].duration = Some(Duration::from_millis(15));
+        assert!(phrase.command().is_err());
+        phrase.cues[0].duration = None;
         phrase.timing.as_mut().unwrap().release = 3.;
         assert!(phrase.command().is_err());
         phrase.timing.as_mut().unwrap().release = f32::NAN;

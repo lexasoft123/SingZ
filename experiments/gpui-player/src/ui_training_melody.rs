@@ -2,6 +2,7 @@
 use super::{activate, capture, header_training, key, tab_to, *};
 use crate::training_domain::{Kind, MelodyLevel, Task};
 use crate::training_run::Phase;
+use anyhow::Context as _;
 use serde_json::{Value, json};
 
 const CARD: &str = "training-exercise-7";
@@ -360,16 +361,40 @@ async fn journey(
         })?;
     }
 
+    let mut countdowns = Vec::new();
     wait_for(
         handle,
         view,
         cx,
         "Melody reference to finish",
         25,
-        |p, _, _| {
-            Ok(p.practice
-                .as_ref()
-                .is_some_and(|run| run.phase == Phase::Respond))
+        |p, _, app| {
+            let screen = p.training.read(app);
+            let Some(run) = &screen.run else {
+                return Ok(false);
+            };
+            // Before the helper receipt the screen can only show a placeholder.
+            if run.phase == Phase::Cue
+                && p.training_last.as_ref().is_some_and(|cue| Some(cue.generation) == p.training_test)
+            {
+                let seconds = run.countdown.context("Scheduled Melody cue has no countdown")?;
+                anyhow::ensure!(
+                    seconds >= 1 && countdowns.last().is_none_or(|last| seconds <= *last),
+                    "Melody cue countdown rose or reached zero: {countdowns:?} -> {seconds}"
+                );
+                if countdowns.last() != Some(&seconds) {
+                    countdowns.push(seconds);
+                }
+            }
+            if run.phase == Phase::Respond {
+                anyhow::ensure!(
+                    run.countdown.is_none() && countdowns.len() >= 2 && countdowns.last() == Some(&1),
+                    "Melody countdown did not reach 1 and clear on Respond: {countdowns:?}"
+                );
+                Ok(true)
+            } else {
+                Ok(false)
+            }
         },
     )
     .await?;
@@ -389,7 +414,7 @@ async fn journey(
             "Native cue did not play tonic context then play the chosen melody twice"
         );
         anyhow::ensure!(
-            (cue.notes[0].end - 0.65).abs() < 0.001
+            (cue.notes[0].end - 0.70).abs() < 0.001
                 && (cue.notes[3].start - 0.88).abs() < 0.001
                 && (cue.notes[6].start - 3.21).abs() < 0.001,
             "Native Melody timing changed: {:?}",

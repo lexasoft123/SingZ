@@ -529,6 +529,7 @@ fn cue(purpose: Purpose, together: bool, notes: Vec<u8>) -> Cue {
         purpose,
         together,
         notes,
+        duration: None,
     }
 }
 impl Prompt {

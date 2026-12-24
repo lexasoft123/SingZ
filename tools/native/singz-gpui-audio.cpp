@@ -1660,6 +1660,17 @@ int run(int argc, char** argv) {
         for(unsigned n=0;valid && n<notes;++n){int midi=0;valid=static_cast<bool>(input>>midi) && midi>=0 && midi<=127;if(valid)cue.notes.push_back(midi);}
         total+=notes;if(valid)cues.push_back(std::move(cue));
       }
+      // Old cue-timed commands end after the notes. When present, this suffix
+      // supplies one note duration in seconds per cue, in the same order.
+      if(valid && command=="cue-timed" && !validEnd()) {
+        std::string option;
+        valid=static_cast<bool>(input>>option) && option=="durations";
+        for(auto& cue:cues) {
+          double seconds=0;
+          if(!valid || !(input>>seconds)){valid=false;break;}
+          cue.noteDuration=seconds;
+        }
+      }
       if(valid && validEnd()) {
         auto phrase=renderTrainingPhrase(static_cast<TrainingInstrument>(sound),cues,timing,CueSamples::lookup,&cueSamples);
         if(!phrase.ok()){result.message="Native training phrase rendering failed";reply(result);continue;}

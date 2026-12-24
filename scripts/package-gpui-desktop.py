@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
+import runpy
 import stat
 import subprocess
 import struct
@@ -15,9 +16,11 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-EXECUTABLES = ('singz-gpui-player', 'singz-gpui-audio', 'singz-gpui-input', 'singz-analyze')
+EXECUTABLES = ('singz-gpui-player', 'singz-gpui-audio', 'singz-analyze')
 SAMPLES = tuple(f'{sound}-C{octave}.mp3' for sound in ('piano', 'electric', 'guitar') for octave in range(2, 7)) + ('LICENSE.md', 'loudness-calibration.json')
 FONT_LICENSES = ('Bricolage-OFL.txt', 'MartianMono-OFL.txt')
+GPUI_NOTICES = ('NOTICE', 'THIRD-PARTY-NOTICES.txt')
+DOWNLOADS = runpy.run_path(str(ROOT / 'scripts/gpui-downloads-payload.py'))
 
 
 class PackageError(RuntimeError):
@@ -25,11 +28,39 @@ class PackageError(RuntimeError):
 
 UI_TESTS_MARKER = b'SINGZ_GPUI_UI_TESTS_BUILD_MARKER'
 
-def require_fresh_vendor() -> None:
+def require_fresh_vendor(root: Path) -> None:
     """Refuse to package from a stale or hand-edited GPUI vendor tree (never downloads)."""
-    check = subprocess.run([sys.executable, str(ROOT / 'scripts/gpui-vendor.py'), '--check'], capture_output=True, text=True)
+    check = subprocess.run([sys.executable, str(root / 'scripts/gpui-vendor.py'), '--check'], capture_output=True, text=True)
     if check.returncode != 0:
-        raise PackageError('GPUI vendor tree is missing, stale or edited; run scripts/gpui-vendor.py (or --update-patch): ' + check.stdout.strip())
+        raise PackageError('GPUI vendor check failed: ' + (check.stderr.strip() or check.stdout.strip()))
+
+
+def gpui_notice_inputs(root: Path) -> dict[Path, str]:
+    """Select the mandatory offline notice inputs and their reviewed digests."""
+    player = root / 'experiments/gpui-player'
+    patches = player / 'vendor-patches'
+    receipt = patches / 'notice-receipt.json'
+    ordinary(patches, True)
+    ordinary(receipt)
+    try:
+        pins = json.loads(receipt.read_text(encoding='utf-8'))
+    except ValueError as error:
+        raise PackageError(f'Invalid GPUI notice receipt: {receipt}') from error
+    if not isinstance(pins, dict) or set(pins) != {'cargoLockSha256', 'vendorLockSha256', 'files'}:
+        raise PackageError(f'Invalid GPUI notice receipt: {receipt}')
+    for key, lock in (('cargoLockSha256', player / 'Cargo.lock'), ('vendorLockSha256', patches / 'vendor.lock')):
+        ordinary(lock)
+        digest = hashlib.sha256(lock.read_bytes().replace(b'\r\n', b'\n')).hexdigest()
+        if digest != pins[key]:
+            raise PackageError(f'GPUI notice review is stale for {lock.name}; update the audit and notice receipt')
+    files = pins['files']
+    if not isinstance(files, dict) or set(files) != set(GPUI_NOTICES):
+        raise PackageError(f'Invalid GPUI notice inventory: {receipt}')
+    for name in GPUI_NOTICES:
+        digest = files[name]
+        if not isinstance(digest, str) or len(digest) != 64 or any(c not in '0123456789abcdef' for c in digest):
+            raise PackageError(f'Invalid GPUI notice digest for {name}: {receipt}')
+    return {patches / name: files[name] for name in GPUI_NOTICES}
 
 
 def validate_runtime_profile(runtime: Path, allow_debug: bool) -> None:
@@ -405,15 +436,16 @@ def codec_payload(runtime: Path, platform: str) -> tuple[list[tuple[Path, Path, 
 
 def readme(platform: str, architecture: str) -> str:
     system = ('Windows on the recorded architecture, a working graphics driver and system audio devices. '
-              'Adjacent selected DLLs are included; other OS/runtime DLL prerequisites must already be installed.'
+              'Adjacent selected DLLs are included; other OS/runtime DLL prerequisites must already be installed. '
+              'Song search uses Microsoft Edge WebView2 Runtime when the download helpers are included.'
               if platform == 'windows' else
               'Linux on the recorded architecture, a working graphical desktop/graphics driver and audio stack. '
               'System shared libraries (including this build\'s graphics/audio/ONNX dependencies) must already be installed. '
               'Only explicitly staged FFmpeg shared libraries in ffmpeg/ are bundled; other system libraries are not discovered or bundled. ')
     return f'''SingZ native desktop portable preview — {platform} / {architecture}
 
-Launch {'singz-gpui-player.exe' if platform == 'windows' else './singz-gpui-player'} from this directory. Keep all four executables,
-pitch/, training-sounds/ and licenses/ together when moving the folder.
+Launch {'singz-gpui-player.exe' if platform == 'windows' else './singz-gpui-player'} from this directory.
+Keep the entire folder together when moving it.
 No Node/Electron runtime is used. This package does not install services, configure
 the operating system, or change audio devices. Normal application preferences and
 projects use the application's user configuration/data locations, not this folder.
@@ -424,7 +456,8 @@ Qualify this exact payload on each supported machine before distribution. Header
 and architecture inspection is not a dynamic dependency, ABI or loadability check.
 
 The adjacent CREPE tiny pitch model and its notice are included. Embedded UI fonts'
-OFL notices are in licenses/. Training sounds and calibration retain their license.
+OFL notices and GPUI third-party notices are in licenses/. Training sounds and
+calibration retain their license.
 When present, ffmpeg/ contains the four replaceable shared codec libraries, pinned
 source/build receipt and compliance notices (Windows DLLs remain adjacent to the
 executables). Its receipt describes pre-signing inputs; the final package inventory
@@ -496,6 +529,13 @@ def build_installer(payload: Path, output: Path, *, runner=subprocess.run, env=N
     for required in [*(name + '.exe' for name in EXECUTABLES), 'engines/llama-server.exe', 'engines/crispasr.exe']:
         if required not in paths:
             raise PackageError(f'Installer payload missing {required}')
+    recorded = {entry['path']: entry['sha256'] for entry in manifest['files']}
+    for source, expected in gpui_notice_inputs(ROOT).items():
+        relative = 'licenses/' + source.name
+        notice = payload / relative
+        ordinary(notice)
+        if recorded.get(relative) != expected or hashlib.sha256(notice.read_bytes()).hexdigest() != expected:
+            raise PackageError(f'Installer payload has a missing or changed GPUI notice: {relative}')
     for relative in paths:
         p = PurePosixPath(relative)
         if p.is_absolute() or any(part in ('', '.', '..') for part in p.parts):
@@ -550,6 +590,24 @@ def assemble(platform: str, runtime: Path, output: Path, *, uikit_dir: Path | No
         raise PackageError('Linux packaging requires a POSIX host to preserve executable permission bits')
     runtime, output = Path(runtime).absolute(), Path(output).absolute()
     ordinary(runtime, True)
+    suffix = '.exe' if platform == 'windows' else ''
+    song_downloads = DOWNLOADS['present'](runtime, suffix)
+    if song_downloads:
+        if platform != 'windows':
+            raise PackageError(f'Song downloads are not supported in {platform} packages; use a runtime without downloads helpers or torrent notices')
+        for helper in DOWNLOADS['HELPERS']:
+            path = runtime / (helper + suffix)
+            if not ordinary(path).st_size:
+                raise PackageError(f'Empty downloads helper: {path}')
+            try:
+                DOWNLOADS['reject_test_hooks'](path, helper)
+            except ValueError as error:
+                raise PackageError(str(error)) from error
+        notice_dir = runtime / DOWNLOADS['NOTICE_DIR']
+        ordinary(notice_dir, True)
+        for name in DOWNLOADS['WINDOWS_NOTICES']:
+            if not ordinary(notice_dir / name).st_size:
+                raise PackageError(f'Empty downloads notice: {notice_dir / name}')
     ordinary(output.parent, True)
     output = output.parent.resolve() / output.name
     if os.path.lexists(output):
@@ -565,7 +623,6 @@ def assemble(platform: str, runtime: Path, output: Path, *, uikit_dir: Path | No
         notices = gpui / 'assets/fonts'
     ordinary(notices, True)
     selected = []
-    suffix = '.exe' if platform == 'windows' else ''
     for executable in EXECUTABLES:
         name = executable + suffix
         if executable == 'singz-gpui-player':
@@ -577,7 +634,16 @@ def assemble(platform: str, runtime: Path, output: Path, *, uikit_dir: Path | No
             selected.append((runtime / directory / name, Path(directory) / name, 'runtime-asset', False))
     for name in FONT_LICENSES:
         selected.append((notices / name, Path('licenses') / name, 'embedded-font-notice', False))
+    gpui_notices = gpui_notice_inputs(ROOT)
+    for source in gpui_notices:
+        selected.append((source, Path('licenses') / source.name, 'gpui-notice', False))
     if platform == 'windows':
+        if song_downloads:
+            for helper in DOWNLOADS['HELPERS']:
+                selected.append((runtime / (helper + suffix), Path(helper + suffix), 'native-executable', True))
+            for name in DOWNLOADS['WINDOWS_NOTICES']:
+                relative = DOWNLOADS['NOTICE_DIR'] / name
+                selected.append((runtime / relative, relative, 'download-helper-notice', False))
         for path in sorted(runtime.iterdir()):
             if path.suffix.lower() == '.dll':
                 stem = path.name.split('.', 1)[0].upper()
@@ -608,6 +674,8 @@ def assemble(platform: str, runtime: Path, output: Path, *, uikit_dir: Path | No
         for source, relative, selection, executable in selected:
             record = copy_selected(source, payload / relative, selection, executable=executable and platform == 'linux')
             sources.append({'payloadPath': relative.as_posix(), **record})
+            if selection == 'gpui-notice' and record['sha256'] != gpui_notices[source]:
+                raise PackageError(f'GPUI notice does not match the reviewed bytes: {source}')
             expected = codec_expected.get(relative.as_posix())
             if expected is not None and (record['sha256'] != expected['sha256'] or record['identity']['bytes'] != expected['bytes']):
                 raise PackageError(f'Codec input changed after selection: {relative}')
@@ -638,6 +706,7 @@ def assemble(platform: str, runtime: Path, output: Path, *, uikit_dir: Path | No
         manifest = {'schema': 1, 'signing': ('authenticode' if config else 'unsigned') if platform == 'windows' else 'not-applicable', 'nativeBuildInfo': build_info, 'driveConfigRequired': require_drive_config, 'platform': platform, 'architecture': architecture,
                     'runtimeSelection': str(runtime.resolve()), 'uikitSelection': str((uikit or notices).resolve()),
                     'binaries': binaries, 'sources': sources, 'files': files, 'codecRuntime': codec_runtime,
+                    'optionalFeatures': {'songDownloads': song_downloads},
                     'inventoryExcludes': ['manifest.json'],
                     'windowsAclPolicy': 'destination-parent-DACL-snapshot-before-publication' if os.name == 'nt' else 'not-applicable-on-assembly-host',
                     'archiveAclPolicy': 'machine-specific Windows ACLs are not exported by ZIP distribution',
@@ -674,7 +743,7 @@ def main() -> None:
     try:
         if args.installer and (args.platform != 'windows' or os.name != 'nt'):
             raise PackageError('Installer builds require a Windows host and --platform windows')
-        require_fresh_vendor()
+        require_fresh_vendor(ROOT)
         validate_runtime_profile(args.runtime_dir, args.allow_debug)
         manifest = assemble(args.platform, args.runtime_dir, args.output_dir, uikit_dir=args.uikit_dir, engines=args.engines_dir, require_drive_config=args.require_drive_config, build_info_file=args.build_info_file)
         if args.installer:

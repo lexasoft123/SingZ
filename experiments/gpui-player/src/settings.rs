@@ -5,7 +5,7 @@ use std::{cell::{Cell, RefCell}, collections::HashMap, rc::Rc, time::{Duration, 
 actions!(singz_settings, [NextFocus, PreviousFocus]);
 use singz_uikit::tokens::{ACCENT, DANGER, DIM, FAINT, LINE, LINE_STRONG, PANEL, PANEL_DEEP, TEXT};
 use singz_uikit::{
-    checkbox, disabled_monitor_pill, ghost_pill, modal_card, monitor_badge, nav_tab,
+    checkbox, ghost_pill, modal_card, nav_tab,
     production_scrollbar, scrolling_select_popup, select_field, select_option,
     select_popup,
 };
@@ -17,7 +17,6 @@ pub enum SettingsEvent {
     Provider(crate::audio_devices::Provider),
     InputPrefs(crate::microphone::Prefs),
     EnableMicrophone,
-    Monitor,
     CheckUpdates,
     UpdateBeta(bool),
     InstallUpdate,
@@ -62,8 +61,6 @@ pub struct SettingsScreen {
     input_prefs: crate::microphone::Prefs,
     microphone: crate::microphone::View,
     input_pref_error: Option<String>,
-    monitor_busy: bool,
-    monitor_error: Option<String>,
     native: bool,
     inventory: Option<crate::audio_devices::Inventory>,
     output_uid: String,
@@ -78,11 +75,7 @@ pub struct SettingsScreen {
     output: usize,
     input: usize,
     channel: usize,
-    monitor_output: usize,
-    output_channels: [usize; 2],
     native_playback: bool,
-    headphones: bool,
-    gain: f32,
     /// Live voice monitoring and buffer sizes (ADR 0019): state machine, saved map, replies in flight.
     voice: crate::voice_monitor_ui::Hub,
     voice_pump: bool,
@@ -98,8 +91,6 @@ pub struct SettingsScreen {
     graph_flow_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     graph_last_node_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     graph_last_connection_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    #[cfg(feature = "ui-tests")]
-    gain_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
 }
 /// Every voice and buffer line the locale fit check measures; each render forgets them first, so a
 /// line that is not drawn in this state is not reported from an earlier one.
@@ -116,17 +107,6 @@ const INPUTS: &[&str] = &[
     "MacBook Pro microphone",
     "Studio interface · 2 ch",
 ];
-const MONITOR_OUTPUTS: &[&str] = &["", "Studio interface · 2 out · USB"];
-
-/// A playback lane cannot be assigned to both sides of the monitor route.
-fn monitor_channel_choice(mut current: [usize; 2], slot: usize, channel: usize) -> Option<[usize; 2]> {
-    if slot >= current.len() || current[1 - slot] == channel {
-        return None;
-    }
-    current[slot] = channel;
-    Some(current)
-}
-
 /// Player overlays preference errors on a snapshot (or builds an error View
 /// with the default revision 0), so equality is revision plus phase and error.
 fn microphone_unchanged(old: &crate::microphone::View, new: &crate::microphone::View) -> bool {
@@ -156,8 +136,6 @@ impl SettingsScreen {
             input_prefs: Default::default(),
             microphone: Default::default(),
             input_pref_error: None,
-            monitor_busy: false,
-            monitor_error: None,
             native: !crate::integration::fixture_mode(),
             inventory: None,
             output_uid: String::new(),
@@ -172,11 +150,7 @@ impl SettingsScreen {
             output: 0,
             input: 0,
             channel: 0,
-            monitor_output: 0,
-            output_channels: [0, 1],
             native_playback: true,
-            headphones: false,
-            gain: -18.,
             voice: crate::voice_monitor_ui::Hub::new(Self::voice_enabled(), Self::monitor_platform(), Self::buffer_platform(), crate::voice_monitor_ui::GAIN_DEFAULT_DB),
             voice_pump: false,
             gain_seq: 0,
@@ -191,8 +165,6 @@ impl SettingsScreen {
             graph_flow_bounds: Default::default(),
             graph_last_node_bounds: Default::default(),
             graph_last_connection_bounds: Default::default(),
-            #[cfg(feature = "ui-tests")]
-            gain_bounds: Default::default(),
         };
         this.voice_load(cx);
         this
@@ -280,6 +252,8 @@ impl SettingsScreen {
             serde_json::json!({"sourceNodeId":connection.source_node_id.to_string(),"destinationNodeId":connection.destination_node_id.to_string(),
                 "sourceBus":connection.source_bus,"destinationBus":connection.destination_bus,"route":route,"latency":latency})
         }).collect();
+        // The unloaded Settings screen still shows the monitor controls.
+        // Keep the driver's mode name while reporting no playback graph.
         serde_json::json!({"mode":if view.is_some(){"playback"}else{"monitor"},"available":graph.is_some(),
             "generation":view.map(|v|v.generation.to_string()),"state":view.map(|v|v.state),"transportState":view.map(|v|v.transport_state),
             "graph":graph,"error":view.and_then(|v|v.error.as_deref()),"renderedNodes":rendered_nodes,"renderedConnections":rendered_connections,
@@ -300,30 +274,11 @@ impl SettingsScreen {
     pub fn set_input_prefs(&mut self, prefs: crate::microphone::Prefs, cx: &mut Context<Self>) {
         if self.input_prefs == prefs { return; }
         self.channel = prefs.channel;
-        self.gain = prefs.gain;
-        self.headphones = prefs.headphones;
-        self.output_channels = prefs.outputs;
         self.input_prefs = prefs;
         self.input_pref_error = None;
         self.sync_route();
         self.voice_kick(cx);
         cx.notify();
-    }
-    pub fn set_monitor_state(&mut self, busy: bool, error: Option<String>, cx: &mut Context<Self>) {
-        if busy != self.monitor_busy
-            || error
-                .as_ref()
-                .is_some_and(|e| self.monitor_error.as_ref() != Some(e))
-        {
-            if busy && !self.monitor_busy {
-                self.monitor_error = None;
-            }
-            self.monitor_busy = busy;
-            if error.is_some() {
-                self.monitor_error = error;
-            }
-            cx.notify();
-        }
     }
     // ---- Live monitor and buffer size (ADR 0019, WP5) ----
     /// Whether this run may talk to the audio helper for monitoring and buffer sizes. Review
@@ -373,8 +328,8 @@ impl SettingsScreen {
     fn sync_route(&mut self) {
         let route = self.inventory.as_ref().and_then(|inventory| {
             let uid = if self.input_prefs.input.is_empty() { &inventory.default_input } else { &self.input_prefs.input };
-            let device = inventory.devices.iter().find(|d| &d.uid == uid && d.inputs > 0)?;
-            Some(crate::voice_monitor_ui::Route { uid: device.uid.clone(), channel: self.input_prefs.channel.min(device.inputs.saturating_sub(1)) as u32 })
+            let device = inventory.devices.iter().find(|d| &d.uid == uid && self.input_prefs.channel < d.inputs)?;
+            Some(crate::voice_monitor_ui::Route { uid: device.uid.clone(), channel: self.input_prefs.channel as u32 })
         });
         self.voice.monitor.set_route(route);
     }
@@ -473,48 +428,6 @@ impl SettingsScreen {
                 cx.notify();
             });
         }).detach();
-    }
-    pub fn monitor_route(&self) -> Result<(), String> {
-        if cfg!(any(target_os = "windows", target_os = "linux")) {
-            return Err(
-                crate::i18n::t("settings.monitor.routePlatformUnavailable").into(),
-            );
-        }
-        if !self.input_prefs.headphones {
-            return Err("Connect wired headphones and confirm them below.".into());
-        }
-        let inventory = self
-            .inventory
-            .as_ref()
-            .ok_or("Native device inventory is unavailable.")?;
-        let uid = if self.input_prefs.input.is_empty() {
-            &inventory.default_input
-        } else {
-            &self.input_prefs.input
-        };
-        let input = inventory
-            .devices
-            .iter()
-            .find(|d| &d.uid == uid && d.inputs > self.input_prefs.channel)
-            .ok_or("Selected microphone channel is unavailable.")?;
-        let output = inventory
-            .devices
-            .iter()
-            .find(|d| d.uid == self.input_prefs.monitor_output && d.outputs > 0)
-            .ok_or("Choose a monitoring output device.")?;
-        if input.uid != output.uid {
-            return Err("Monitoring requires input and output on the same audio interface.".into());
-        }
-        if self.input_prefs.outputs[0] == self.input_prefs.outputs[1]
-            || self
-                .input_prefs
-                .outputs
-                .iter()
-                .any(|c| *c >= output.outputs)
-        {
-            return Err("Choose two distinct available playback channels.".into());
-        }
-        Ok(())
     }
     pub fn set_microphone(&mut self, view: crate::microphone::View, cx: &mut Context<Self>) {
         // Player overlays preference errors on a snapshot without bumping its
@@ -655,6 +568,10 @@ impl SettingsScreen {
         }))).collect();
         serde_json::json!({"viewport": [f32::from(viewport.left()), f32::from(viewport.top()), f32::from(viewport.right()), f32::from(viewport.bottom())], "rows": rows})
     }
+    #[cfg(feature = "ui-tests")]
+    pub fn monitor_active_or_pending(&self) -> bool {
+        self.voice.monitor.on() || self.voice.monitor.starting() || self.voice.monitor.stopping()
+    }
     /// What the voice driver reads: monitor and buffer state, and the words drawn for them.
     #[cfg(feature = "ui-tests")]
     pub fn voice_snapshot(&self) -> serde_json::Value {
@@ -695,12 +612,8 @@ impl SettingsScreen {
         cx.notify();
     }
     /// The first dropdown row, which selects the system's own choice.
-    fn default_row(id: &str) -> String {
-        crate::i18n::t(if id == "settings-monitor-output" {
-            "settings.monitor.choosePlaybackDevice"
-        } else {
-            "settings.common.systemDefault"
-        })
+    fn default_row() -> String {
+        crate::i18n::t("settings.common.systemDefault")
     }
     fn options(&self, id: &str, defaults: &[&str]) -> Vec<(String, String)> {
         if id=="settings-buffer-size" {
@@ -713,7 +626,7 @@ impl SettingsScreen {
                 .enumerate()
                 .map(|(index, s)| {
                     let label = if index == 0 && s.is_empty() {
-                        Self::default_row(id)
+                        Self::default_row()
                     } else {
                         s.to_string()
                     };
@@ -725,20 +638,19 @@ impl SettingsScreen {
             return vec![(String::new(), crate::i18n::t("settings.output.loadingDevices"))];
         };
         let devices = match id {
-            "settings-output" | "settings-monitor-output" => Some(false),
+            "settings-output" => Some(false),
             "settings-input" => Some(true),
             _ => None,
         };
         if let Some(input) = devices {
-            let mut options = vec![(String::new(), Self::default_row(id))];
+            let mut options = vec![(String::new(), Self::default_row())];
             let devices:Vec<_>=if input {inventory.devices.iter().filter(|d|d.inputs>0).collect()}
-                else if id=="settings-monitor-output" {inventory.monitor_outputs().collect()}
                 else {inventory.playback_outputs().collect()};
             options.extend(
                 devices.into_iter()
                     .map(|d| {
                         (
-                            if id=="settings-monitor-output" {crate::audio_devices::raw_monitor_uid(&d.uid)}else{d.uid.clone()},
+                            d.uid.clone(),
                             if input {
                                 format!("{} · {} ch", d.label, d.inputs)
                             } else {
@@ -764,48 +676,10 @@ impl SettingsScreen {
             {
                 options.push((self.output_uid.clone(), "Saved output · unavailable".into()));
             }
-            if id == "settings-monitor-output"
-                && !self.input_prefs.monitor_output.is_empty()
-                && !options
-                    .iter()
-                    .any(|(uid, _)| uid == &self.input_prefs.monitor_output)
-            {
-                options.push((
-                    self.input_prefs.monitor_output.clone(),
-                    "Saved monitoring output · unavailable".into(),
-                ));
-            }
             return options;
         }
-        let channels = if id == "settings-channel" {
-            self.input_channels()
-        } else {
-            let outputs = self.options("settings-monitor-output", MONITOR_OUTPUTS);
-            outputs
-                .get(
-                    outputs
-                        .iter()
-                        .position(|(uid, _)| uid == &self.input_prefs.monitor_output)
-                        .unwrap_or(0),
-                )
-                .and_then(|(uid, _)| inventory.monitor_output(uid).ok())
-                .map_or(0, |d| d.outputs)
-        };
-        (0..channels)
-            .map(|i| {
-                (
-                    i.to_string(),
-                    format!(
-                        "{} {}",
-                        if id == "settings-channel" {
-                            "IN"
-                        } else {
-                            "OUT"
-                        },
-                        i + 1
-                    ),
-                )
-            })
+        (0..self.input_channels())
+            .map(|index| (index.to_string(), format!("IN {}", index + 1)))
             .collect()
     }
     fn input_channels(&self) -> usize {
@@ -840,22 +714,14 @@ impl SettingsScreen {
         (
             self.output,
             self.native_playback,
-            self.gain,
+            self.voice.monitor.gain_db() as f32,
             f32::from(self.scroll.offset().y),
             self.open_field,
         )
     }
-    #[cfg(feature = "ui-tests")]
-    pub fn smoke_gain_bounds(&self) -> Option<Bounds<Pixels>> {
-        self.gain_bounds.get()
-    }
     /// A production modal mounts fresh when reopened: reset transient scroll/menu state,
     /// retaining the host-owned audio draft preferences.
     pub fn on_open(&mut self, cx: &mut Context<Self>) {
-        if self.native {
-            self.headphones = false;
-            self.input_prefs.headphones = false;
-        }
         self.open_field = None;
         self.menu_index = None;
         self.typeahead.clear();
@@ -917,9 +783,8 @@ impl SettingsScreen {
         self.options(id, match id {
             "settings-output" => OUTPUTS,
             "settings-input" => INPUTS,
-            "settings-monitor-output" => MONITOR_OUTPUTS,
             "settings-channel" => &["IN 1", "IN 2"],
-            _ => &["OUT 1", "OUT 2"],
+            _ => &[],
         })
     }
     fn field_enabled(&self, id: &str) -> bool {
@@ -928,7 +793,6 @@ impl SettingsScreen {
                 &&self.provider.as_ref().is_some_and(|s|s.can_change&&s.renderer_revision==self.provider_renderer_revision),
             "settings-buffer-size" => self.buffer_view().enabled,
             "settings-output" => (!self.native || !self.route_busy)&&!self.provider_pending,
-            "settings-monitor-output" | "settings-output-left" | "settings-output-right" => !self.native || !self.monitor_busy,
             _ => true,
         }
     }
@@ -939,8 +803,6 @@ impl SettingsScreen {
                 !self.provider.as_ref().and_then(|s|s.availability.as_ref())
                     .and_then(|p|p.providers.iter().find(|p|p.id.as_str()==id)).is_some_and(|p|p.available)
             },
-            "settings-output-left" => monitor_channel_choice(self.output_channels, 0, index).is_none(),
-            "settings-output-right" => monitor_channel_choice(self.output_channels, 1, index).is_none(),
             _ => false,
         }
     }
@@ -955,7 +817,6 @@ impl SettingsScreen {
             let uid = match id {
                 "settings-output" => Some(&self.output_uid),
                 "settings-input" => Some(&self.input_prefs.input),
-                "settings-monitor-output" => Some(&self.input_prefs.monitor_output),
                 _ => None,
             };
             if let Some(uid) = uid { return options.iter().position(|(key, _)| key == uid).unwrap_or(0); }
@@ -963,10 +824,7 @@ impl SettingsScreen {
         match id {
             "settings-output" => self.output,
             "settings-input" => self.input,
-            "settings-monitor-output" => self.monitor_output,
             "settings-channel" => self.channel,
-            "settings-output-left" => self.output_channels[0],
-            "settings-output-right" => self.output_channels[1],
             _ => 0,
         }
     }
@@ -979,16 +837,13 @@ impl SettingsScreen {
         let bounds = self.control_bounds.clone();
         #[cfg(feature = "ui-tests")]
         let fields = self.field_bounds.clone();
-        #[cfg(feature = "ui-tests")]
-        let gain = self.gain_bounds.clone();
         control.relative().child(canvas(move |b, _, _| {
             #[cfg(feature = "ui-tests")]
-            { fields.borrow_mut().insert(id, b); if id == "settings-monitor-gain" { gain.set(Some(b)); } }
+            { fields.borrow_mut().insert(id, b); }
             bounds.borrow_mut().insert(id, b); b
         }, |_, _, _, _| {}).absolute().inset_0())
     }
     fn control(&self, id: &'static str, control: Stateful<Div>, enabled: bool, cx: &mut Context<Self>) -> Stateful<Div> {
-        let enabled=enabled&&(id!="settings-monitor-start"||!self.provider_pending);
         let focus = self.register_control(id, enabled, cx);
         let weak = cx.entity().downgrade();
         self.probe_control(id, singz_uikit::settings_control_with_focus(control, focus, enabled, move |w, cx| {
@@ -1041,15 +896,10 @@ impl SettingsScreen {
             "settings-close" => cx.emit(SettingsEvent::Close),
             "settings-quick-start" => cx.emit(SettingsEvent::QuickStart),
             "settings-enable-microphone" => cx.emit(SettingsEvent::EnableMicrophone),
-            "settings-monitor-start" => if !self.provider_pending {cx.emit(SettingsEvent::Monitor)},
             "settings-retry" => {
                 if !self.route_busy { self.route_busy = true; cx.emit(SettingsEvent::Output(self.output_uid.clone())); }
             }
             "settings-native" => self.native_playback = !self.native_playback,
-            "settings-headphones" => {
-                self.headphones = !self.headphones;
-                if self.native { self.input_prefs.headphones = self.headphones; cx.emit(SettingsEvent::InputPrefs(self.input_prefs.clone())); }
-            }
             "settings-voice-monitor" => self.voice_toggle(cx),
             "settings-tab-audio" => {}
             "settings-update-check" => cx.emit(SettingsEvent::CheckUpdates),
@@ -1104,7 +954,7 @@ impl SettingsScreen {
             if let Some(x)=next { self.graph_scroll.set_offset(point(px(x),offset.y)); window.prevent_default(); cx.stop_propagation(); cx.notify(); }
             return;
         }
-        if !matches!(id, "settings-buffer-size" | "settings-provider" | "settings-output" | "settings-input" | "settings-channel" | "settings-monitor-output" | "settings-output-left" | "settings-output-right") { return; }
+        if !matches!(id, "settings-buffer-size" | "settings-provider" | "settings-output" | "settings-input" | "settings-channel") { return; }
         if !self.field_enabled(id) { return; }
         let options = self.field_options(id);
         let indices: Vec<_> = (0..options.len()).filter(|i| !self.option_disabled(id, *i)).collect();
@@ -1189,39 +1039,6 @@ impl SettingsScreen {
                                                 ));
                                             }
                                         }
-                                        "settings-monitor-output" => {
-                                            let changed = if self.native {
-                                                self.input_prefs.monitor_output != uid
-                                            } else {
-                                                self.monitor_output != index
-                                            };
-                                            self.monitor_output = index;
-                                            if changed {
-                                                self.output_channels = [0, 1];
-                                            }
-                                            if self.native {
-                                                self.input_prefs.monitor_output = uid.clone();
-                                                if changed {
-                                                    self.input_prefs.outputs = [0, 1];
-                                                }
-                                                cx.emit(SettingsEvent::InputPrefs(
-                                                    self.input_prefs.clone(),
-                                                ));
-                                            }
-                                        }
-                                        "settings-output-left" | "settings-output-right" => {
-                                            let slot = if id == "settings-output-left" { 0 } else { 1 };
-                                            let Some(channels) = monitor_channel_choice(self.output_channels, slot, index) else {
-                                                return;
-                                            };
-                                            self.output_channels = channels;
-                                            if self.native {
-                                                self.input_prefs.outputs = channels;
-                                                cx.emit(SettingsEvent::InputPrefs(
-                                                    self.input_prefs.clone(),
-                                                ));
-                                            }
-                                        }
                                         _ => {}
                                     }
         self.open_field = None;
@@ -1243,11 +1060,6 @@ impl SettingsScreen {
             options
                 .iter()
                 .position(|(uid, _)| uid == &self.input_prefs.input)
-                .unwrap_or(0)
-        } else if self.native && id == "settings-monitor-output" {
-            options
-                .iter()
-                .position(|(uid, _)| uid == &self.input_prefs.monitor_output)
                 .unwrap_or(0)
         } else if self.native && id == "settings-output" {
             options
@@ -1288,9 +1100,6 @@ impl SettingsScreen {
             "settings-buffer-size" => Some("settings.buffer.label"),
             "settings-input" => Some("settings.mic.label"),
             "settings-channel" => Some("settings.mic.channelLabel"),
-            "settings-monitor-output" => Some("settings.monitor.outputLabel"),
-            "settings-output-left" => Some("settings.monitor.playbackLeft"),
-            "settings-output-right" => Some("settings.monitor.playbackRight"),
             _ => None,
         }.map(crate::i18n::t).unwrap_or_else(|| label.clone());
         let field = div()
@@ -1356,12 +1165,8 @@ impl SettingsScreen {
             .child(checkbox(id, on).accessibility_id(format!("{id}-box")).aria_label(label.clone()).a11y_synthetic_children(|builder| builder.parent_node().set_hidden()).on_click(cx.listener(move |s, _, w, cx| {
                 s.activate(id, w, cx); cx.stop_propagation();
             }))).child(label);
-        let enabled = !(self.native && (id == "settings-native" || self.monitor_busy));
+        let enabled = !(self.native && id == "settings-native");
         self.control(id, row, enabled, cx)
-    }
-    #[cfg(feature = "ui-tests")]
-    pub fn monitor_error(&self) -> Option<String> {
-        self.monitor_error.clone()
     }
     fn mic(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let failed = self.native
@@ -1385,7 +1190,7 @@ impl SettingsScreen {
         let peak_level = ((peak + 72.) / 72.).clamp(0., 1.);
         let status = if self.native {
             match self.microphone.phase {
-                crate::microphone::Phase::Live | crate::microphone::Phase::Monitoring => {
+                crate::microphone::Phase::Live => {
                     if live {
                         format!("{db:.1} dBFS")
                     } else {
@@ -1602,10 +1407,6 @@ impl SettingsScreen {
                 },
             )
     }
-    fn graph(&self, cx: &mut Context<Self>) -> AnyElement {
-        if let Some(view)=&self.playback_graph { return self.playback_graph(view,cx); }
-        self.monitor_graph().into_any_element()
-    }
     fn playback_graph(&self, view: &PlaybackGraphView, cx: &mut Context<Self>) -> AnyElement {
         let graph=view.graph.as_deref();
         let facts=graph.map_or_else(||vec![crate::i18n::t("player.dspGraph.structuredUnavailable")],|graph|vec![
@@ -1663,494 +1464,6 @@ impl SettingsScreen {
         };
         let bounds=self.graph_bounds.clone();
         card.child(canvas(move|b,_,_|{bounds.set(Some(b));b},|_,_,_,_|{}).absolute().inset_0()).into_any_element()
-    }
-    fn monitor_graph(&self) -> impl IntoElement + use<> {
-        let vertical_scroll = self.scroll.clone();
-        let horizontal_scroll = self.graph_scroll.clone();
-        let db = |rms: f32| {
-            if rms > 0. && self.microphone.fresh() {
-                format!("{:.1} dBFS", 20. * rms.log10())
-            } else {
-                "−∞ dBFS".into()
-            }
-        };
-        let pre = if self.native {
-            db(self.microphone.rms)
-        } else {
-            "−∞ dBFS".into()
-        };
-        let post = if self.native {
-            db(self.microphone.post_rms)
-        } else {
-            "−∞ dBFS".into()
-        };
-        let active = self.native && self.microphone.phase == crate::microphone::Phase::Monitoring;
-        let input_note = if active {
-            self.microphone.label.as_str()
-        } else {
-            "Choose an input"
-        };
-        let route_note = if self.native {
-            format!(
-                "IN {} to OUT {}·{}",
-                self.input_prefs.channel + 1,
-                self.input_prefs.outputs[0] + 1,
-                self.input_prefs.outputs[1] + 1
-            )
-        } else {
-            "IN — to OUT —".into()
-        };
-        let output_note = if active {
-            "Native duplex output"
-        } else {
-            "Choose an output"
-        };
-        let buffer = if active && self.microphone.buffer_frames > 0 {
-            format!(
-                "{} frames · {:.1} ms",
-                self.microphone.buffer_frames,
-                self.microphone.buffer_frames as f32 * 1000. / self.microphone.sample_rate.max(1.)
-            )
-        } else {
-            crate::i18n::t("player.dspGraph.bufferPending")
-        };
-        let nodes = [
-            (
-                "DEVICE",
-                "Input",
-                if self.native || self.input > 0 {
-                    format!("IN {}", self.channel + 1)
-                } else {
-                    "IN —".into()
-                },
-                input_note,
-            ),
-            ("ANALYZER", "Pre", "RMS".into(), pre.as_str()),
-            (
-                "PROCESSOR",
-                "Gain",
-                format!("{}", self.gain as i32),
-                "dB · ramped",
-            ),
-            (
-                "ROUTER",
-                "Map",
-                if (self.native && !self.input_prefs.monitor_output.is_empty())
-                    || (self.input > 0 && self.monitor_output > 0)
-                {
-                    "1→2".into()
-                } else {
-                    "— → —".into()
-                },
-                route_note.as_str(),
-            ),
-            (
-                "PROCESSOR",
-                "Limit",
-                "−1 dB".into(),
-                "Output ceiling · dBFS",
-            ),
-            ("ANALYZER", "Post", "RMS".into(), post.as_str()),
-            (
-                "DEVICE",
-                "Output",
-                if self.native && !self.input_prefs.monitor_output.is_empty() {
-                    format!(
-                        "OUT {}·{}",
-                        self.input_prefs.outputs[0] + 1,
-                        self.input_prefs.outputs[1] + 1
-                    )
-                } else if self.monitor_output > 0 {
-                    "OUT 1·2".into()
-                } else {
-                    "OUT —".into()
-                },
-                output_note,
-            ),
-        ];
-        div()
-            .mt(px(12.))
-            .rounded(px(9.))
-            .overflow_hidden()
-            .border_1()
-            .border_color(rgba(LINE_STRONG))
-            .bg(rgb(0x110f0c))
-            .child(
-                div()
-                    .min_h(px(56.))
-                    .px(px(10.))
-                    .py(px(8.))
-                    .border_b_1()
-                    .border_color(rgba(LINE))
-                    .child(
-                        div()
-                            .flex()
-                            .justify_between()
-                            .items_center()
-                            .child(
-                                div()
-                                    .child(
-                                        div()
-                                            .font_family("SingZ Mono 400")
-                                            .text_color(rgb(FAINT))
-                                            .text_size(px(7.))
-                                            .line_height(px(7.))
-                                            .child(singz_uikit::tracked_label(
-                                                "RUNTIME GRAPH",
-                                                0.11,
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .mt(px(3.))
-                                            .font_family("SingZ Display 700")
-                                            .text_size(px(11.))
-                                            .line_height(px(13.))
-                                            .child(singz_uikit::tracked_label(
-                                                "Native monitor chain",
-                                                0.01,
-                                            )),
-                                    ),
-                            )
-                            .child(
-                                Self::mono(
-                                    if self.native
-                                        && self.microphone.phase
-                                            == crate::microphone::Phase::Monitoring
-                                    {
-                                        "●  Active"
-                                    } else {
-                                        "●  Route blocked"
-                                    },
-                                )
-                                .text_size(px(8.)),
-                            ),
-                    )
-                    .child(div().mt(px(12.)).flex().gap(px(4.)).children(
-                        ["Float32 native path", buffer.as_str(), "32-bit float"].map(|text| {
-                            div()
-                                .font_family("SingZ Mono 400")
-                                .text_color(rgb(FAINT))
-                                .child(singz_uikit::tracked_label(text, 0.02))
-                                .text_size(px(7.))
-                                .line_height(px(7.))
-                                .px(px(5.))
-                                .py(px(3.))
-                                .border_1()
-                                .border_color(rgba(LINE))
-                                .rounded(px(3.))
-                                .bg(rgb(PANEL))
-                        }),
-                    )),
-            )
-            .child(
-                div()
-                    .id("settings-graph-scroll")
-                    .overflow_x_scroll()
-                    .restrict_scroll_to_axis()
-                    .track_scroll(&self.graph_scroll)
-                    .on_scroll(move |event, window, cx| {
-                        let delta = event.delta.pixel_delta(window.line_height());
-                        if delta.y.abs() > delta.x.abs() {
-                            if event.modifiers.shift {
-                                let offset = horizontal_scroll.offset();
-                                horizontal_scroll.set_offset(point(offset.x + delta.y, offset.y));
-                            } else {
-                                let offset = vertical_scroll.offset();
-                                vertical_scroll.set_offset(point(offset.x, offset.y + delta.y));
-                            }
-                            window.refresh();
-                            cx.stop_propagation();
-                        }
-                    })
-                    .p(px(12.))
-                    .child(div().min_w(px(648.)).flex().gap(px(10.)).children(
-                        nodes.into_iter().enumerate().map(
-                            |(index, (kind, name, value, detail))| {
-                                div()
-                                    .relative()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .min_h(px(108.))
-                                    .px(px(8.))
-                                    .pt(px(10.))
-                                    .pb(px(9.))
-                                    .flex()
-                                    .flex_col()
-                                    .rounded(px(6.))
-                                    .border_1()
-                                    .border_color(rgba(LINE))
-                                    .bg(rgb(PANEL))
-                                    .child(
-                                        div()
-                                            .font_family("SingZ Mono 400")
-                                            .text_color(rgb(FAINT))
-                                            .text_size(px(7.))
-                                            .line_height(px(7.))
-                                            .child(singz_uikit::tracked_label(kind, 0.1)),
-                                    )
-                                    .child(
-                                        div()
-                                            .mt(px(5.))
-                                            .text_size(px(10.))
-                                            .line_height(px(11.5))
-                                            .font_family("SingZ Display 700")
-                                            .text_color(rgb(DIM))
-                                            .child(name),
-                                    )
-                                    .child(
-                                        Self::mono(value)
-                                            .font_family("SingZ Mono 700")
-                                            .mt(px(5.))
-                                            .text_size(px(10.))
-                                            .line_height(px(11.5))
-                                            .text_color(rgb(TEXT)),
-                                    )
-                                    .child(
-                                        Self::mono(detail)
-                                            .mt_auto()
-                                            .pt(px(7.))
-                                            .text_size(px(7.))
-                                            .line_height(px(9.1)),
-                                    )
-                                    .when(index < 6, |v| {
-                                        v.child(
-                                            div()
-                                                .absolute()
-                                                .left_full()
-                                                .top(relative(0.5))
-                                                .w(px(10.))
-                                                .h(px(1.))
-                                                .bg(rgba(LINE_STRONG)),
-                                        )
-                                    })
-                            },
-                        ),
-                    )),
-            )
-    }
-    fn monitor(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let route_caption = if self.review_fixture {
-            crate::i18n::t("settings.monitor.routePlatformUnavailable").into()
-        } else {
-            self.monitor_error
-                .clone()
-                .or_else(|| self.monitor_route().err())
-                .unwrap_or_else(|| {
-                    crate::i18n::t("settings.monitor.startPausesPlayback")
-                })
-        };
-        let gain_slider = |cx: &mut Context<Self>| {
-            let weak = cx.entity().downgrade();
-            let enabled = !self.native || !self.monitor_busy || self.microphone.phase == crate::microphone::Phase::Monitoring;
-            let focus = self.register_control("settings-monitor-gain", enabled, cx);
-            self.probe_control("settings-monitor-gain", singz_uikit::settings_range_slider_with_focus(
-                "settings-monitor-gain", self.gain, -60., 0., 1., focus, enabled,
-                move |value, _window, cx| {
-                    let _ = weak.update(cx, |this, cx| {
-                        this.gain = value.round();
-                        if this.native { this.input_prefs.gain = this.gain; cx.emit(SettingsEvent::InputPrefs(this.input_prefs.clone())); }
-                        cx.notify();
-                    });
-                },
-            ).aria_label(crate::i18n::t("settings.monitor.gainLabel")).flex_1().min_w(px(100.)))
-        };
-        Self::strip(14.)
-            .child(
-                div()
-                    .flex()
-                    .justify_between()
-                    .items_start()
-                    .gap(px(16.))
-                    .child(
-                        div()
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .line_height(px(15.5))
-                                    .font_family("SingZ Display 700")
-                                    .child(
-                                        singz_uikit::tracked_label(crate::i18n::t("settings.monitor.heading"), 0.01)
-                                            .wrap(),
-                                    ),
-                            )
-                            .child(
-                                Self::hint(crate::i18n::t("settings.monitor.subheading"))
-                                    .mt(px(3.))
-                                    .text_size(px(11.))
-                                    .line_height(px(13.))
-                                    .text_color(rgb(FAINT)),
-                            ),
-                    )
-                    .child(monitor_badge("EXPERIMENTAL")),
-            )
-            .child(Self::label(crate::i18n::t("settings.monitor.outputLabel")).mt(px(13.)))
-            .child(self.field(
-                "settings-monitor-output",
-                MONITOR_OUTPUTS,
-                self.monitor_output,
-                cx,
-            ))
-            .when(
-                if self.native {
-                    self.input_channels() > 0
-                } else {
-                    self.input == 2
-                },
-                |v| {
-                    v.child(
-                        div()
-                            .mt(px(12.))
-                            .flex()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .p(px(8.))
-                                    .rounded(px(8.))
-                                    .border_1()
-                                    .border_color(rgba(LINE))
-                                    .bg(rgb(PANEL))
-                                    .child(Self::mono("MIC CHANNEL").text_size(px(9.)))
-                                    .child(
-                                        Self::mono(format!("IN {}", self.channel + 1))
-                                            .text_color(rgb(ACCENT))
-                                            .line_height(px(28.)),
-                                    ),
-                            )
-                            .when(
-                                if self.native {
-                                    !self.input_prefs.monitor_output.is_empty()
-                                } else {
-                                    self.monitor_output > 0
-                                },
-                                |v| {
-                                    v.children(
-                                        [
-                                            (0, crate::i18n::t("settings.monitor.playbackLeft"), "settings-output-left"),
-                                            (1, crate::i18n::t("settings.monitor.playbackRight"), "settings-output-right"),
-                                        ]
-                                        .map(
-                                            |(slot, label, id)| {
-                                                div()
-                                                    .flex_1()
-                                                    .min_w(px(0.))
-                                                    .p(px(8.))
-                                                    .rounded(px(8.))
-                                                    .border_1()
-                                                    .border_color(rgba(LINE))
-                                                    .bg(rgb(PANEL))
-                                                    .child(
-                                                        Self::mono(label)
-                                                            .text_size(px(9.))
-                                                            .mb(px(5.)),
-                                                    )
-                                                    .child(self.field(
-                                                        id,
-                                                        &["OUT 1", "OUT 2"],
-                                                        self.output_channels[slot],
-                                                        cx,
-                                                    ))
-                                            },
-                                        ),
-                                    )
-                                },
-                            ),
-                    )
-                },
-            )
-            .child(self.graph(cx))
-            .child(
-                div()
-                    .mt(px(12.))
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .text_size(px(11.))
-                    .line_height(px(13.))
-                    .text_color(rgb(DIM))
-                    .child(crate::i18n::t("settings.monitor.gainLabel"))
-                    .child(gain_slider(cx))
-                    .child(
-                        Self::mono(format!("{} dB", self.gain as i32))
-                            .line_height(px(10.))
-                            .w(px(56.))
-                            .text_right()
-                            .text_color(rgb(TEXT)),
-                    ),
-            )
-            // .modal-card p wins specificity over .monitor-route-status.
-            // Preserve its bottom margin; CSS collapses it with the next row's 10px margin.
-            .child(
-                Self::hint(route_caption)
-                    .mt(px(10.))
-                    .mb(px(14.))
-                    .text_color(rgb(if self.review_fixture { DANGER } else { FAINT })),
-            )
-            .child(self.check_row(
-                "settings-headphones",
-                crate::i18n::t("settings.monitor.headphonesConfirmLabel"),
-                self.headphones,
-                cx,
-            ))
-            .child(
-                div()
-                    .mt(px(12.))
-                    .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .child({
-                        let button = if self.native
-                            && (self.monitor_busy || self.monitor_route().is_ok())
-                        {
-                            ghost_pill(
-                                "settings-monitor-start",
-                                if self.monitor_busy {
-                                    crate::i18n::t("settings.monitor.stopButton")
-                                } else {
-                                    crate::i18n::t("settings.monitor.startButton")
-                                },
-                            )
-
-                        } else {
-                            disabled_monitor_pill("settings-monitor-start", crate::i18n::t("settings.monitor.startButton"))
-                        };
-                        #[cfg(feature = "ui-tests")]
-                        let button = {
-                            let probe = self.field_bounds.clone();
-                            button.relative().child(
-                                canvas(
-                                    move |bounds, _, _| {
-                                        probe.borrow_mut().insert("settings-monitor-start", bounds);
-                                        bounds
-                                    },
-                                    |_, _, _, _| {},
-                                )
-                                .absolute()
-                                .inset_0(),
-                            )
-                        };
-                        self.control("settings-monitor-start", button, self.native && (self.monitor_busy || self.monitor_route().is_ok()), cx)
-                    })
-                    .child(
-                        Self::hint(if self.review_fixture {
-                            crate::i18n::t("settings.monitorCoordinator.idle")
-                        } else {
-                            if self.monitor_busy {
-                                if self.microphone.phase == crate::microphone::Phase::Monitoring {
-                                    "Monitoring is active.".to_owned()
-                                } else {
-                                    "Switching native audio ownership…".to_owned()
-                                }
-                            } else {
-                                crate::i18n::t("settings.monitorCoordinator.idle")
-                            }
-                        })
-                        .mt(px(0.))
-                        .mb(px(14.))
-                        .text_color(rgb(FAINT)),
-                    ),
-            )
     }
     // CSS color-mix(in srgb, var(--danger) 52%, var(--line)).
     // The shared line token includes the browser's 8-bit alpha precision.
@@ -2220,7 +1533,7 @@ impl SettingsScreen {
                 .gap(px(8.)).px(px(12.)).py(px(7.))
                 .when(on, |p| p.border_color(rgb(ACCENT)))
                 .child(icon);
-            self.control("settings-voice-monitor", pill, view.enabled && !view.pending, cx)
+            self.control("settings-voice-monitor", pill, Self::voice_enabled() && view.enabled && !view.pending, cx)
         };
         let gain_enabled = self.voice.monitor.supported();
         let slider = {
@@ -2318,7 +1631,7 @@ impl SettingsScreen {
                 view.child(notice)
             })
             .child(self.voice_row(cx))
-            .child(self.monitor(cx))
+            .when_some(self.playback_graph.as_ref(), |view, graph| view.child(self.playback_graph(graph, cx)))
     }
 }
 impl Render for SettingsScreen {
@@ -2446,21 +1759,6 @@ impl Render for SettingsScreen {
             self.scope.focus(window, cx);
         }
         content
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::monitor_channel_choice;
-
-    #[test]
-    fn monitor_channel_choices_reject_duplicate_lanes_and_preserve_the_other_side() {
-        assert_eq!(monitor_channel_choice([0, 1], 0, 1), None);
-        assert_eq!(monitor_channel_choice([0, 1], 1, 0), None);
-        assert_eq!(monitor_channel_choice([0, 1], 0, 2), Some([2, 1]));
-        assert_eq!(monitor_channel_choice([2, 1], 1, 3), Some([2, 3]));
-        assert_eq!(monitor_channel_choice([0, 1], 0, 0), Some([0, 1]));
-        assert_eq!(monitor_channel_choice([0, 1], 2, 2), None);
     }
 }
 

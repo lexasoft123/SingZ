@@ -178,7 +178,7 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
             macro_rules! wait {($seconds:expr,$p:ident,$w:ident,$app:ident=>$condition:expr)=>{{let deadline=Instant::now()+Duration::from_secs($seconds);
                 loop {cx.background_executor().timer(Duration::from_millis(20)).await;
                     if handle.update(cx,|_,$w,$app|->anyhow::Result<bool>{draw($w,$app);let $p=view.read($app);
-                        anyhow::ensure!(!$w.is_visible()&&!$w.is_window_active()&&$p.mic_view.owner==0&&$p.mic_intent.is_none()&&!$p.monitor_busy(),"Empty Drive focus/capture invariant");
+                        anyhow::ensure!(!$w.is_visible()&&!$w.is_window_active()&&$p.mic_view.owner==0&&$p.mic_intent.is_none()&&!$p.settings.read($app).monitor_active_or_pending(),"Empty Drive focus/capture invariant");
                         anyhow::ensure!($p.notice.is_none(),"Empty Drive notice: {:?}",$p.notice);Ok($condition)})??{break;}
                     anyhow::ensure!(Instant::now()<deadline,"Empty Drive timeout {}: {}",stringify!($condition),handle.update(cx,|_,w,cx|state(view.read(cx),w,cx,"timeout"))?);
                 }

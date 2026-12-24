@@ -144,7 +144,6 @@ impl Player {
             || self.loading
             || self.saving
             || self.source_blocks_player()
-            || self.monitor_busy()
             || self.metronome_flight.metronome.is_some()
             || self.rename_pending.is_some()
             || self.import_pending.is_some()
@@ -325,7 +324,6 @@ impl Player {
             || self.saving
             || self.source_blocks_player()
             || self.metronome_flight.metronome.is_some()
-            || self.monitor_busy()
             || self.rename_pending.is_some()
             || self.import_pending.is_some()
         {
@@ -382,7 +380,6 @@ impl Player {
                 || self.loading
                 || self.saving
                 || self.source_blocks_player()
-                || self.monitor_busy()
                 || self.metronome_flight.metronome.is_some()
                 || self.rename_pending.is_some()
                 || self.import_pending.is_some();

@@ -627,6 +627,7 @@ add_dependencies(singz_gpui_voice singz_check_service_master_realtime
 if(APPLE)
   enable_language(OBJCXX)
   target_sources(singz_gpui_voice PRIVATE tools/native/gpui-microphone-permission.mm)
+  set_source_files_properties(tools/native/gpui-microphone-permission.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
   target_link_libraries(singz_gpui_voice PUBLIC "-framework AVFoundation")
 endif()
 if(SINGZ_CORE_TESTS)
@@ -744,65 +745,12 @@ endif()
 # capture addon: gpui_audio_provider.h reads the Windows provider's identity.
 target_include_directories(singz-gpui-audio PRIVATE "${ZCORE_ROOT}")
 
-# The separate GPUI input process still uses the duplex monitor owner. Keep its
-# audited implementation private to this helper; Electron uses the common mixer.
-add_library(singz_gpui_monitor_callback STATIC EXCLUDE_FROM_ALL
-  tools/native/gpui-monitor/audio_monitor_callback.cpp
-  tools/native/gpui-monitor/audio_monitor_callback.h)
-target_compile_features(singz_gpui_monitor_callback PUBLIC cxx_std_20)
-target_include_directories(singz_gpui_monitor_callback PUBLIC
-  "${SINGZ_REPO_ROOT}/tools/native/gpui-monitor")
-target_link_libraries(singz_gpui_monitor_callback PUBLIC
-  SingZ::native_build_options SingZ::zdsp_host_adapter)
-set_target_properties(singz_gpui_monitor_callback PROPERTIES
-  POSITION_INDEPENDENT_CODE YES CXX_EXTENSIONS OFF
-  CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN YES)
-singz_configure_realtime_target(singz_gpui_monitor_callback)
-set(_gpui_monitor_rt_manifest "${CMAKE_CURRENT_BINARY_DIR}/gpui-monitor-realtime-sources.cmake")
-file(WRITE "${_gpui_monitor_rt_manifest}"
-  "set(SINGZ_ZDSP_RT_FILES [==[${SINGZ_REPO_ROOT}/tools/native/gpui-monitor/audio_monitor_callback.cpp]==] [==[${SINGZ_REPO_ROOT}/tools/native/gpui-monitor/audio_monitor_callback.h]==])\n")
-add_custom_target(singz_check_gpui_monitor_realtime
-  COMMAND "${CMAKE_COMMAND}" "-DSINGZ_ZDSP_RT_MANIFEST=${_gpui_monitor_rt_manifest}"
-    -DSINGZ_ZDSP_RT_PROFILE=monitor -P "${ZCORE_ROOT}/cmake/CheckZdspRealtime.cmake"
-  VERBATIM COMMENT "Checking GPUI monitor callback source policy")
-add_dependencies(singz_gpui_monitor_callback singz_check_gpui_monitor_realtime)
-add_library(singz_gpui_monitor STATIC EXCLUDE_FROM_ALL tools/native/gpui-monitor/audio_monitor_session.cpp)
-target_compile_features(singz_gpui_monitor PUBLIC cxx_std_20)
-target_link_libraries(singz_gpui_monitor PUBLIC singz_gpui_monitor_callback)
-if(SINGZ_CORE_TESTS)
-  add_executable(audio_monitor_session_tests
-    tools/native/gpui-monitor/audio_monitor_session_tests.cpp
-    "${ZCORE_ROOT}/zdsp/tests/allocation_trap.cpp")
-  target_compile_features(audio_monitor_session_tests PRIVATE cxx_std_20)
-  target_include_directories(audio_monitor_session_tests PRIVATE
-    "${SINGZ_REPO_ROOT}" "${ZCORE_ROOT}/zdsp/tests")
-  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-    set_source_files_properties("${ZCORE_ROOT}/zdsp/tests/allocation_trap.cpp"
-      PROPERTIES COMPILE_OPTIONS "-Wno-mismatched-new-delete")
-  endif()
-  target_link_libraries(audio_monitor_session_tests PRIVATE singz_gpui_monitor Threads::Threads)
-  add_test(NAME audio_monitor_session_tests COMMAND audio_monitor_session_tests)
-  add_test(NAME monitor_realtime_source_policy
-    COMMAND "${CMAKE_COMMAND}" "-DSINGZ_ZDSP_RT_MANIFEST=${_gpui_monitor_rt_manifest}"
-      -DSINGZ_ZDSP_RT_PROFILE=monitor -P "${ZCORE_ROOT}/cmake/CheckZdspRealtime.cmake")
-endif()
-add_executable(singz-gpui-input EXCLUDE_FROM_ALL tools/native/singz-gpui-input.cpp)
-target_compile_features(singz-gpui-input PRIVATE cxx_std_20)
-target_link_libraries(singz-gpui-input PRIVATE singz_gpui_monitor SingZ::zcore_device_fake SingZ::zcore_legacy SingZ::zdsp_analysis)
-if(APPLE)
-  enable_language(OBJCXX)
-  target_link_libraries(singz-gpui-input PRIVATE "-framework AVFoundation")
-  target_sources(singz-gpui-input PRIVATE tools/native/gpui-microphone-permission.mm)
-  set_source_files_properties(tools/native/gpui-microphone-permission.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-  target_link_options(singz-gpui-input PRIVATE "LINKER:-sectcreate,__TEXT,__info_plist,${CMAKE_CURRENT_SOURCE_DIR}/tools/native/gpui-input-info.plist")
-endif()
-
 # Native GPUI helpers carry their selected codec libraries beside the helper
 # folder. Linux uses DT_RPATH deliberately: unlike DT_RUNPATH it also resolves
 # avformat's avcodec/avutil dependencies from this directory without requiring
 # LD_LIBRARY_PATH or changing the separately replaceable upstream libraries.
 if(SINGZ_ENABLE_FFMPEG_CODECS)
-  foreach(_singz_gpui_helper IN ITEMS singz-gpui-audio singz-gpui-input singz-analyze)
+  foreach(_singz_gpui_helper IN ITEMS singz-gpui-audio singz-analyze)
     set_target_properties(${_singz_gpui_helper} PROPERTIES
       BUILD_WITH_INSTALL_RPATH TRUE
       INSTALL_RPATH_USE_LINK_PATH FALSE)
