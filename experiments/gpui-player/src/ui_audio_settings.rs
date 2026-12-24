@@ -38,6 +38,13 @@ fn click_settings(view: &Entity<Player>, window: &mut Window, cx: &mut App) -> a
     super::ui_training_run::click(window, cx, bounds.center());
     Ok(())
 }
+/// An absent output that belongs to the active provider: Windows scopes its IDs.
+fn missing_uid(active: &str) -> String {
+    match active.split_once(':') {
+        Some((provider, _)) if cfg!(windows) => format!("{provider}:missing-native-device"),
+        _ => "missing-native-device".into(),
+    }
+}
 fn click_play(view: &Entity<Player>, window: &mut Window, cx: &mut App) -> anyhow::Result<()> {
     super::ui_training_run::draw(window, cx);
     let bounds = view.read(cx).transport.read(cx).bounds("transport-play")
@@ -144,7 +151,7 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
   handle.update(cx,|_,window,cx|->anyhow::Result<()>{anyhow::ensure!(view.read(cx).screen==Screen::Player,"Close did not return to Player");click_play(&view,window,cx)})??;
   let deadline=Instant::now()+Duration::from_secs(5);
   loop{cx.background_executor().timer(Duration::from_millis(20)).await;if handle.update(cx,|_,_,cx|{let p=view.read(cx);p.playing&&p.last_playback_status.as_ref().is_some_and(|s|s.playing&&s.position>position+0.05)})?{break;}anyhow::ensure!(Instant::now()<deadline,"Explicit Play after route did not reach native playback");}
-  handle.update(cx,|_,_,cx|->anyhow::Result<()>{anyhow::ensure!(view.read(cx).playing,"Explicit Play after route did not resume");view.read(cx).backend.as_ref().unwrap().output("missing-native-device".into())?;Ok(())})??;
+  handle.update(cx,|_,_,cx|->anyhow::Result<()>{anyhow::ensure!(view.read(cx).playing,"Explicit Play after route did not resume");view.read(cx).backend.as_ref().unwrap().output(missing_uid(&target.uid))?;Ok(())})??;
   let deadline=Instant::now()+Duration::from_secs(5);
   loop{cx.background_executor().timer(Duration::from_millis(20)).await;let done=handle.update(cx,|_,_,cx|->anyhow::Result<bool>{let p=view.read(cx);anyhow::ensure!(p.playing&&p.notice.is_none(),"Invalid output destroyed playback: playing={}, position={}, duration={}, notice={:?}, status={:?}",p.playing,p.playhead.position(),p.duration,p.notice,p.last_playback_status);let (_,uid,_,error)=p.settings.read(cx).native_snapshot();Ok(uid==target.uid&&error==Some(i18n::t("app.output.switchFailed")))})??;if done{break;}anyhow::ensure!(Instant::now()<deadline,"Missing output was not reported");}
   handle.update(cx,|_,window,cx|->anyhow::Result<()>{click_settings(&view,window,cx)?;super::ui_training_run::draw(window,cx);window.render_to_image()?.save(out.join("native-output-missing.png"))?;Ok(())})??;

@@ -117,8 +117,8 @@ with tempfile.TemporaryDirectory(prefix='singz-count-in-native-') as temp:
             command('play')
             eventually(lambda v: v['countInHeard'] is not None)
             assert command('pause')['countInHeard'] is None
-            child.stdin.write('quit\n')
-            child.stdin.flush()
+            # Read the last reply: an unread one can block the helper's exit on Windows.
+            command('quit')
             assert child.wait(timeout=10) == 0
         finally:
             (out / 'receipts.json').write_text(json.dumps(receipts, indent=2))
