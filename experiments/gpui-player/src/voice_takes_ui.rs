@@ -7,8 +7,13 @@ use crate::voice::{
     sidecar::{Effect, Summary, default_effects},
     store::Store,
 };
+use crate::voice_strip_model::{self as model, Failure, RecordBlock};
 use anyhow::Context as _;
 use std::time::Duration;
+
+#[path = "voice_strip_ui.rs"]
+mod strip_ui;
+use strip_ui::{Strip, text as strip_text};
 
 const OUTPUT_RATE: u32 = 48_000;
 const TAKE_COLORS: [u32; 6] = [0x5be3b0, 0x6cb8ff, 0xc3a4ff, 0xff93c4, 0xffd75e, 0x5fe0e6];
@@ -43,7 +48,7 @@ enum Edit {
 }
 
 enum LaneReply {
-    Install,
+    Install(TakeMix),
     Delete(String),
     Mix(TakeMix),
 }
@@ -73,7 +78,13 @@ pub(super) struct Takes {
     focus: FocusHandle,
     /// The monitor level fader's focus.
     monitor_focus: FocusHandle,
+    /// The mix the native lane has.
     mix: TakeMix,
+    /// The mix the strip wants: chips and the Level fader, sent when the lane is idle.
+    want_mix: TakeMix,
+    strip: Strip,
+    /// Where the pointer is while a clip is dragged, for its live position.
+    drag_now: Pixels,
     armed: Option<(String, u32)>,
     requested_arm: Option<(String, u32)>,
     capture: Option<(CaptureAction, voice::Responses)>,
@@ -106,6 +117,9 @@ impl Takes {
             focus: cx.focus_handle(),
             monitor_focus: cx.focus_handle().tab_stop(true),
             mix: TakeMix::default(),
+            want_mix: TakeMix::default(),
+            strip: Strip::new(cx),
+            drag_now: px(0.),
             armed: None,
             requested_arm: None,
             capture: None,
@@ -255,6 +269,7 @@ impl Player {
             "position": self.playhead.position(), "error": takes.error, "transpose": self.transpose,
             "saved": !self.saving && self.saved_seq > 0 && self.saved_seq == self.edit_seq,
             "busy": takes.editing() || takes.capture_busy(), "armed": takes.armed.is_some(),
+            "level": takes.want_mix.level, "strip": takes.strip.snapshot(),
             "recording": takes.recording_at.is_some(),
             "ready": matches!(takes.lane, LaneState::Ready(_)) && native_lane.is_some(),
             "omission": if let LaneState::Omitted(reason) = takes.lane { Some(reason.reason()) } else { None },
@@ -326,12 +341,14 @@ impl Player {
             && self.settings.read(cx).input_availability() == Some(true)
     }
 
-    pub(super) fn voice_take_strip(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn voice_take_strip(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let takes = &self.voice_takes;
         let armed = takes.armed.is_some();
         let recording = takes.recording_at.is_some();
         let blocked = takes.capture_busy() || takes.editing();
-        let mix_disabled = blocked || !matches!(takes.lane, LaneState::Ready(_));
+        let playable = matches!(takes.lane, LaneState::Ready(_));
+        let mix_disabled = takes.capture_busy() || takes.job.is_some() || takes.recovery.is_some() || !playable;
+        let block = self.record_block().filter(|block| *block != RecordBlock::NoSong);
         let arm_label = i18n::t(if armed {
             "player.voice.disarm"
         } else {
@@ -342,11 +359,19 @@ impl Player {
         } else {
             "player.voice.record"
         });
-        let mute_label = i18n::t(if takes.mix.muted {
+        let mute_label = i18n::t(if !playable {
+            "player.voice.noPlayableTake"
+        } else if takes.want_mix.muted {
             "player.voice.unmute"
         } else {
             "player.voice.mute"
         });
+        let solo_label = i18n::t(if playable { "player.voice.solo" } else { "player.voice.noPlayableTake" });
+        // Why Record is unavailable is its tooltip, as in Electron (blockText).
+        let rec_hint = match block.and_then(model::block_text) {
+            Some(key) if !recording => i18n::t(key),
+            _ => rec_label.clone(),
+        };
         let voice = self.settings.read(cx).voice_view();
         let mut header = div()
             .flex()
@@ -371,13 +396,14 @@ impl Player {
             .child(
                 self.take_button(
                     "take-record",
-                    rec_label.clone(),
                     rec_label,
+                    rec_hint,
                     recording,
                     takes.capture.is_some()
                         || takes.waiting_for_play.is_some()
                         || takes.editing()
-                        || !self.audio_available(),
+                        || !self.audio_available()
+                        || (block.is_some() && !recording),
                 )
                 .when(!recording, |button| {
                     self.quick_start.read(cx).anchors.track(button, "record")
@@ -389,7 +415,7 @@ impl Player {
                     "take-mute",
                     i18n::t("player.voice.muteShort"),
                     mute_label,
-                    takes.mix.muted,
+                    takes.want_mix.muted,
                     mix_disabled,
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_take_mix(false, cx))),
@@ -398,13 +424,18 @@ impl Player {
                 self.take_button(
                     "take-solo",
                     i18n::t("player.voice.soloShort"),
-                    i18n::t("player.voice.solo"),
-                    takes.mix.solo,
+                    solo_label,
+                    takes.want_mix.solo,
                     mix_disabled,
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_take_mix(true, cx))),
             );
         header = self.monitor_controls(header, &voice, cx);
+        header = header
+            .child(self.voice_input_picker(cx))
+            .child(self.voice_meter(cx))
+            .when(!voice.on, |header| header.child(self.voice_take_level(cx)))
+            .child(self.voice_settings_gear(cx));
         if let Some(take) = takes.selected() {
             header = header.child(
                 self.take_button(
@@ -413,7 +444,7 @@ impl Player {
                     i18n::t(if shift(take, self.transpose).is_some() {
                         "player.voice.pitchFollowHelp"
                     } else {
-                        "player.voice.pitchFollowBypassNote"
+                        "player.voice.pitchFollowOffHelp"
                     }),
                     shift(take, self.transpose).is_some(),
                     blocked,
@@ -422,19 +453,27 @@ impl Player {
             );
             if takes.focused {
                 let label = i18n::t("player.voice.deleteTake");
-                header = header.child(
-                    self.take_button("take-delete", label.clone(), label, false, blocked)
-                        .on_click(cx.listener(|this, _, _, cx| this.edit_take(Edit::Delete, cx))),
-                );
+                let mut actions = div()
+                    .id("take-actions")
+                    .role(gpui_kit::accesskit::Role::Group)
+                    .aria_label(i18n::t("player.voice.takeActions"))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .child(
+                        self.take_button("take-delete", label.clone(), label, false, blocked)
+                            .on_click(cx.listener(|this, _, _, cx| this.edit_take(Edit::Delete, cx))),
+                    );
                 if take.user_offset_sec != 0. {
                     let label = i18n::t("player.voice.resetPosition");
-                    header = header.child(
+                    actions = actions.child(
                         self.take_button("take-reset", label.clone(), label, false, blocked)
                             .on_click(
                                 cx.listener(|this, _, _, cx| this.edit_take(Edit::Move(0.), cx)),
                             ),
                     );
                 }
+                header = header.child(actions);
             }
         }
         let status = match takes.lane {
@@ -470,7 +509,16 @@ impl Player {
             );
         }
         let width = takes.lane_width.clone();
+        // What needs attention first: the failure, the microphone, the monitor's warning.
+        let attention = self.voice_status(cx).map(|line| self.voice_status_row(line, cx));
+        let lane_line = takes.error.is_none()
+            .then_some(status)
+            .flatten()
+            .map(|key| div().px(px(12.)).text_size(px(11.)).text_color(rgb(DIM)).child(i18n::t(key)));
         div()
+            .id("voice-strip")
+            .role(gpui_kit::accesskit::Role::Group)
+            .aria_label(i18n::t("player.voice.stripLabel"))
             .flex()
             .flex_col()
             .flex_shrink_0()
@@ -479,27 +527,17 @@ impl Player {
             .border_b_1()
             .border_color(rgba(0xffffff21))
             .child(header.px(px(12.)))
-            .children(takes.error.or(status).map(|key| {
-                div()
-                    .px(px(12.))
-                    .text_size(px(11.))
-                    .text_color(rgb(DIM))
-                    .child(i18n::t(key))
-            }))
-            // The monitor's first warning, the feedback risk before any other (VoiceStrip.tsx laneBanner).
-            .children(voice.on.then(|| voice.warnings.first().cloned()).flatten().map(|text| {
-                a11y::text_region("take-monitor-warning", text.clone())
-                    .px(px(12.))
-                    .text_size(px(11.))
-                    .text_color(rgb(TAKE_COLORS[4]))
-                    .child(text)
-            }))
+            .children(attention)
+            .children(lane_line)
             .when_some(takes.recording_at, |d, start| {
+                let tip = i18n::t("player.voice.clipRecording");
                 d.child(
                     div()
+                        .id("take-recording")
                         .px(px(12.))
                         .text_size(px(11.))
                         .text_color(rgb(TAKE_COLORS[3]))
+                        .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
                         .child(i18n::tv(
                             "player.voice.recordingInfo",
                             &[("time", clock((self.playhead.position() - start).max(0.)))],
@@ -515,6 +553,12 @@ impl Player {
                     .flex_col()
                     .gap(px(2.))
                     .track_focus(&takes.focus)
+                    .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                        if this.voice_takes.drag.is_some() {
+                            this.voice_takes.drag_now = event.position.x;
+                            cx.notify();
+                        }
+                    }))
                     .child(
                         canvas(
                             move |bounds, _, _| width.set(bounds.size.width),
@@ -661,7 +705,30 @@ impl Player {
         });
         let tag = (selected && shifted(take, self.transpose))
             .then(|| i18n::t("player.voice.voiceShifted"));
-        let hint = format!("{label} · {}", i18n::t("player.voice.clipHint"));
+        // The tooltip names the take, then only what differs from the song (takeTags), then the hint.
+        let tags = model::take_tags(
+            take.tempo,
+            take.transpose_semitones,
+            selected && shifted(take, self.transpose),
+            take.settings_changed,
+        );
+        let silent = selected && model::take_is_silent(&self.voice_takes.peaks);
+        let mut hint_parts = vec![title.clone()];
+        hint_parts.extend(tags.iter().map(strip_text));
+        hint_parts.push(i18n::t("player.voice.clipHint"));
+        let hint = hint_parts.join(" · ");
+        let drag_shown = takes.drag.as_ref().filter(|(id, ..)| *id == take.take_id).and_then(|(_, origin, from)| {
+            let width = f64::from(f32::from(takes.lane_width.get()));
+            let dx = f64::from(f32::from(takes.drag_now - *origin));
+            (dx.abs() >= 3. && width > 0.).then(|| {
+                let span = self.duration * f64::from(self.view_end - self.view_start);
+                let end = (self.duration - (take.duration_sec * take.tempo).max(0.)).max(0.);
+                (from + dx * span / width).clamp(0., end)
+            })
+        });
+        let position_tag = drag_shown.map(|at| i18n::tv("player.voice.positionAt", &[("time", clock(at))]));
+        let silent_tag = (silent && drag_shown.is_none()).then(|| i18n::t("player.voice.takeSilent"));
+        let shown = drag_shown.unwrap_or(start);
         let id = take.take_id.clone();
         let length = take.duration_sec * take.tempo;
         let span = f64::from(self.view_end - self.view_start).max(f64::EPSILON);
@@ -669,8 +736,8 @@ impl Player {
             ((position / self.duration.max(f64::EPSILON) - f64::from(self.view_start)) / span)
                 .clamp(0., 1.) as f32
         };
-        let left = viewport_fraction(start);
-        let end = viewport_fraction(start + length);
+        let left = viewport_fraction(shown);
+        let end = viewport_fraction(shown + length);
         if left == 1. || end == 0. {
             return div();
         }
@@ -717,6 +784,9 @@ impl Player {
                                     .child(tag),
                             )
                         }))
+                        .children(position_tag.or(silent_tag).map(|text| {
+                            div().id("take-clip-tag").truncate().text_size(px(10.)).text_color(rgb(color)).child(text)
+                        }))
                         .when(selected, |d| d.child(take_waveform(peaks, color))),
                     label,
                 )
@@ -732,6 +802,7 @@ impl Player {
                         }
                         this.voice_takes.focus.focus(w, cx);
                         this.select_take(id.clone(), cx);
+                        this.voice_takes.drag_now = event.position.x;
                         this.voice_takes.drag = Some((id.clone(), event.position.x, start));
                     }),
                 )
@@ -931,24 +1002,28 @@ impl Player {
     }
 
     fn toggle_take_mix(&mut self, solo: bool, cx: &mut Context<Self>) {
-        if self.voice_takes.capture_busy()
-            || self.voice_takes.editing()
-            || !matches!(self.voice_takes.lane, LaneState::Ready(_))
+        let takes = &self.voice_takes;
+        if takes.capture_busy()
+            || takes.job.is_some()
+            || takes.recovery.is_some()
+            || !matches!(takes.lane, LaneState::Ready(_))
         {
             return;
         }
-        let mut mix = self.voice_takes.mix;
+        let mix = &mut self.voice_takes.want_mix;
         if solo {
             mix.solo = !mix.solo;
         } else {
             mix.muted = !mix.muted;
         }
-        self.request_take_lane(LaneReply::Mix(mix), Request::TakeMix(mix));
+        self.pump_take_mix();
         cx.notify();
     }
 
     fn take_error(&mut self, error: String, key: &'static str) {
-        self.voice_takes.error = Some(key);
+        let key = self.classify_take_error(&error, key);
+        // A refused microphone is shown as the permission state, with its own button.
+        self.voice_takes.error = (key != "player.voice.permNeeded").then_some(key);
         diagnostics::event(
             "voice",
             format!("Voice take: {error}"),
@@ -958,7 +1033,7 @@ impl Player {
 
     fn arm_take(&mut self, arm: bool, cx: &mut Context<Self>) {
         if arm {
-            let input = (self.mic_prefs.input.clone(), self.mic_prefs.channel as u32);
+            let input = self.voice_input();
             let request = Request::Arm {
                 uid: input.0.clone(),
                 channel: input.1,
@@ -998,12 +1073,12 @@ impl Player {
             && !self.source_blocks_except_rate()
         {
             self.voice_takes.waiting_for_play = Some(Instant::now() + Duration::from_secs(8));
-            let input = (&self.mic_prefs.input, self.mic_prefs.channel as u32);
+            let input = self.voice_input();
             if !self
                 .voice_takes
                 .armed
                 .as_ref()
-                .is_some_and(|armed| (&armed.0, armed.1) == input)
+                .is_some_and(|armed| *armed == input)
             {
                 self.arm_take(true, cx);
             }
@@ -1112,6 +1187,7 @@ impl Player {
                 takes.capture = None;
             }
             takes.error = None;
+            takes.strip.reset_for_song();
             changed = true;
         }
 
@@ -1123,6 +1199,8 @@ impl Player {
             {
                 self.voice_takes.song =
                     Some(voice::song_id::stable_song_id(directory, Some(directory)));
+                self.voice_takes.strip.reset_for_song();
+                self.refresh_voice_inputs(false);
                 self.list_takes(None, cx);
                 changed = true;
             }
@@ -1135,14 +1213,25 @@ impl Player {
             changed = true;
         }
         if let Some((song, _)) = self.voice.interrupted.take() {
+            // The input went away mid-take: what was kept is named in the message (errDeviceLost).
+            let kept = self.voice_takes.recording_at.map(|start| (self.playhead.position() - start).max(0.));
             self.voice_takes.recording_at = None;
+            self.voice_takes.strip.kept_sec = kept.unwrap_or(0.);
+            self.voice_takes.strip.record_failed = true;
+            // Only a take in progress has anything "kept"; an armed input that went away just has no input.
+            self.voice_takes.error = Some(model::failure_key(if kept.is_some() { Failure::DeviceLost } else { Failure::NoInput }));
             if self.voice_takes.song.as_ref() == Some(&song) {
                 self.list_takes(None, cx);
             }
             changed = true;
         }
         if let Some(error) = self.voice.error.take() {
-            self.take_error(error, "player.voice.errGeneric");
+            if !matches!(
+                self.voice_takes.error,
+                Some(key) if key == model::failure_key(Failure::DeviceLost) || key == model::failure_key(Failure::NoInput)
+            ) {
+                self.take_error(error, "player.voice.errGeneric");
+            }
             changed = true;
         }
         if let Some(result) = self.voice.last_take.take() {
@@ -1185,6 +1274,9 @@ impl Player {
             self.prepare_take(cx);
             changed = true;
         }
+        let monitor_on = self.settings.read(cx).voice_on();
+        changed |= self.poll_voice_strip(monitor_on, cx);
+        changed |= self.pump_take_mix();
         if changed {
             cx.notify();
         }
@@ -1276,13 +1368,14 @@ impl Player {
                 let cancellation = Cancellation::default();
                 self.voice_takes.swap = Some(cancellation.clone());
                 self.voice_takes.peaks = Arc::new(peaks);
+                let mix = self.voice_takes.want_mix;
                 self.request_take_lane(
-                    LaneReply::Install,
+                    LaneReply::Install(mix),
                     Request::TakeLane {
                         song: self.voice_takes.song.clone().unwrap(),
                         source: Some(source),
                         cancellation,
-                        mix: self.voice_takes.mix,
+                        mix,
                     },
                 );
             }
@@ -1305,9 +1398,10 @@ impl Player {
         let (action, _) = self.voice_takes.lane_reply.take().unwrap();
         self.voice_takes.swap = None;
         match (action, result) {
-            (LaneReply::Install, Ok(Response::Lane(omission, revision))) => {
+            (LaneReply::Install(mix), Ok(Response::Lane(omission, revision))) => {
                 self.voice_takes.lane =
                     omission.map_or(LaneState::Ready(revision), LaneState::Omitted);
+                self.voice_takes.mix = mix;
             }
             (LaneReply::Delete(id), Ok(Response::Lane(None, _))) => {
                 self.list_takes(Some((id, Edit::Delete)), cx)

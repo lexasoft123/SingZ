@@ -564,6 +564,29 @@ impl Model {
     }
 
     /// Everything the host draws, in words.
+    /// VoiceTrackSettings.tsx routeLine: why the monitor is unavailable, else the one common output,
+    /// else the route with its buffer and estimated delay.
+    fn route_text(&self, unavailable: Option<Reason>, input_name: Option<&str>, output_name: Option<&str>) -> String {
+        if let Some(reason) = unavailable {
+            return reason.text();
+        }
+        let Some(latency) = self.latency.as_ref().filter(|_| self.on) else {
+            return match output_name {
+                Some(device) => tv("player.voice.routeOutput", &[("device", device.into())]),
+                None => t("player.voice.routeIdle"),
+            };
+        };
+        let output = output_name.map_or_else(|| t("settings.common.systemDefault"), str::to_owned);
+        let device = match input_name {
+            Some(input) if input != output => {
+                tv("player.voice.routeDevices", &[("input", input.into()), ("output", output)])
+            }
+            _ => output,
+        };
+        let line = crate::voice_strip_model::route_line(&device, latency.buffer_frames, latency.round_trip_ms, latency.delayed);
+        tv(line.key, &line.args.iter().map(|(key, value)| (*key, value.clone())).collect::<Vec<_>>())
+    }
+
     pub fn view(&self, input_name: Option<&str>, output_name: Option<&str>) -> View {
         let unavailable = match &self.availability {
             Availability::Unavailable(reason) if !self.on => Some(*reason),
@@ -584,6 +607,8 @@ impl Model {
             high_gain: (self.gain_db > GAIN_HIGH_DB).then(|| t("player.voice.monitorHighGain")),
             badge: self.on.then(|| self.latency.as_ref()).flatten().map(|l| (l.badge(), l.tip(input_name, output_name), l.delayed)),
             // The feedback risk reads first: the strip shows only the first line.
+            route: self.route_text(unavailable, input_name, output_name),
+            feedback_risk: self.on && self.warnings.iter().any(|w| w == "route-feedback-risk"),
             warnings: if self.on {
                 let mut ordered: Vec<&String> = self.warnings.iter().collect();
                 ordered.sort_by_key(|w| w.as_str() != "route-feedback-risk");
@@ -614,6 +639,10 @@ pub struct View {
     pub high_gain: Option<String>,
     /// The pill ("12 ms"), its tooltip, and whether the route is flagged delayed.
     pub badge: Option<(String, String, bool)>,
+    /// The Voice track settings' route line: the common output, plus buffer and delay while monitoring.
+    pub route: String,
+    /// The route can feed the microphone back into itself; its warning reads first.
+    pub feedback_risk: bool,
     pub warnings: Vec<String>,
     pub hint: Option<String>,
 }

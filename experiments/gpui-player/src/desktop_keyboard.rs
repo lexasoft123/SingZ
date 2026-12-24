@@ -42,6 +42,7 @@ pub(super) fn capture(
     let dialog = !p.active_layers(cx).without(crate::overlay_gate::Layer::Page).is_empty()
         || p.quick_start.read(cx).is_open()
         || p.carry_open
+        || p.voice_picker_open()
         || p.transport.read(cx).has_popover();
     let text = p.track_rename.is_some()
         || p.header.read(cx).is_editing()

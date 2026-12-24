@@ -235,6 +235,15 @@ with tempfile.TemporaryDirectory(prefix='singz-voice-monitor-') as folder:
         assert generation != 0
         # The strip and chip show what Settings shows, at every step.
         assert result['start']['strip']['speaker'] and not result['start']['chip']['visible']
+        # The rest of Electron's strip: the input picker lists every channel of the (fake) device and
+        # saves the choice, the take level fader moves the take's level, the settings dialog opens and closes.
+        start = result['start']['strip']
+        assert all(start[key] for key in ('input', 'meter', 'clip', 'level', 'gear')), start
+        assert result['picker']['options'] == 8 and result['picker']['channel'] == 1, result['picker']
+        assert result['takeLevel'] < 90 and result['parity']['level'] == result['takeLevel'], (result['takeLevel'], result['parity']['level'])
+        assert result['parity']['strip']['picker'] is False and result['parity']['strip']['settings'] is False, result['parity']['strip']
+        # While the monitor runs the one fader is the monitor level, and the meter is drawn.
+        assert result['on']['strip']['meter'] and not result['on']['strip']['level'], result['on']['strip']
         for step in ('on', 'level', 'settings', 'back', 'switched'):
             row = result[step]
             assert row['voice']['monitor']['on'] is True and row['voice']['monitor']['generation'] == generation, (step, row['voice']['monitor'])

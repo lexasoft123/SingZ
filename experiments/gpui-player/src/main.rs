@@ -76,6 +76,7 @@ mod build_graph;
 mod audio_devices;
 mod audio_buffer;
 mod voice_monitor_ui;
+mod voice_strip_model;
 mod audio_provider_host;
 mod audio_tags;
 mod diagnostics;
@@ -2821,6 +2822,7 @@ impl Player {
             .with(Layer::ProjectDelete, self.project_delete.read(cx).is_open())
             .with(Layer::LyricsEditor, self.lyrics_editor_open)
             .with(Layer::Downloads, self.downloads.read(cx).is_open())
+            .with(Layer::VoiceSettings, self.voice_settings_open())
             .with(Layer::Page, matches!(self.screen, Screen::Settings | Screen::Log | Screen::Models))
             .with(Layer::LoadingScrim, self.loading && !self.source_split_loading())
             .with(Layer::SourceScrim, self.source_job.is_some() && self.source_split.is_none())
@@ -2846,6 +2848,7 @@ impl Player {
             Some(Layer::ProjectDelete) => self.project_delete.read(cx).focus_inside(window, cx),
             Some(Layer::LyricsEditor) => self.lyrics_editor.read(cx).focus_inside(window, cx),
             Some(Layer::Downloads) => self.downloads.read(cx).focus_inside(window, cx),
+            Some(Layer::VoiceSettings) => self.voice_settings_focus_inside(window, cx),
             Some(Layer::QuickStart) => self.quick_start.read(cx).focus_inside(window, cx),
             Some(Layer::Page) => match self.screen {
                 Screen::Settings => self.settings.read(cx).focus_inside(window, cx),
@@ -2879,7 +2882,7 @@ impl Player {
                 Screen::Log => self.log_panel.update(cx, |d, cx| d.request_default_focus(cx)),
                 _ => return false,
             },
-            Layer::LoadingScrim | Layer::SourceScrim | Layer::LanguageMenu | Layer::Notice => return false,
+            Layer::VoiceSettings | Layer::LoadingScrim | Layer::SourceScrim | Layer::LanguageMenu | Layer::Notice => return false,
         }
         true
     }
@@ -6243,6 +6246,7 @@ impl Render for Player {
                     })).child(self.lyrics_editor.clone()))
             })
             .when(self.downloads.read(cx).is_open(), |root| root.child(self.downloads.clone()))
+            .when(self.voice_settings_open(), |root| root.child(self.voice_track_dialog(cx)))
             .when(self.screen == Screen::Settings, |root| {
                 root.child(
                     singz_uikit::modal_scrim()

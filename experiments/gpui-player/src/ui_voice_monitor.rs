@@ -52,6 +52,16 @@ async fn until(handle: AnyWindowHandle, view: &Entity<Player>, cx: &mut AsyncApp
         anyhow::ensure!(Instant::now() < deadline, "Timed out waiting for {what}: {now}");
     }
 }
+/// Waits for a condition on the strip's own state (`voice_take_status`).
+async fn until_take(handle: AnyWindowHandle, view: &Entity<Player>, cx: &mut AsyncApp, what: &str, test: impl Fn(&Value) -> bool) -> anyhow::Result<Value> {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        cx.background_executor().timer(Duration::from_millis(20)).await;
+        let now = handle.update(cx, |_, w, cx| { draw_settings(w, cx); view.read(cx).voice_take_status() })?;
+        if test(&now) { return Ok(now); }
+        anyhow::ensure!(Instant::now() < deadline, "Timed out waiting for {what}: {now}");
+    }
+}
 fn playback(view: &Entity<Player>, cx: &App) -> Value {
     let p = view.read(cx);
     json!({
@@ -182,14 +192,16 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
                 let observe = |handle: AnyWindowHandle, cx: &mut AsyncApp, view: &Entity<Player>| -> anyhow::Result<Value> {
                     Ok(handle.update(cx, |_, w, cx| {
                         // Probed bounds outlive their control: forget them, so only what this frame drew is reported.
-                        view.read(cx).track_bounds.borrow_mut().retain(|id, _| !id.starts_with("take-monitor"));
+                        view.read(cx).track_bounds.borrow_mut().retain(|id, _| !id.starts_with("take-monitor") && id != "take-level");
                         draw_settings(w, cx);
                         let p = view.read(cx);
                         let bounds = p.track_bounds.borrow();
                         json!({
                             "voice": p.settings.read(cx).voice_snapshot(),
                             "chip": p.header.read(cx).voice_monitor_chip(),
-                            "strip": {"speaker": bounds.contains_key("take-monitor"), "fader": bounds.contains_key("take-monitor-gain"), "badge": bounds.contains_key("take-monitor-badge")},
+                            "strip": {"speaker": bounds.contains_key("take-monitor"), "fader": bounds.contains_key("take-monitor-gain"), "badge": bounds.contains_key("take-monitor-badge"),
+                                "input": bounds.contains_key("take-input"), "meter": bounds.contains_key("take-meter"), "clip": bounds.contains_key("take-clip-led"),
+                                "level": bounds.contains_key("take-level"), "gear": bounds.contains_key("take-settings")},
                             "screen": if p.screen == Screen::Player { "player" } else if p.screen == Screen::Settings { "settings" } else { "other" },
                             "song": p.project.as_ref().map(|project| project.name.clone()),
                             "playback": playback(view, cx),
@@ -197,6 +209,33 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
                     })?)
                 };
                 result["start"] = observe(handle, cx, &view)?;
+                // The rest of the strip, as in Electron: the input picker, the take level, the clip light and
+                // the Voice track settings. The monitor is off, so the fader is the take's level.
+                let take_status = |handle: AnyWindowHandle, cx: &mut AsyncApp, view: &Entity<Player>| -> anyhow::Result<Value> {
+                    Ok(handle.update(cx, |_, w, cx| { draw_settings(w, cx); view.read(cx).voice_take_status() })?)
+                };
+                until_take(handle, &view, cx, "the input list", |t| t["strip"]["inputs"].as_u64().unwrap_or(0) > 1).await?;
+                handle.update(cx, |_, w, cx| super::ui_custom_tracks::press(&view, w, cx, "take-input"))??;
+                until_take(handle, &view, cx, "the picker to open", |t| t["strip"]["picker"] == true).await?;
+                let options = handle.update(cx, |_, w, cx| { draw_settings(w, cx); view.read(cx).track_bounds.borrow().keys().filter(|id| id.starts_with("take-input-pick-")).count() })?;
+                let _ = handle.update(cx, |_, w, _| w.render_to_image().map(|i| i.save(out.join("strip-picker.png"))));
+                handle.update(cx, |_, w, cx| super::ui_custom_tracks::press(&view, w, cx, "take-input-pick-1"))??;
+                until_take(handle, &view, cx, "the picker to close", |t| t["strip"]["picker"] == false).await?;
+                let channel = handle.update(cx, |_, _, cx| view.read(cx).settings.read(cx).input_preferences_snapshot().0.channel)?;
+                result["picker"] = json!({"options": options, "channel": channel});
+                handle.update(cx, |_, w, cx| -> anyhow::Result<()> {
+                    let b = *view.read(cx).track_bounds.borrow().get("take-level").ok_or_else(|| anyhow::anyhow!("No take level fader"))?;
+                    click(w, cx, point(b.left() + b.size.width * 0.5, b.center().y));
+                    Ok(())
+                })??;
+                let level = until_take(handle, &view, cx, "the take level", |t| t["level"].as_u64().is_some_and(|level| level < 90)).await?;
+                result["takeLevel"] = level["level"].clone();
+                handle.update(cx, |_, w, cx| super::ui_custom_tracks::press(&view, w, cx, "take-settings"))??;
+                until_take(handle, &view, cx, "the settings dialog", |t| t["strip"]["settings"] == true).await?;
+                let _ = handle.update(cx, |_, w, cx| { draw_settings(w, cx); w.render_to_image().map(|i| i.save(out.join("strip-settings.png"))) });
+                handle.update(cx, |_, w, cx| super::ui_custom_tracks::press(&view, w, cx, "voice-settings-done"))??;
+                until_take(handle, &view, cx, "the settings dialog to close", |t| t["strip"]["settings"] == false).await?;
+                result["parity"] = take_status(handle, cx, &view)?;
                 // Speaker, in the strip.
                 handle.update(cx, |_, w, cx| super::ui_custom_tracks::press(&view, w, cx, "take-monitor"))??;
                 until(handle, &view, cx, 15, "monitor on from the strip", |s| s["monitor"]["on"] == true).await?;
