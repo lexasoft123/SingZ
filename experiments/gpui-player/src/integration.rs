@@ -2449,6 +2449,8 @@ struct Connection {
     replies: Receiver<Result<voice_runtime::WireReply>>,
     epoch: u64,
     load_id: u64,
+    /// project-unload commands sent to this helper; it numbers its answers.
+    unloads: u64,
     latest: Arc<AtomicU64>,
     alive: Arc<AtomicBool>,
     copy_handoff: Arc<AtomicU64>,
@@ -2533,6 +2535,7 @@ impl Connection {
             ownership:Value::Null,
             replies: rx,
             load_id:0,
+            unloads:0,
             epoch,
             latest,
             alive,
@@ -2560,8 +2563,17 @@ impl Connection {
         self.epoch=epoch;
         self.finish_take_before_transition()?;
         if self.load_id>0 {
-            let receipt=self.raw_command_for(&format!("project-unload {}",self.load_id),Duration::from_secs(10))?;
-            Status::parse(&receipt)?;
+            self.write_command(&format!("project-unload {}",self.load_id))?;
+            self.unloads+=1;
+            // A read cancelled by the song change leaves its reply in the pipe
+            // with this same load ID, and so does an unread project-cancel.
+            // Only the answer to this very command proves the files are free.
+            let deadline=Instant::now()+Duration::from_secs(10);
+            let receipt=loop {
+                let reply=self.read(deadline.saturating_duration_since(Instant::now()))?;
+                if reply["unloadAnswer"].as_u64()==Some(self.unloads) {break reply;}
+            };
+            anyhow::ensure!(Status::parse(&receipt)?.training_only,"The audio helper kept the song after unloading it");
         }
         self.project_dir=None;self.loaded_lanes.clear();self.loaded_stamps.clear();
         self.take_lane = None;
@@ -3434,22 +3446,24 @@ mod tests {
     }
     #[test]
     fn restored_missing_output_requires_the_reported_system_default() {
+        // Windows playback only accepts provider-scoped output IDs.
+        let [saved, default, other] = if cfg!(windows) { ["wasapi:saved", "wasapi:default", "wasapi:other"] } else { ["saved", "default", "other"] };
         let mut reply = serde_json::json!({
             "outputFallback": true,
-            "selectedOutput": "saved",
-            "deviceInventory": {"protocol": 1, "ok": true, "defaultOutputUid": "default",
+            "selectedOutput": saved,
+            "deviceInventory": {"protocol": 1, "ok": true, "defaultOutputUid": default,
                 "devices": [
-                    {"uid": "default", "label": "Default", "sampleRate": 48000, "inputChannels": 0, "outputChannels": 2},
-                    {"uid": "other", "label": "Other", "sampleRate": 48000, "inputChannels": 0, "outputChannels": 2}
+                    {"uid": default, "label": "Default", "sampleRate": 48000, "inputChannels": 0, "outputChannels": 2},
+                    {"uid": other, "label": "Other", "sampleRate": 48000, "inputChannels": 0, "outputChannels": 2}
                 ]}
         });
-        assert!(verify_restored_output(&reply, "saved", "default").is_ok());
-        assert!(verify_restored_output(&reply, "saved", "other").is_err());
-        assert!(verify_restored_output(&reply, "another preference", "default").is_err());
-        reply["deviceInventory"]["devices"][1]["uid"] = "saved".into();
-        assert!(verify_restored_output(&reply, "saved", "default").is_err());
+        assert!(verify_restored_output(&reply, saved, default).is_ok());
+        assert!(verify_restored_output(&reply, saved, other).is_err());
+        assert!(verify_restored_output(&reply, "another preference", default).is_err());
+        reply["deviceInventory"]["devices"][1]["uid"] = saved.into();
+        assert!(verify_restored_output(&reply, saved, default).is_err());
         reply["outputFallback"] = false.into();
-        assert!(verify_restored_output(&reply, "saved", "saved").is_ok());
+        assert!(verify_restored_output(&reply, saved, saved).is_ok());
     }
     #[test]
     fn route_refusal_copy_checks_the_retained_active_device_and_requested_selection() {

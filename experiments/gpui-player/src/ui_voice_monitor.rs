@@ -469,6 +469,7 @@ pub(super) fn fixture_inventory() -> audio_devices::Inventory {
             label: "Native muted duplex fixture".into(),
             inputs: 8,
             outputs: 8,
+            input_labels: vec![],
             input_probe_busy: false,
             output_probe_busy: false,
             sample_rate: 48000.,

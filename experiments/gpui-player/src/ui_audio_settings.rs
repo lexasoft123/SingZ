@@ -155,6 +155,8 @@ fn draw_preferences(window: &mut Window, cx: &mut App) {
 }
 fn preferences_inventory() -> audio_devices::Inventory {
     let mut inventory = super::ui_voice_monitor::fixture_inventory();
+    // Channel 7 has a name too long for the channel selector.
+    inventory.devices[0].input_labels = (1..=8).map(|n| if n == 7 { "Analogue 7 (Hi-Z)".to_owned() } else { format!("Input {n}") }).collect();
     inventory.devices.push(audio_devices::Device { uid: "singz:fake-stereo".into(), label: "Muted stereo fixture".into(), inputs: 2, outputs: 2, input_probe_busy: false, output_probe_busy: false, ..Default::default() });
     inventory
 }
@@ -228,9 +230,9 @@ fn run_preferences(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, 
                     cx.background_executor().timer(Duration::from_millis(30)).await;
                 }}; }
                 choose!("settings-channel",6);
-                handle.update(cx,|_,_,cx|->anyhow::Result<()>{
+                handle.update(cx,|_,window,cx|->anyhow::Result<()>{
                     anyhow::ensure!(view.read(cx).mic_prefs.channel==6,"Input channel choice did not apply");
-                    Ok(())
+                    preferences_capture(&view,window,cx,&out,&format!("preferences-long-channel-{}",width as u32))
                 })??;
                 choose!("settings-input",2);
                 handle.update(cx,|_,window,cx|->anyhow::Result<()>{

@@ -208,7 +208,7 @@ def main():
                 assert after['missingFrames']==before['missingFrames'], (before,after)
                 assert status['testOutputOpens']==output, (output,status['testOutputOpens'])
                 rows.append(dict(loadId=epoch,opens=status['testOutputOpens'],missing=after['missingFrames']))
-                h.command(f'project-unload {epoch}')
+                assert h.command(f'project-unload {epoch}')['unloadAnswer']==epoch
             # Both failure paths run with actual leases in the native helper.
             for command in ('project-begin 5 1 0 0','project-unload 5'):
                 h.command('test-fail-project-cleanup'); r=h.command(command,False)
@@ -218,8 +218,10 @@ def main():
             h.command(f'take-start 301 old-song "{old_song}"'); time.sleep(.1)
             h.command('test-fail-project-cleanup'); retained=h.command('project-unload 6',False)
             assert retained['error']=='take-recording' and retained['takeActive']
+            # Every unload answer has its own number, a refused one too; no other answer has one.
+            assert retained['unloadAnswer']==6 and 'unloadAnswer' not in h.command('status')
             assert (retained['captureGeneration'],retained['monitorGeneration'])==(301,401)
-            assert h.command('project-cancel 6',False)['error']=='take-recording'
+            cancelled=h.command('project-cancel 6',False); assert cancelled['error']=='take-recording' and 'unloadAnswer' not in cancelled
             refused=h.command('project-begin 7 1 0 0',False); assert refused['error']=='take-recording'
             finished=h.command('take-finish 301'); assert Path(finished['path']).parent==old_song
             refused=h.command('project-unload 6',False)

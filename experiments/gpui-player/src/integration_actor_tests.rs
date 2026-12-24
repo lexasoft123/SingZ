@@ -61,12 +61,19 @@ mode=sys.argv[3] if len(sys.argv)>3 else ''
 if mode=='retained-training':v.update(state=0,duration=0,position=0,trainingOnly=True,cueGeneration=1)
 if mode.startswith('voice'):
  v.update(voice=1,voiceActive=True,captureArmed=True,monitorActive=True,takeActive=mode in ('voice-take','voice-timeout-take'),captureGeneration=17,monitorGeneration=29,takeId='old-song',takeDirectory='/old-song')
+unloads=0
+no_song=dict(state=0,duration=0,position=0,playing=False,trainingOnly=True,laneIds=[],cueGeneration=1)
 for line in sys.stdin:
  c=line.strip()
+ unload=c.startswith('project-unload ');unloads+=unload
  if len(sys.argv)>2 and sys.argv[2]!='-':
   with open(sys.argv[2],"a") as log:print(c,file=log,flush=True)
  if c=='quit':sys.exit(0)
- if mode=='unload-disconnect' and c.startswith('project-unload '):sys.exit(0)
+ if mode.startswith('unload-') and unload:
+  # Unread answers to an older status, project-cancel and refused command.
+  if mode!='unload-disconnect':
+   for old in (v,dict(v,**no_song),dict(v,ok=False,error='An older refusal')):print(json.dumps(old),flush=True)
+  if mode!='unload-stale':sys.exit(0)
  if mode.startswith('voice-eof-'):
   trigger={'rate':'rate ','region':'region ','lanes':'lanes-begin ','output':'output ','restore':'seek ','recovery':'output '}[mode.removeprefix('voice-eof-')]
   if c.startswith(trigger):sys.exit(0)
@@ -105,6 +112,9 @@ for line in sys.stdin:
   if mode=='ownership':v['graphGeneration']+=1
   if mode=='loop-drift':reply.update(looping=True,loopStart=1,loopEnd=4)
   if mode=='region-drift':v.update(regionEnabled=True,regionStart=1,regionEnd=4)
+ if unload:
+  reply['unloadAnswer']=unloads
+  if not mode.startswith('voice'):reply.update(no_song)
  print(json.dumps(reply),flush=True)
 "#;
     let mut command = Command::new("python3");
@@ -158,6 +168,7 @@ for line in sys.stdin:
         replies,
         epoch: 1,
         load_id:1,
+        unloads:0,
         latest: backend.epoch.clone(),
         alive: backend.alive.clone(),
         copy_handoff: backend.copy_handoff.clone(),
@@ -2078,8 +2089,28 @@ fn project_superseded_after_prepare_preserves_the_owned_pid() {
 }
 
 #[test]
+fn unload_waits_for_its_own_answer() {
+    let Some(_root)=isolated("unload_waits_for_its_own_answer") else{return;};
+    let cx=gpui_kit::TestAppContext::build(gpui_kit::TestDispatcher::new(449),None);
+    let backend=Backend::new(cx.text_system().clone());backend.epoch.store(1,Ordering::Release);
+    let mut child=fixture_connection_mode(&backend,None,"unload-stale");
+    for asked in 1..=2 {
+        child.unload_project(1).unwrap();
+        assert_eq!(child.ownership["unloadAnswer"],asked,"an older reply was taken as the unload receipt");
+        assert!(matches!(child.replies.try_recv(),Err(mpsc::TryRecvError::Empty)),"the unload left a reply for the next command");
+    }
+}
+
+#[test]
 fn loaded_delete_continues_after_unload_disconnect_and_reaps_connection() {
-    let Some(root)=isolated("loaded_delete_continues_after_unload_disconnect_and_reaps_connection") else{return;};
+    loaded_delete_case("loaded_delete_continues_after_unload_disconnect_and_reaps_connection","unload-disconnect");
+}
+#[test]
+fn loaded_delete_does_not_take_an_older_reply_as_the_unload_receipt() {
+    loaded_delete_case("loaded_delete_does_not_take_an_older_reply_as_the_unload_receipt","unload-stale-disconnect");
+}
+fn loaded_delete_case(name:&str,mode:&str) {
+    let Some(root)=isolated(name) else{return;};
     let library=root.join("library");let dir=library.join("Delete me");
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("project.json"),br#"{"version":2,"name":"Delete me","settings":{"nativeEmptyTracks":true,"custom":[]}}"#).unwrap();
@@ -2088,7 +2119,7 @@ fn loaded_delete_continues_after_unload_disconnect_and_reaps_connection() {
     let target=crate::project_delete::inspect(&library,&dir).unwrap();
     let cx=gpui_kit::TestAppContext::build(gpui_kit::TestDispatcher::new(448),None);
     let backend=Backend::new(cx.text_system().clone());backend.epoch.store(1,Ordering::Release);
-    let child=fixture_connection_mode(&backend,None,"unload-disconnect");
+    let child=fixture_connection_mode(&backend,None,mode);
     let (ack,ready)=mpsc::sync_channel(1);
     backend.requests.send(Request::InstallTestConnection(child,ack)).unwrap();
     ready.recv_timeout(Duration::from_secs(5)).unwrap();

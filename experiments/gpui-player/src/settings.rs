@@ -122,6 +122,16 @@ fn input_channel_label(channel: usize) -> String {
     }
     label
 }
+/// `audioChannelLabel` in SettingsModal.tsx: the number, then the device's own
+/// name for the channel unless that only repeats the number.
+fn named_input_channel(names: &[String], index: usize) -> String {
+    let label = input_channel_label(index + 1);
+    let name = names.get(index).map_or("", |name| name.trim());
+    let lower = name.to_lowercase();
+    let rest = ["channel", "input", "output", "in"].iter()
+        .find_map(|prefix| lower.strip_prefix(prefix)).unwrap_or(&lower);
+    if name.is_empty() || rest.trim_start() == (index + 1).to_string() { label } else { format!("{label} · {name}") }
+}
 const INPUTS: &[&str] = &[
     "",
     "MacBook Pro microphone",
@@ -720,7 +730,7 @@ impl SettingsScreen {
     fn options(&self, id: &str, defaults: &[&str]) -> Vec<(String, String)> {
         if id == "settings-channel" && (!self.native || self.inventory.is_some()) {
             return (0..self.input_channels())
-                .map(|index| (index.to_string(), input_channel_label(index + 1)))
+                .map(|index| (index.to_string(), named_input_channel(self.input_channel_names(), index)))
                 .collect();
         }
         if id=="settings-buffer-size" {
@@ -791,19 +801,20 @@ impl SettingsScreen {
         if self.microphone.fixture && self.microphone.phase == crate::microphone::Phase::Live {
             return self.microphone.channels.max(1);
         }
-        let Some(inventory) = &self.inventory else {
-            return 1;
-        };
+        self.input_device().map_or(1, |d| d.inputs.max(1))
+    }
+    fn input_device(&self) -> Option<&crate::audio_devices::Device> {
+        let inventory = self.inventory.as_ref()?;
         let uid = if self.input_prefs.input.is_empty() {
             &inventory.default_input
         } else {
             &self.input_prefs.input
         };
-        inventory
-            .devices
-            .iter()
-            .find(|d| &d.uid == uid)
-            .map_or(1, |d| d.inputs.max(1))
+        inventory.devices.iter().find(|d| &d.uid == uid)
+    }
+    fn input_channel_names(&self) -> &[String] {
+        if !self.native { return &[]; }
+        self.input_device().map_or(&[], |d| &d.input_labels)
     }
     /// The capture runner supplies the same sample inventory and startup state to both apps.
     /// This changes display metadata only; it never starts hardware or an asynchronous job.
@@ -1213,7 +1224,9 @@ impl SettingsScreen {
             .relative()
             .w_full()
             .child(
-                self.control(id, select_field(id, label.clone())
+                // A long device or channel name ends in an ellipsis before the arrow.
+                self.control(id, select_field(id, "")
+                    .child(div().flex_1().min_w_0().truncate().child(label.clone()))
                     .aria_label(accessible_label)
                     .aria_value(label)
                     .aria_expanded(expanded), self.field_enabled(id), cx),
@@ -1954,6 +1967,22 @@ impl Render for SettingsScreen {
             self.scope.focus(window, cx);
         }
         content
+    }
+}
+
+#[cfg(test)]
+mod input_channel_tests {
+    use super::{input_channel_label, named_input_channel};
+
+    #[test]
+    fn a_named_input_channel_shows_its_name_and_a_generic_one_only_its_number() {
+        let names = ["Vocal", "Input 2", "  ", "Channel 9", "IN5", "6"].map(String::from);
+        let shown: Vec<_> = (0..7).map(|index| named_input_channel(&names, index)).collect();
+        let number = |n: usize| input_channel_label(n);
+        assert_eq!(shown, [
+            format!("{} · Vocal", number(1)), number(2), number(3),
+            format!("{} · Channel 9", number(4)), number(5), number(6), number(7),
+        ]);
     }
 }
 

@@ -25,6 +25,8 @@ pub struct Device {
     pub label: String,
     pub inputs: usize,
     pub outputs: usize,
+    /// The device's own names for its input channels, in order. Display only.
+    pub input_labels: Vec<String>,
     pub input_probe_busy: bool,
     pub output_probe_busy: bool,
     /// Nominal sample rate in Hz, 0 when the host did not report one.
@@ -69,6 +71,8 @@ impl Inventory {
                 label: label.into(),
                 inputs: channels("inputChannels")?,
                 outputs: channels("outputChannels")?,
+                input_labels: d["inputChannelLabels"].as_array().into_iter().flatten().take(1024)
+                    .map(|name| name.as_str().unwrap_or_default().chars().take(256).collect()).collect(),
                 input_probe_busy: d["inputProbeBusy"].as_bool().unwrap_or(false),
                 output_probe_busy: d["outputProbeBusy"].as_bool().unwrap_or(false),
                 sample_rate: d["sampleRate"].as_f64().filter(|n| n.is_finite() && *n > 0.).unwrap_or(0.),
@@ -669,8 +673,10 @@ mod tests {
     #[test]
     fn native_inventory_preserves_opaque_uids_and_checks_direction() {
         let uid=if cfg!(windows){"wasapi:uid with space —"}else{"uid with space —"};
-        let raw = json!({"protocol":1,"ok":true,"defaultOutputUid":uid,"devices":[{"uid":uid,"label":"Speakers","inputChannels":0,"outputChannels":2},{"uid":"mic","label":"Input","inputChannels":2,"outputChannels":0}]});
+        let raw = json!({"protocol":1,"ok":true,"defaultOutputUid":uid,"devices":[{"uid":uid,"label":"Speakers","inputChannels":0,"outputChannels":2},{"uid":"mic","label":"Input","inputChannels":2,"outputChannels":0,"inputChannelLabels":["Vocal",7]}]});
         let inventory = Inventory::parse(&raw).unwrap();
+        assert!(inventory.devices[0].input_labels.is_empty());
+        assert_eq!(inventory.devices[1].input_labels, ["Vocal", ""]);
         assert_eq!(inventory.default_output,uid);assert_eq!(inventory.output("").unwrap().uid,uid);
         assert_eq!(inventory.output("").unwrap().label, "Speakers");
         assert!(inventory.output("mic").is_err());assert!(inventory.output("missing").is_err());

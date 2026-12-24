@@ -543,7 +543,9 @@ class TestDefaultAudioHost final : public singz::AudioHostBackend {
 void printInventory(const singz::AudioHostInventory& inventory, const singz::tools::GpuiAudioProviderSelection& provider, bool newline=true) {
   std::cout<<"{\"protocol\":1,\"ok\":true";singz::tools::writeGpuiAudioProviderIdentity(std::cout,provider);
   std::cout<<",\"defaultInputUid\":"<<singz::tools::jsonString(inventory.defaultInputUid)<<",\"defaultOutputUid\":"<<singz::tools::jsonString(inventory.defaultOutputUid)<<",\"devices\":[";
-  for(size_t i=0;i<inventory.devices.size();++i){if(i)std::cout<<',';const auto& d=inventory.devices[i];std::cout<<"{\"uid\":"<<singz::tools::jsonString(d.uid)<<",\"label\":"<<singz::tools::jsonString(d.label)<<",\"inputChannels\":"<<d.inputChannels<<",\"outputChannels\":"<<d.outputChannels<<",\"sampleRate\":"<<d.nominalSampleRate<<",\"inputProbeBusy\":"<<(d.inputProbeBusy?"true":"false")<<",\"outputProbeBusy\":"<<(d.outputProbeBusy?"true":"false")<<",\"bufferMin\":"<<d.bufferFrames.minimumFrames<<",\"bufferMax\":"<<d.bufferFrames.maximumFrames<<",\"bufferFundamental\":"<<d.bufferFrames.fundamentalFrames<<"}";}
+  for(size_t i=0;i<inventory.devices.size();++i){if(i)std::cout<<',';const auto& d=inventory.devices[i];std::cout<<"{\"uid\":"<<singz::tools::jsonString(d.uid)<<",\"label\":"<<singz::tools::jsonString(d.label)<<",\"inputChannels\":"<<d.inputChannels<<",\"outputChannels\":"<<d.outputChannels<<",\"sampleRate\":"<<d.nominalSampleRate<<",\"inputProbeBusy\":"<<(d.inputProbeBusy?"true":"false")<<",\"outputProbeBusy\":"<<(d.outputProbeBusy?"true":"false")<<",\"bufferMin\":"<<d.bufferFrames.minimumFrames<<",\"bufferMax\":"<<d.bufferFrames.maximumFrames<<",\"bufferFundamental\":"<<d.bufferFrames.fundamentalFrames;
+    if(!d.inputChannelLabels.empty()){std::cout<<",\"inputChannelLabels\":[";for(size_t c=0;c<d.inputChannelLabels.size();++c)std::cout<<(c?",":"")<<singz::tools::jsonString(d.inputChannelLabels[c]);std::cout<<']';}
+    std::cout<<'}';}
   std::cout<<"]}";if(newline)std::cout<<'\n'<<std::flush;
 }
 bool decodeUid(const std::string& encoded,std::string& uid){
@@ -907,6 +909,9 @@ int run(int argc, char** argv) {
     if(monitorHeld&&!monitoring&&emptyProject&&!cueMixer.active(cueGeneration))service->parkOutput();
     monitorHeld=monitoring;
   };
+  // Numbers the answer to each project-unload, so that the app cannot take an
+  // older status, cancel or refusal for it. Zero in every other answer.
+  uint64_t unloadsAsked=0,unloadAnswer=0;
   auto reply = [&](const NativePlaybackResult& receipt, bool peaks=false, bool closing=false,
                    const std::string& failedLane={}) {
     parkIdleOutput();
@@ -963,6 +968,7 @@ int run(int argc, char** argv) {
     std::cout<<",\"serviceOwnsMasterGain\":"<<(config.serviceOwnsMasterGain?"true":"false");
     if(testHost && peaks)testHost->writeProbe(std::cout);
     singz::tools::writeGpuiAudioProviderIdentity(std::cout,providerSelection);
+    if(unloadAnswer)std::cout<<",\"unloadAnswer\":"<<std::exchange(unloadAnswer,0);
     std::cout << ",\"trainingOnly\":" << (trainingOnly?"true":"false")
       << ",\"emptyProject\":" << (emptyProject&&!trainingOnly?"true":"false")
       << ",\"loadId\":" << loadId
@@ -1195,6 +1201,7 @@ int run(int argc, char** argv) {
       std::cout<<",\"physicalOutputReleased\":"<<((state==AudioHostState::Closed||state==AudioHostState::Stopped||state==AudioHostState::Unsupported)?"true":"false");
       std::cout<<"}\n"<<std::flush;continue;
     }
+    if(command=="project-unload")unloadAnswer=++unloadsAsked;
     if((command=="project-begin" || command=="project-unload" || command=="project-cancel") && voice.taking()) {
       result.message="take-recording";reply(result);continue;
     }
