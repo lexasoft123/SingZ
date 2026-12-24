@@ -278,6 +278,7 @@ drive_retirement 300 s, lyrics_live 1200 s, lyrics_real 3900 s, Qwen drivers 900
 | `test_native_default_route.py` | <helper> <out> | --check-real-guard | hidden | unmeasured |
 | `test_native_desktop_lifecycle_ui.py` | <app> <out> | - | hidden | unmeasured |
 | `test_native_diagnostics.py` | <app> <out> | - | hidden | unmeasured |
+| `test_native_downloads.py` | <app> <out> --engine <test torrent helper> --site <test site helper> --fixture <gpui_torrent_fixture> --audio <native helper dir> | --timeout --audio-budget --negative-control | hidden, loopback only | 180 s per launch |
 | `test_native_drive_adoption_ui.py` | <app> <out> | - | hidden | unmeasured |
 | `test_native_drive_restore.py` | <app> <out> | --timeout | hidden | 240 s |
 | `test_native_drive_retirement.py` | <app> <out> | --timeout --width | hidden | 300 s |
@@ -329,12 +330,15 @@ drive_retirement 300 s, lyrics_live 1200 s, lyrics_real 3900 s, Qwen drivers 900
 | `test_native_settings.py` | sys.argv, see the driver and NATIVE_INTEGRATION.md "Verification" | - | hidden | unmeasured |
 | `test_native_settings_relaunch_ui.py` | <app> <out> | - | hidden | unmeasured |
 | `test_native_shell_parity.py` | <app> <out> | - | hidden | 45 s app wait, plus up to 5 s for cleanup |
+| `test_native_site_helper.py` | --helper <test site helper> --release-helper <release site helper> | - | hidden, loopback only | 10 s per protocol reply and helper exit |
+| `test_native_site_spike.py` | <signed spike helper> | - | visible, requires keyboard focus, loopback only | 25 s per launch, 10 s per signature check |
 | `test_native_source.py` | <app> <out> | --real --phase-parity --fresh-models | hidden | unmeasured |
 | `test_native_space_focus_ui.py` | <app> <out> | --sample | hidden | unmeasured |
 | `test_native_stem_export.py` | <helper> | --out | hidden | unmeasured |
 | `test_native_stem_export_ui.py` | <app> <out> | - | hidden | unmeasured |
 | `test_native_streaming_rss.py` | <app> <helper> <sample> <out> | --label --baseline | hidden | unmeasured |
 | `test_native_title.py` | <app> <out> | - | hidden | unmeasured |
+| `test_native_torrent_helper.py` | --helper <test torrent helper> --fixture <gpui_torrent_fixture> | --release-helper --scratch-dir --measure-copy --slow-copy | no window, loopback only | 10 s per normal reply, up to 120 s for measured copy replies and 300 s for copy start |
 | `test_native_training.py` | sys.argv, see the driver and NATIVE_INTEGRATION.md "Verification" | - | hidden | unmeasured |
 | `test_native_training_capture.py` | sys.argv, see the driver and NATIVE_INTEGRATION.md "Verification" | - | hidden | unmeasured |
 | `test_native_training_feedback.py` | <app> <out> | --timeout | hidden | 300 s |

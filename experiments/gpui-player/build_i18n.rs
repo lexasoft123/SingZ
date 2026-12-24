@@ -297,6 +297,17 @@ pub fn extract(root: &Path) -> Result<BTreeMap<String, BTreeMap<String, String>>
                 return Err(format!("{}: {key} is also defined in a shared namespace", path.display()));
             }
         }
+        // Electron lazily loads the same copy; the native renderer includes it
+        // in its downloads namespace without loading TypeScript at runtime.
+        let path = root.join(locale).join("torrent.ts");
+        let text = fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+        for (key, value) in parse(&text).map_err(|error| format!("{}: {error}", path.display()))? {
+            let suffix = key.strip_prefix("torrent.").ok_or_else(|| format!("{}: invalid torrent key {key}", path.display()))?;
+            let key = format!("downloads.{suffix}");
+            if dictionary.insert(key.clone(), value).is_some() {
+                return Err(format!("{}: duplicate download key {key}", path.display()));
+            }
+        }
         all.insert(locale.into(), dictionary);
     }
     Ok(all)

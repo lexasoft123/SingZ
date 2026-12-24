@@ -396,6 +396,8 @@ pub struct Status {
     #[cfg(feature="ui-tests")]
     pub observed_master_gain: Option<f64>,
     #[cfg(feature="ui-tests")]
+    pub observed_download_audio: Option<(u64, u64, u64)>,
+    #[cfg(feature="ui-tests")]
     pub observed_provider: Option<String>,
     #[cfg(feature="ui-tests")]
     pub observed_backend_provider: Option<String>,
@@ -559,6 +561,11 @@ impl Status {
             observed_lanes: v["lanes"].clone(),
             #[cfg(feature="ui-tests")]
             observed_master_gain: v["masterGain"].as_f64(),
+            #[cfg(feature="ui-tests")]
+            observed_download_audio: v["baseCallbacks"].as_u64()
+                .zip(v["baseHostXruns"].as_u64())
+                .zip(v["baseHostDeadlineMisses"].as_u64())
+                .map(|((callbacks, xruns), deadlines)| (callbacks, xruns, deadlines)),
             #[cfg(feature="ui-tests")]
             observed_provider: v["provider"].as_str().map(str::to_owned),
             #[cfg(feature="ui-tests")]

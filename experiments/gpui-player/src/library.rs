@@ -45,6 +45,7 @@ pub enum LibraryEvent {
     },
     OpenProject(std::path::PathBuf),
     Browse,
+    Downloads,
     ManageStorage,
     Drive(crate::drive_state::Action),
     DriveBrowse,
@@ -170,6 +171,7 @@ pub struct LibraryScreen {
     removed_card_focus: Vec<FocusHandle>,
     browse_focus: FocusHandle,
     search: Entity<InputState>,
+    downloads_focus: FocusHandle,
     query: String,
     clear_search_input: bool,
     open_song: Option<SharedString>,
@@ -247,6 +249,7 @@ impl LibraryScreen {
         });
         Self {
             native_root: String::new(),
+            downloads_focus: cx.focus_handle().tab_stop(true),
             delete_error: None,
             drive: Default::default(),
             #[cfg(feature = "ui-tests")]
@@ -1055,7 +1058,19 @@ impl Render for LibraryScreen {
                             .mb(px(28.))
                             .child(singz_uikit::tracked_label(description, 0.).wrap()),
                     )
-                    .child(self.guides.track_box(browse, "browse", [1.; 4]))
+                    .child(div().flex().flex_wrap().justify_center().gap_2()
+                        .child(self.guides.track_box(browse, "browse", [1.; 4]))
+                        .child({
+                            let weak = cx.weak_entity();
+                            let downloads = singz_uikit::settings_control_with_focus(
+                                ghost_pill("library-downloads", t("library.dropScreen.getSongs"))
+                                    .text_size(px(14.)).line_height(px(16.5)).h(px(36.5)).flex_shrink_0(),
+                                self.downloads_focus.clone(), true,
+                                move |_, cx| { let _ = weak.update(cx, |_, cx| cx.emit(LibraryEvent::Downloads)); },
+                            );
+                            self.guides.track_box(downloads, "downloads", [1.; 4])
+                        })
+                    )
                     .child(
                         div()
                             .mt(px(16.))

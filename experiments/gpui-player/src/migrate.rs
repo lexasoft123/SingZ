@@ -4,6 +4,9 @@
 mod plan;
 #[path = "migrate_source.rs"]
 mod source;
+#[cfg(target_os = "macos")]
+#[path = "migrate_downloads.rs"]
+mod downloads;
 use anyhow::{Context, Result, ensure};
 use plan::{Entry, Outcome};
 use serde::{Deserialize, Serialize};
@@ -21,6 +24,11 @@ use std::{
 static SUMMARY: AtomicUsize = AtomicUsize::new(0);
 static DEFERRED_AUDIO: OnceLock<(PathBuf, Vec<PathBuf>)> = OnceLock::new();
 static AUDIO_STARTED: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "macos")]
+static DOWNLOADS_STARTED: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "macos")]
+static DOWNLOADS_HANDOVER: (std::sync::Mutex<Option<bool>>, std::sync::Condvar) =
+    (std::sync::Mutex::new(None), std::sync::Condvar::new());
 static SERIAL: AtomicU64 = AtomicU64::new(0);
 const ITEMS: &[&str] = &[
     "library",
@@ -788,9 +796,20 @@ fn import_library(
 /// Called by the window's first-frame callback. Native helper work is never
 /// awaited by the UI thread; timeout remains a retryable per-item outcome.
 pub(crate) fn after_first_frame() {
-    let Some((config, profiles)) = DEFERRED_AUDIO.get().cloned() else {
-        return;
-    };
+    #[cfg(target_os = "macos")]
+    if !DOWNLOADS_STARTED.swap(true, Ordering::AcqRel) {
+        if let Some((config, profiles)) = DEFERRED_AUDIO.get().cloned() {
+            if std::thread::Builder::new().name("migration-downloads".into()).spawn(move || {
+                let mut result = DownloadHandoverResult(false);
+                let success = downloads::run(&config, &profiles).is_ok();
+                result.0 = success;
+                if !success { log::warn!("Downloads handover did not complete"); }
+            }).is_err() { complete_download_handover(false); }
+        } else {
+            complete_download_handover(true);
+        }
+    }
+    let Some((config, profiles)) = DEFERRED_AUDIO.get().cloned() else { return; };
     if AUDIO_STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -803,6 +822,29 @@ pub(crate) fn after_first_frame() {
                 SUMMARY.fetch_add(count, Ordering::AcqRel);
             }
         });
+}
+
+#[cfg(target_os = "macos")]
+struct DownloadHandoverResult(bool);
+
+#[cfg(target_os = "macos")]
+impl Drop for DownloadHandoverResult {
+    fn drop(&mut self) {
+        complete_download_handover(self.0);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn complete_download_handover(success: bool) {
+    *DOWNLOADS_HANDOVER.0.lock().unwrap() = Some(success);
+    DOWNLOADS_HANDOVER.1.notify_all();
+}
+
+/// Only the downloads worker calls this, before opening either helper root.
+#[cfg(target_os = "macos")]
+pub(crate) fn await_download_handover() -> bool {
+    let result = DOWNLOADS_HANDOVER.0.lock().unwrap();
+    *DOWNLOADS_HANDOVER.1.wait_while(result, |value| value.is_none()).unwrap() == Some(true)
 }
 fn finish_audio(
     config: &Path,

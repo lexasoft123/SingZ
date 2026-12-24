@@ -42,7 +42,9 @@ def main():
                     kill_group(child)
         output = log_path.read_text()
         print(output, end='')
-        if status != 0 or 'PASS LIBRARY-03 Shift+Tab' not in output:
+        if status != 0 or any(f'PASS {case}' not in output for case in (
+            'LIBRARY-03 Shift+Tab', 'Downloads dismisses popovers and freezes backdrop',
+        )):
             raise SystemExit(status or 1)
 
 

@@ -71,6 +71,7 @@ mod audio_devices;
 mod audio_provider_host;
 mod audio_tags;
 mod diagnostics;
+mod downloads_view;
 mod process_registry;
 #[cfg(feature="ui-tests")]
 mod ui_crash;
@@ -642,6 +643,8 @@ struct Player {
     previous_screen: Screen,
     songs_catalog: bool,
     header: Entity<header::Header>,
+    downloads: Entity<downloads_view::DownloadsView>,
+    downloads_handoff_epoch: Option<u64>,
     backdrop_clock: backdrop_clock::Clock,
     background: background::Background,
     transport: Entity<transport::Transport>,
@@ -1024,6 +1027,11 @@ impl Player {
                 }
             });
         let header = cx.new(|cx| header::Header::new(window, cx));
+        let downloads = cx.new(|cx| downloads_view::DownloadsView::new(audio_devices::directory(), window, cx));
+        let downloads_after_frame = downloads.downgrade();
+        window.on_next_frame(move |_, cx| {
+            let _ = downloads_after_frame.update(cx, |downloads, cx| downloads.schedule_probe(cx));
+        });
         let library = cx.new(|cx| library::LibraryScreen::new(window, cx));
         let project_delete = cx.new(|cx| project_delete_dialog::DeleteDialog::new(window,cx));
         let delete_subscription = cx.subscribe(&project_delete,|this,_,event,cx|match event {
@@ -1144,6 +1152,7 @@ impl Player {
             cx.notify();
         });
         let library_subscription = cx.subscribe_in(&library,window, |this, _, event, w, cx| match event {
+            library::LibraryEvent::Downloads => this.open_downloads(false, w, cx),
             library::LibraryEvent::Drive(action)=>this.drive_action(*action,cx),
             library::LibraryEvent::DriveBrowse=>this.open_drive_projects(w,cx),
             library::LibraryEvent::OpenProject(path) => this.open_project(path.clone(), cx),
@@ -1166,6 +1175,34 @@ impl Player {
             library::LibraryEvent::ManageStorage => { this.notice = Some(Notice::information("Projects are shown from the review fixture. Storage changes are not connected in this prototype.")); cx.notify(); }
             library::LibraryEvent::DeleteProject(dir) => this.begin_project_delete(dir.clone(),cx),
             library::LibraryEvent::DeleteSong { title } => { this.notice = Some(Notice::information(format!("{title} is a review fixture. No project has been deleted."))); cx.notify(); }
+        });
+        let downloads_subscription = cx.subscribe_in(&downloads, window, |this, _, event, window, cx| {
+            match event {
+                downloads_view::Event::Close => {
+                    this.downloads.update(cx, |downloads, cx| downloads.dismiss(window, cx));
+                    cx.notify();
+                }
+                downloads_view::Event::BadgeChanged(badge) => this.header.update(cx, |header, cx| header.set_downloads(badge.clone(), cx)),
+                downloads_view::Event::Finished(name) => {
+                    let text = i18n::tv("app.titlebar.downloadFinished", &[("name", name.clone())]);
+                    a11y::announce(text.clone());
+                    this.success_toast.update(cx, |toast, cx| toast.show(text, cx));
+                    cx.notify();
+                }
+                downloads_view::Event::PreparingOpen => this.downloads_handoff_epoch = Some(this.native_epoch),
+                downloads_view::Event::Open(file) => {
+                    this.downloads.update(cx, |downloads, cx| downloads.dismiss(window, cx));
+                    let epoch = this.downloads_handoff_epoch.take();
+                    if this.backend.is_none() {
+                        this.notice = Some(Notice::error(i18n::t("downloads.error.engineMissing")));
+                    } else if epoch == Some(this.native_epoch) {
+                        this.open_source(file.path.clone(), cx);
+                    } else {
+                        this.notice = Some(Notice::error(i18n::t("downloads.error.openSuperseded")));
+                    }
+                    cx.notify();
+                }
+            }
         });
         let settings_subscription = cx.subscribe(&settings, |this, _, event, cx| {
             match event {
@@ -1271,6 +1308,19 @@ impl Player {
                     else{this.open_models(models::Origin::Manual,cx);}
                 },
                 header::HeaderEvent::Language => this.open_language_menu(window,cx),
+                header::HeaderEvent::Downloads => {
+                    if !this.active_layers(cx).without(overlay_gate::Layer::Page).is_empty() { return; }
+                    match this.screen {
+                        Screen::Settings => this.toggle_desktop_settings(window, cx),
+                        Screen::Log => this.close_diagnostics(cx),
+                        // Opening Downloads leaves an in-progress install running,
+                        // just as switching to Songs or Training does.
+                        Screen::Models => this.screen = this.previous_screen,
+                        _ => {}
+                    }
+                    let queue = this.downloads.read(cx).badge() != &downloads_view::Badge::Idle;
+                    this.open_downloads(queue, window, cx);
+                }
                 header::HeaderEvent::Help => this.open_quick_start(false,cx),
                 header::HeaderEvent::WhatsNew=>this.open_release_highlights(cx),
                 header::HeaderEvent::Update=>this.activate_update(cx),
@@ -1536,6 +1586,8 @@ impl Player {
             previous_screen: Screen::Library,
             songs_catalog: true,
             header,
+            downloads,
+            downloads_handoff_epoch: None,
             backdrop_clock: Default::default(),
             background: background::Background::new(),
             transport,
@@ -1651,6 +1703,7 @@ impl Player {
                 log_subscription,
                 models_subscription,
                 header_subscription,
+                downloads_subscription,
                 delete_subscription,
                 transport_subscription,
             ],
@@ -1901,6 +1954,12 @@ impl Player {
         self.cancel_lyrics_alignment(cx);self.lyrics_editor_open=false;
         self.reset_transport_timing(cx);
         self.start_source(source_jobs::Job::Open(path), cx);
+    }
+
+    fn open_downloads(&mut self, queue: bool, window: &Window, cx: &mut Context<Self>) {
+        if !self.active_layers(cx).is_empty() { return; }
+        self.downloads.update(cx, |downloads, cx| downloads.open(queue, window, cx));
+        cx.notify();
     }
     fn source_split_loading(&self) -> bool {
         self.source_split_handoff.as_ref().is_some_and(|handoff| handoff.epoch == self.native_epoch)
@@ -2794,6 +2853,7 @@ impl Player {
             .with(Layer::DriveProjects, self.drive_projects_open)
             .with(Layer::ProjectDelete, self.project_delete.read(cx).is_open())
             .with(Layer::LyricsEditor, self.lyrics_editor_open)
+            .with(Layer::Downloads, self.downloads.read(cx).is_open())
             .with(Layer::Page, matches!(self.screen, Screen::Settings | Screen::Log | Screen::Models))
             .with(Layer::LoadingScrim, self.loading && !self.source_split_loading())
             .with(Layer::SourceScrim, self.source_job.is_some() && self.source_split.is_none())
@@ -2818,6 +2878,7 @@ impl Player {
             Some(Layer::DriveProjects) => self.drive_projects.read(cx).focus_inside(window, cx),
             Some(Layer::ProjectDelete) => self.project_delete.read(cx).focus_inside(window, cx),
             Some(Layer::LyricsEditor) => self.lyrics_editor.read(cx).focus_inside(window, cx),
+            Some(Layer::Downloads) => self.downloads.read(cx).focus_inside(window, cx),
             Some(Layer::QuickStart) => self.quick_start.read(cx).focus_inside(window, cx),
             Some(Layer::Page) => match self.screen {
                 Screen::Settings => self.settings.read(cx).focus_inside(window, cx),
@@ -2843,6 +2904,7 @@ impl Player {
             Layer::DriveProjects => self.drive_projects.update(cx, |d, cx| d.request_default_focus(cx)),
             Layer::ProjectDelete => self.project_delete.update(cx, |d, cx| d.request_default_focus(cx)),
             Layer::LyricsEditor => self.lyrics_editor.update(cx, |d, cx| d.request_default_focus(cx)),
+            Layer::Downloads => self.downloads.update(cx, |d, cx| d.request_default_focus(cx)),
             Layer::QuickStart => self.quick_start.update(cx, |d, cx| d.request_default_focus(cx)),
             Layer::Page => match self.screen {
                 Screen::Settings => self.settings.update(cx, |d, cx| d.request_default_focus(cx)),
@@ -5625,6 +5687,7 @@ impl Player {
             || self.project_delete.read(cx).is_open() || self.lyrics_editor_open
             || self.project_picker_open || self.drive_projects_open
             || self.library_import_open || self.stem_export_open
+            || self.downloads.read(cx).is_open()
             || self.engine_setup.read(cx).is_open() || self.whats_new.read(cx).is_open()
     }
     fn display_position(&self) -> f64 {
@@ -5789,6 +5852,7 @@ impl Render for Player {
                     || self.lyrics_editor_open
                     || self.engine_setup.read(cx).is_open()
                     || self.whats_new.read(cx).is_open()
+                    || self.downloads.read(cx).is_open()
                     || self.quick_start.read(cx).is_open(),
                 cx,
             )
@@ -6372,6 +6436,7 @@ impl Render for Player {
                         s.lyrics_editor.update(cx,|editor,cx|editor.request_close(cx));cx.stop_propagation();
                     })).child(self.lyrics_editor.clone()))
             })
+            .when(self.downloads.read(cx).is_open(), |root| root.child(self.downloads.clone()))
             .when(self.screen == Screen::Settings, |root| {
                 root.child(
                     singz_uikit::modal_scrim()
@@ -6501,6 +6566,7 @@ impl AssetSource for Assets {
             "header-logo-z" => include_bytes!("../assets/icons/header-logo-z.svg"),
             "header-gear" => include_bytes!("../assets/icons/header-gear.svg"),
             "header-catalog" => include_bytes!("../assets/icons/header-catalog.svg"),
+            "header-downloads" => include_bytes!("../assets/icons/header-downloads.svg"),
             "play" => include_bytes!("../assets/icons/play.svg"),
             "pause" => include_bytes!("../assets/icons/pause.svg"),
             "restart" => include_bytes!("../assets/icons/restart.svg"),
@@ -6641,6 +6707,12 @@ fn main() {
         if let Some(directory)=std::env::var_os("SINGZ_GPUI_LIBRARY_IMPORT_TEST"){
             assert!(background&&std::env::var_os("SINGZ_MUTE").is_some());
             ui_library_import::run(window_handle,view.clone(),directory.into(),cx);
+        }
+        #[cfg(all(feature = "ui-tests", target_os = "macos"))]
+        if let Some(directory) = std::env::var_os("SINGZ_GPUI_DOWNLOADS_E2E") {
+            assert!(background && std::env::var("SINGZ_MUTE").as_deref() == Ok("1"));
+            assert!(std::env::var_os("SINGZ_GPUI_CONFIG_DIR").is_some());
+            downloads_view::e2e::run(window_handle, view.clone(), directory.into(), cx);
         }
         #[cfg(feature="ui-tests")]
         if let Some(directory)=std::env::var_os("SINGZ_GPUI_PROJECT_PICKER_TEST"){

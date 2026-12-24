@@ -933,6 +933,7 @@ int run(int argc, char** argv) {
       << ",\"baseCallbacks\":" << baseHost.callbacks
       << ",\"baseHostTerminalReason\":" << static_cast<unsigned>(baseHost.terminalReason)
       << ",\"baseHostXruns\":" << baseHost.xruns
+      << ",\"baseHostDeadlineMisses\":" << baseHost.deadlineMisses
       << ",\"baseHostRenderFailures\":" << baseHost.renderFailures
       << ",\"cueOutputLatencyMs\":" << (baseHost.format.sampleRate>0?(baseHost.latency.outputDeviceFrames+baseHost.latency.bufferFrames+baseHost.latency.externalRouteFrames)*1000./baseHost.format.sampleRate:0)
       << ",\"state\":" << static_cast<unsigned>(s.state)

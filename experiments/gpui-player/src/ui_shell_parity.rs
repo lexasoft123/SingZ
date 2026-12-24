@@ -236,6 +236,42 @@ pub(super) fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, c
                 })?;
                 check_case(if shift { "LIBRARY-03 Shift+Tab" } else { "LIBRARY-03 Tab" }, renamed, &mut failures);
             }
+
+            // This shell fixture has no audio graph. Mount the actual Carry
+            // popover, as the accessibility audit does, then use the real
+            // header keyboard action so an outside click cannot dismiss it.
+            handle.update(cx, |_, w, cx| {
+                view.update(cx, |p, cx| {
+                    p.carry_open = true;
+                    p.carry_popover.update(cx, |popover, cx| popover.on_open(cx));
+                    cx.notify();
+                });
+                draw(w, cx);
+            })?;
+            handle.update(cx, |_, w, cx| -> anyhow::Result<()> {
+                let p = view.read(cx);
+                anyhow::ensure!(p.carry_open && !p.backdrop_clock.is_open(), "Carry popover did not open over the live backdrop");
+                let opener = p.header.read(cx).downloads_focus_for_test();
+                opener.focus(w, cx);
+                key(w, cx, "enter");
+                Ok(())
+            })??;
+            until!(p, _w, app => p.downloads.read(app).is_open());
+            let downloads = handle.update(cx, |_, w, cx| -> anyhow::Result<()> {
+                let p = view.read(cx);
+                anyhow::ensure!(!p.carry_open, "Carry popover survived opening Downloads");
+                anyhow::ensure!(p.backdrop_clock.is_open(), "Downloads did not freeze the backdrop");
+                let frozen = p.display_position();
+                view.update(cx, |p, cx| { p.playhead.seek(frozen + 5.); cx.notify(); });
+                draw(w, cx);
+                let p = view.read(cx);
+                anyhow::ensure!(p.playhead.position() != frozen && p.display_position() == frozen,
+                    "Transport advanced the presentation clock behind Downloads");
+                Ok(())
+            })?;
+            check_case("Downloads dismisses popovers and freezes backdrop", downloads, &mut failures);
+            handle.update(cx, |_, w, cx| key(w, cx, "escape"))?;
+            until!(p, _w, app => !p.downloads.read(app).is_open() && !p.backdrop_clock.is_open());
             anyhow::ensure!(failures.is_empty(), "Shell regressions failed: {failures:?}");
             Ok(())
         }.await;

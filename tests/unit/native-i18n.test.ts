@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { en } from '../../src/shared/i18n/en'
 import { native as enNative } from '../../src/shared/i18n/en/native'
+import { torrent as enTorrent } from '../../src/shared/i18n/en/torrent'
 import { readFileSync, readdirSync } from 'node:fs'
 import { resolve } from 'node:path'
 
@@ -16,18 +17,28 @@ const NON_KEY_LITERALS = new Set([
 
 describe('native-only strings', () => {
   it('resolves every translation-key literal used by the GPUI Rust sources', () => {
-    // This is the English dictionary build_i18n.rs extracts: eager index parts
-    // plus native.ts, without the type-only Box/Voice/Torrent intersections.
-    const dictionary: Record<string, string> = { ...en, ...enNative }
+    // Match build_i18n.rs: eager index parts, native.ts and renamed torrent.ts.
+    const downloads = Object.fromEntries(Object.entries(enTorrent).map(([key, text]) => [
+      key.replace(/^torrent\./, 'downloads.'), text
+    ]))
+    const dictionary: Record<string, string> = { ...en, ...enNative, ...downloads }
     const namespaces = new Set(Object.keys(dictionary).map(key => key.split('.')[0]))
     const root = resolve(__dirname, '../../experiments/gpui-player/src')
     const missing = new Set<string>()
     for (const file of readdirSync(root, { recursive: true })) {
       if (!file.endsWith('.rs') || file.endsWith('_tests.rs')) continue
       const source = readFileSync(resolve(root, file), 'utf8')
-      for (const [, key] of source.matchAll(/"([A-Za-z][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)+)"/g)) {
+      for (const match of source.matchAll(/"([A-Za-z][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)+)"/g)) {
+        const [, literal] = match
+        if (NON_KEY_LITERALS.has(literal)) continue
+        let key = literal
+        if (file === 'downloads_view.rs') {
+          if (['downloads_e2e.rs', 'downloads_host.rs', 'downloads_import.rs', 'Fixture.wav'].includes(literal)) continue
+          // copy()/fill() prepend downloads. Includes branch and button label
+          // literals passed indirectly, such as downloads.readyHint.
+          if (literal.split('.').length === 2 && literal !== 'downloads.finishing') key = `downloads.${literal}`
+        }
         if (!namespaces.has(key.split('.')[0])) continue
-        if (NON_KEY_LITERALS.has(key)) continue
         if (!(key in dictionary) && !(`${key}_other` in dictionary)) missing.add(key)
       }
     }
