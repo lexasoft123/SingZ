@@ -85,6 +85,7 @@ mod process_registry;
 #[cfg(feature="ui-tests")]
 mod ui_crash;
 mod diagnostics_host;
+mod dates;
 mod engine_status;
 mod engine_setup;
 mod engine_setup_host;
@@ -5956,6 +5957,13 @@ impl Render for Player {
         }, step);
         let scrub_bounds = self.region.bounds.clone();
         let scrub_hit = scrub_bounds.clone();
+        let voice_row = if self.backend.is_some() && !self.loading {
+            self.project.as_ref().map(|project| project.lanes.len())
+        } else {
+            None
+        };
+        let lane_scroll = self.stem_scroll_handle.clone();
+        let voice_clips = self.voice_takes.clip_bounds.clone();
         let head =
             if self.duration>0.&&self.view_end>self.view_start{(self.display_position()/self.duration-self.view_start)/(self.view_end-self.view_start)}else{-1.};
         let region_owner=cx.entity().downgrade();
@@ -6009,7 +6017,15 @@ impl Render for Player {
             .when((0. ..=1.).contains(&head), |overlay| {
                 overlay.child(canvas(
                     |b, _, _| b,
-                    move |_, b, w, _| alloc_probe::scope(|| playhead_overlay::paint(w, b, head)),
+                    move |_, b, w, _| alloc_probe::scope(|| {
+                        let voice = voice_row.and_then(|index| {
+                            let row = lane_scroll.bounds_for_item(index)?;
+                            let viewport = lane_scroll.bounds();
+                            let top = (row.top() + lane_scroll.offset().y).max(viewport.top());
+                            Some((top, voice_clips.get().intersect(&viewport)))
+                        });
+                        playhead_overlay::paint(w, b, head, voice);
+                    }),
                 ).absolute().inset_0())
             });
         if self.screen != Screen::Player || modal_open {

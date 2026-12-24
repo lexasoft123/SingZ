@@ -85,6 +85,196 @@ index 6d2c558..6e023e7 100644
  pub use window_ext::WindowExt;
  
  rust_i18n::i18n!("locales", fallback = "en");
+diff --git a/src/menu/popup_menu.rs b/src/menu/popup_menu.rs
+index 235aa01..e7a7e22 100644
+--- a/src/menu/popup_menu.rs
++++ b/src/menu/popup_menu.rs
+@@ -350,6 +350,8 @@ pub struct PopupMenu {
+     /// change where actions are dispatched: they still bubble from the menu's
+     /// own focus path (through the trigger element's ancestors).
+     pub(crate) previous_focus_handle: Option<FocusHandle>,
++    /// The input that owns a drawn native context menu.
++    pub(crate) outside_input: Option<Entity<crate::input::InputState>>,
+     /// A focus handle on the trigger's dispatch path, so shortcut hints can
+     /// resolve against the key contexts the menu's actions bubble through on
+     /// the very frame the menu opens. GPUI looks a handle up in the previously
+@@ -411,6 +413,7 @@ impl PopupMenu {
+             focus_handle,
+             action_context: None,
+             previous_focus_handle: None,
++            outside_input: None,
+             trigger_focus_handle: None,
+             accessibility_label: None,
+             parent_menu: None,
+@@ -1235,6 +1238,15 @@ impl PopupMenu {
+     ///
+     /// The submenu is closed together with its parent, same as macOS menus.
+     fn dismiss(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
++        self.dismiss_with_focus(true, window, cx);
++    }
++
++    fn dismiss_with_focus(
++        &mut self,
++        restore_focus: bool,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) {
+         self.selected_index = None;
+         cx.emit(DismissEvent);
+ 
+@@ -1244,12 +1256,16 @@ impl PopupMenu {
+         let focus_moved_away =
+             window.focused(cx).is_some() && !self.focus_handle.contains_focused(window, cx);
+         if !focus_moved_away {
+-            if let Some(handle) = self
+-                .previous_focus_handle
+-                .as_ref()
+-                .or(self.action_context.as_ref())
+-            {
+-                window.focus(handle, cx);
++            if restore_focus {
++                if let Some(handle) = self
++                    .previous_focus_handle
++                    .as_ref()
++                    .or(self.action_context.as_ref())
++                {
++                    window.focus(handle, cx);
++                }
++            } else {
++                window.blur(cx);
+             }
+         }
+ 
+@@ -1286,7 +1302,23 @@ impl PopupMenu {
+             return;
+         }
+ 
+-        self.dismiss(&Cancel, window, cx);
++        let editor = self.outside_input.take().filter(|input| {
++            !input.read(cx).input_bounds().contains(position)
++        });
++        self.dismiss_with_focus(editor.is_none(), window, cx);
++        if let Some(editor) = editor {
++            // Opening the menu already moved focus away from the editor. Its
++            // owner ignored that Blur while the menu held selection focus.
++            // Deliver the final Blur after the outside press chooses its focus.
++            window.defer(cx, move |window, cx| {
++                if !editor.read(cx).has_selection_focus(window, cx) {
++                    editor.update(cx, |input, cx| {
++                        input.set_selection_focus(None, cx);
++                        cx.emit(crate::input::InputEvent::Blur);
++                    });
++                }
++            });
++        }
+     }
+ 
+     fn on_mouse_down_out(
+@@ -1885,6 +1917,79 @@ mod tests {
+     );
+     const ELEMENT_SHORTCUT_CONTEXT: &str = "popup_menu_test_element_shortcut";
+ 
++    #[gpui::test]
++    fn input_menu_outside_click_blurs_the_edit_and_escape_returns_focus(cx: &mut gpui::TestAppContext) {
++        use crate::input::{Input, InputEvent, InputState};
++        use std::cell::Cell;
++
++        struct Host {
++            input: Entity<InputState>,
++            menu: Entity<PopupMenu>,
++        }
++
++        impl Render for Host {
++            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
++                div().flex().flex_col().items_start()
++                    .child(Input::new(&self.input))
++                    .child(self.menu.clone())
++            }
++        }
++
++        cx.update(crate::init);
++        let (host, cx) = cx.add_window_view(|window, cx| {
++            let input = cx.new(|cx| InputState::new(window, cx));
++            let menu = cx.new(|cx| {
++                let mut menu = PopupMenu::new(cx)
++                    .action_context(input.focus_handle(cx))
++                    .item(PopupMenuItem::new("Copy"));
++                menu.outside_input = Some(input.clone());
++                menu
++            });
++            Host { input, menu }
++        });
++        let (input, menu) = host.read_with(cx, |host, _| (host.input.clone(), host.menu.clone()));
++        let open = |window: &mut Window, cx: &mut App| {
++            let focus = menu.focus_handle(cx);
++            focus.focus(window, cx);
++            input.update(cx, |input, cx| input.set_selection_focus(Some(focus), cx));
++            window.draw(cx).clear(cx);
++        };
++        cx.update(|window, cx| {
++            open(window, cx);
++            menu.update(cx, |menu, cx| menu.dismiss(&Cancel, window, cx));
++            assert!(input.focus_handle(cx).is_focused(window));
++            open(window, cx);
++            let viewport = window.viewport_size();
++            let outside = gpui::point(viewport.width - px(1.), viewport.height - px(1.));
++            // The ordinary popup policy is the old text-menu behavior.
++            menu.update(cx, |menu, cx| {
++                menu.outside_input = None;
++                menu.handle_dismiss(&outside, window, cx);
++            });
++            assert!(input.focus_handle(cx).is_focused(window));
++            menu.update(cx, |menu, _| menu.outside_input = Some(input.clone()));
++            open(window, cx);
++        });
++
++        let blurred = Rc::new(Cell::new(false));
++        let _subscription = cx.update(|_, cx| {
++            let blurred = blurred.clone();
++            cx.subscribe(&input, move |_, event, _| {
++                if matches!(event, InputEvent::Blur) {
++                    blurred.set(true);
++                }
++            })
++        });
++        cx.update(|window, cx| {
++            let viewport = window.viewport_size();
++            let position = gpui::point(viewport.width - px(1.), viewport.height - px(1.));
++            menu.update(cx, |menu, cx| menu.handle_dismiss(&position, window, cx));
++            assert!(!input.focus_handle(cx).is_focused(window));
++        });
++        cx.run_until_parked();
++        assert!(blurred.get());
++    }
++
+     #[test]
+     fn an_item_icon_keeps_the_size_it_was_given() {
+         let given = Icon::new(IconName::Search).with_size(Size::Medium);
+diff --git a/src/native_menu/fallback.rs b/src/native_menu/fallback.rs
+index d41d774..1faff31 100644
+--- a/src/native_menu/fallback.rs
++++ b/src/native_menu/fallback.rs
+@@ -142,10 +142,20 @@ pub(super) fn show(
+     cx: &mut App,
+ ) {
+     let action_context = window.focused(cx);
++    let editor = WindowState::try_update(window, cx, |state, _, _| state.focused_input.clone())
++        .flatten()
++        .and_then(|input| input.as_input().cloned())
++        .filter(|input| {
++            let input = input.read(cx);
++            input.focus_handle(cx).is_focused(window) && input.input_bounds().contains(&position)
++        });
+     let Some(overlay) = WindowState::native_menu_overlay(window, cx) else {
+         return;
+     };
+     overlay.update(cx, |overlay, cx| {
+         overlay.show(items, position, action_context, window, cx);
++        if let Some(active) = &overlay.active {
++            active.menu.update(cx, |menu, _| menu.outside_input = editor);
++        }
+     });
+ }
 diff --git a/src/sheet.rs b/src/sheet.rs
 index 839070b..d3ffcbd 100644
 --- a/src/sheet.rs

@@ -115,17 +115,31 @@ fn expected_release_range(seen: Option<&str>) -> Vec<String> {
     versions.sort_by(|a, b| order(b).cmp(&order(a)));
     versions.into_iter().map(str::to_owned).collect()
 }
+/// Install the real blocking route as the player is built. The native window
+/// completion can arrive after the initial release poll has consumed the news.
+pub(super) fn establish_startup_route(view: &Entity<Player>, w: &mut Window, cx: &mut App) {
+    if std::env::var_os("SINGZ_GPUI_WHATS_NEW_TEST").is_none() {
+        return;
+    }
+    match std::env::var("SINGZ_GPUI_RELEASE_STAGE").as_deref() {
+        Ok("settings") => view.update(cx, |p, cx| p.open_desktop_settings(w, cx)),
+        Ok("models") => view.update(cx, |p, cx| p.open_models(models::Origin::Manual, cx)),
+        Ok("picker") => view.update(cx, |p, cx| p.open_project_picker(cx)),
+        _ => {}
+    }
+}
+
 pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut App) {
     let stage = std::env::var("SINGZ_GPUI_RELEASE_STAGE").unwrap_or_else(|_| "fresh".into());
-    // Establish the real blocking route before yielding to startup polling.
     let setup = handle.update(cx, |_, w, cx| -> anyhow::Result<()> {
+        let p = view.read(cx);
+        anyhow::ensure!(match stage.as_str() {
+            "settings" => p.screen == Screen::Settings,
+            "models" => p.screen == Screen::Models,
+            "picker" => p.project_picker_open,
+            _ => true,
+        }, "Startup did not establish the {stage} route");
         w.resize(size(px(1280.), px(800.)));
-        match stage.as_str() {
-            "settings" => header(&view, w, cx, "settings")?,
-            "models" => view.update(cx, |p, cx| p.open_models(models::Origin::Manual, cx)),
-            "picker" => view.update(cx, |p, cx| p.open_project_picker(cx)),
-            _ => {}
-        }
         Ok(())
     });
     cx.spawn(async move|cx|{

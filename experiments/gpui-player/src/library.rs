@@ -195,20 +195,14 @@ fn catalog_date(date: &str) -> String {
         .split('-')
         .collect::<Vec<_>>();
     if fields.len() == 3 {
-        if let (Ok(month), Ok(day)) = (fields[1].parse::<usize>(), fields[2].parse::<u32>()) {
+        if let (Ok(month), Ok(day)) = (fields[1].parse::<u32>(), fields[2].parse::<u32>()) {
             if (1..=12).contains(&month) && (1..=31).contains(&day) {
-                return format!(
-                    "{} {}",
-                    [
-                        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct",
-                        "Nov", "Dec"
-                    ][month - 1],
-                    day
-                );
+                return crate::dates::short(month, day);
             }
         }
     }
-    date.into()
+    // Review fixtures carry display text rather than a saved timestamp.
+    date.split_once(' ').map_or_else(|| date.into(), |(month, day)| format!("{day} {month}"))
 }
 
 impl EventEmitter<LibraryEvent> for LibraryScreen {}
@@ -475,7 +469,9 @@ impl LibraryScreen {
                 Some(if minutes<1 {t("library.dropScreen.justNow")}else if minutes<60 {tv("library.dropScreen.minAgo", &[("mins",minutes.to_string())])}
                     else { let hours=(minutes as f64/60.).round() as u64;
                         if hours<24 {tv("library.dropScreen.hAgo", &[("h",hours.to_string())])}else{
-                            chrono::DateTime::from_timestamp_millis(time as i64)?.with_timezone(&chrono::Local).format("%b %-d").to_string()
+                            use chrono::Datelike;
+                            let date = chrono::DateTime::from_timestamp_millis(time as i64)?.with_timezone(&chrono::Local);
+                            crate::dates::short(date.month(), date.day())
                         }
                     })
             });
@@ -513,7 +509,7 @@ impl LibraryScreen {
             .into_iter()
             .map(|p| {
                 let stems = project_stem_count(&p.lane_specs);
-                CatalogSong::new(p.name, catalog_date(&p.saved), p.has_lyrics, Some(p.dir), stems)
+                CatalogSong::new(p.name, p.saved, p.has_lyrics, Some(p.dir), stems)
             })
             .collect::<Vec<_>>();
         #[cfg(feature = "ui-tests")]
@@ -724,7 +720,6 @@ impl LibraryScreen {
         } else {
             delete
         };
-        let (month, day) = song.saved.split_once(' ').unwrap_or(("", ""));
         let mut meta = if song.stems > 0 {
             tn("library.dropScreen.stemsCount", song.stems as f64, &[])
         } else {
@@ -734,7 +729,8 @@ impl LibraryScreen {
             meta.push_str(&format!(" · {}", t("library.dropScreen.lyricsBadge")));
         }
         if !song.saved.is_empty() {
-            meta.push_str(&format!(" · {day} {month}"));
+            meta.push_str(" · ");
+            meta.push_str(&catalog_date(&song.saved));
         }
         let song_label=format!("{} · {}",song.title,meta);
         let card=div()

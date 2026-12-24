@@ -41,11 +41,13 @@ and CoreText rasterization and scaling for CSS text.
   src/text_system.rs.
 
 SingZ modifies gpui-component 1.0.0. The changes in gpui-component.patch add
-an application-wide default input context menu and an override for the generic
+an application-wide default input context menu, end an input's edit when a click
+outside dismisses its drawn context menu, and add an override for the generic
 client frame's shadow and border sizes.
 
   Added: APP_FRAME.md.
-  Modified: src/input/input.rs, src/lib.rs, src/sheet.rs, src/window_border.rs.
+  Modified: src/input/input.rs, src/lib.rs, src/menu/popup_menu.rs,
+  src/native_menu/fallback.rs, src/sheet.rs, src/window_border.rs.
 
 SingZ modifies gpui_platform_linux 0.3.0. The changes in
 gpui_platform_linux.patch add offscreen capture of X11 and Wayland windows for

@@ -766,6 +766,11 @@ impl Player {
         cx.notify();
     }
 
+    #[cfg(feature = "ui-tests")]
+    pub(crate) fn open_voice_settings_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_voice_settings(window, cx);
+    }
+
     /// Called by the player root after it has moved focus for an overlay: hands focus to the dialog once.
     pub(crate) fn serve_voice_settings_focus(&mut self, topmost_is_dialog: bool, w: &mut Window, cx: &mut Context<Self>) {
         let strip = &mut self.voice_takes.strip;

@@ -167,12 +167,14 @@ with tempfile.TemporaryDirectory(prefix='singz-locale-ui-') as temporary:
     project = root/'library'/'Locale song fixture'
     audio(project/'stems/vocals.wav', 220)
     audio(project/'stems/bass.wav', 110)
-    original = {'version': 2, 'name': 'Locale song fixture', 'foreign': {'preserve': 17},
+    original = {'version': 2, 'name': 'Locale song fixture', 'savedAt': '2026-01-03T05:07:00Z',
+        'foreign': {'preserve': 17},
         'settings': {'tempo': 1, 'transpose': -2, 'masterVolume': .61, 'loop': False,
             'tracks': {'vocals': {'volume': .37, 'muted': False, 'solo': False},
                        'bass': {'volume': .7, 'muted': True, 'solo': False}},
             'beat': {'beats': [i*.5 for i in range(240)], 'bpm': 120, 'beatsPerBar': 4,
                 'downbeat': 0, 'downbeats': list(range(0, 240, 4)), 'autoDownbeats': list(range(0, 240, 4)), 'source': 'auto', 'detVersion': 23},
+            'key': {'pc': 10, 'minor': True, 'detVersion': 2},
             'melody': {'detVersion': 4, 'hopSec': .01, 'f0': ' '.join(['2400']*12000)},
             'metronome': {'click': False, 'countInBars': 0, 'volume': .3, 'accent': True, 'grid': False}}}
     (project/'project.json').write_text(json.dumps(original))
@@ -204,13 +206,14 @@ with tempfile.TemporaryDirectory(prefix='singz-locale-ui-') as temporary:
         repository/'src/renderer/src/components/Flags.tsx', repository/'src/shared/i18n/rules.ts',
         uikit/'src/primitives/LanguageSwitcher.tsx', uikit/'src/styles/primitives.css',
         uikit/'gpui/src/language_controls.rs', repository/'experiments/gpui-player/src/language_menu.rs',
+        repository/'experiments/gpui-player/src/header.rs', repository/'experiments/gpui-player/src/pitch_strip.rs',
         repository/'experiments/gpui-player/src/i18n.rs', repository/'experiments/gpui-player/src/locale_service.rs']
     font_root = uikit/'gpui/assets/fonts'
     (out/'fixture.json').write_text(json.dumps({'appSha256': sha(app), 'helperSha256': sha(helper),
         'sourceFiles': {str(path): sha(path) for path in sources},
         'fontFiles': {str(path.relative_to(font_root)): sha(path) for path in font_root.rglob('*') if path.is_file()},
         'languages': LANGUAGES, 'project': original, 'files': initial,
-        'viewports': [[1280,800],[1060,640]], 'scale': 2, 'hidden': True, 'muted': True, 'noNode': True,
+        'viewports': [[1280,800],[1060,640],[1240,820]], 'scale': 2, 'hidden': True, 'muted': True, 'noNode': True,
         'visualParity': 'unqualified native candidates; source menu cap adapted for short viewport'}, indent=2))
     for stage in ('exercise', 'restart'):
         launch({**environment, 'SINGZ_GPUI_LOCALE_TEST': str(out/stage), 'SINGZ_GPUI_LOCALE_STAGE': stage,
@@ -226,6 +229,18 @@ with tempfile.TemporaryDirectory(prefix='singz-locale-ui-') as temporary:
         assert saved['language'] == 'ja' and saved['foreign'] == {'preserve': 23}, saved
         (out/stage/'persisted-preference.json').write_text(json.dumps(saved, indent=2))
         if stage == 'exercise':
+            from PIL import Image
+            for language, _ in LANGUAGES:
+                name = f'player-1240-{language}'
+                data = capture(out/stage, name, (1240, 820))
+                assert data['locale']['language'] == language, name
+                assert data['pitchBounds'] is not None, name
+                if language in ('es-419', 'ru', 'pt-BR', 'en'):
+                    with Image.open(out/stage/f'{name}.png') as screenshot:
+                        scale = data['scale']
+                        pitch = tuple(round(v * scale) for v in data['pitchBounds'])
+                        screenshot.crop((0, 0, screenshot.width, round(52 * scale))).save(out/f'header-1240-{language}.png')
+                        screenshot.crop(pitch).save(out/f'pitch-1240-{language}.png')
             # Strings on the minimum-width routes come from the dictionaries, translated in
             # every locale: no English literal left in the layout code, and no locale that
             # copies the English value.
@@ -368,7 +383,7 @@ with tempfile.TemporaryDirectory(prefix='singz-locale-ui-') as temporary:
             assert held['localePending'] and held['locale']['locale'] == 'en'
             assert not final['localePending'] and final['locale']['locale'] == 'ja'
             assert final['localeSequence'] == held['localeSequence']+3
-    (out/'result.json').write_text(json.dumps({'stages': 2, 'sizes': 2, 'actualChoicesPerSize': len(LANGUAGES),
+    (out/'result.json').write_text(json.dumps({'stages': 2, 'sizes': 3, 'actualChoicesPerSize': len(LANGUAGES),
         'nativePlaybackContinuity': 'locale changes before intentional Training navigation',
         'searchDraftPreserved': True, 'tourAndReleaseCopy': ['en','ru'],
         'latestRapidPickDurableJa': True, 'persistedJaRestoredWhileHidden': True,

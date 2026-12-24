@@ -97,7 +97,7 @@ export const training: Translation<typeof en> = {
   "training.progress.recent.landed": "{landed} จาก {attempts} ที่ถูกลงทุ่ง",
   "training.metric.voiceDetected": "เสียงถูกตรวจพบ",
   "training.metric.pitchHeldSteady": "ปิชคงคง",
-  "training.metric.close": "ปิด",
+  "training.metric.close": "ใกล้",
   "training.metric.averageError": "ความผิดพลาดเฉลี่ย · ในเป้าหมายหรือใกล้",
   "training.tendency.notEnough": "ยังไม่มีข้อมูลที่พอ",
   "training.tendency.centered": "สะดวกกันโดยรวม",

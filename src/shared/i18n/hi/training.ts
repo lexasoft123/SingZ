@@ -97,7 +97,7 @@ export const training: Translation<typeof en> = {
   "training.progress.recent.landed": "{landed} {attempts} उतारे",
   "training.metric.voiceDetected": "आवाज का पता लगाया गया",
   "training.metric.pitchHeldSteady": "पिच स्थिर रखा",
-  "training.metric.close": "बंद करें",
+  "training.metric.close": "निकट",
   "training.metric.averageError": "लक्ष्य या निकटता पर औसत त्रुटि",
   "training.tendency.notEnough": "अभी तक पर्याप्त पिच डेटा नहीं है",
   "training.tendency.centered": "समग्र रूप से संगत",

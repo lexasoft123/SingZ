@@ -97,7 +97,7 @@ export const training: Translation<typeof en> = {
   "training.progress.recent.landed": "{landed} sa {attempts} na naka-land",
   "training.metric.voiceDetected": "Natuklasan ang boses",
   "training.metric.pitchHeldSteady": "Ang pitch ay tinatagal na matatag",
-  "training.metric.close": "Isara",
+  "training.metric.close": "Malapit",
   "training.metric.averageError": "Katumbas na pagkakamali · sa target o malapit",
   "training.tendency.notEnough": "Hindi pa sapat ang mga data ng pitch",
   "training.tendency.centered": "Sa pangkalahatan",

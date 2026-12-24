@@ -97,7 +97,7 @@ export const training: Translation<typeof en> = {
   "training.progress.recent.landed": "{landed} {attempts} の上陸",
   "training.metric.voiceDetected": "声検出",
   "training.metric.pitchHeldSteady": "音程は安定した",
-  "training.metric.close": "閉じる",
+  "training.metric.close": "接近",
   "training.metric.averageError": "目標または接近上の平均エラー",
   "training.tendency.notEnough": "まだピッチデータ不足",
   "training.tendency.centered": "整体調調",

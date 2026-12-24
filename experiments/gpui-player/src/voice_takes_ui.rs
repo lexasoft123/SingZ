@@ -102,7 +102,7 @@ pub(super) struct Takes {
     conformer: Option<Conformer>,
     peaks: Arc<Vec<f32>>,
     drag: Option<(String, Pixels, f64)>,
-    lane_width: Rc<Cell<Pixels>>,
+    pub(super) clip_bounds: Rc<Cell<Bounds<Pixels>>>,
     error: Option<&'static str>,
 }
 
@@ -136,7 +136,7 @@ impl Takes {
             conformer: None,
             peaks: Arc::default(),
             drag: None,
-            lane_width: Rc::new(Cell::new(px(0.))),
+            clip_bounds: Default::default(),
             error: None,
         }
     }
@@ -330,7 +330,7 @@ impl Player {
         let Some((id, origin, start)) = self.voice_takes.drag.take() else {
             return;
         };
-        let width = f64::from(f32::from(self.voice_takes.lane_width.get()));
+        let width = f64::from(f32::from(self.voice_takes.clip_bounds.get().size.width));
         let dx = f64::from(f32::from(x - origin));
         if dx.abs() >= 3. && width > 0. && self.voice_takes.selected.as_ref() == Some(&id) {
             let span = self.duration * f64::from(self.view_end - self.view_start);
@@ -521,7 +521,7 @@ impl Player {
                     ),
             );
         }
-        let width = takes.lane_width.clone();
+        let clip_bounds = takes.clip_bounds.clone();
         // What needs attention first: the failure, the microphone, the monitor's warning.
         let attention = self.voice_status(cx).map(|line| self.voice_status_row(line, cx));
         let lane_line = takes.error.is_none()
@@ -542,21 +542,6 @@ impl Player {
             .child(header.px(px(12.)))
             .children(attention)
             .children(lane_line)
-            .when_some(takes.recording_at, |d, start| {
-                let tip = i18n::t("player.voice.clipRecording");
-                d.child(
-                    div()
-                        .id("take-recording")
-                        .px(px(12.))
-                        .text_size(px(11.))
-                        .text_color(rgb(TAKE_COLORS[3]))
-                        .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
-                        .child(i18n::tv(
-                            "player.voice.recordingInfo",
-                            &[("time", clock((self.playhead.position() - start).max(0.)))],
-                        )),
-                )
-            })
             .child(
                 div()
                     .id("take-clips")
@@ -576,12 +561,29 @@ impl Player {
                     }))
                     .child(
                         canvas(
-                            move |bounds, _, _| width.set(bounds.size.width),
+                            move |bounds, _, _| clip_bounds.set(bounds),
                             |_, _, _, _| {},
                         )
                         .absolute()
                         .inset_0(),
                     )
+                    .when_some(takes.recording_at, |lane, start| {
+                        let tip = i18n::t("player.voice.clipRecording");
+                        lane.child(
+                            div()
+                                .id("take-recording")
+                                .ml(px(-timeline_host::LANE_CONTROLS_WIDTH))
+                                .mb(px(2.))
+                                .px(px(12.))
+                                .text_size(px(11.))
+                                .text_color(rgb(TAKE_COLORS[3]))
+                                .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
+                                .child(i18n::tv(
+                                    "player.voice.recordingInfo",
+                                    &[("time", clock((self.playhead.position() - start).max(0.)))],
+                                )),
+                        )
+                    })
                     .children(
                         takes
                             .library
@@ -733,7 +735,7 @@ impl Player {
         hint_parts.push(i18n::t("player.voice.clipHint"));
         let hint = hint_parts.join(" · ");
         let drag_shown = takes.drag.as_ref().filter(|(id, ..)| *id == take.take_id).and_then(|(_, origin, from)| {
-            let width = f64::from(f32::from(takes.lane_width.get()));
+            let width = f64::from(f32::from(takes.clip_bounds.get().size.width));
             let dx = f64::from(f32::from(takes.drag_now - *origin));
             (dx.abs() >= 3. && width > 0.).then(|| {
                 let span = self.duration * f64::from(self.view_end - self.view_start);

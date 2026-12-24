@@ -158,7 +158,11 @@ impl Transport {
             _ => {}
         });
         let handle = bpm_input.read(cx).focus_handle(cx);
-        let focus_subscription = cx.on_focus_out(&handle, w, |s, _, _, cx| s.finish_bpm_blur(cx));
+        let focus_subscription = cx.on_focus_out(&handle, w, |s, _, window, cx| {
+            if !crate::text_context_menu::owns_edit_focus(s.bpm_input.read(cx), window, cx) {
+                s.finish_bpm_blur(cx);
+            }
+        });
         Self {
             guides: Default::default(),
             met_enabled: false,

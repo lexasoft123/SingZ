@@ -77,11 +77,7 @@ impl TrainingScreen {
                     );
                     let key = key.trim_end_matches(|c: char| c.is_ascii_digit());
                     let date = chrono::DateTime::from_timestamp_millis(r.completed_at as i64)
-                        .map(|d| {
-                            d.with_timezone(&chrono::Local)
-                                .format("%-m/%-d/%Y")
-                                .to_string()
-                        })
+                        .map(|d| crate::dates::numeric(d.with_timezone(&chrono::Local)))
                         .unwrap_or_else(|| "—".into());
                     let exercise = format!(
                         "{} · {}",

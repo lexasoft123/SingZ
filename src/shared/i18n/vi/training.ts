@@ -97,7 +97,7 @@ export const training: Translation<typeof en> = {
   "training.progress.recent.landed": "{landed} trong số {attempts} người hạ cánh",
   "training.metric.voiceDetected": "Tiếng nói được phát hiện",
   "training.metric.pitchHeldSteady": "Đánh bóng được giữ vững",
-  "training.metric.close": "Đóng",
+  "training.metric.close": "Gần",
   "training.metric.averageError": "Phản ứng lỗi trung bình · trên mục tiêu hoặc gần",
   "training.tendency.notEnough": "Không đủ dữ liệu phát sóng",
   "training.tendency.centered": "Nhạc hợp chung",

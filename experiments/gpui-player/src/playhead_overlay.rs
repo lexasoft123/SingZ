@@ -1,7 +1,7 @@
 //! Painted playhead: core line, soft glow and antialiased cap.
 //!
 //! The glow and the cap are rasterised once per scale factor into two cached
-//! textures, so a playback frame paints three primitives and allocates nothing.
+//! textures, so painting the line and cap allocates nothing.
 //! The line and the waveform's played edge share one device-pixel coordinate
 //! (`snap_device`), so they never detach from each other.
 use gpui_kit::*;
@@ -90,7 +90,12 @@ fn refresh_assets(slot: &mut Option<Assets>, dpr: f32) -> Option<[Arc<RenderImag
 
 /// Paint at `fraction` (0..1) of `bounds`' width. No allocation after the
 /// first paint at a given scale factor.
-pub(crate) fn paint(window: &mut Window, bounds: Bounds<Pixels>, fraction: f64) {
+pub(crate) fn paint(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    fraction: f64,
+    voice: Option<(Pixels, Bounds<Pixels>)>,
+) {
     let dpr = window.scale_factor();
     let x = snap_device(f32::from(bounds.left()) + (fraction * f64::from(f32::from(bounds.size.width))) as f32, dpr);
     let (glow, cap, released) = ASSETS.with_borrow_mut(|slot| {
@@ -102,15 +107,27 @@ pub(crate) fn paint(window: &mut Window, bounds: Bounds<Pixels>, fraction: f64) 
     for image in released.into_iter().flatten() {
         let _ = window.drop_image(image);
     }
-    let glow_bounds = Bounds::new(
-        point(px(x + 0.5 - GLOW_REACH as f32 - 0.5), bounds.top()),
-        size(px((GLOW_REACH * 2 + 1) as f32), bounds.size.height),
-    );
-    let _ = window.paint_image(glow_bounds, glow_bounds, Corners::default(), glow, 0, false);
-    window.paint_quad(fill(
-        Bounds::new(point(px(x), bounds.top()), size(px(1.), bounds.size.height)),
-        rgba(0xfff4e0d9),
-    ));
+    let paint_line = |window: &mut Window, top, bottom| {
+        if bottom > top {
+            let glow_bounds = Bounds::new(
+                point(px(x - GLOW_REACH as f32), top),
+                size(px((GLOW_REACH * 2 + 1) as f32), bottom - top),
+            );
+            let _ = window.paint_image(glow_bounds, glow_bounds, Corners::default(), glow.clone(), 0, false);
+            window.paint_quad(fill(
+                Bounds::new(point(px(x), top), size(px(1.), bottom - top)),
+                rgba(0xfff4e0d9),
+            ));
+        }
+    };
+    if let Some((voice_top, clip)) = voice {
+        paint_line(window, bounds.top(), voice_top.min(bounds.bottom()));
+        if clip.size.height > px(0.) {
+            paint_line(window, clip.top().max(bounds.top()), clip.bottom().min(bounds.bottom()));
+        }
+    } else {
+        paint_line(window, bounds.top(), bounds.bottom());
+    }
     let cap_bounds = Bounds::new(point(px(x + 0.5 - CAP_W / 2.), bounds.top()), size(px(CAP_W), px(CAP_H)));
     let _ = window.paint_image(cap_bounds, cap_bounds, Corners::default(), cap, 0, false);
 }

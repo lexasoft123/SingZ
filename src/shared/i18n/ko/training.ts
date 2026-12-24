@@ -97,7 +97,7 @@ export const training: Translation<typeof en> = {
   "training.progress.recent.landed": "{landed} {attempts}에 착륙",
   "training.metric.voiceDetected": "음성 감지",
   "training.metric.pitchHeldSteady": "투기 안정",
-  "training.metric.close": "닫기",
+  "training.metric.close": "가까운 곳에",
   "training.metric.averageError": "평균 오류 · 목표 또는 종료",
   "training.tendency.notEnough": "아직 피치 데이터가 충분하지 않습니다",
   "training.tendency.centered": "전체적으로 조율",

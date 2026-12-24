@@ -12,6 +12,8 @@ fn state(view:&Entity<Player>,w:&Window,cx:&App)->serde_json::Value {
  let library = &p.library.read(cx).guides;
  let library_actions = ["browse", "downloads"].map(|id| library.get(id).map(|bounds|
     [bounds.left(), bounds.top(), bounds.right(), bounds.bottom()].map(f32::from)));
+ let pitch_bounds = p.pitch_strip.read(cx).info_layout_bounds().filter(|_| p.karaoke && p.screen == Screen::Player)
+     .map(|b| [b.left(), b.top(), b.right(), b.bottom()].map(f32::from));
  serde_json::json!({"locale":p.language_state,"localePending":service.pending,"localeSequence":service.sequence,"localeError":service.error,
   "menu":p.language_menu.read(cx).state(w,cx),"search":p.library.read(cx).review_snapshot()["query"],"libraryActions":library_actions,
   "carry":p.carry_popover.read(cx).state(w,cx),"metronomeCaption":p.metronome_ui.read(cx).caption(),
@@ -21,12 +23,37 @@ fn state(view:&Entity<Player>,w:&Window,cx:&App)->serde_json::Value {
   "gain":p.gain.as_slice(),"muted":p.muted.as_slice(),"solo":p.solo.as_slice(),"tempo":p.tempo,"transpose":p.transpose,"master":p.master_volume,
   "native":p.last_playback_status.as_ref().map(|s|serde_json::json!({"graph":s.graph_generation,"playing":s.playing,"position":s.position,"rate":s.rate,"lanes":s.observed_lanes})),
   "header":p.header.read(cx).pill_fit(w),"titleEditor":p.header.read(cx).guides.get("title-editor").map(|b|f32::from(b.size.width)),"notice":p.notice,"viewport":[f32::from(w.viewport_size().width),f32::from(w.viewport_size().height)],"scale":w.scale_factor(),"hidden":!w.is_visible()&&!w.is_window_active(),
-  "sourceAuthority":"LanguageSwitcher.tsx/Flags.tsx current source; native candidate only","liveFps":"unmeasured"})
+  "pitchBounds":pitch_bounds,"sourceAuthority":"LanguageSwitcher.tsx/Flags.tsx current source; native candidate only","liveFps":"unmeasured"})
 }
 fn shot(view:&Entity<Player>,w:&mut Window,cx:&mut App,out:&Path,name:&str)->anyhow::Result<()> {
  draw(w,cx);anyhow::ensure!(!w.is_visible()&&!w.is_window_active(),"Locale UI activated window");
  w.render_to_image()?.save(out.join(format!("{name}.png")))?;
  std::fs::write(out.join(format!("{name}.json")),serde_json::to_vec_pretty(&state(view,w,cx))?)?;Ok(())
+}
+fn header_fit(view: &Entity<Player>, w: &Window, cx: &App) -> anyhow::Result<()> {
+    let header = view.read(cx).header.read(cx);
+    anyhow::ensure!(header.engine_checking() && header.voice_monitor_chip()["delay"].is_string(),
+        "Expected the checking engine and voice monitor delay");
+    let mut placed = Vec::new();
+    for id in ["version", "songs", "training", "catalog", "downloads", "rename", "voice-monitor",
+        "save", "projects", "log", "engine", "language", "help", "settings"] {
+        let b = if id == "rename" { header.rename_bounds.get() } else { header.guides.get(id) }
+            .ok_or_else(|| anyhow::anyhow!("Header {id} missing"))?;
+        anyhow::ensure!(b.left() >= px(0.) && b.right() <= w.viewport_size().width + px(0.5)
+            && b.top() >= px(0.) && b.bottom() <= px(52.) && b.size.width > px(0.),
+            "Header {id} outside 1240px viewport in {}: {b:?}", crate::i18n::current().as_str());
+        placed.push((id, b));
+    }
+    for pair in placed.windows(2) {
+        let [(first, a), (second, b)] = pair else { unreachable!() };
+        anyhow::ensure!(a.right() <= b.left() + px(0.5), "Header {first} overlaps {second}: {a:?} {b:?}");
+    }
+    for pill in header.pill_fit(w).as_array().unwrap() {
+        anyhow::ensure!(pill["ellipsis"] == false
+            && pill["actual"].as_f64().unwrap() >= pill["needed"].as_f64().unwrap() - 0.5,
+            "Header pill narrower than its label: {pill}");
+    }
+    Ok(())
 }
 fn focus_target(view:&Entity<Player>,w:&mut Window,cx:&mut App,index:usize)->anyhow::Result<()> {
  key(w,cx,"home");for _ in 0..index {key(w,cx,"down");}draw(w,cx);
@@ -61,8 +88,8 @@ pub fn run(handle:AnyWindowHandle,view:Entity<Player>,out:PathBuf,cx:&mut App){l
   if stage=="restart" {settled!(Language::Locale(Locale::Ja));}
   handle.update(cx,|_,_,cx|view.update(cx,|p,cx|p.open_project(project.clone(),cx)))?;
   wait!(p,w,app=>!p.loading&&p.project.as_ref().is_some_and(|p|p.dir==project)&&p.duration>60.);
-  // Opening analyses the song and legitimately auto-saves it. Wait for that save to
-  // finish, then record the project exactly as it is: from here on, choosing a
+  // Opening may legitimately auto-save analysis. Let any save finish,
+  // then record the project exactly as it is: from here on, choosing a
   // language must not rewrite a single file (compared by the Python runner).
   wait!(p,w,app=>!p.saving&&!p.beat_auto_save&&!p.source_working&&p.source_job.is_none()&&std::fs::read_to_string(project.join("project.json")).is_ok_and(|t|t.contains("\"savedAt\"")));
   fn copy_tree(from:&Path,to:&Path)->std::io::Result<()>{std::fs::create_dir_all(to)?;for entry in std::fs::read_dir(from)?{let entry=entry?;let target=to.join(entry.file_name());if entry.file_type()?.is_dir(){copy_tree(&entry.path(),&target)?;}else{std::fs::copy(entry.path(),&target)?;}}Ok(())}
@@ -82,6 +109,53 @@ pub fn run(handle:AnyWindowHandle,view:Entity<Player>,out:PathBuf,cx:&mut App){l
    if before.1 {anyhow::ensure!(now.2>=before.2-0.05,"Playing position moved backwards across a language change: {before:?} {now:?}");}
    else {anyhow::ensure!((now.2-before.2).abs()<0.05,"Paused position moved across a language change: {before:?} {now:?}");}
    anyhow::ensure!((p.native_epoch,p.gain,p.muted,p.solo,p.master_volume,p.transpose,p.tempo,p.playhead.loop_range(),p.project.as_ref().and_then(|p|p.selection),p.last_playback_status.as_ref().unwrap().graph_generation)==baseline,"Locale selection rebuilt native graph or changed mix/transport");Ok(())})??;}};}
+  if stage == "exercise" {
+   handle.update(cx, |_, w, _| w.resize(size(px(1240.), px(820.))))?;
+   wait!(p,w,app=>w.viewport_size()==size(px(1240.),px(820.)));
+   // Mount the pitch panel without invoking Karaoke's intentional guide mute.
+   let previous_karaoke = handle.update(cx, |_, _, cx| view.update(cx, |p, cx| {
+       let previous = std::mem::replace(&mut p.karaoke, true);
+       cx.notify();
+       previous
+   }))?;
+   wait!(p,w,app=>p.karaoke);
+   for language in std::iter::once(Language::Locale(Locale::Es419))
+       .chain(Language::ALL.into_iter().filter(|l| *l != Language::Locale(Locale::Es419))) {
+    choose!(language, "enter");
+    handle.update(cx, |_, w, cx| -> anyhow::Result<()> {
+        let p = view.read(cx);
+        let header = p.header.clone();
+        let settings = p.settings.clone();
+        settings.update(cx, |s, cx| s.set_voice_fixture(Some(true), None, cx));
+        header.update(cx, |h, cx| h.set_engine_checking(cx));
+        draw(w, cx);
+        header_fit(&view, w, cx)?;
+        view.read(cx).pitch_strip.read(cx).check_info_layout(w)?;
+        shot(&view, w, cx, &out, &format!("player-1240-{}", language.as_str()))?;
+        settings.update(cx, |s, cx| s.set_voice_fixture(None, None, cx));
+        draw(w, cx);
+        anyhow::ensure!(header.read(cx).voice_monitor_chip()["visible"] == false, "Voice chip still shown");
+        let pencil = header.read(cx).rename_bounds.get().ok_or_else(|| anyhow::anyhow!("Title pencil missing"))?;
+        click(w, cx, pencil.center());
+        draw(w, cx);
+        let width = header.read(cx).guides.get("title-editor")
+            .filter(|_| header.read(cx).is_editing()).map(|b| b.size.width);
+        anyhow::ensure!(width.is_some_and(|width| width >= px(96.)),
+            "Title editor at 1240px in {}: {width:?}", language.as_str());
+        key(w, cx, "escape");
+        Ok(())
+    })??;
+   }
+   handle.update(cx, |_, _, cx| view.update(cx, |p, cx| {
+       p.karaoke = previous_karaoke;
+       if let Some(status) = &p.engine_status {
+           let command = status.command.clone().map(|command| (command, status.description_key));
+           p.header.update(cx, |h, cx| h.set_engine_status(status.ok, command, cx));
+       }
+       cx.notify();
+   }))?;
+   audio_unchanged!();
+  }
   for (width,height) in [(1280.,800.),(1060.,640.)] {
    handle.update(cx,|_,w,_|w.resize(size(px(width),px(height))))?;wait!(p,w,app=>w.viewport_size()==size(px(width),px(height)));
    let suffix=width as u32;
@@ -250,7 +324,7 @@ pub fn run(handle:AnyWindowHandle,view:Entity<Player>,out:PathBuf,cx:&mut App){l
    drop(lease);settled!(Language::Locale(Locale::Ja));
    handle.update(cx,|_,w,cx|->anyhow::Result<()>{anyhow::ensure!(view.read(cx).locale_service.snapshot().sequence==sequence+3,"Latest actual preference admission did not win");shot(&view,w,cx,&out,"rapid-final-ja")})??;
   }
-  std::fs::write(out.join("result.json"),serde_json::to_vec_pretty(&serde_json::json!({"stage":stage,"sizes":2,"actualAll14Choices":stage=="exercise","nativePlaybackPreserved":true,"actualInputDraftPreserved":stage=="exercise","keyboardOutsideResize":stage=="exercise","actualRapidPicks":stage=="exercise","persistedRestartJa":stage=="restart","hidden":true,"visualParity":"unqualified native candidate","liveFps":"unmeasured"}))?)?;Ok(())
+  std::fs::write(out.join("result.json"),serde_json::to_vec_pretty(&serde_json::json!({"stage":stage,"sizes":if stage=="exercise" {3} else {2},"actualAll14Choices":stage=="exercise","nativePlaybackPreserved":true,"actualInputDraftPreserved":stage=="exercise","keyboardOutsideResize":stage=="exercise","actualRapidPicks":stage=="exercise","persistedRestartJa":stage=="restart","hidden":true,"visualParity":"unqualified native candidate","liveFps":"unmeasured"}))?)?;Ok(())
  }.await;
  if let Err(error)=result {let _=std::fs::write(out.join("failure.txt"),format!("{error:#}"));let _=handle.update(cx,|_,w,cx|shot(&view,w,cx,&out,"failure"));eprintln!("LOCALE_UI failed: {error:#}");}
  let _=cx.update(|cx|{cx.write_to_clipboard(clipboard.unwrap_or(ClipboardItem{entries:vec![]}));cx.quit();});

@@ -246,6 +246,18 @@ impl Header {
     pub fn set_engine(&mut self, ready: bool, cx: &mut Context<Self>) {
         self.set_engine_status(ready, None, cx);
     }
+    #[cfg(feature = "ui-tests")]
+    pub fn set_engine_checking(&mut self, cx: &mut Context<Self>) {
+        self.engine_ready = false;
+        self.engine_checked = false;
+        self.engine_command = None;
+        cx.notify();
+    }
+
+    #[cfg(feature = "ui-tests")]
+    pub fn engine_checking(&self) -> bool {
+        !self.engine_checked && !self.engine_ready
+    }
 
     pub fn set_project_status(&mut self, saved_project: bool, dirty: bool, epoch: u64, cx: &mut Context<Self>) {
         if self.saved_project != saved_project || self.dirty != dirty || self.project_epoch != epoch {
@@ -355,7 +367,7 @@ impl Header {
         }
     }
 
-    fn downloads_button(&self, compact: bool, tight: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn downloads_button(&self, icon_only: bool, compact_badge: bool, tight: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         use crate::downloads_view::Badge;
         let label = t(if self.downloads == Badge::Idle { "app.titlebar.getSongs" } else { "app.titlebar.downloads" });
         let title = self.downloads.text();
@@ -373,9 +385,9 @@ impl Header {
             .relative().gap_1().overflow_hidden()
             .when(tight, |button| button.px(px(5.)))
             .child(svg().path("header-downloads").size(px(12.)).text_color(rgb(TEXT)))
-            .when(!compact, |button| button.child(label))
+            .when(!icon_only, |button| button.child(label))
             .when_some(detail, |button, detail| {
-                if compact {
+                if compact_badge {
                     button.child(div().absolute().top(px(3.)).right(px(3.)).size(px(5.)).rounded_full().bg(rgb(ACCENT)))
                 } else {
                     button.child(singz_uikit::badge(detail, true))
@@ -434,9 +446,12 @@ impl Header {
                     underline: None,
                     strikethrough: None,
                 };
-                // The pill's label is a tracked label (0.01 em after every character).
-                let text = f32::from(window.text_system().shape_line(label.clone(), px(12.), &[run], None).width)
-                    + 0.12 * label.chars().count() as f32;
+                // TrackedText spaces shaped clusters. Multiple characters can
+                // form one cluster, for example a Devanagari letter and matra.
+                let line = window.text_system().shape_line(label.clone(), px(12.), &[run], None);
+                let clusters: std::collections::BTreeSet<_> = line.runs.iter()
+                    .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.index)).collect();
+                let text = f32::from(line.width) + 0.12 * clusters.len() as f32;
                 // Include the configured padding and a 1 px border on each side.
                 let padding = Self::right_pill_padding(id, window.viewport_size().width <= px(1000.));
                 let needed = text + 2. * (padding + 1.);
@@ -506,15 +521,8 @@ impl Header {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let label: SharedString = label.into();
-        // App.tsx's `.header-right > .pill` ellipsizes below 1100 px, but only once the
-        // song title (flex 1 1 0, min-width 0) has given up all its width. The title slot
-        // here does the same, and at 1060 px every locale leaves the title editor its
-        // 96 px floor (the locale driver asserts both), so a pill never has to shrink.
-        // An ellipsizing pill is worse
-        // than none: the tracked label's measured width is quantized down to 1/64 px in
-        // layout, which is smaller than the shaped width it compares against when it
-        // paints, so a pill with room to spare painted "Saved ..." and "Regist...".
-        // Keep the text labels intact in the title bar at the 940 px minimum.
+        // Only the engine status text may ellipsize. Keep the other pills'
+        // translated labels intact down to the 940 px minimum.
         #[allow(unused_mut)]
         let mut pill = self.button(id, label.clone(), action, cx)
             .text_center().px(px(Self::right_pill_padding(id, tight)));
@@ -621,8 +629,16 @@ impl Render for Header {
                 1100.
             });
         let tight = window.viewport_size().width <= px(1000.);
+        let compact_song = self.loaded && window.viewport_size().width <= px(1320.);
+        let icon_only = compact || compact_song;
+        let compact_badge = if self.loaded { window.viewport_size().width <= px(1100.) } else { compact };
         let catalog = self.catalog;
         let engine_ready = crate::integration::fixture_mode() || self.engine_ready;
+        let show_engine_label = if engine_ready {
+            !(compact_song || compact || tight)
+        } else {
+            !compact || self.loaded
+        };
         let engine_label = t(if engine_ready {
             "app.engine.ready"
         } else if self.engine_checked {
@@ -736,19 +752,23 @@ impl Render for Header {
                                 0.75
                             }),
                         ))
-                        .when(!compact, |s| {
+                        .when(!icon_only, |s| {
                             s.child(singz_uikit::tracked_label(t("app.titlebar.catalog"), 0.01))
                         }),
                 )
             })
             .when(crate::downloads_view::show_entries(), |d| {
-                d.child(self.downloads_button(compact, tight, cx))
+                d.child(self.downloads_button(icon_only, compact_badge, tight, cx))
             })
             .when(self.loaded, |d| {
                 d.child(
                     div()
                         .flex_1()
                         .min_w_0()
+                        // Keep room for the pencil and its gap when the title
+                        // has yielded its space to the checking engine chip.
+                        .when(!self.editing && self.rename_enabled, |title| title.min_w(px(26.)))
+                        .when(self.editing && self.voice_monitor.is_none(), |title| title.min_w(px(96.)))
                         .overflow_hidden()
                         .flex()
                         .items_center()
@@ -801,7 +821,7 @@ impl Render for Header {
                     .items_center()
                     .gap(px(if tight { 3. } else if compact { 6. } else { 10. }))
                     .flex_shrink_0()
-                    .when(compact, |right| right.min_w_0().flex_shrink_1())
+                    .when(show_engine_label || compact, |right| right.min_w_0().flex_shrink_1())
                     .when(
                         crate::integration::fixture_mode() || self.review_fixture,
                         |right| {
@@ -925,7 +945,9 @@ impl Render for Header {
                         status_chip("header-engine", "")
                             .aria_label(engine_label.clone())
                             .when(true, |d| self.guides.track_box(d,"engine",[1.;4]))
-                            .when(compact, |chip| chip.min_w_0().flex_shrink_1())
+                            .flex_none()
+                            // 7 px dot and gap, 11 px padding and 1 px border on each side.
+                            .when(show_engine_label, |chip| chip.min_w(px(38.)).flex_shrink_1())
                             .when_some(self.engine_command.as_ref().filter(|_| self.engine_ready), |chip, (command, key)| {
                                 let command = key.map_or_else(|| command.clone(), crate::i18n::t);
                                 with_tooltip(chip, crate::i18n::tv("app.engine.manageTitle", &[("command", command)]))
@@ -944,12 +966,12 @@ impl Render for Header {
                                         },
                                     ),
                             )
-                            .when(!compact, |d| {
+                            .when(show_engine_label, |d| {
                                 d.child(
-                                    div().child(singz_uikit::tracked_label(
-                                            engine_label,
-                                            0.02,
-                                        )),
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .child(singz_uikit::tracked_label(engine_label, 0.02)),
                                 )
                             })
                             .when(true,|d|self.action_control("header-engine",d,HeaderEvent::Engine,cx)),

@@ -14,7 +14,7 @@ fn session_label(session: &diagnostics::Session) -> String {
     let when = Local
         .timestamp_millis_opt(session.started_at)
         .single()
-        .map(|d| d.format("%b %-d, %Y, %-I:%M %p").to_string())
+        .map(crate::dates::medium_with_time)
         .unwrap_or_default();
     let kb = ((session.bytes.saturating_add(512)) / 1024).max(1);
     format!(

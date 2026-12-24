@@ -111,6 +111,17 @@ const VOICE_FIT_IDS: [&str; 18] = ["settings-buffer-size", "settings-buffer-hint
 /// Fixture device rows. An empty first entry is the localized default row
 /// (`options` fills it from the dictionary); the rest are device names, data.
 const OUTPUTS: &[&str] = &["", "MacBook Pro speakers", "Studio interface"];
+fn input_channel_label(channel: usize) -> String {
+    // The Settings selector already displays the device separately. All
+    // shipped versions of the strip's label put its name after " · ".
+    let mut label = crate::i18n::tv("player.voice.inputChannel", &[
+        ("n", channel.to_string()), ("device", String::new()),
+    ]);
+    if let Some(channel) = label.strip_suffix(" · ") {
+        label.truncate(channel.len());
+    }
+    label
+}
 const INPUTS: &[&str] = &[
     "",
     "MacBook Pro microphone",
@@ -707,6 +718,11 @@ impl SettingsScreen {
         crate::i18n::t("settings.common.systemDefault")
     }
     fn options(&self, id: &str, defaults: &[&str]) -> Vec<(String, String)> {
+        if id == "settings-channel" && (!self.native || self.inventory.is_some()) {
+            return (0..self.input_channels())
+                .map(|index| (index.to_string(), input_channel_label(index + 1)))
+                .collect();
+        }
         if id=="settings-buffer-size" {
             return self.buffer_view().options.into_iter().map(|(frames, text)| (frames.to_string(), text)).collect();
         }
@@ -766,9 +782,7 @@ impl SettingsScreen {
             }
             return options;
         }
-        (0..self.input_channels())
-            .map(|index| (index.to_string(), format!("IN {}", index + 1)))
-            .collect()
+        Vec::new()
     }
     fn input_channels(&self) -> usize {
         if !self.native {
@@ -871,7 +885,6 @@ impl SettingsScreen {
         self.options(id, match id {
             "settings-output" => OUTPUTS,
             "settings-input" => INPUTS,
-            "settings-channel" => &["IN 1", "IN 2"],
             _ => &[],
         })
     }
@@ -1327,8 +1340,8 @@ impl SettingsScreen {
                         |v| {
                             v.child(
                                 Self::mono(format!(
-                                    "IN {}/{}",
-                                    self.channel + 1,
+                                    "{}/{}",
+                                    input_channel_label(self.channel + 1),
                                     self.input_channels()
                                 ))
                                 .text_color(rgb(ACCENT)),
@@ -1354,7 +1367,7 @@ impl SettingsScreen {
                     .when(stereo, |v| {
                         v.child(div().w(px(142.)).child(self.field(
                             "settings-channel",
-                            &["IN 1", "IN 2"],
+                            &[],
                             self.channel,
                             cx,
                         )))

@@ -31,6 +31,24 @@ fn click(window: &mut Window, cx: &mut App, x: f32, y: f32) {
         cx,
     );
 }
+fn click_settings(view: &Entity<Player>, window: &mut Window, cx: &mut App) -> anyhow::Result<()> {
+    super::ui_training_run::draw(window, cx);
+    let bounds = view.read(cx).header.read(cx).guides.get("settings")
+        .ok_or_else(|| anyhow::anyhow!("Header Settings not measured"))?;
+    super::ui_training_run::click(window, cx, bounds.center());
+    Ok(())
+}
+/// Click a Settings control, or one row of its open list. Output row 0 is System default.
+fn click_field(view: &Entity<Player>, window: &mut Window, cx: &mut App, id: &'static str, row: Option<usize>) -> anyhow::Result<()> {
+    super::ui_training_run::draw(window, cx);
+    let settings = view.read(cx).settings.read(cx);
+    let bounds = match row {
+        None => settings.field_bounds(id),
+        Some(row) => settings.option_bounds(id, row),
+    }.ok_or_else(|| anyhow::anyhow!("{id} {row:?} not measured"))?;
+    super::ui_training_run::click(window, cx, bounds.center());
+    Ok(())
+}
 fn plays_on_default_for_missing_device(player: &Player, cx: &App) -> bool {
     let settings = player.settings.read(cx);
     let (inventory, _, _, _) = settings.native_snapshot();
@@ -64,15 +82,15 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
     anyhow::ensure!(std::fs::read(config.join("audio.json"))?==before,"Fallback rewrote the saved output");
     // Keep the existing scrim guard with an injected notice.
     handle.update(cx,|_,_,cx|view.update(cx,|p,cx|{p.notice=Some(Notice::error("Fixture notice"));cx.notify();}))?;
-    handle.update(cx,|_,window,cx|click(window,cx,if cfg!(any(target_os="windows",target_os="linux")){1114.}else{1248.},26.))?;
+    handle.update(cx,|_,window,cx|click_settings(&view,window,cx))??;
     cx.background_executor().timer(Duration::from_millis(30)).await;
     handle.update(cx,|_,window,cx|->anyhow::Result<()>{let p=view.read(cx);anyhow::ensure!(p.screen==Screen::Player&&p.notice.is_some(),"Notice allowed a click through to Settings");window.dispatch_event(PlatformInput::KeyDown(KeyDownEvent{keystroke:Keystroke::parse("escape").unwrap(),is_held:false,prefer_character_input:false}),cx);Ok(())})??;
     cx.background_executor().timer(Duration::from_millis(30)).await;
-    handle.update(cx,|_,window,cx|click(window,cx,if cfg!(any(target_os="windows",target_os="linux")){1114.}else{1248.},26.))?;
+    handle.update(cx,|_,window,cx|click_settings(&view,window,cx))??;
     cx.background_executor().timer(Duration::from_millis(100)).await;
-    handle.update(cx,|_,window,cx|->anyhow::Result<()>{let p=view.read(cx);let settings=p.settings.read(cx);let (_,uid,_,error)=settings.native_snapshot();anyhow::ensure!(p.screen==Screen::Settings&&p.notice.is_none()&&p.project.is_some()&&p.playing&&uid.ends_with("missing-saved-output")&&error.is_none()&&settings.output_uses_default_for_missing_device(),"Settings lost the missing saved device or its fallback");let _=window.draw(cx);anyhow::ensure!(view.read(cx).settings.read(cx).field_label("settings-output").as_deref()==Some(i18n::t("settings.common.savedDeviceMissing").as_str()),"Settings did not label the disconnected selection");window.render_to_image()?.save(out.join("saved-output-missing.png"))?;click(window,cx,600.,168.);Ok(())})??;
+    handle.update(cx,|_,window,cx|->anyhow::Result<()>{let p=view.read(cx);let settings=p.settings.read(cx);let (_,uid,_,error)=settings.native_snapshot();anyhow::ensure!(p.screen==Screen::Settings&&p.notice.is_none()&&p.project.is_some()&&p.playing&&uid.ends_with("missing-saved-output")&&error.is_none()&&settings.output_uses_default_for_missing_device(),"Settings lost the missing saved device or its fallback");let _=window.draw(cx);anyhow::ensure!(view.read(cx).settings.read(cx).field_label("settings-output").as_deref()==Some(i18n::t("settings.common.savedDeviceMissing").as_str()),"Settings did not label the disconnected selection");window.render_to_image()?.save(out.join("saved-output-missing.png"))?;click_field(&view,window,cx,"settings-output",None)})??;
     cx.background_executor().timer(Duration::from_millis(30)).await;
-    handle.update(cx,|_,window,cx|click(window,cx,600.,202.))?;
+    handle.update(cx,|_,window,cx|click_field(&view,window,cx,"settings-output",Some(0)))??;
     let deadline=Instant::now()+Duration::from_secs(15);
     loop{cx.background_executor().timer(Duration::from_millis(20)).await;let recovered=handle.update(cx,|_,_,cx|{let p=view.read(cx);let (_,uid,busy,error)=p.settings.read(cx).native_snapshot();uid.is_empty()&&!busy&&error.is_none()})?;if recovered{break;}anyhow::ensure!(Instant::now()<deadline,"Selecting default did not repair saved output");}
     handle.update(cx,|_,_,cx|view.update(cx,|p,cx|p.open_project(path.clone(),cx)))?;
@@ -80,7 +98,7 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
   let deadline=Instant::now()+Duration::from_secs(30);
   let target=loop{
    cx.background_executor().timer(Duration::from_millis(20)).await;
-   let target=handle.update(cx,|_,_,cx|->anyhow::Result<_>{let p=view.read(cx);anyhow::ensure!(p.notice.is_none(),"{:?}",p.notice);if p.project.is_none(){return Ok(None);}let (inventory,_,_,error)=p.settings.read(cx).native_snapshot();anyhow::ensure!(error.is_none(),"{error:?}");Ok(inventory.and_then(|i|i.devices.into_iter().find(|d|d.outputs>0)))})??;
+   let target=handle.update(cx,|_,_,cx|->anyhow::Result<_>{let p=view.read(cx);anyhow::ensure!(p.notice.is_none(),"{:?}",p.notice);if p.project.is_none()||p.loading{return Ok(None);}let (inventory,_,_,error)=p.settings.read(cx).native_snapshot();anyhow::ensure!(error.is_none(),"{error:?}");Ok(inventory.and_then(|i|i.devices.into_iter().find(|d|d.outputs>0)))})??;
    if let Some(target)=target{break target;}anyhow::ensure!(Instant::now()<deadline,"Native inventory/project timeout");
   };
   handle.update(cx,|_,window,cx|click(window,cx,96.,718.))?;
@@ -88,7 +106,7 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
   loop{cx.background_executor().timer(Duration::from_millis(20)).await;if handle.update(cx,|_,_,cx|{let p=view.read(cx);p.playing&&p.playhead.position()>0.1})?{break;}anyhow::ensure!(Instant::now()<deadline,"Play failed");}
   // Deliberately hold the UI while the independent native process keeps running.
   handle.update(cx,|_,_,cx|->anyhow::Result<()>{let before=view.read(cx).playhead.position();std::thread::sleep(Duration::from_millis(350));view.update(cx,|p,cx|p.poll_backend(cx));let p=view.read(cx);anyhow::ensure!(p.playhead.position()>before+0.2,"Telemetry retained the oldest reading during a UI stall");anyhow::ensure!(p.playhead.anchor().is_some_and(|(_,at)|at.elapsed()<Duration::from_millis(150)),"Telemetry lost its sample timestamp");Ok(())})??;
-  let (before,inventory_revision,active_uid)=handle.update(cx,|_,window,cx|{let p=view.read(cx);let position=p.playhead.position();let revision=p.settings.read(cx).inventory_revision();let active_uid=p.last_playback_status.as_ref().unwrap().output_uid.clone();click(window,cx,if cfg!(any(target_os="windows",target_os="linux")){1114.}else{1248.},26.);(position,revision,active_uid)})?;
+  let (before,inventory_revision,active_uid)=handle.update(cx,|_,window,cx|->anyhow::Result<_>{let p=view.read(cx);let position=p.playhead.position();let revision=p.settings.read(cx).inventory_revision();let active_uid=p.last_playback_status.as_ref().unwrap().output_uid.clone();click_settings(&view,window,cx)?;Ok((position,revision,active_uid))})??;
   let deadline=Instant::now()+Duration::from_secs(10);
   loop{cx.background_executor().timer(Duration::from_millis(20)).await;
     let fresh=handle.update(cx,|_,_,cx|->anyhow::Result<bool>{let p=view.read(cx);let settings=p.settings.read(cx);
@@ -99,9 +117,9 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
     if fresh{break;}anyhow::ensure!(Instant::now()<deadline,"Settings inventory refresh did not finish");
   }
   cx.background_executor().timer(Duration::from_millis(150)).await;
-  handle.update(cx,|_,window,cx|->anyhow::Result<()>{let p=view.read(cx);anyhow::ensure!(p.screen==Screen::Settings&&p.playing&&p.playhead.position()>before+0.05,"Browsing Settings paused playback");let _=window.draw(cx);window.render_to_image()?.save(out.join("native-settings.png"))?;click(window,cx,600.,168.);Ok(())})??;
+  handle.update(cx,|_,window,cx|->anyhow::Result<()>{let p=view.read(cx);anyhow::ensure!(p.screen==Screen::Settings&&p.playing&&p.playhead.position()>before+0.05,"Browsing Settings paused playback");let _=window.draw(cx);window.render_to_image()?.save(out.join("native-settings.png"))?;click_field(&view,window,cx,"settings-output",None)})??;
   cx.background_executor().timer(Duration::from_millis(30)).await;
-  let position=handle.update(cx,|_,window,cx|->anyhow::Result<_>{let p=view.read(cx);anyhow::ensure!(p.settings.read(cx).smoke_snapshot().4==Some("settings-output"),"Native output selector did not open");let _=window.draw(cx);window.render_to_image()?.save(out.join("native-output-selector.png"))?;let p=view.read(cx);let position=p.playhead.anchor().map_or(p.playhead.position(),|(position,anchor)|position+anchor.elapsed().as_secs_f64()*p.native_rate as f64);click(window,cx,600.,230.);Ok(position)})??;
+  let position=handle.update(cx,|_,window,cx|->anyhow::Result<_>{let p=view.read(cx);anyhow::ensure!(p.settings.read(cx).smoke_snapshot().4==Some("settings-output"),"Native output selector did not open");let _=window.draw(cx);window.render_to_image()?.save(out.join("native-output-selector.png"))?;let p=view.read(cx);let position=p.playhead.anchor().map_or(p.playhead.position(),|(position,anchor)|position+anchor.elapsed().as_secs_f64()*p.native_rate as f64);click_field(&view,window,cx,"settings-output",Some(1))?;Ok(position)})??;
   let deadline=Instant::now()+Duration::from_secs(15);
   loop{cx.background_executor().timer(Duration::from_millis(20)).await;let done=handle.update(cx,|_,_,cx|->anyhow::Result<bool>{let p=view.read(cx);anyhow::ensure!(p.notice.is_none(),"{:?}",p.notice);let (_,uid,busy,error)=p.settings.read(cx).native_snapshot();anyhow::ensure!(error.is_none(),"{error:?}");Ok(uid==target.uid&&!busy&&!p.playing)})??;if done{break;}anyhow::ensure!(Instant::now()<deadline,"Native output route did not settle");}
   handle.update(cx,|_,window,cx|->anyhow::Result<()>{let p=view.read(cx);anyhow::ensure!((p.playhead.position()-position).abs()<0.2,"Route changed song position: {} vs {position}",p.playhead.position());let _=window.draw(cx);window.render_to_image()?.save(out.join("native-output-applied.png"))?;Ok(())})??;
@@ -114,15 +132,15 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
     handle.update(cx,|_,window,cx|->anyhow::Result<()>{anyhow::ensure!(view.read(cx).settings.read(cx).smoke_snapshot().3.abs()<1.,"Channel menu wheel scrolled the Settings page");let _=window.draw(cx);window.render_to_image()?.save(out.join("native-channel-menu-bottom.png"))?;click(window,cx,f32::from(popup.center().x),f32::from(popup.bottom())+2.+280.-18.);Ok(())})??;
     let deadline=Instant::now()+Duration::from_secs(5);loop{cx.background_executor().timer(Duration::from_millis(20)).await;if handle.update(cx,|_,_,cx|view.read(cx).mic_prefs.channel==channel_count-1)?{break;}anyhow::ensure!(Instant::now()<deadline,"Last native input channel is unreachable");}
   }
-  handle.update(cx,|_,window,cx|click(window,cx,220.,732.))?;
+  handle.update(cx,|_,window,cx|click_field(&view,window,cx,"settings-close",None))??;
   cx.background_executor().timer(Duration::from_millis(30)).await;
   handle.update(cx,|_,window,cx|->anyhow::Result<()>{anyhow::ensure!(view.read(cx).screen==Screen::Player,"Close did not return to Player");click(window,cx,96.,718.);Ok(())})??;
   let deadline=Instant::now()+Duration::from_secs(5);
   loop{cx.background_executor().timer(Duration::from_millis(20)).await;if handle.update(cx,|_,_,cx|{let p=view.read(cx);p.playing&&p.last_playback_status.as_ref().is_some_and(|s|s.playing&&s.position>position+0.05)})?{break;}anyhow::ensure!(Instant::now()<deadline,"Explicit Play after route did not reach native playback");}
   handle.update(cx,|_,_,cx|->anyhow::Result<()>{anyhow::ensure!(view.read(cx).playing,"Explicit Play after route did not resume");view.read(cx).backend.as_ref().unwrap().output("missing-native-device".into())?;Ok(())})??;
   let deadline=Instant::now()+Duration::from_secs(5);
-  loop{cx.background_executor().timer(Duration::from_millis(20)).await;let done=handle.update(cx,|_,_,cx|->anyhow::Result<bool>{let p=view.read(cx);anyhow::ensure!(p.playing&&p.notice.is_none(),"Invalid output destroyed playback: playing={}, position={}, duration={}, notice={:?}, status={:?}",p.playing,p.playhead.position(),p.duration,p.notice,p.last_playback_status);let (_,uid,_,error)=p.settings.read(cx).native_snapshot();Ok(uid==target.uid&&error.is_some_and(|e|e.contains("unavailable")))})??;if done{break;}anyhow::ensure!(Instant::now()<deadline,"Missing output was not reported");}
-  let _=handle.update(cx,|_,window,cx|{click(window,cx,if cfg!(any(target_os="windows",target_os="linux")){1114.}else{1248.},26.);let _=window.draw(cx);window.render_to_image().unwrap().save(out.join("native-output-missing.png")).unwrap();});
+  loop{cx.background_executor().timer(Duration::from_millis(20)).await;let done=handle.update(cx,|_,_,cx|->anyhow::Result<bool>{let p=view.read(cx);anyhow::ensure!(p.playing&&p.notice.is_none(),"Invalid output destroyed playback: playing={}, position={}, duration={}, notice={:?}, status={:?}",p.playing,p.playhead.position(),p.duration,p.notice,p.last_playback_status);let (_,uid,_,error)=p.settings.read(cx).native_snapshot();Ok(uid==target.uid&&error==Some(i18n::t("app.output.switchFailed")))})??;if done{break;}anyhow::ensure!(Instant::now()<deadline,"Missing output was not reported");}
+  handle.update(cx,|_,window,cx|->anyhow::Result<()>{click_settings(&view,window,cx)?;super::ui_training_run::draw(window,cx);window.render_to_image()?.save(out.join("native-output-missing.png"))?;Ok(())})??;
   std::fs::write(out.join("result.json"),serde_json::to_vec_pretty(&serde_json::json!({"nativeInventory":true,"freshInventoryPreservesActiveOutput":true,"nativeResumeConfirmedBeforeFault":true,"browsePreservesPlayback":true,"selectedUid":target.uid,"appliedRoutePauses":true,"explicitPlayRequired":true,"invalidRouteRetainsPlayback":true,"persisted":true,"channelInventoryCount":channel_count,"lastChannelMenuSelected":channel_count>8}))?)?;
   Ok(())
  }.await;

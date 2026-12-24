@@ -224,11 +224,23 @@ pub fn resolve_locale(language: Language, tags: &[String]) -> Locale {
     }
 }
 static CURRENT: AtomicU8 = AtomicU8::new(0);
+static SYSTEM: AtomicU8 = AtomicU8::new(0);
 pub fn current() -> Locale {
     Locale::ALL[CURRENT.load(Ordering::Acquire) as usize]
 }
 pub fn set_current(locale: Locale) {
     CURRENT.store(locale as u8, Ordering::Release)
+}
+pub fn set_system_locale(locale: Locale) {
+    SYSTEM.store(locale as u8, Ordering::Release)
+}
+
+/// English follows the machine's supported locale, with en-US as the fallback.
+pub fn format_locale() -> Locale {
+    match current() {
+        Locale::En => Locale::ALL[SYSTEM.load(Ordering::Acquire) as usize],
+        locale => locale,
+    }
 }
 type Dictionary = BTreeMap<String, String>;
 fn dictionaries() -> &'static BTreeMap<String, Dictionary> {

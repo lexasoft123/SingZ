@@ -12,6 +12,15 @@ use std::sync::{Arc, OnceLock};
 use std::{cell::{Cell, RefCell}, rc::Rc};
 const DEFAULT_PITCH_HEIGHT: f32 = 172.;
 const PITCH_TOOLBAR_HEIGHT: f32 = 34.;
+const INFO_LABEL_SIZE: f32 = 8.5;
+const INFO_LABEL_TRACKING: f32 = 1.02;
+#[cfg(feature = "ui-tests")]
+const INFO_BOUNDS: [(&str, &str, &str); 4] = [
+    ("player.pitch.keyLabel", "key-label", "key-value"),
+    ("player.pitch.tempoLabel", "tempo-label", "tempo-value"),
+    ("player.pitch.rangeLabel", "range-label", "range-value"),
+    ("player.pitch.lengthLabel", "length-label", "length-value"),
+];
 
 fn pitch_height(height: f32) -> f32 {
     if height.is_finite() { height.round().clamp(120., 420.) } else { DEFAULT_PITCH_HEIGHT }
@@ -69,6 +78,8 @@ fn beat_progress_visible(pitch: Option<&crate::project_pitch::Pitch>) -> bool {
 pub struct PitchStrip {
     timeline_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     #[cfg(feature = "ui-tests")]
+    layout: singz_uikit::GuideAnchors,
+    #[cfg(feature = "ui-tests")]
     mic_bounds: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     microphone: crate::microphone::View,
     trail: Rc<RefCell<Vec<TrailPoint>>>,
@@ -98,6 +109,8 @@ impl PitchStrip {
             .unwrap_or_default();
         Self {
             timeline_bounds: Default::default(),
+            #[cfg(feature = "ui-tests")]
+            layout: Default::default(),
             #[cfg(feature = "ui-tests")]
             mic_bounds: Default::default(),
             microphone: Default::default(),
@@ -294,6 +307,43 @@ impl PitchStrip {
     pub fn fitted(&self) -> bool {
         self.fit
     }
+
+    #[cfg(feature = "ui-tests")]
+    pub fn info_layout_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.layout.get("strip")
+    }
+
+    #[cfg(feature = "ui-tests")]
+    pub fn check_info_layout(&self, window: &Window) -> anyhow::Result<()> {
+        let bounds = |id| self.layout.get(id).ok_or_else(|| anyhow::anyhow!("Pitch {id} not laid out"));
+        let card = bounds("info")?;
+        let measure = |text: String, family: &str, font_size| {
+            let run = TextRun {
+                len: text.len(),
+                font: Font { family: family.to_owned().into(), ..Default::default() },
+                color: rgb(TEXT).into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            window.text_system().shape_line(text.into(), px(font_size), &[run], None)
+        };
+        for (key, label_id, value_id) in INFO_BOUNDS {
+            let label = bounds(label_id)?;
+            let value = bounds(value_id)?;
+            let line = measure(crate::i18n::t(key).to_uppercase(), MONO_400, INFO_LABEL_SIZE);
+            let clusters: std::collections::BTreeSet<_> = line.runs.iter()
+                .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.index)).collect();
+            let right = label.left() + line.width + px(INFO_LABEL_TRACKING * clusters.len() as f32);
+            anyhow::ensure!(right <= value.left() + px(0.5) && value.right() <= card.right() + px(0.5),
+                "Pitch {key} in {}: label ends at {right:?}, value is {value:?}, card is {card:?}", crate::i18n::current().as_str());
+        }
+        let note = bounds("note-bars")?;
+        let text = measure(crate::i18n::t("player.pitch.noteBars"), DISPLAY_700, 12.);
+        anyhow::ensure!(note.size.width + px(0.5) >= text.width + px(18.),
+            "Pitch note bars chip clips its label: {note:?}");
+        Ok(())
+    }
 }
 impl Render for PitchStrip {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -312,6 +362,8 @@ impl Render for PitchStrip {
                 cx.notify();
             }
         }));
+        #[cfg(feature = "ui-tests")]
+        let note = self.layout.track_box(note, "note-bars", [1.; 4]);
         let fit = crate::a11y::hint(
             zoom_chip("pitch-fit", t("player.pitch.fit"), self.fit),
             t("player.pitch.fitTitle"),
@@ -432,6 +484,8 @@ impl Render for PitchStrip {
             self.view_start,
             self.view_end,
             self.timeline_bounds.clone(),
+            #[cfg(feature = "ui-tests")]
+            &self.layout,
             window,
         )
         .id("pitch-strip")
@@ -539,6 +593,7 @@ fn scene(
     view_start: f64,
     view_end: f64,
     timeline_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    #[cfg(feature = "ui-tests")] layout: &singz_uikit::GuideAnchors,
     window: &Window,
 ) -> Div {
     let key = data
@@ -569,7 +624,13 @@ fn scene(
     let length = data.as_ref().map_or("3:12".to_owned(), |d| {
         format!("{}:{:02}", d.duration as u32 / 60, d.duration as u32 % 60)
     });
-    div()
+    let panel = div();
+    #[cfg(feature = "ui-tests")]
+    let panel = layout.track(panel, "strip");
+    let card = div();
+    #[cfg(feature = "ui-tests")]
+    let card = layout.track(card, "info");
+    panel
         .relative()
         .flex_none()
         .h(px(height + PITCH_TOOLBAR_HEIGHT))
@@ -609,7 +670,7 @@ fn scene(
             .bottom_0(),
         )
         .child(
-            div()
+            card
                 .absolute()
                 .left(px(10.))
                 .top(px(34.))
@@ -622,15 +683,19 @@ fn scene(
                 .flex()
                 .flex_col()
                 .justify_between()
-                .child(info_row(crate::i18n::t("player.pitch.keyLabel").to_uppercase(), key, true, window)
+                .child(info_row(crate::i18n::t("player.pitch.keyLabel").to_uppercase(), key, true, window,
+                    #[cfg(feature = "ui-tests")] (layout, 0))
                     .when_some(original_key, |row, key| row.child(
-                        div().text_size(px(9.)).text_color(rgb(FAINT)).child(
+                        div().min_w_0().truncate().text_size(px(9.)).text_color(rgb(FAINT)).child(
                             crate::i18n::tv("player.pitch.fromKey", &[("key", key)])
                         )
                     )))
-                .child(info_row(crate::i18n::t("player.pitch.tempoLabel").to_uppercase(), tempo, false, window))
-                .child(info_row(crate::i18n::t("player.pitch.rangeLabel").to_uppercase(), range, false, window))
-                .child(info_row(crate::i18n::t("player.pitch.lengthLabel").to_uppercase(), length, false, window)),
+                .child(info_row(crate::i18n::t("player.pitch.tempoLabel").to_uppercase(), tempo, false, window,
+                    #[cfg(feature = "ui-tests")] (layout, 1)))
+                .child(info_row(crate::i18n::t("player.pitch.rangeLabel").to_uppercase(), range, false, window,
+                    #[cfg(feature = "ui-tests")] (layout, 2)))
+                .child(info_row(crate::i18n::t("player.pitch.lengthLabel").to_uppercase(), length, false, window,
+                    #[cfg(feature = "ui-tests")] (layout, 3))),
         )
 }
 fn hud(
@@ -651,7 +716,7 @@ fn hud(
         .gap(px(10.))
         // A dedicated toolbar stays clear of the key readout and piano roll.
         .when_some(progress, |hud, (label, p)| hud.child(singz_uikit::analysis_progress_note(label, p)))
-        .child(note_button.flex_none().w(px(80.)).whitespace_nowrap())
+        .child(note_button.flex_none().whitespace_nowrap())
         .child(fit_button.flex_none())
         .when_some(score, |hud, score| {
             hud.child(
@@ -670,31 +735,36 @@ fn info_row(
     value: impl Into<SharedString>,
     key: bool,
     window: &Window,
+    #[cfg(feature = "ui-tests")] (layout, row): (&singz_uikit::GuideAnchors, usize),
 ) -> Div {
     let value: SharedString = value.into();
     let value_size = if key { 19. } else { 14. };
     let (label_height, label_baseline) =
-        singz_uikit::css_normal_line_metrics(window, MONO_400, 8.5);
+        singz_uikit::css_normal_line_metrics(window, MONO_400, INFO_LABEL_SIZE);
     let (value_height, value_baseline) =
         singz_uikit::css_normal_line_metrics(window, DISPLAY_700, value_size);
     let baseline = label_baseline.max(value_baseline);
+    let label_box = div().min_w(px(44.)).flex_none();
+    let value_box = div().relative().flex_none().whitespace_nowrap();
+    #[cfg(feature = "ui-tests")]
+    let (label_box, value_box) = {
+        let (_, label_id, value_id) = INFO_BOUNDS[row];
+        (layout.track(label_box, label_id), layout.track(value_box, value_id))
+    };
     div()
         .flex()
         .items_start()
         .gap(px(7.))
         .child(
-            div()
-                .w(px(44.))
-                .flex_none()
+            label_box
                 .pt(baseline - label_baseline)
                 .child(
-                    tracked_text(label, MONO_400, 8.5, 1.02, FAINT)
+                    tracked_text(label, MONO_400, INFO_LABEL_SIZE, INFO_LABEL_TRACKING, FAINT)
                         .line_height(f32::from(label_height)),
                 ),
         )
         .child(
-            div()
-                .relative()
+            value_box
                 .font_family(DISPLAY_700)
                 .font_weight(FontWeight::NORMAL)
                 .pt(baseline - value_baseline)

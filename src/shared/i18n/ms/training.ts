@@ -97,7 +97,7 @@ export const training: Translation<typeof en> = {
   "training.progress.recent.landed": "{landed} daripada {attempts} yang di darat",
   "training.metric.voiceDetected": "Suara dideteksi",
   "training.metric.pitchHeldSteady": "Perkembangan tetap",
-  "training.metric.close": "Tutup",
+  "training.metric.close": "Berdekatan",
   "training.metric.averageError": "Kesan purata · pada sasaran atau dekat",
   "training.tendency.notEnough": "Belum cukup data pitch",
   "training.tendency.centered": "Secara keseluruhan",

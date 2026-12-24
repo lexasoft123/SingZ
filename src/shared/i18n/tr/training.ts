@@ -97,7 +97,7 @@ export const training: Translation<typeof en> = {
   "training.progress.recent.landed": "{attempts} denemede {landed} isabet",
   "training.metric.voiceDetected": "Ses algılandı",
   "training.metric.pitchHeldSteady": "Perde sabit tutuldu",
-  "training.metric.close": "Kapat",
+  "training.metric.close": "Yakın",
   "training.metric.averageError": "Ortalama hata · hedefte veya yakın",
   "training.tendency.notEnough": "Henüz yeterli perde verisi yok",
   "training.tendency.centered": "Genel olarak doğru perdede",

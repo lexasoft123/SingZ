@@ -97,7 +97,7 @@ export const training: Translation<typeof en> = {
   "training.progress.recent.landed": "{landed} de {attempts} acertadas",
   "training.metric.voiceDetected": "Voz detectada",
   "training.metric.pitchHeldSteady": "Afinação mantida estável",
-  "training.metric.close": "Fechar",
+  "training.metric.close": "Próximo",
   "training.metric.averageError": "Erro médio · dentro do objetivo ou próximo",
   "training.tendency.notEnough": "Ainda não há dados de afinação suficientes.",
   "training.tendency.centered": "Afinação geral correta",

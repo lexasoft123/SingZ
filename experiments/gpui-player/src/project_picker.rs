@@ -48,6 +48,7 @@ pub struct Picker {
 impl EventEmitter<Event> for Picker {}
 
 fn date(value: &str) -> String {
+    use chrono::Datelike;
     let parsed = chrono::DateTime::parse_from_rfc3339(value)
         .ok()
         .map(|d| d.with_timezone(&chrono::Local))
@@ -58,7 +59,7 @@ fn date(value: &str) -> String {
                 .map(|d| d.and_utc().with_timezone(&chrono::Local))
         });
     parsed
-        .map(|d| d.format("%b %-d").to_string())
+        .map(|d| crate::dates::short(d.month(), d.day()))
         .unwrap_or_default()
 }
 impl Picker {

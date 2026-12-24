@@ -721,8 +721,8 @@ fn size_info(bytes: u64) -> String {
     };
     let number = format!("{value:.1}");
     let number = if matches!(
-        i18n::current().as_str(),
-        "ru" | "id" | "vi" | "tr" | "pt-BR"
+        i18n::format_locale(),
+        i18n::Locale::Ru | i18n::Locale::Id | i18n::Locale::Vi | i18n::Locale::Tr | i18n::Locale::PtBr
     ) {
         number.replace('.', ",")
     } else {

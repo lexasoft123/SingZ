@@ -106,7 +106,8 @@ pub(super) fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, c
                     cx.notify();
                 });
                 draw(w, cx);
-                let role = role_for(w, message)?;
+                let announcement = i18n::tv("app.training.saveError", &[("error", message.into())]);
+                let role = role_for(w, &announcement)?;
                 anyhow::ensure!(role.as_deref() == Some("Alert"), "Training save error should announce with Alert, got {role:?}");
                 Ok(())
             })?;

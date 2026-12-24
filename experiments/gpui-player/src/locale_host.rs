@@ -35,14 +35,15 @@ impl Player {
         let changed = self.language_state != Some(snapshot.state);
         self.language_state = Some(snapshot.state);
         if changed {
+            i18n::set_system_locale(snapshot.state.system_locale);
             i18n::set_current(snapshot.state.locale);
             desktop_lifecycle::install_menus(cx);
             self.language_menu.update(cx, |menu, cx| menu.set_locale(snapshot.state.language, snapshot.state.locale, snapshot.state.system_locale, cx));
             self.library.update(cx, |library, cx| library.refresh_locale(window, cx));
             self.drive_projects.update(cx,|dialog,cx|dialog.refresh_locale(window,cx));
             self.lyrics_sidebar.update(cx, |sidebar, cx| sidebar.refresh_locale(window, cx));
-            // Dictionary registration is build-time and locale selection is a
-            // single atomic update. Invalidate all cached views together rather
+            // Dictionary registration is build-time and locale selection uses
+            // one receipt. Invalidate all cached views together rather
             // than recreating controls, resetting drafts or reopening playback.
             cx.refresh_windows();
             cx.notify();

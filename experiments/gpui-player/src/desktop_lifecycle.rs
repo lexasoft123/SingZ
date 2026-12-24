@@ -454,6 +454,8 @@ fn player_window(
                 player.desktop_window_state = Some(store);
                 player
             });
+            #[cfg(feature = "ui-tests")]
+            super::ui_whats_new::establish_startup_route(&view, window, cx);
             let close_view = view.downgrade();
             window.on_window_should_close(cx, move |window, cx| {
                 close_view
