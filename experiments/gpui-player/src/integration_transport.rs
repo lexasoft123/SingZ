@@ -245,7 +245,7 @@ pub(super) fn run(
                 if connection.as_ref().is_some_and(|child| child.pipe_closed.load(Ordering::Acquire)) {
                     let position = last_native_position(&connection);
                     discard_connection(&mut connection, ConnectionEnd::HelperExit);
-                    let _ = events.send(Event::HelperExited(epoch, HelperEof.to_string(), position));
+                    let _ = events.send(Event::HelperExited(epoch, HelperEof.to_string(), position, None));
                 }
                 let _ = reply.send(result.map_err(|error| error.to_string()));
             }

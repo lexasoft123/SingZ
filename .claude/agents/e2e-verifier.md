@@ -267,7 +267,7 @@ drive_retirement 300 s, lyrics_live 1200 s, lyrics_real 3900 s, Qwen drivers 900
 | `test_native_audio.py` | sys.argv, see the driver and NATIVE_INTEGRATION.md "Verification" | - | hidden | unmeasured |
 | `test_native_accessibility_windows.py` | <app> <out> | --step --deadline --self-test | hidden | 900 s |
 | `test_native_audio_provider_ui.py` | <app> <out> | - | hidden | unmeasured |
-| `test_native_audio_recovery.py` | <app> <out> | --publication-fault --live-publication-fault | hidden | unmeasured |
+| `test_native_audio_recovery.py` | <app> <out> | --publication-fault --live-publication-fault --playback-failure-panel | hidden | unmeasured |
 | `test_native_bar_edit_ui.py` | <app> <out> | --sample | hidden | unmeasured |
 | `test_native_beat_detection.py` | <app> <out> | - | hidden | unmeasured |
 | `test_native_carry_line.py` | <helper> | --out | hidden | unmeasured |

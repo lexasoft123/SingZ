@@ -823,7 +823,7 @@ pub enum Event {
     Status(u64, Status),
     Error(u64, String, Severity),
     TransportFailed(u64, String),
-    HelperExited(u64, String, Option<f64>),
+    HelperExited(u64, String, Option<f64>, Option<i32>),
     #[cfg(feature="ui-tests")]
     SourceSeekRestored(u64,Status),
     OutputRecovered(u64, u64, String, std::result::Result<RecoveredAudio, String>),
@@ -1892,7 +1892,8 @@ fn transport_failure_event(epoch:u64,error:&anyhow::Error,position:Option<f64>)-
     if error.is::<HelperEof>() || error.downcast_ref::<std::io::Error>().is_some_and(|e|e.kind()==std::io::ErrorKind::BrokenPipe) {
         // The notice is user copy; the OS detail (for example a broken pipe) goes to diagnostics only.
         crate::diagnostics::event("audio",format!("Audio helper exited: {error:#}"),crate::diagnostics::Level::Warn);
-        Event::HelperExited(epoch,HelperEof.to_string(),position)
+        let os_error = error.downcast_ref::<std::io::Error>().and_then(std::io::Error::raw_os_error);
+        Event::HelperExited(epoch,HelperEof.to_string(),position,os_error)
     }else {Event::TransportFailed(epoch,error.to_string())}
 }
 fn last_native_position(connection:&Option<Connection>)->Option<f64> {
@@ -2046,7 +2047,7 @@ fn expire_voice_quarantine(connection:&mut Option<Connection>,events:&mpsc::Send
         Ok(None)=>return false,
         Err(error)=>{crate::diagnostics::event("audio",format!("Quarantine retirement failed: {error:#}"),crate::diagnostics::Level::Warn);return false;},
     }
-    if latest.load(Ordering::Acquire)==epoch {let _=events.send(Event::HelperExited(epoch,HelperEof.to_string(),position));}
+    if latest.load(Ordering::Acquire)==epoch {let _=events.send(Event::HelperExited(epoch,HelperEof.to_string(),position,None));}
     true
 }
 struct Connection {

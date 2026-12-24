@@ -217,7 +217,7 @@ impl Player {
             if let Some(index)=self.monitor_flight.monitor_actions.iter().position(|action|matches!(action,DeferredAudio::Open(_))) {
                 // Commands after that Open belong to its arriving project.
                 // Cancel the superseded segment rather than rebinding it here.
-                let cancels_play=self.monitor_flight.monitor_actions.iter().skip(index).any(|action|matches!(action,DeferredAudio::Command(command) if matches!(command.as_str(),"play"|"pause"|"play-flat")));
+                let cancels_play=self.monitor_flight.monitor_actions.iter().skip(index).any(|action|matches!(action,DeferredAudio::Command(command, _) if matches!(command.as_str(),"play"|"pause"|"play-flat")));
                 self.monitor_flight.monitor_actions.truncate(index);
                 if cancels_play {
                     // The removed command has no future native receipt.
@@ -349,6 +349,7 @@ mod tests {
 pub(super) struct TransportFlight {
     pub(super) queued_loop: inflight::QueuedLoop,
     pub(super) native_play: inflight::Inflight<bool>,
+    pub(super) play_started_by_user: bool,
     pub(super) native_rate_pending: inflight::Inflight<(f32,i32)>,
     pub(super) native_rate_queued: Option<(f32,i32)>,
     pub(super) native_rate_deferred: Option<(f32,i32)>,
