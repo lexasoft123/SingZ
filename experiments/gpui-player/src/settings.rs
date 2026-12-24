@@ -21,6 +21,9 @@ pub enum SettingsEvent {
     CheckUpdates,
     UpdateBeta(bool),
     InstallUpdate,
+    /// A live-monitor or buffer-size request for the audio helper; the host sends it and answers
+    /// with `SettingsScreen::voice_sent`.
+    Voice(crate::voice_monitor_ui::Tag, crate::voice::protocol::Command),
 }
 impl EventEmitter<SettingsEvent> for SettingsScreen {}
 
@@ -78,6 +81,11 @@ pub struct SettingsScreen {
     native_playback: bool,
     headphones: bool,
     gain: f32,
+    /// Live voice monitoring and buffer sizes (ADR 0019): state machine, saved map, replies in flight.
+    voice: crate::voice_monitor_ui::Hub,
+    voice_pump: bool,
+    gain_seq: u64,
+    buffer_saving: bool,
     open_field: Option<&'static str>,
     review_fixture: bool,
     scroll: ScrollHandle,
@@ -91,6 +99,13 @@ pub struct SettingsScreen {
     #[cfg(feature = "ui-tests")]
     gain_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
 }
+/// Every voice and buffer line the locale fit check measures; each render forgets them first, so a
+/// line that is not drawn in this state is not reported from an earlier one.
+#[cfg(feature = "ui-tests")]
+const VOICE_FIT_IDS: [&str; 18] = ["settings-buffer-size", "settings-buffer-hint", "settings-buffer-pending", "settings-buffer-output",
+    "settings-buffer-input", "settings-buffer-failed", "settings-buffer-unsupported", "settings-voice-monitor", "settings-voice-gain",
+    "settings-voice-gain-label", "settings-voice-gain-value", "settings-voice-latency", "settings-voice-reason", "settings-voice-warning-0",
+    "settings-voice-warning-1", "settings-voice-warning-2", "settings-voice-high-gain", "settings-voice-hint"];
 /// Fixture device rows. An empty first entry is the localized default row
 /// (`options` fills it from the dictionary); the rest are device names, data.
 const OUTPUTS: &[&str] = &["", "MacBook Pro speakers", "Studio interface"];
@@ -122,7 +137,7 @@ impl SettingsScreen {
             KeyBinding::new("tab", NextFocus, Some("SingZSettings")),
             KeyBinding::new("shift-tab", PreviousFocus, Some("SingZSettings")),
         ]);
-        Self {
+        let mut this = Self {
             update: None,
             scope: cx.focus_handle(), controls: Default::default(), focus_order: Default::default(),
             control_bounds: Default::default(), pending_focus: false, menu_index: None,
@@ -160,6 +175,10 @@ impl SettingsScreen {
             native_playback: true,
             headphones: false,
             gain: -18.,
+            voice: crate::voice_monitor_ui::Hub::new(Self::voice_enabled(), Self::monitor_platform(), Self::buffer_platform(), crate::voice_monitor_ui::GAIN_DEFAULT_DB),
+            voice_pump: false,
+            gain_seq: 0,
+            buffer_saving: false,
             open_field: None,
             review_fixture: false,
             scroll: ScrollHandle::new(),
@@ -172,7 +191,9 @@ impl SettingsScreen {
             graph_last_connection_bounds: Default::default(),
             #[cfg(feature = "ui-tests")]
             gain_bounds: Default::default(),
-        }
+        };
+        this.voice_load(cx);
+        this
     }
     /// Keep only immutable native graph presentation. A rejected/absent graph
     /// stays unavailable on the playback route, never a fabricated monitor chain.
@@ -282,6 +303,8 @@ impl SettingsScreen {
         self.output_channels = prefs.outputs;
         self.input_prefs = prefs;
         self.input_pref_error = None;
+        self.sync_route();
+        self.voice_kick(cx);
         cx.notify();
     }
     pub fn set_monitor_state(&mut self, busy: bool, error: Option<String>, cx: &mut Context<Self>) {
@@ -299,6 +322,126 @@ impl SettingsScreen {
             }
             cx.notify();
         }
+    }
+    // ---- Live monitor and buffer size (ADR 0019, WP5) ----
+    /// Whether this run may talk to the audio helper for monitoring and buffer sizes. Review
+    /// fixtures and the drivers that run without capture never do, unless the voice driver asks.
+    fn voice_enabled() -> bool {
+        !crate::integration::fixture_mode()
+            && (gated_env!("SINGZ_GPUI_TEST_NO_CAPTURE").is_none() || gated_env!("SINGZ_GPUI_VOICE_MONITOR_TEST").is_some())
+    }
+    /// The live monitor runs on macOS CoreAudio. The voice driver can pretend otherwise to
+    /// exercise the Linux and Windows branch on the Mac.
+    fn platform_is_other() -> bool {
+        gated_env!("SINGZ_GPUI_VOICE_PLATFORM").is_some_and(|v| v == "other")
+    }
+    fn monitor_platform() -> bool {
+        cfg!(target_os = "macos") && !Self::platform_is_other()
+    }
+    fn buffer_platform() -> bool {
+        cfg!(target_os = "macos") && !Self::platform_is_other()
+    }
+    /// The saved buffer map and monitor level, read off the UI thread.
+    fn voice_load(&mut self, cx: &mut Context<Self>) {
+        if !self.native { return; }
+        let read = cx.background_spawn(async move {
+            (crate::audio_devices::buffer_preferences().unwrap_or_default(), crate::audio_devices::voice_monitor_gain().ok())
+        });
+        cx.spawn(async move |this, cx| {
+            let (saved, gain) = read.await;
+            let _ = this.update(cx, |s, cx| {
+                if let Some(gain) = gain { s.voice.monitor.set_gain_loaded(gain); }
+                s.voice.loaded(saved);
+                s.voice_kick(cx);
+                cx.notify();
+            });
+        }).detach();
+    }
+    /// Settings came on screen or went away. A visible page asks the helper how buffers stand; a
+    /// hidden one stops monitoring, since nothing else on screen says the microphone is audible.
+    pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.voice.set_visible(visible) {
+            if !visible { self.voice_gain_saved(cx); }
+            self.sync_route();
+            self.voice_kick(cx);
+            cx.notify();
+        }
+    }
+    /// The input the Speaker monitors: the chosen microphone (else the system's) and its channel.
+    fn sync_route(&mut self) {
+        let route = self.inventory.as_ref().and_then(|inventory| {
+            let uid = if self.input_prefs.input.is_empty() { &inventory.default_input } else { &self.input_prefs.input };
+            let device = inventory.devices.iter().find(|d| &d.uid == uid && d.inputs > 0)?;
+            Some(crate::voice_monitor_ui::Route { uid: device.uid.clone(), channel: self.input_prefs.channel.min(device.inputs.saturating_sub(1)) as u32 })
+        });
+        self.voice.monitor.set_route(route);
+    }
+    /// Sends what the voice state wants sent and keeps the reply timer running while it must.
+    fn voice_kick(&mut self, cx: &mut Context<Self>) {
+        let (commands, changed) = self.voice.step(Instant::now());
+        for (tag, command) in commands { cx.emit(SettingsEvent::Voice(tag, command)); }
+        if changed { cx.notify(); }
+        if self.voice.active() && !self.voice_pump {
+            self.voice_pump = true;
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_millis(25)).await;
+                    let Ok(more) = this.update(cx, |s, cx| {
+                        let (commands, changed) = s.voice.step(Instant::now());
+                        for (tag, command) in commands { cx.emit(SettingsEvent::Voice(tag, command)); }
+                        if changed { cx.notify(); }
+                        s.voice_pump = s.voice.active();
+                        s.voice_pump
+                    }) else { break };
+                    if !more { break; }
+                }
+            }).detach();
+        }
+    }
+    /// The host's answer to a `SettingsEvent::Voice`: the receiver of the queued request, or why it was refused.
+    pub fn voice_sent(&mut self, tag: crate::voice_monitor_ui::Tag, result: Result<crate::voice::Responses, String>, cx: &mut Context<Self>) {
+        if self.voice.sent(tag, result, Instant::now()) { cx.notify(); }
+        self.voice_kick(cx);
+    }
+    /// The saved monitor level, written after the slider settles.
+    fn voice_gain_saved(&self, cx: &mut Context<Self>) {
+        if !self.native { return; }
+        let db = self.voice.monitor.gain_db();
+        cx.background_spawn(async move { let _ = crate::audio_devices::save_voice_monitor_gain(db); }).detach();
+    }
+    /// Devices whose buffer is set together: the chosen (else default) output and input.
+    fn buffer_targets(&self) -> Vec<String> {
+        self.inventory.as_ref().map(|inv| crate::audio_buffer::target_uids(inv, &self.output_uid, &self.input_prefs.input)).unwrap_or_default()
+    }
+    fn buffer_view(&self) -> crate::voice_monitor_ui::BufferView {
+        let targets = self.buffer_targets();
+        let devices: Vec<&crate::audio_devices::Device> = self.inventory.as_ref()
+            .map(|inv| targets.iter().filter_map(|uid| inv.devices.iter().find(|d| &d.uid == uid)).collect()).unwrap_or_default();
+        let mut view = crate::voice_monitor_ui::buffer_view(self.voice.saved(), &targets, &devices, self.voice.buffer_status(),
+            self.voice.buffer_busy() || self.buffer_saving, self.voice.buffers_supported());
+        if !Self::voice_enabled() && !self.voice.buffers_supported() { view.enabled = false; }
+        view
+    }
+    fn choose_buffer(&mut self, index: usize, cx: &mut Context<Self>) {
+        let view = self.buffer_view();
+        let Some(&(frames, _)) = view.options.get(index) else { return; };
+        if !view.enabled { return; }
+        let targets = self.buffer_targets();
+        self.buffer_saving = true;
+        cx.notify();
+        let saved = cx.background_spawn(async move { crate::audio_devices::save_buffer_size(&targets, frames).map_err(|e| e.to_string()) });
+        cx.spawn(async move |this, cx| {
+            let result = saved.await;
+            let _ = this.update(cx, |s, cx| {
+                s.buffer_saving = false;
+                match result {
+                    Ok(map) => s.voice.saved_map(map),
+                    Err(error) => s.route_error = Some(error),
+                }
+                s.voice_kick(cx);
+                cx.notify();
+            });
+        }).detach();
     }
     pub fn monitor_route(&self) -> Result<(), String> {
         if cfg!(any(target_os = "windows", target_os = "linux")) {
@@ -448,7 +591,10 @@ impl SettingsScreen {
                 if let Err(error) = inventory.output(&self.output_uid) {
                     self.route_error = Some(error.to_string());
                 }
-                self.inventory = Some(inventory)
+                self.inventory = Some(inventory);
+                self.sync_route();
+                self.voice.monitor.reprobe();
+                self.voice_kick(cx);
             }
             Err(error) => {
                 if self.windows_provider() {self.inventory=None;}
@@ -459,6 +605,45 @@ impl SettingsScreen {
     }
     #[cfg(feature = "ui-tests")]
     pub fn inventory_revision(&self) -> u64 { self.inventory_revision }
+    /// Puts the monitor and buffer lines into their longest states so the locale driver can measure
+    /// them: `on` shows a late route with every note and the hint; otherwise the longest typed reason
+    /// and an unsupported, pending and failed buffer.
+    #[cfg(feature = "ui-tests")]
+    pub fn set_voice_fixture(&mut self, on: Option<bool>, longest_reason: Option<crate::voice_monitor_ui::Reason>, cx: &mut Context<Self>) {
+        self.voice.fixture(on, longest_reason);
+        cx.notify();
+    }
+    /// Where every voice and buffer line was laid out, against the page's own viewport.
+    #[cfg(feature = "ui-tests")]
+    pub fn voice_fit(&self) -> serde_json::Value {
+        let ids = VOICE_FIT_IDS;
+        let viewport = self.scroll.bounds();
+        let rows: Vec<_> = ids.iter().filter_map(|id| self.field_bounds(id).map(|b| serde_json::json!({
+            "id": id, "left": f32::from(b.left()), "right": f32::from(b.right()), "top": f32::from(b.top()), "bottom": f32::from(b.bottom()),
+            "width": f32::from(b.size.width), "height": f32::from(b.size.height),
+        }))).collect();
+        serde_json::json!({"viewport": [f32::from(viewport.left()), f32::from(viewport.top()), f32::from(viewport.right()), f32::from(viewport.bottom())], "rows": rows})
+    }
+    /// What the voice driver reads: monitor and buffer state, and the words drawn for them.
+    #[cfg(feature = "ui-tests")]
+    pub fn voice_snapshot(&self) -> serde_json::Value {
+        let names = (None, None);
+        let view = self.voice.monitor.view(names.0, names.1);
+        let buffer = self.buffer_view();
+        let mut value = self.voice.snapshot();
+        value["view"] = serde_json::json!({
+            "on": view.on, "pending": view.pending, "enabled": view.enabled, "label": view.label, "state": view.state,
+            "reason": view.reason.map(|r| r.token()), "reasonText": view.reason_text, "gainText": view.gain_text,
+            "badge": view.badge.as_ref().map(|b| b.0.clone()), "badgeTip": view.badge.as_ref().map(|b| b.1.clone()),
+            "warnings": view.warnings, "hint": view.hint,
+        });
+        value["buffer"]["view"] = serde_json::json!({
+            "enabled": buffer.enabled, "options": buffer.options, "selected": buffer.selected, "placeholder": buffer.placeholder,
+            "notes": buffer.notes.iter().map(|n| serde_json::json!({"id": n.id, "text": n.text, "warn": n.warn})).collect::<Vec<_>>(),
+            "targets": self.buffer_targets(), "saving": self.buffer_saving,
+        });
+        value
+    }
     pub fn confirm_route(&mut self, label: String, cx: &mut Context<Self>) {
         if self.route_label.as_deref() == Some(label.as_str()) { return; }
         self.route_label = Some(label);
@@ -487,6 +672,9 @@ impl SettingsScreen {
         })
     }
     fn options(&self, id: &str, defaults: &[&str]) -> Vec<(String, String)> {
+        if id=="settings-buffer-size" {
+            return self.buffer_view().options.into_iter().map(|(frames, text)| (frames.to_string(), text)).collect();
+        }
         if id=="settings-provider" {return vec![("wasapi".into(),crate::i18n::t("settings.windows.wasapiOption")),("asio".into(),"ASIO".into())];}
         if !self.native {
             return defaults
@@ -707,6 +895,7 @@ impl SettingsScreen {
         match id {
             "settings-provider"=>self.windows_provider()&&!self.provider_pending&&!self.provider_renderer_busy
                 &&self.provider.as_ref().is_some_and(|s|s.can_change&&s.renderer_revision==self.provider_renderer_revision),
+            "settings-buffer-size" => self.buffer_view().enabled,
             "settings-output" => (!self.native || !self.route_busy)&&!self.provider_pending,
             "settings-monitor-output" | "settings-output-left" | "settings-output-right" => !self.native || !self.monitor_busy,
             _ => true,
@@ -725,6 +914,9 @@ impl SettingsScreen {
         }
     }
     fn selected_option(&self, id: &str, options: &[(String, String)]) -> usize {
+        if id=="settings-buffer-size" {
+            return self.buffer_view().selected.unwrap_or(options.len());
+        }
         if id=="settings-provider" {
             return self.provider.as_ref().map(|s|options.iter().position(|(id,_)|s.selected.as_str()==id).unwrap_or(options.len())).unwrap_or(0);
         }
@@ -827,6 +1019,7 @@ impl SettingsScreen {
                 self.headphones = !self.headphones;
                 if self.native { self.input_prefs.headphones = self.headphones; cx.emit(SettingsEvent::InputPrefs(self.input_prefs.clone())); }
             }
+            "settings-voice-monitor" => if self.voice.monitor.toggle() { self.voice_kick(cx); },
             "settings-tab-audio" => {}
             "settings-update-check" => cx.emit(SettingsEvent::CheckUpdates),
             "settings-update-install" => cx.emit(SettingsEvent::InstallUpdate),
@@ -880,7 +1073,7 @@ impl SettingsScreen {
             if let Some(x)=next { self.graph_scroll.set_offset(point(px(x),offset.y)); window.prevent_default(); cx.stop_propagation(); cx.notify(); }
             return;
         }
-        if !matches!(id, "settings-provider" | "settings-output" | "settings-input" | "settings-channel" | "settings-monitor-output" | "settings-output-left" | "settings-output-right") { return; }
+        if !matches!(id, "settings-buffer-size" | "settings-provider" | "settings-output" | "settings-input" | "settings-channel" | "settings-monitor-output" | "settings-output-left" | "settings-output-right") { return; }
         if !self.field_enabled(id) { return; }
         let options = self.field_options(id);
         let indices: Vec<_> = (0..options.len()).filter(|i| !self.option_disabled(id, *i)).collect();
@@ -932,6 +1125,7 @@ impl SettingsScreen {
         let Some((uid, _)) = options.get(index) else { return; };
         let uid = uid.clone();
                                     match id {
+                                        "settings-buffer-size"=>{ self.choose_buffer(index,cx); },
                                         "settings-provider"=>{
                                             let provider=match uid.as_str(){"wasapi"=>crate::audio_devices::Provider::Wasapi,"asio"=>crate::audio_devices::Provider::Asio,_=>return};
                                             self.provider_pending=true;self.provider_error=None;cx.emit(SettingsEvent::Provider(provider));
@@ -1012,7 +1206,7 @@ impl SettingsScreen {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let options = self.options(id, options);
-        let selected = if id=="settings-provider" {
+        let selected = if id=="settings-provider" || id=="settings-buffer-size" {
             self.selected_option(id,&options)
         } else if self.native && id == "settings-input" {
             options
@@ -1047,6 +1241,8 @@ impl SettingsScreen {
         let label = options.get(selected).map(|(_, label)| label.clone()).unwrap_or_else(|| {
             if id=="settings-provider" {
                 "Saved audio provider · unavailable".into()
+            } else if id=="settings-buffer-size" {
+                self.buffer_view().placeholder.unwrap_or_else(|| crate::i18n::t("settings.buffer.label"))
             } else if options.is_empty() {
                 crate::i18n::t("settings.mic.noChannels")
             } else {
@@ -1058,6 +1254,7 @@ impl SettingsScreen {
         let accessible_label = match id {
             "settings-output" => Some("settings.output.label"),
             "settings-provider" => Some("settings.windows.providerLabel"),
+            "settings-buffer-size" => Some("settings.buffer.label"),
             "settings-input" => Some("settings.mic.label"),
             "settings-channel" => Some("settings.mic.channelLabel"),
             "settings-monitor-output" => Some("settings.monitor.outputLabel"),
@@ -1941,9 +2138,133 @@ impl SettingsScreen {
     fn retry_route(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         self.control("settings-retry", ghost_pill("settings-retry", crate::i18n::t("settings.output.retryRoute")), !self.route_busy, cx)
     }
+    /// A line of typed status text under a control: a labelled region, so a reader finds it, and a
+    /// bounds probe for the drivers.
+    fn voice_note(&self, id: ElementId, key: &'static str, text: String, warn: bool) -> impl IntoElement + use<> {
+        let note = crate::a11y::text_region(id, text.clone())
+            .mt(px(6.)).text_size(px(12.)).line_height(px(16.))
+            .text_color(if warn { rgb(DANGER) } else { rgb(DIM) })
+            .child(text);
+        #[cfg(feature = "ui-tests")]
+        let note = {
+            let bounds = self.field_bounds.clone();
+            note.relative().child(canvas(move |b, _, _| { bounds.borrow_mut().insert(key, b); b }, |_, _, _, _| {}).absolute().inset_0())
+        };
+        #[cfg(not(feature = "ui-tests"))]
+        let _ = key;
+        note
+    }
+    /// Records where a piece of text was laid out, for the locale fit check.
+    fn measured(&self, id: &'static str, element: Div) -> Div {
+        #[cfg(feature = "ui-tests")]
+        {
+            let bounds = self.field_bounds.clone();
+            return element.relative().child(canvas(move |b, _, _| { bounds.borrow_mut().insert(id, b); b }, |_, _, _, _| {}).absolute().inset_0());
+        }
+        #[cfg(not(feature = "ui-tests"))]
+        { let _ = id; element }
+    }
+    /// Buffer size, right under the output select as in the desktop's audio settings.
+    fn buffer_section(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let view = self.buffer_view();
+        let mut section = div().w_full()
+            .child(Self::label(view.label.clone()))
+            .child(self.field("settings-buffer-size", &[], 0, cx));
+        section = section.child(self.measured("settings-buffer-hint", Self::hint(view.hints.join(" ")).mt(px(6.)).text_size(px(12.)).line_height(px(16.))));
+        for note in &view.notes {
+            section = section.child(self.voice_note(note.id.into(), note.id, note.text.clone(), note.warn));
+        }
+        section
+    }
+    /// The Speaker, its level and its delay pill (Electron's `VoiceMonitorChip` and the monitor
+    /// part of `VoiceStrip`), with typed reasons instead of raw helper text.
+    fn voice_row(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let names = self.inventory.as_ref().map(|inv| {
+            let name = |uid: &str, input: bool| inv.devices.iter().find(|d| d.uid == uid && (if input { d.inputs > 0 } else { d.outputs > 0 })).map(|d| d.label.clone());
+            let input = if self.input_prefs.input.is_empty() { &inv.default_input } else { &self.input_prefs.input };
+            let output = if self.output_uid.is_empty() { &inv.default_output } else { &self.output_uid };
+            (name(input, true), name(output, false))
+        }).unwrap_or((None, None));
+        let view = self.voice.monitor.view(names.0.as_deref(), names.1.as_deref());
+        let on = view.on;
+        let toggle = {
+            let icon = crate::voice_monitor_ui::speaker_icon(on, view.enabled);
+            let pill = ghost_pill("settings-voice-monitor", view.state.clone())
+                .aria_label(view.label.clone())
+                .aria_toggled(if on { Toggled::True } else { Toggled::False })
+                .gap(px(8.)).px(px(12.)).py(px(7.))
+                .when(on, |p| p.border_color(rgb(ACCENT)))
+                .child(icon);
+            self.control("settings-voice-monitor", pill, view.enabled && !view.pending, cx)
+        };
+        let gain_enabled = self.voice.monitor.supported();
+        let slider = {
+            let weak = cx.entity().downgrade();
+            let focus = self.register_control("settings-voice-gain", gain_enabled, cx);
+            self.probe_control("settings-voice-gain", singz_uikit::settings_range_slider_with_focus(
+                "settings-voice-gain", view.gain_db as f32, crate::voice_monitor_ui::GAIN_MIN_DB as f32, crate::voice_monitor_ui::GAIN_MAX_DB as f32, 1., focus, gain_enabled,
+                move |value, _window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.voice.monitor.set_gain(f64::from(value.round()));
+                        this.voice_gain_changed(cx);
+                        this.voice_kick(cx);
+                        cx.notify();
+                    });
+                },
+            ).aria_label(view.gain_label.clone()).aria_value(view.gain_text.clone()).flex_1().min_w(px(100.)))
+        };
+        let badge = view.badge.clone().map(|(text, tip, delayed)| {
+            let tip_text: SharedString = tip.clone().into();
+            let pill = crate::a11y::text_region("settings-voice-latency", format!("{text}. {tip}"))
+                .flex_none().px(px(9.)).py(px(4.)).rounded_full().border_1()
+                .border_color(if delayed { rgb(DANGER) } else { rgba(LINE_STRONG) })
+                .font_family("SingZ Mono 400").text_size(px(11.)).line_height(px(14.))
+                .text_color(if delayed { rgb(DANGER) } else { rgb(DIM) })
+                .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip_text.clone()).build(w, cx))
+                .child(text);
+            #[cfg(feature = "ui-tests")]
+            let pill = {
+                let bounds = self.field_bounds.clone();
+                pill.relative().child(canvas(move |b, _, _| { bounds.borrow_mut().insert("settings-voice-latency", b); b }, |_, _, _, _| {}).absolute().inset_0())
+            };
+            pill
+        });
+        let mut column = Self::strip(12.)
+            .child(div().flex().items_center().justify_between().gap(px(12.)).flex_wrap()
+                .child(div().flex_shrink_0().child(toggle))
+                .children(badge))
+            .child(div().mt(px(12.)).flex().items_center().gap(px(12.))
+                .child(self.measured("settings-voice-gain-label", div().flex_none().text_size(px(12.)).text_color(rgb(DIM)).child(view.gain_label.clone())))
+                .child(slider)
+                .child(self.measured("settings-voice-gain-value", div().flex_none().min_w(px(52.)).text_right().font_family("SingZ Mono 400").text_size(px(11.)).text_color(rgb(DIM)).child(view.gain_text.clone()))));
+        if let Some(text) = view.reason_text.clone() {
+            column = column.child(self.voice_note("settings-voice-reason".into(), "settings-voice-reason", text, false));
+        }
+        for (index, text) in view.warnings.iter().enumerate() {
+            let key = ["settings-voice-warning-0", "settings-voice-warning-1", "settings-voice-warning-2", "settings-voice-warning-3"][index.min(3)];
+            column = column.child(self.voice_note(format!("settings-voice-warning-{index}").into(), key, text.clone(), false));
+        }
+        if let Some(text) = view.high_gain.clone() {
+            column = column.child(self.voice_note("settings-voice-high-gain".into(), "settings-voice-high-gain", text, true));
+        }
+        if let Some(text) = view.hint.clone() {
+            column = column.child(self.voice_note("settings-voice-hint".into(), "settings-voice-hint", text, false));
+        }
+        column
+    }
+    /// The slider moved: the level is saved once it has rested for a moment.
+    fn voice_gain_changed(&mut self, cx: &mut Context<Self>) {
+        self.gain_seq += 1;
+        let seq = self.gain_seq;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(400)).await;
+            let _ = this.update(cx, |s, cx| if s.gain_seq == seq { s.voice_gain_saved(cx); });
+        }).detach();
+    }
     fn audio(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         div().w_full().child(Self::label(crate::i18n::t("settings.output.label")).mt(px(2.)))
             .child(self.field("settings-output",OUTPUTS,self.output,cx))
+            .child(self.buffer_section(cx))
             .when(!self.native,|view|view
                 .child(div().mt(px(9.)).px(px(11.)).py(px(10.)).rounded(px(9.)).border_1().border_color(Self::recovery_border()).bg(Rgba { r:0.124706,g:0.080902,b:0.0617255,a:1. })
                 .child(Self::hint(crate::i18n::t("settings.output.unconfirmedStatus")).mt(px(0.)).text_color(rgb(DANGER)))
@@ -1976,6 +2297,7 @@ impl SettingsScreen {
                 };
                 view.child(notice)
             })
+            .child(self.voice_row(cx))
             .child(self.monitor(cx))
     }
 }
@@ -1994,6 +2316,7 @@ impl Render for SettingsScreen {
             self.option_bounds.borrow_mut().clear();
             self.field_labels.borrow_mut().clear();
             self.field_bounds.borrow_mut().remove("settings-input-pref-error");
+            for id in VOICE_FIT_IDS { self.field_bounds.borrow_mut().remove(id); }
         }
         let updates = self.update.clone().map(|update| self.updates(&update, cx));
         let content = div()

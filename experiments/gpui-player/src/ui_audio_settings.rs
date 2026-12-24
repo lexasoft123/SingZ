@@ -120,7 +120,7 @@ fn draw_preferences(window: &mut Window, cx: &mut App) {
 }
 fn preferences_inventory() -> audio_devices::Inventory {
     let mut inventory = super::ui_monitor::fixture_inventory();
-    inventory.devices.push(audio_devices::Device { uid: "singz:fake-stereo".into(), label: "Muted stereo fixture".into(), inputs: 2, outputs: 2, input_probe_busy: false, output_probe_busy: false });
+    inventory.devices.push(audio_devices::Device { uid: "singz:fake-stereo".into(), label: "Muted stereo fixture".into(), inputs: 2, outputs: 2, input_probe_busy: false, output_probe_busy: false, ..Default::default() });
     inventory
 }
 fn preferences_field(view: &Entity<Player>, window: &mut Window, cx: &mut App, id: &'static str) -> anyhow::Result<Bounds<Pixels>> {

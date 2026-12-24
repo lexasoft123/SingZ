@@ -206,6 +206,8 @@ pub(super) fn fixture_inventory() -> audio_devices::Inventory {
             outputs: 8,
             input_probe_busy: false,
             output_probe_busy: false,
+            sample_rate: 48000.,
+            buffer: crate::audio_buffer::Range { minimum: 16, maximum: 4096, fundamental: 0 },
         }],
         default_input: "singz:fake-duplex".into(),
         default_output: "singz:fake-duplex".into(),

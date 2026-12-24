@@ -360,6 +360,7 @@ drive_retirement 300 s, lyrics_live 1200 s, lyrics_real 3900 s, Qwen drivers 900
 | `test_native_transport_timing_ui.py` | <app> <out> | - | hidden | unmeasured |
 | `test_native_updater.py` | sys.argv, see the driver and NATIVE_INTEGRATION.md "Verification" | --binary --audio-helper --runtime-dir --engines-dir --uikit-dir --keep --work-dir --only | visible muted window (desktop session) | unmeasured |
 | `test_native_voice_helper.py` | <helper> <out> | --baseline-helper, --master-only, --capture-contract-only, --file-contract-only | none (fake host) | 10 s per reply or file command, 750 ms for quit, 5 s per cleanup wait |
+| `test_native_voice_monitor_ui.py` | <app> <out> [run\|platform\|negative\|all] | - | hidden, muted, fake-host helper behind a logging proxy | 150 s per launch, 900 s overall |
 | `test_native_voice_takes_ui.py` | <app> <helper> <out> | --negative placement\|bypass, --locales-only | hidden, muted, fake host | 100 s per launch, 5 s to reap a timed-out launch |
 | `test_native_whats_new.py` | <app> <out> | - | hidden | unmeasured |
 
@@ -397,7 +398,7 @@ under the native build lock. Run each case with
 (a new `-Out` every time). Cases: `key graph drive drive-retirement drive-empty adoption
 provider title import delete recording recording-publication recording-publication-helper
 recording-recovery training-input-cue training-input-completing training-output
-training-output-standalone training-output-song training-run`; the script maps each to a
+training-output-standalone training-output-song training-run voice-monitor`; the script maps each to a
 driver below and passes the extra flag (`--helper-stage`, `--completing`, `--song-backed`).
 Per-case workflow deadline in the script: 300 s, `drive-retirement` 660 s, `drive-empty` 1500 s.
 Also run `windows_gpu_sampler.ps1` output into `perf_harness.py --frames-json` for the
@@ -459,6 +460,13 @@ with an explicit loopback output route (the default route failed before ready), 
 | `test_native_project_cue_failure.py` | <helper> <out> | - | none (fake host) | 120 s overall |
 | `test_native_project_lifecycle.py` | <helper> <out> | --cue-only --baseline <json> | none (fake host) | 10 s per reply, 750 ms for quit, 5 s for cleanup. Full lifecycle uses the macOS heap probe. |
 | `test_native_voice_helper.py` | <helper> <out> | --master-only | none (fake host) | 10 s per reply, 750 ms for quit, 5 s per cleanup wait. The optional RSS baseline uses macOS `ps` output. |
+
+`test_native_voice_monitor_ui.py` (WP5) is the exception: it is a `run_linux_ui.py` and `run_windows_ui.ps1` case.
+On the Linux VM run `python3 tests/run_linux_ui.py <ui-tests app> <new out> --case voice-monitor` and on the Windows VM
+`tests/run_windows_ui.ps1 -Python <python.exe> -App <app.exe> -Out <new dir> -Case voice-monitor`. Off macOS the driver
+runs only its `platform` stage: the Speaker, its level and the buffer select are disabled, the typed text is drawn
+(`player.voice.monReasonPlatform`, `settings.buffer.unsupported`) and the app sends the audio helper no `monitor-*`
+or `buffers*` command. On the Mac run it directly (`all` runs `run`, `platform` with a test-only override, and `negative`).
 
 | Driver | How to run | Window | Notes |
 |---|---|---|---|

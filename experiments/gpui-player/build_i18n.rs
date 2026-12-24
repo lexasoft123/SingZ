@@ -3,6 +3,28 @@ use std::{collections::BTreeMap, fs, path::Path};
 pub const LOCALES: [&str; 15] = [
     "en", "ru", "zh-CN", "hi", "ja", "ko", "th", "id", "vi", "fil", "ms", "zh-TW", "tr", "es-419", "pt-BR",
 ];
+/// Key prefixes whose every literal use in GPUI source must exist in the English dictionary.
+pub const CHECKED_KEY_PREFIXES: [&str; 2] = ["player.voice.", "settings.buffer."];
+/// Keys under a checked prefix that the given source text names, in order of appearance.
+pub fn referenced_keys(source: &str) -> Vec<String> {
+    let mut found = vec![];
+    for prefix in CHECKED_KEY_PREFIXES {
+        let mut rest = source;
+        while let Some(at) = rest.find(prefix) {
+            let tail = &rest[at..];
+            let end = tail
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '_'))
+                .unwrap_or(tail.len());
+            let key = tail[..end].trim_end_matches('.');
+            // A bare prefix is a namespace test, not a key.
+            if key.len() > prefix.len() && !found.iter().any(|k| k == key) {
+                found.push(key.to_owned());
+            }
+            rest = &tail[end.max(1)..];
+        }
+    }
+    found
+}
 struct Parser<'a> {
     text: &'a str,
     pos: usize,

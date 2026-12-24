@@ -528,7 +528,7 @@ class TestDefaultAudioHost final : public singz::AudioHostBackend {
 void printInventory(const singz::AudioHostInventory& inventory, const singz::tools::GpuiAudioProviderSelection& provider, bool newline=true) {
   std::cout<<"{\"protocol\":1,\"ok\":true";singz::tools::writeGpuiAudioProviderIdentity(std::cout,provider);
   std::cout<<",\"defaultInputUid\":"<<singz::tools::jsonString(inventory.defaultInputUid)<<",\"defaultOutputUid\":"<<singz::tools::jsonString(inventory.defaultOutputUid)<<",\"devices\":[";
-  for(size_t i=0;i<inventory.devices.size();++i){if(i)std::cout<<',';const auto& d=inventory.devices[i];std::cout<<"{\"uid\":"<<singz::tools::jsonString(d.uid)<<",\"label\":"<<singz::tools::jsonString(d.label)<<",\"inputChannels\":"<<d.inputChannels<<",\"outputChannels\":"<<d.outputChannels<<",\"sampleRate\":"<<d.nominalSampleRate<<",\"inputProbeBusy\":"<<(d.inputProbeBusy?"true":"false")<<",\"outputProbeBusy\":"<<(d.outputProbeBusy?"true":"false")<<"}";}
+  for(size_t i=0;i<inventory.devices.size();++i){if(i)std::cout<<',';const auto& d=inventory.devices[i];std::cout<<"{\"uid\":"<<singz::tools::jsonString(d.uid)<<",\"label\":"<<singz::tools::jsonString(d.label)<<",\"inputChannels\":"<<d.inputChannels<<",\"outputChannels\":"<<d.outputChannels<<",\"sampleRate\":"<<d.nominalSampleRate<<",\"inputProbeBusy\":"<<(d.inputProbeBusy?"true":"false")<<",\"outputProbeBusy\":"<<(d.outputProbeBusy?"true":"false")<<",\"bufferMin\":"<<d.bufferFrames.minimumFrames<<",\"bufferMax\":"<<d.bufferFrames.maximumFrames<<",\"bufferFundamental\":"<<d.bufferFrames.fundamentalFrames<<"}";}
   std::cout<<"]}";if(newline)std::cout<<'\n'<<std::flush;
 }
 bool decodeUid(const std::string& encoded,std::string& uid){

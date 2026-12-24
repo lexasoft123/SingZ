@@ -596,6 +596,7 @@ fn inventory_for(windows: bool) -> Result<Inventory> {
                 outputs: 2,
                 input_probe_busy: false,
                 output_probe_busy: false,
+                ..Default::default()
             },
             Device {
                 uid: "mic".into(),
@@ -604,6 +605,7 @@ fn inventory_for(windows: bool) -> Result<Inventory> {
                 outputs: 0,
                 input_probe_busy: false,
                 output_probe_busy: false,
+                ..Default::default()
             },
         ],
         default_output: playback_uid(windows).into(),

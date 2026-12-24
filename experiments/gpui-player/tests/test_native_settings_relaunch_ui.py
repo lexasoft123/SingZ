@@ -21,6 +21,7 @@ import atexit
 import hashlib
 import json
 import os
+import platform
 from pathlib import Path
 import shutil
 import signal
@@ -140,6 +141,16 @@ with tempfile.TemporaryDirectory(prefix='singz-settings-relaunch-') as temporary
         assert restart['labels']['monitorOutput'] == choose['labels']['monitorOutput'], (choose['labels'], restart['labels'])
         assert 'unavailable' not in json.dumps(restart['labels']).lower(), restart['labels']
         assert restart['audioJsonBeforeOpen'] == saved_after_choose.decode() == restart['audioJson'], 'opening Settings rewrote audio.json'
+
+        # ---- buffer size: per device, saved on choice, shown again after relaunch ----------
+        if platform.system() == 'Darwin':
+            assert saved['bufferFrames'] == {'singz:fake-duplex': 512}, saved
+            assert '512' in (choose['labels']['bufferSize'] or ''), choose['labels']
+            assert restart['labels']['bufferSize'] == choose['labels']['bufferSize'], ('the saved buffer size is not shown after relaunch', choose['labels'], restart['labels'])
+            assert 'unavailable' not in restart['labels']['bufferSize'].lower(), restart['labels']
+            assert '512' not in (missing['labels']['bufferSize'] or ''), ('a vanished device\'s size is shown for another device', missing['labels'])
+        else:
+            assert 'bufferFrames' not in saved, ('the disabled buffer control wrote a size off macOS', saved)
 
         # ---- missing: the unplugged device is reported, never replaced ---------------------
         assert missing['outputs'] == [6, 7] and missing['monitorOutput'] == 'singz:fake-duplex', ('a missing device was silently replaced', missing)
