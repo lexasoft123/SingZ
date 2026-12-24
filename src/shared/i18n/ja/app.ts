@@ -80,8 +80,6 @@ export const app: Translation<AppStrings> = {
   "app.training.unavailableBody": "保存したトレーニングデータは変更されていません 保存が完了したら再試してください",
   "app.retry": "再試行",
   "app.training.saveError": "訓練プロファイルまたはセッション履歴は保存されていません: {error}",
-  "app.edit.cut": "切り取り",
-  "app.edit.paste": "貼り付け",
   "app.drop.release": "荷付けに放出する",
   "app.analysis.readingMelody": "メロディを読んでいる",
   "app.analysis.findingBeat": "節拍を 見つけ",

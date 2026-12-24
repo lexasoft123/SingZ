@@ -101,8 +101,6 @@ export const app: Translation<AppStrings> = {
   'app.training.saveError': 'Профиль или история занятий не сохранены: {error}',
 
   // ── drag & drop ──
-  'app.edit.cut': 'Вырезать',
-  'app.edit.paste': 'Вставить',
   'app.drop.release': 'Бросьте сюда',
 
   // ── analysis progress labels (HUD) ──
