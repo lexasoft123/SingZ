@@ -47,6 +47,11 @@ def sha(path):
 
 def run_observed(app,folder,env,timeout,*,expect_input_helper=True,sample_interval=.5,poll_interval=.2):
     """Observe owned identities and resources; screenshots do not qualify live FPS."""
+    if expect_input_helper:
+        # Capture uses the shared helper. The keyboard journey below checks
+        # the replay route and CREPE receipts from that process.
+        fixture = env.get('SINGZ_GPUI_CAPTURE_FIXTURE')
+        assert fixture and Path(fixture).is_file(), 'Native capture requires an isolated PCM fixture'
     mac=platform.system()=='Darwin'
     front=lambda:foreground() if mac else {'available':False,'reason':'Foreground observation unavailable on this platform'}
     before=front();fronts=[];owners={};samples=[];errors=[];rejected=[];terminal_discards=[]
@@ -122,10 +127,12 @@ def run_observed(app,folder,env,timeout,*,expect_input_helper=True,sample_interv
             available=all(row.get('available') for row in observations)
             stable=available and all(row['identity']==before['identity'] for row in observations)
             helpers=[row for row in owners.values() if row['command'].endswith('singz-gpui-audio')]
-            inputs=[row for row in owners.values() if row['command'].endswith('singz-gpui-input')]
+            unexpected=[row for row in owners.values()
+                        if Path(row['command']).name.startswith('singz-gpui-')
+                        and row['pid'] != child.pid and row not in helpers]
             observation={'foregroundUnchanged':stable if mac else None,'foregroundScope':'continuous available macOS identity observations' if mac else 'unqualified',
                 'samples':samples,'errors':errors,'rejectedSamples':rejected,'terminalDiscardCount':len(terminal_discards),'terminalDiscards':terminal_discards,
-                'liveFps':'unmeasured','scope':'app CPU/footprint only; helper CPU excluded; GPU system-wide','observedHelpersRetired':[row['pid'] for row in helpers],'observedInputHelpersRetired':[row['pid'] for row in inputs],
+                'liveFps':'unmeasured','scope':'app CPU/footprint only; helper CPU excluded; GPU system-wide','observedHelpersRetired':[row['pid'] for row in helpers],
                 'summary':{'cpuPercent':perf.summarize([row['cpuPercent'] for row in samples]),'footprintBytes':perf.summarize([row['footprintBytes'] for row in samples]),
                     'systemGpuAvailableSamples':sum(row['gpuSystem'].get('available') is True for row in samples),'systemGpuUnavailableReasons':sorted({row['gpuSystem'].get('reason','unavailable') for row in samples if row['gpuSystem'].get('available') is not True}),'performanceVerdict':'Resource observations only; live display cadence unqualified'}}
             (folder/'observer.json').write_text(json.dumps(observation,indent=2))
@@ -134,10 +141,7 @@ def run_observed(app,folder,env,timeout,*,expect_input_helper=True,sample_interv
     assert child.returncode==0 and not forced,(folder/'app.log').read_text()[-8000:]
     if mac:
         assert helpers,'No real native audio helper was observed'
-        if expect_input_helper:
-            assert inputs,'No real replay input/CREPE helper was observed'
-        else:
-            assert not inputs,'Identify-only journey unexpectedly opened an input helper'
+        assert not unexpected, f'Unexpected GPUI child process: {unexpected}'
         assert owners and not survivors and not remaining,'Observed native process failed natural retirement'
         assert stable,'Hidden test changed foreground or foreground identity was unavailable'
         assert samples and not errors,'Invalid live CPU/GPU resource observation'

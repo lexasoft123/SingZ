@@ -89,34 +89,18 @@ impl Inventory {
         self.devices.iter().filter(move |d|d.outputs>0&&(!windows||(d.uid.starts_with("wasapi:")||d.uid.starts_with("asio:"))==playback))
     }
     pub fn playback_outputs(&self)->impl Iterator<Item=&Device> {self.role_outputs(true,cfg!(windows))}
-    pub fn monitor_outputs(&self)->impl Iterator<Item=&Device> {self.role_outputs(false,cfg!(windows))}
-    pub fn monitor_output(&self,uid:&str)->Result<&Device> {
-        if cfg!(windows) {
-            // The independently probed WASAPI default is first among RAW
-            // monitor rows. ASIO identifiers are never translated to capture.
-            self.monitor_outputs().find(|d|uid.is_empty()||d.uid==uid).context("Selected native monitor output device is unavailable")
-        } else {self.output(uid)}
-    }
     pub fn output(&self, uid: &str) -> Result<&Device> {
         let uid=if uid.is_empty(){&self.default_output}else{uid};
         self.playback_outputs().find(|d|d.uid==uid).context("Selected native output device is unavailable")
     }
 }
 /// Build roles from separate native probes, preserving opaque backend IDs.
-/// Only the actual WASAPI probe contributes input and independent monitor rows.
+/// Only the actual WASAPI probe contributes input rows.
 fn windows_roles(wasapi:&Inventory,playback:Option<&Inventory>)->Result<Inventory> {
     let mut devices:Vec<Device>=vec![];
     for source in &wasapi.devices {
         if source.inputs>0 {let mut d=source.clone();d.outputs=0;devices.push(d);}
     }
-    let default_monitor=wasapi.default_output.strip_prefix("wasapi:").unwrap_or("");
-    for source in &wasapi.devices {
-        if source.outputs==0 {continue;}
-        let uid=source.uid.strip_prefix("wasapi:").context("Independent monitor probe returned a non-WASAPI output")?;
-        if let Some(d)=devices.iter_mut().find(|d|d.uid==uid){d.outputs=source.outputs;d.output_probe_busy=source.output_probe_busy;}
-        else {let mut d=source.clone();d.uid=uid.into();d.inputs=0;devices.push(d);}
-    }
-    devices.sort_by_key(|d|!(d.outputs>0&&d.uid==default_monitor));
     if let Some(playback)=playback {for source in &playback.devices {if source.outputs>0 {let mut d=source.clone();d.inputs=0;ensure!(!devices.iter().any(|old|old.uid==d.uid),"Ambiguous playback/capture UID");devices.push(d);}}}
     Ok(Inventory{devices,default_input:wasapi.default_input.clone(),default_output:playback.map(|p|p.default_output.clone()).unwrap_or_default()})
 
@@ -276,7 +260,7 @@ pub fn inventory_with_provider(alive:&Arc<AtomicBool>,selected:Provider)->Result
         let wasapi=native_inventory(alive,Provider::Wasapi,true)?;
         if selected==Provider::Wasapi {return windows_roles(&wasapi,Some(&wasapi));}
         // Unavailable playback never substitutes WASAPI playback. Independent
-        // capture/monitor devices remain actual WASAPI facts.
+        // capture devices remain actual WASAPI facts.
         let playback=native_inventory(alive,selected,true).ok();
         return windows_roles(&wasapi,playback.as_ref());
     }
@@ -284,9 +268,6 @@ pub fn inventory_with_provider(alive:&Arc<AtomicBool>,selected:Provider)->Result
     #[cfg(target_os="linux")]
     retain_linux_capabilities(&mut inventory,&mut capability_cache().lock().unwrap_or_else(|e|e.into_inner()));
     Ok(inventory)
-}
-pub fn raw_monitor_uid(uid:&str)->String {
-    if cfg!(windows) {uid.strip_prefix("wasapi:").unwrap_or(uid).into()}else{uid.into()}
 }
 /// Holds the preference file lease through publication and any rollback.
 /// Its filesystem operations must never run under the UI admission gate.
@@ -595,7 +576,7 @@ mod tests {
         drop(tx);patch_at(&dir,json!({"karaoke":true})).unwrap();fs::remove_dir_all(dir).unwrap();
     }
     #[test]
-    fn windows_capture_and_monitor_roles_only_come_from_the_independent_wasapi_probe() {
+    fn windows_capture_roles_only_come_from_the_independent_wasapi_probe() {
         let inventory=|default:&str,input:&str,rows:Value|Inventory::parse(&json!({"protocol":1,"ok":true,"defaultOutputUid":default,"defaultInputUid":input,"devices":rows})).unwrap();
         let row=|uid:&str,inputs:usize,outputs:usize|json!({"uid":uid,"label":uid,"inputChannels":inputs,"outputChannels":outputs});
         let wasapi=inventory("wasapi:default-device","mic",json!([row("other",1,0),row("wasapi:other",0,2),row("mic",2,0),row("wasapi:default-device",0,4)]));
@@ -603,15 +584,15 @@ mod tests {
         let merged=windows_roles(&wasapi,Some(&asio)).unwrap();
         assert_eq!(merged.default_input,"mic");assert_eq!(merged.default_output,"asio:driver-output");
         assert_eq!(merged.role_outputs(true,true).map(|d|d.uid.as_str()).collect::<Vec<_>>(),vec!["asio:driver-output"]);
-        assert_eq!(merged.role_outputs(false,true).map(|d|d.uid.as_str()).collect::<Vec<_>>(),vec!["default-device","other"]);
+        assert_eq!(merged.role_outputs(false,true).count(),0);
         assert!(!merged.devices.iter().any(|d|d.uid=="asio-input"));
-        let duplex=merged.devices.iter().find(|d|d.uid=="other").unwrap();assert_eq!((duplex.inputs,duplex.outputs),(1,2));
+        let duplex=merged.devices.iter().find(|d|d.uid=="other").unwrap();assert_eq!((duplex.inputs,duplex.outputs),(1,0));
         assert_eq!(merged.devices.iter().map(|d|&d.uid).collect::<std::collections::HashSet<_>>().len(),merged.devices.len());
         let unavailable=windows_roles(&wasapi,None).unwrap();
         assert!(unavailable.default_output.is_empty());assert_eq!(unavailable.role_outputs(true,true).count(),0);
-        assert_eq!(unavailable.default_input,"mic");assert_eq!(unavailable.role_outputs(false,true).count(),2);
+        assert_eq!(unavailable.default_input,"mic");assert_eq!(unavailable.role_outputs(false,true).count(),0);
         let wasapi_playback=windows_roles(&wasapi,Some(&wasapi)).unwrap();
-        assert_eq!(wasapi_playback.role_outputs(true,true).count(),2);assert_eq!(wasapi_playback.role_outputs(false,true).count(),2);
+        assert_eq!(wasapi_playback.role_outputs(true,true).count(),2);assert_eq!(wasapi_playback.role_outputs(false,true).count(),0);
     }
     #[test]
     fn provider_commit_preserves_independent_capture_and_unknown_preferences() {
@@ -680,14 +661,13 @@ mod tests {
     }
     #[cfg(windows)]
     #[test]
-    fn windows_playback_requires_scoped_outputs_while_raw_rows_remain_monitor_facts() {
+    fn windows_playback_requires_scoped_outputs() {
         let inventory=Inventory::parse(&json!({"protocol":1,"ok":true,"defaultOutputUid":"wasapi:output","devices":[
-            {"uid":"output","label":"Independent monitor","inputChannels":0,"outputChannels":2},
+            {"uid":"output","label":"Unscoped output","inputChannels":0,"outputChannels":2},
             {"uid":"wasapi:output","label":"Playback","inputChannels":0,"outputChannels":2}]})).unwrap();
         assert_eq!(inventory.output("").unwrap().uid,"wasapi:output");
         assert!(inventory.output("output").is_err());
         assert!(inventory.output("asio:output").is_err());
-        assert_eq!(inventory.monitor_output("output").unwrap().uid,"output");
     }
     #[test]
     fn busy_linux_inventory_uses_proven_facts_without_resurrecting_endpoints() {
@@ -742,7 +722,7 @@ pub(crate) fn import_preferences(directory: &Path, patch: Value) -> Result<()> {
     let _ = output_uid(&patch)?;
     let _ = crate::microphone::Prefs::read(&patch)?;
     patch_at_checked(directory, patch, |raw| {
-        let defaults = serde_json::json!({"outputUid":"","inputUid":"","inputChannel":0,"monitorOutputUid":"","monitorOutputChannels":[0,1],"monitorGainDb":-18,"nativeAudioProvider":Provider::platform_default().as_str()});
+        let defaults = serde_json::json!({"outputUid":"","inputUid":"","inputChannel":0,"voiceMonitorGainDb":crate::voice_monitor_ui::GAIN_DEFAULT_DB,"nativeAudioProvider":Provider::platform_default().as_str()});
         defaults.as_object().unwrap().iter().all(|(key,default)| raw.get(key).is_none_or(|value| value.is_null() || value==default))
     }).map(|_| ())
 }

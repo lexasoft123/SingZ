@@ -26,7 +26,7 @@ import tempfile
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
-EXECUTABLES = ('singz-gpui-player', 'singz-gpui-audio', 'singz-gpui-input', 'singz-analyze')
+EXECUTABLES = ('singz-gpui-player', 'singz-gpui-audio', 'singz-analyze')
 SAMPLES = tuple(f'{sound}-C{octave}.mp3' for sound in ('piano', 'electric', 'guitar') for octave in range(2, 7)) + ('LICENSE.md', 'loudness-calibration.json')
 MAGICS = {bytes.fromhex(value) for value in ('feedface', 'cefaedfe', 'feedfacf', 'cffaedfe', 'cafebabe', 'bebafeca', 'cafebabf', 'bfbafeca')}
 BUNDLE_ID = 'com.lexasoft.singz.gpui.preview'
@@ -323,8 +323,6 @@ def sign_bundle(bundle: Path, dependencies: list[dict], identity: str, run=comma
             return (3, path)
         if path.endswith('/singz-gpui-audio'):
             return (4, path)
-        if path.endswith('/singz-gpui-input'):
-            return (5, path)
         return (2, path)
     def sign(path: Path, identifier: str | None = None, entitlement: bool = False, hardened: bool = False):
         args = ['/usr/bin/codesign', '--force', '--sign', identity]
@@ -339,7 +337,7 @@ def sign_bundle(bundle: Path, dependencies: list[dict], identity: str, run=comma
         if entitlement:
             args += ['--entitlements', str(ENTITLEMENTS)]
         run(args + [str(path)])
-    ids = {'singz-analyze': 'analyze', 'singz-gpui-audio': 'audio', 'singz-gpui-input': 'input'}
+    ids = {'singz-analyze': 'analyze', 'singz-gpui-audio': 'audio'}
     for relative in sorted(paths, key=stage):
         path = bundle / relative
         # The downloads helpers link only system libraries, so library validation
@@ -347,7 +345,7 @@ def sign_bundle(bundle: Path, dependencies: list[dict], identity: str, run=comma
         # in local builds and retain their existing signing policy.
         suffix = download_paths.get(relative) or ids.get(path.name)
         sign(path, BUNDLE_ID + '.' + suffix if suffix else None,
-             suffix in ('input', 'audio'), hardened=relative in download_paths)
+             suffix == 'audio', hardened=relative in download_paths)
     sign(bundle, entitlement=True)
     run(['/usr/bin/codesign', '--verify', '--deep', '--strict', str(bundle)])
     for record in dependencies:

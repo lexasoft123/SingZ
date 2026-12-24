@@ -232,7 +232,7 @@ class AssemblyTests(unittest.TestCase):
         self.output.rename(moved)
         self.assertEqual(manifest['architecture'], 'x86_64')
         self.assertEqual(manifest['platform'], 'linux')
-        self.assertEqual(len(manifest['binaries']), 4)
+        self.assertEqual(len(manifest['binaries']), 3)
         for record in manifest['files']:
             payload = moved / record['path']
             self.assertEqual(record['bytes'], payload.stat().st_size)
@@ -257,7 +257,7 @@ class AssemblyTests(unittest.TestCase):
         (nested / 'unselected.dll').write_bytes(b'not a native dependency')
         (self.runtime / 'unselected.log').write_text('do not package')
         manifest = json.loads(self.assemble('windows').read_text())
-        self.assertEqual(len(manifest['binaries']), 5)
+        self.assertEqual(len(manifest['binaries']), 4)
         self.assertTrue((self.output / 'onnxruntime.DLL').is_file())
         self.assertFalse((self.output / 'unused').exists())
         self.assertFalse((self.output / 'unselected.log').exists())

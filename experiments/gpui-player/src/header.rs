@@ -6,7 +6,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use singz_uikit::tokens::{ACCENT, DIM, FAINT, TEXT};
 use singz_uikit::{
-    glow, persistent_monitor_control, persistent_monitor_status, segmented_nav, segmented_tab,
+    glow, persistent_monitor_status, segmented_nav, segmented_tab,
     settings_control_with_focus, small_ghost_pill_enabled, status_chip, text_link,
 };
 
@@ -15,7 +15,6 @@ pub enum HeaderEvent {
     Songs,
     Catalog,
     Settings,
-    StopMonitor,
     Training,
     Log,
     Update,
@@ -47,11 +46,7 @@ pub struct Header {
     pill_labels: std::cell::RefCell<Vec<(&'static str, SharedString, bool)>>,
     output_label: String,
     controls: std::collections::BTreeMap<&'static str, FocusHandle>,
-    monitor_label: Option<String>,
-    monitor_stopping: bool,
-    monitor_attention: bool,
     monitor_status_focus: FocusHandle,
-    monitor_stop_focus: FocusHandle,
     save_status: u8,
     save_enabled: bool,
     native_audio_ready: bool,
@@ -91,11 +86,7 @@ impl Header {
             pill_labels: Default::default(),
             controls: ["header-language","header-help","header-settings","header-log","header-save","header-import","header-projects","header-catalog","header-songs","header-training","header-version","header-engine","header-rename","header-update","header-downloads"].into_iter().map(|id|(id,cx.focus_handle().tab_stop(true))).collect(),
             output_label: "System default output".into(),
-            monitor_label: None,
-            monitor_stopping: false,
-            monitor_attention: false,
             monitor_status_focus: cx.focus_handle().tab_stop(true),
-            monitor_stop_focus: cx.focus_handle().tab_stop(true),
             native_audio_ready: false,
             save_status: 0,
             save_enabled: true,
@@ -216,7 +207,6 @@ impl Header {
     pub fn focused_control(&self, window:&Window)->Option<String> {
         self.controls.iter().find_map(|(id,focus)|focus.is_focused(window).then(||(*id).to_owned()))
             .or_else(||self.monitor_status_focus.is_focused(window).then(||"header-monitor-status".into()))
-            .or_else(||self.monitor_stop_focus.is_focused(window).then(||"header-monitor-stop".into()))
     }
     pub fn set_update(&mut self, update: Option<UpdateChip>, cx: &mut Context<Self>) {
         if self.update != update {
@@ -266,45 +256,6 @@ impl Header {
             self.output_label = label;
             cx.notify();
         }
-    }
-    pub fn set_monitor_state(
-        &mut self,
-        label: Option<String>,
-        stopping: bool,
-        attention: bool,
-        cx: &mut Context<Self>,
-    ) {
-        if self.monitor_label != label
-            || self.monitor_stopping != stopping
-            || self.monitor_attention != attention
-        {
-            self.monitor_label = label;
-            self.monitor_stopping = stopping;
-            self.monitor_attention = attention;
-            cx.notify();
-        }
-    }
-    #[cfg(feature = "ui-tests")]
-    pub fn monitor_state(&self) -> serde_json::Value {
-        serde_json::json!({"visible":crate::integration::fixture_mode()||self.review_fixture||self.monitor_label.is_some(),
-            "label":self.monitor_label,"stopping":self.monitor_stopping,"attention":self.monitor_attention})
-    }
-    fn monitor_control(&self, label: &str, cx: &mut Context<Self>) -> Stateful<Div> {
-        let control = persistent_monitor_control(
-            "header-monitor",
-            label.to_owned(),
-            self.monitor_attention,
-            !self.monitor_stopping,
-        );
-        let status = self.action_control("header-monitor-status",control.status.a11y_button(label.to_owned()),HeaderEvent::Settings,cx);
-        let stop = self.action_control("header-monitor-stop",control.stop.a11y_button(t("a11y.monitor.stop")),HeaderEvent::StopMonitor,cx)
-            .when(true, |d| self.guides.track_box(d,"monitor-stop",[1.,0.,0.,0.]));
-        control
-            .shell
-            .tab_group()
-            .tab_stop(false)
-            .child(status)
-            .child(stop)
     }
     pub fn set_native_status(&mut self, ready: bool, cx: &mut Context<Self>) {
         if self.native_audio_ready != ready {
@@ -440,8 +391,7 @@ impl Header {
             "header-import"=>self.loaded && (self.review_fixture || self.import_available),
             "header-projects"=>self.loaded && !self.catalog,
             "header-catalog"=>self.loaded && !self.training,
-            "header-monitor-status"=>crate::integration::fixture_mode() || self.review_fixture || self.monitor_label.is_some(),
-            "header-monitor-stop"=>!crate::integration::fixture_mode() && !self.review_fixture && self.monitor_label.is_some() && !self.monitor_stopping,
+            "header-monitor-status"=>crate::integration::fixture_mode() || self.review_fixture,
             _=>true,
         }
     }
@@ -450,14 +400,13 @@ impl Header {
     fn action_control(&self,id:&'static str,control:Stateful<Div>,action:HeaderEvent,cx:&mut Context<Self>)->Stateful<Div> {
         let focus=match id {
             "header-monitor-status"=>self.monitor_status_focus.clone(),
-            "header-monitor-stop"=>self.monitor_stop_focus.clone(),
             _=>self.controls[id].clone(),
         };
         let weak=cx.entity().downgrade();
         settings_control_with_focus(control,focus,self.action_enabled(id),move|_,cx| {
             let _=weak.update(cx,|header,cx| {
                 if header.action_enabled(id) { cx.emit(action.clone()); }
-                if matches!(id,"header-monitor-status"|"header-monitor-stop") { cx.stop_propagation(); }
+                if matches!(id,"header-monitor-status") { cx.stop_propagation(); }
             });
         })
     }
@@ -547,11 +496,7 @@ impl Render for Header {
         }
         #[cfg(feature = "ui-tests")]
         self.pill_labels.borrow_mut().clear();
-        // Stop may become disabled or the entire monitor control may unmount
-        // on any route. Recover only while that exact disappearing handle
-        // still owns focus; never replace a later pointer/keyboard focus.
-        if self.monitor_stop_focus.is_focused(window) && !self.action_enabled("header-monitor-stop")
-            || self.monitor_status_focus.is_focused(window) && !self.action_enabled("header-monitor-status") {
+        if self.monitor_status_focus.is_focused(window) && !self.action_enabled("header-monitor-status") {
             self.controls["header-settings"].focus(window,cx);
             cx.notify();
         }
@@ -753,14 +698,6 @@ impl Render for Header {
                                 .a11y_button(status_label)
                                 .when(true,|d|self.action_control("header-monitor-status",d,HeaderEvent::Settings,cx)),
                             )
-                        },
-                    )
-                    .when(
-                        !crate::integration::fixture_mode() && !self.review_fixture,
-                        |right| {
-                            right.when_some(self.monitor_label.clone(), |right, label| {
-                                right.child(self.monitor_control(&label, cx))
-                            })
                         },
                     )
                     .when(self.loaded, |d| {

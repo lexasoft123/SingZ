@@ -98,7 +98,7 @@ class AssemblyTests(unittest.TestCase):
         self.assertIn('microphone', info['NSMicrophoneUsageDescription'])
         manifest = json.loads(manifest_path.read_text())
         self.assertFalse(manifest['adHocSigned'])
-        self.assertEqual(len(manifest['machoDependencies']), 6)
+        self.assertEqual(len(manifest['machoDependencies']), 5)
         self.assertEqual(manifest['optionalFeatures'], {'songDownloads': True})
         for record in manifest['files']:
             payload = self.output / record['path']
@@ -365,7 +365,7 @@ class AssemblyTests(unittest.TestCase):
     def test_signing_order_and_failure_cleanup(self):
         self.assemble(ad_hoc_sign=True)
         signs = [args for args in self.commands if '--sign' in args]
-        self.assertEqual(len(signs), 6)
+        self.assertEqual(len(signs), 5)
         self.assertTrue(signs[-1][-1].endswith('.app'))
         self.assertTrue(all('/Contents/MacOS/' in args[-1] for args in signs[:-1]))
         self.assertFalse(any(args[-1].endswith('/singz-gpui-player') for args in signs))
@@ -379,7 +379,7 @@ class AssemblyTests(unittest.TestCase):
         self.assert_clean()
 
     def test_release_signing_order_entitlements_and_adhoc_fallback(self):
-        paths = ['Contents/MacOS/singz-gpui-player', 'Contents/MacOS/singz-gpui-input',
+        paths = ['Contents/MacOS/singz-gpui-player',
                  'Contents/MacOS/singz-gpui-audio', 'Contents/MacOS/singz-analyze',
                  'Contents/MacOS/singz-gpui-torrent', 'Contents/MacOS/singz-gpui-site',
                  'Contents/MacOS/ffmpeg/libav.dylib', 'Contents/Resources/engines/libengine.dylib',
@@ -389,21 +389,21 @@ class AssemblyTests(unittest.TestCase):
         signs = [c for c in self.commands if '--sign' in c]
         self.assertEqual([Path(c[-1]).name for c in signs], [
             'libav.dylib', 'libengine.dylib', 'singz-gpui-site', 'singz-gpui-torrent', 'llama-server',
-            'singz-analyze', 'singz-gpui-audio', 'singz-gpui-input', self.output.name])
+            'singz-analyze', 'singz-gpui-audio', self.output.name])
         hardened = [c for c in signs if '--options' in c]
         self.assertEqual([Path(c[-1]).name for c in hardened], ['singz-gpui-site', 'singz-gpui-torrent'])
         for c, suffix in zip(hardened, ('site', 'torrent'), strict=True):
             self.assertEqual(c[c.index('--options') + 1], 'runtime')
             self.assertEqual(c[c.index('--identifier') + 1], package.BUNDLE_ID + '.' + suffix)
             self.assertNotIn('--timestamp', c)
-        self.assertEqual([Path(c[-1]).name for c in signs if '--entitlements' in c], ['singz-gpui-audio', 'singz-gpui-input', self.output.name])
+        self.assertEqual([Path(c[-1]).name for c in signs if '--entitlements' in c], ['singz-gpui-audio', self.output.name])
         self.commands.clear()
         package.sign_bundle(self.output, inventory, 'A' * 40, run=lambda a: self.commands.append(a) or '')
         signed = [c for c in self.commands if '--sign' in c]
         self.assertTrue(signed and all('--options' in c and c[c.index('--options') + 1] == 'runtime'
                                        and '--timestamp' in c for c in signed))
         self.assertEqual([Path(c[-1]).name for c in signed if '--entitlements' in c],
-                         ['singz-gpui-audio', 'singz-gpui-input', self.output.name])
+                         ['singz-gpui-audio', self.output.name])
         self.assertEqual(package.signing_configuration({}, run=lambda a: ''), ('-', None))
         env = {'SINGZ_SIGNING_KEYCHAIN_PATH': '/keychain', 'SINGZ_ASC_KEY_PATH': '/key.p8',
                'APP_STORE_CONNECT_API_KEY_ID': 'key-id', 'APP_STORE_CONNECT_API_ISSUER_ID': 'issuer'}
@@ -574,9 +574,11 @@ class AssemblyTests(unittest.TestCase):
         self.assertNotIn('secret-', str(error.exception))
         self.assertNotIn('/secret/', str(error.exception))
 
-    def test_input_plist_identifier_matches_signature(self):
-        with (package.ROOT / 'tools/native/gpui-input-info.plist').open('rb') as stream:
-            self.assertEqual(plistlib.load(stream)['CFBundleIdentifier'], package.BUNDLE_ID + '.input')
+    def test_audio_plist_identifier_matches_signature(self):
+        with (package.ROOT / 'tools/native/gpui-audio-info.plist').open('rb') as stream:
+            info = plistlib.load(stream)
+        self.assertEqual(info['CFBundleIdentifier'], package.BUNDLE_ID + '.audio')
+        self.assertTrue(info['NSMicrophoneUsageDescription'])
 
     def test_rejected_notarization_stops_before_stapling(self):
         credentials = {'key': 'key', 'key_id': 'id', 'issuer': 'issuer', 'keychain': 'chain'}
@@ -625,14 +627,14 @@ class AssemblyTests(unittest.TestCase):
 
     def test_minimum_os_is_maximum_of_actual_inspection_results(self):
         def inspect(path):
-            return [], [], {'architectures': ['fixture'], 'minimumMacOS': '15.2' if path.name == 'singz-gpui-input' else '14.5'}
+            return [], [], {'architectures': ['fixture'], 'minimumMacOS': '15.2' if path.name == 'singz-gpui-audio' else '14.5'}
         self.assemble(inspector=inspect)
         with (self.output / 'Contents/Info.plist').open('rb') as stream:
             self.assertEqual(plistlib.load(stream)['LSMinimumSystemVersion'], '15.2')
 
     def test_incompatible_helper_architecture_refused(self):
         def inspect(path):
-            return [], [], {'architectures': ['x86_64'] if path.name == 'singz-gpui-input' else ['arm64'], 'minimumMacOS': '14.0'}
+            return [], [], {'architectures': ['x86_64'] if path.name == 'singz-gpui-audio' else ['arm64'], 'minimumMacOS': '14.0'}
         with self.assertRaisesRegex(package.PackageError, 'architectures'):
             self.assemble(inspector=inspect)
         self.assert_clean()

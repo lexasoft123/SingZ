@@ -156,7 +156,6 @@ def app_environment(reference: dict[str, Any], scratch: Path, helpers: Path) -> 
                        SINGZ_GPUI_PERF_SECOND_PROJECT=reference["projects"][1],
                        SINGZ_GPUI_AUDIO_HELPER=str(helpers / "singz-gpui-audio"),
                        SINGZ_GPUI_ANALYZER=str(helpers / "singz-analyze"),
-                       SINGZ_GPUI_INPUT_HELPER=str(helpers / "singz-gpui-input"),
                        SINGZ_PERF_STEP_TIMEOUT="60", SINGZ_PERF_BURST_SECONDS="3",
                        SINGZ_PERF_CYCLES="4", SINGZ_PERF_CYCLE_DELAY="0.2")
     return environment
@@ -234,7 +233,7 @@ def commit_id() -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--binary", type=Path, required=True, help="release build of singz-gpui-player with --features ui-tests")
-    parser.add_argument("--helpers", type=Path, help="directory with singz-gpui-audio, singz-analyze, singz-gpui-input (default: next to the binary)")
+    parser.add_argument("--helpers", type=Path, help="directory with singz-gpui-audio, singz-analyze (default: next to the binary)")
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--idle-seconds", type=float, default=5, help="length of each idle-redraw window")
     parser.add_argument("--inject-frame-sleep-ms", type=int, help=f"negative control: sets {INJECT_ENV}")

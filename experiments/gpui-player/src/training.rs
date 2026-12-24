@@ -1896,7 +1896,7 @@ impl Render for TrainingScreen {
         }
         let banner = if self.review || self.audio_error.is_none() {
             tv(
-                "settings.monitor.audioSafetyBlocked",
+                "training.audioSafetyBlocked",
                 &[("subject", t("settings.subject.trainingAudio"))],
             )
         } else {

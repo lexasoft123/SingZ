@@ -2,7 +2,7 @@
 //! legs of `audio-devices-e2e.cjs`.
 //!
 //! Stages, each a fresh process over the same isolated config directory:
-//!   choose  - real clicks pick output channels 7 and 8 of a synthetic duplex device;
+//!   choose  - a real click picks input channel 7 of a synthetic duplex device;
 //!             the choice reaches `audio.json`.
 //!   restart - the saved choice is read back and the same Settings controls show it;
 //!             merely opening Settings does not rewrite the file.
@@ -19,7 +19,7 @@ fn draw_settings(w: &mut Window, cx: &mut App) {
     for _ in 0..3 { w.simulate_next_frame(cx); w.refresh(); let _ = w.draw(cx); }
 }
 fn inventory(with_duplex: bool) -> audio_devices::Inventory {
-    let mut inventory = super::ui_monitor::fixture_inventory();
+    let mut inventory = super::ui_voice_monitor::fixture_inventory();
     inventory.devices.push(audio_devices::Device { uid: "singz:fake-stereo".into(), label: "Muted stereo fixture".into(), inputs: 2, outputs: 2, input_probe_busy: false, output_probe_busy: false, ..Default::default() });
     if !with_duplex {
         inventory.devices.retain(|d| d.uid != "singz:fake-duplex");
@@ -51,19 +51,18 @@ fn describe(view: &Entity<Player>, w: &mut Window, cx: &mut App, config: &Path, 
     draw_settings(w, cx);
     anyhow::ensure!(!w.is_visible() && !w.is_window_active(), "Settings test presented or activated a window");
     let p = view.read(cx);
-    anyhow::ensure!(!p.monitor_flight.monitor_requested && !p.mic_requested && !p.mic_permission_requested, "Settings requested hardware");
+    anyhow::ensure!(!p.settings.read(cx).monitor_active_or_pending() && !p.mic_requested && !p.mic_permission_requested, "Settings requested hardware");
     let settings = p.settings.read(cx);
     let (prefs, error) = settings.input_preferences_snapshot();
     let state = serde_json::json!({
         "stage": stage, "preferences": prefs.patch(), "preferenceError": error,
-        "micPrefsValid": p.mic_prefs_valid, "outputs": p.mic_prefs.outputs, "monitorOutput": p.mic_prefs.monitor_output, "input": p.mic_prefs.input,
+        "micPrefsValid": p.mic_prefs_valid, "inputChannel": p.mic_prefs.channel, "input": p.mic_prefs.input,
         "labels": {
-            "left": settings.field_label("settings-output-left"), "right": settings.field_label("settings-output-right"),
-            "monitorOutput": settings.field_label("settings-monitor-output"), "channel": settings.field_label("settings-channel"),
+            "input": settings.field_label("settings-input"), "channel": settings.field_label("settings-channel"),
             "bufferSize": settings.field_label("settings-buffer-size"),
         },
         "audioJson": std::fs::read_to_string(config.join("audio.json")).ok(),
-        "monitorRequested": p.monitor_flight.monitor_requested, "micRequested": p.mic_requested, "micPermissionRequested": p.mic_permission_requested,
+        "monitorRequested": p.settings.read(cx).monitor_active_or_pending(), "micRequested": p.mic_requested, "micPermissionRequested": p.mic_permission_requested,
     });
     let _ = w.render_to_image().map(|i| i.save(config.parent().unwrap().join(format!("{stage}.png"))));
     Ok(state)
@@ -91,16 +90,15 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
                     s.on_open(cx);
                     s.set_inventory(Ok(inventory(with_duplex)), cx);
                     if stage == "choose" {
-                        cx.emit(settings::SettingsEvent::InputPrefs(microphone::Prefs { input: "singz:fake-duplex".into(), monitor_output: "singz:fake-duplex".into(), ..Default::default() }));
+                        cx.emit(settings::SettingsEvent::InputPrefs(microphone::Prefs { input: "singz:fake-duplex".into(), ..Default::default() }));
                     }
                 });
             }))?;
             cx.background_executor().timer(Duration::from_millis(100)).await;
             let before = std::fs::read(config.join("audio.json")).ok();
             if stage == "choose" {
-                handle.update(cx, |_, w, cx| choose(&view, w, cx, "settings-output-left", 6))??;
+                handle.update(cx, |_, w, cx| choose(&view, w, cx, "settings-channel", 6))??;
                 cx.background_executor().timer(Duration::from_millis(60)).await;
-                handle.update(cx, |_, w, cx| choose(&view, w, cx, "settings-output-right", 7))??;
                 if cfg!(target_os = "macos") {
                     // The buffer size is per device and saved as soon as it is chosen (index 5 = 512 frames).
                     cx.background_executor().timer(Duration::from_millis(60)).await;
@@ -117,7 +115,7 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
                 loop {
                     cx.background_executor().timer(Duration::from_millis(20)).await;
                     let saved = std::fs::read(config.join("audio.json")).ok().and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
-                    if saved.as_ref().is_some_and(|raw| raw["monitorOutputUid"] == "singz:fake-duplex" && raw["monitorOutputChannels"] == serde_json::json!([6, 7])) { break; }
+                    if saved.as_ref().is_some_and(|raw| raw["inputUid"] == "singz:fake-duplex" && raw["inputChannel"] == 6) { break; }
                     anyhow::ensure!(Instant::now() < deadline, "Channel choice was not persisted");
                 }
             } else {

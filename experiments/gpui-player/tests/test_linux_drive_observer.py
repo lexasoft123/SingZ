@@ -191,11 +191,11 @@ class DriveObserverTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, 'CPU/RSS'):
             self.qualify()
 
-    def test_rejects_unexpected_input_helper(self):
+    def test_rejects_unexpected_helper(self):
         self.fixture()
         self.context['owned'][(999, '999')] = dict(pid=999, startTicks='999', role='helper',
-                                                  executable=str(self.app.with_name('singz-gpui-input')))
-        with self.assertRaisesRegex(AssertionError, 'input helper'):
+                                                  executable=str(self.app.with_name('singz-gpui-unexpected')))
+        with self.assertRaisesRegex(AssertionError, 'unexpected helper'):
             self.qualify()
 
     def test_rejects_forced_exit(self):

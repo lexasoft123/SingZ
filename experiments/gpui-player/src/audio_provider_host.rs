@@ -6,7 +6,6 @@ impl Player {
         self.backend.is_none()||self.loading||self.project.is_some()
             ||self.source_working||self.source_job.is_some()
             ||self.audio_recovery.is_some()||self.source_publication.is_some()
-            ||self.monitor_busy()||!self.monitor_flight.monitor_actions.is_empty()
             ||self.practice.is_some()||self.training_test.is_some()
             ||self.training_recorder.busy()||self.training_recorder.recording()
             ||self.rate_busy()||self.tracks_flight.tracks_pending.is_some()||self.delete_flight.delete.is_some()

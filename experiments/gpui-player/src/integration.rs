@@ -362,7 +362,6 @@ pub(crate) fn audio_helper_path() -> Result<PathBuf> {
 #[cfg(all(unix, feature = "ui-tests"))]
 pub(super) fn retain_crash_fixture_helper() -> Result<()> {
     let path=gated_env!("SINGZ_GPUI_AUDIO_HELPER")
-        .or_else(||gated_env!("SINGZ_GPUI_INPUT_HELPER"))
         .context("Crash test requires an explicit helper stub")?;
     let (helper, output)=Helper::spawn(&mut Command::new(path),Arc::new(AtomicU64::new(0)))?;
     let (send, receive)=mpsc::sync_channel(1);
@@ -841,7 +840,6 @@ pub enum Event {
         std::result::Result<Status, String>,
     ),
     Training(u64, u64, std::result::Result<Option<Status>, String>),
-    Parked(u64, u64, bool, std::result::Result<Option<Status>, String>),
     InputPrefsSaved(u64, Option<String>),
     InputPrefs(std::result::Result<crate::microphone::Prefs, String>),
     Inventory(std::result::Result<crate::audio_devices::Inventory, String>),
@@ -903,8 +901,6 @@ enum Request {
     #[cfg(test)]
     ActorBarrier(mpsc::SyncSender<()>),
     #[cfg(test)]
-    SetTestMonitor(bool, mpsc::SyncSender<()>),
-    #[cfg(test)]
     HoldJob(mpsc::SyncSender<()>, mpsc::Receiver<()>),
     #[cfg(test)]
     InstallTestConnection(Connection, mpsc::SyncSender<()>),
@@ -928,7 +924,6 @@ enum Request {
     Metronome(u64, u64, crate::beat::Metronome, Option<crate::beat::Beats>),
     Training(u64, crate::training_audio::Phrase),
     CancelTraining(u64, u64),
-    Park(u64, u64, bool),
     InputPrefs(u64, crate::microphone::Prefs),
     Output(String),
     RecoverOutput(u64, u64, AudioRecovery, String),
@@ -1136,11 +1131,6 @@ impl Backend {
     }
     pub fn inventory(&self) {
         let _ = self.requests.try_send(Request::Inventory);
-    }
-    pub fn park(&self, epoch: u64, serial: u64, parked: bool) -> Result<()> {
-        let _gate=self.provider_gate.lock().unwrap_or_else(|e|e.into_inner());
-        provider_control::owner_admission(&self.provider_reserved)?;
-        self.ownership_send(Request::Park(epoch,serial,parked))
     }
     pub fn output(&self, uid: String) -> Result<()> {
         self.requests
@@ -3433,7 +3423,7 @@ mod timeline_tests;
 mod actor_tests;
 
 impl Request {
-    fn helper_epoch(&self)->Option<u64>{match self{Self::Admitted(request,_)=>request.helper_epoch(),Self::Playback(e,..)|Self::Control(e,..)|Self::Rate(e,..)|Self::Metronome(e,..)|Self::Carry(e,..)|Self::Region(e,..)|Self::RestoreSeek(e,..)|Self::Training(e,..)|Self::Park(e,..)|Self::Voice(e,..)=>Some(*e),_=>None}}
+    fn helper_epoch(&self)->Option<u64>{match self{Self::Admitted(request,_)=>request.helper_epoch(),Self::Playback(e,..)|Self::Control(e,..)|Self::Rate(e,..)|Self::Metronome(e,..)|Self::Carry(e,..)|Self::Region(e,..)|Self::RestoreSeek(e,..)|Self::Training(e,..)|Self::Voice(e,..)=>Some(*e),_=>None}}
     fn admitted(self,permit:Option<Admission>)->Self{match permit{Some(permit)=>Self::Admitted(Box::new(self),permit),None=>self}}
 }
 

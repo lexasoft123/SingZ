@@ -16,7 +16,7 @@ impl Player {
     }
     pub(super) fn restore_karaoke(&mut self, mute_guide: bool, cx: &mut Context<Self>) {
         self.karaoke=false;
-        if self.karaoke_preferred && self.audio_available() && (!mute_guide || self.mute_native_karaoke_guide(cx)) {
+        if self.karaoke_preferred && self.audio_available() && (!mute_guide || self.mute_native_karaoke_guide()) {
             self.karaoke=true;
         }
         self.transport.update(cx,|transport,cx|transport.set_karaoke(self.karaoke,cx));

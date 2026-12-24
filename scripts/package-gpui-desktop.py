@@ -16,7 +16,7 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-EXECUTABLES = ('singz-gpui-player', 'singz-gpui-audio', 'singz-gpui-input', 'singz-analyze')
+EXECUTABLES = ('singz-gpui-player', 'singz-gpui-audio', 'singz-analyze')
 SAMPLES = tuple(f'{sound}-C{octave}.mp3' for sound in ('piano', 'electric', 'guitar') for octave in range(2, 7)) + ('LICENSE.md', 'loudness-calibration.json')
 FONT_LICENSES = ('Bricolage-OFL.txt', 'MartianMono-OFL.txt')
 DOWNLOADS = runpy.run_path(str(ROOT / 'scripts/gpui-downloads-payload.py'))

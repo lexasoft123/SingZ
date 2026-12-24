@@ -105,11 +105,6 @@ impl Player {
         if self.screen == Screen::Settings {
             self.screen = self.previous_screen;
         } else {
-            // Active monitoring retains its explicit headphone consent while the
-            // persistent header continues to own Stop outside Settings.
-            if !self.monitor_busy() {
-                self.mic_prefs.headphones = false;
-            }
             self.settings
                 .update(cx, |settings, cx| settings.on_open(cx));
             self.previous_screen = self.screen;

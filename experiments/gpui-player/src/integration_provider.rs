@@ -10,7 +10,7 @@ impl Drop for PendingWork {fn drop(&mut self){
     let _=self.1.try_send(Request::Wake);
 }}
 pub(super) fn ownership_request(request:&Request)->bool {
-    matches!(request,Request::Open(..)|Request::Training(..)|Request::CancelTraining(..)|Request::Park(..)|Request::RecoverOutput(..)|Request::Rename(..)|Request::ImportLibrary(..)|Request::Delete(..))
+    matches!(request,Request::Open(..)|Request::Training(..)|Request::CancelTraining(..)|Request::RecoverOutput(..)|Request::Rename(..)|Request::ImportLibrary(..)|Request::Delete(..))
 }
 #[derive(Debug)]
 pub(super) struct VoiceActive;
@@ -21,8 +21,8 @@ impl std::error::Error for VoiceActive {}
 pub(super) fn require_voice_idle(active:bool)->Result<()> {
     if active {return Err(VoiceActive.into());}Ok(())
 }
-pub(super) fn can_change(windows:bool,connection:bool,monitor:bool,training:bool,training_intent:u64,pending:u64,retired:bool,renderer:u64)->bool {
-    windows&&!connection&&!monitor&&!training&&training_intent==0&&pending==0&&retired&&renderer&1==0
+pub(super) fn can_change(windows:bool,connection:bool,training:bool,training_intent:u64,pending:u64,retired:bool,renderer:u64)->bool {
+    windows&&!connection&&!training&&training_intent==0&&pending==0&&retired&&renderer&1==0
 }
 pub(super) fn owner_admission(reserved:&AtomicBool)->Result<()> {
     anyhow::ensure!(!reserved.load(Ordering::Acquire),"Audio provider preferences are being committed; retry after Settings finishes");Ok(())
@@ -57,9 +57,9 @@ pub(super) struct ProviderState {
     pub renderer:Arc<AtomicU64>,pub pending:Arc<AtomicU64>,pub retired:Arc<AtomicU64>,pub gate:Arc<Mutex<()>>,pub reserved:Arc<AtomicBool>,
 }
 impl ProviderState {
-    pub fn publish(&mut self,events:&mpsc::Sender<Event>,epoch:u64,connection:bool,monitor:bool,training:bool,intent:u64,idle_helper:bool) {
+    pub fn publish(&mut self,events:&mpsc::Sender<Event>,epoch:u64,connection:bool,training:bool,intent:u64,idle_helper:bool) {
         let renderer=self.renderer.load(Ordering::Acquire);
-        let change=can_change(cfg!(windows),connection,monitor,training,intent,self.pending.load(Ordering::Acquire),self.retired.load(Ordering::Acquire)==u64::from(idle_helper),renderer)
+        let change=can_change(cfg!(windows),connection,training,intent,self.pending.load(Ordering::Acquire),self.retired.load(Ordering::Acquire)==u64::from(idle_helper),renderer)
             &&self.snapshot.availability.is_some()&&!self.reserved.load(Ordering::Acquire);
         if self.snapshot.epoch!=epoch||self.snapshot.renderer_revision!=renderer||self.snapshot.can_change!=change||self.snapshot.revision==0 {
             self.snapshot.epoch=epoch;self.snapshot.renderer_revision=renderer;self.snapshot.can_change=change;
@@ -68,7 +68,7 @@ impl ProviderState {
     }
     pub fn choose(&mut self,events:&mpsc::Sender<Event>,latest:&AtomicU64,alive:&Arc<AtomicBool>,selected:&AtomicU64,
         request:u64,revision:u64,epoch:u64,renderer:u64,provider:crate::audio_devices::Provider,
-        connection:bool,monitor:bool,training:bool,intent:&AtomicU64,output_uid:&mut String,owner_busy:&AtomicBool)->bool {
+        connection:bool,training:bool,intent:&AtomicU64,output_uid:&mut String,owner_busy:&AtomicBool)->bool {
         let transaction_reserved=AtomicBool::new(false);
         let result=(||->Result<()> {
             anyhow::ensure!(cfg!(windows),"Windows playback providers cannot be selected on this platform");
@@ -80,7 +80,7 @@ impl ProviderState {
             let inventory=crate::audio_devices::inventory_with_provider(alive,provider).map_err(|e|format!("{e:#}"));
             let renderer_fence=self.renderer.clone();let pending=self.pending.clone();let retired=self.retired.clone();
             let valid=||!owner_busy.load(Ordering::Acquire)&&alive.load(Ordering::Acquire)&&epoch==latest.load(Ordering::Acquire)&&renderer==renderer_fence.load(Ordering::Acquire)
-                &&can_change(true,connection,monitor,training,intent.load(Ordering::Acquire),pending.load(Ordering::Acquire),retired.load(Ordering::Acquire)==0,renderer);
+                &&can_change(true,connection,training,intent.load(Ordering::Acquire),pending.load(Ordering::Acquire),retired.load(Ordering::Acquire)==0,renderer);
             let changed=provider!=self.snapshot.selected;
             // File lease, preparation, fsync and rollback never own the UI gate.
             let mut prefs=if changed{Some(crate::audio_devices::ProviderPreference::prepare(provider)?)}else{None};
@@ -103,7 +103,7 @@ impl ProviderState {
         })();
         self.snapshot.request=request;self.snapshot.error=result.err().map(|e|format!("{e:#}"));
         self.snapshot.epoch=latest.load(Ordering::Acquire);self.snapshot.renderer_revision=self.renderer.load(Ordering::Acquire);
-        self.snapshot.can_change=can_change(cfg!(windows),connection,monitor,training,intent.load(Ordering::Acquire),self.pending.load(Ordering::Acquire),self.retired.load(Ordering::Acquire)==0,self.snapshot.renderer_revision)&&self.snapshot.availability.is_some()&&!self.reserved.load(Ordering::Acquire);
+        self.snapshot.can_change=can_change(cfg!(windows),connection,training,intent.load(Ordering::Acquire),self.pending.load(Ordering::Acquire),self.retired.load(Ordering::Acquire)==0,self.snapshot.renderer_revision)&&self.snapshot.availability.is_some()&&!self.reserved.load(Ordering::Acquire);
         self.snapshot.revision+=1;transaction_reserved.load(Ordering::Acquire)
     }
 }
@@ -143,15 +143,15 @@ mod tests {
         assert!(gate.try_lock().is_ok());assert!(owner_admission(&reserved).is_err());
     }
     #[test] fn changing_provider_requires_an_explicit_retired_owner_and_every_lease_free() {
-        assert!(can_change(true,false,false,false,0,0,true,2));
-        for blocked in [can_change(false,false,false,false,0,0,true,2),can_change(true,true,false,false,0,0,true,2),
-            can_change(true,false,true,false,0,0,true,2),can_change(true,false,false,true,0,0,true,2),
-            can_change(true,false,false,false,7,0,true,2),can_change(true,false,false,false,0,1,true,2),
-            can_change(true,false,false,false,0,0,false,2),can_change(true,false,false,false,0,0,true,3)] {assert!(!blocked);}
+        assert!(can_change(true,false,false,0,0,true,2));
+        for blocked in [can_change(false,false,false,0,0,true,2),can_change(true,true,false,0,0,true,2),
+            can_change(true,false,true,0,0,true,2),
+            can_change(true,false,false,7,0,true,2),can_change(true,false,false,0,1,true,2),
+            can_change(true,false,false,0,0,false,2),can_change(true,false,false,0,0,true,3)] {assert!(!blocked);}
     }
     #[test] fn completed_work_restores_pending_eligibility_without_resetting_renderer_fence() {
-        let count=Arc::new(AtomicU64::new(1));let (wake,received)=mpsc::sync_channel(1);{let _work=PendingWork(count.clone(),wake);assert!(!can_change(true,false,false,false,0,count.load(Ordering::Acquire),true,4));}
-        assert_eq!(count.load(Ordering::Acquire),0);assert!(can_change(true,false,false,false,0,0,true,4));
+        let count=Arc::new(AtomicU64::new(1));let (wake,received)=mpsc::sync_channel(1);{let _work=PendingWork(count.clone(),wake);assert!(!can_change(true,false,false,0,count.load(Ordering::Acquire),true,4));}
+        assert_eq!(count.load(Ordering::Acquire),0);assert!(can_change(true,false,false,0,0,true,4));
         assert!(matches!(received.try_recv(),Ok(Request::Wake)));
     }
 }

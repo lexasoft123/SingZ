@@ -144,11 +144,6 @@ impl Player {
 
     fn playback_retry_busy(&self) -> bool {
         self.playback_recovery_pending()
-            || self
-                .monitor_flight
-                .monitor_actions
-                .iter()
-                .any(|action| matches!(action, DeferredAudio::Output(_)))
     }
 
     fn playback_retry_blocked(&self) -> bool {

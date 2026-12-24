@@ -422,7 +422,7 @@ The packager signs nested code before the outer bundle. Developer ID
 signatures use hardened runtime and secure timestamps. The torrent and
 site helpers also use hardened runtime in local ad hoc builds. Their signing
 identifiers end in `.torrent` and `.site` and both have empty entitlements.
-The audio helper, input helper and app retain their microphone entitlement.
+The audio helper and app retain their microphone entitlement.
 The app is notarized and stapled before constructing the image. The image
 is then signed, notarized and stapled. The manifest hashes the final stapled
 app bytes and reports `optionalFeatures.songDownloads`.

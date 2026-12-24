@@ -6,9 +6,9 @@ fn key(window:&mut Window,cx:&mut App,name:&'static str) {
     let stroke=Keystroke::parse(name).unwrap();window.dispatch_keystroke(stroke.clone(),cx);
     window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent{keystroke:stroke}),cx);
 }
-fn quiet(p:&Player,window:&Window)->anyhow::Result<()> {
+fn quiet(p:&Player,window:&Window,cx:&App)->anyhow::Result<()> {
     anyhow::ensure!(!window.is_visible()&&!window.is_window_active(),"Drive restore activated a window");
-    anyhow::ensure!(!p.monitor_flight.monitor_requested&&!p.mic_requested&&!p.mic_permission_requested,"Drive restore requested physical input");
+    anyhow::ensure!(!p.settings.read(cx).monitor_active_or_pending()&&!p.mic_requested&&!p.mic_permission_requested,"Drive restore requested physical input");
     anyhow::ensure!(p.notice.is_none(),"Native restore notice: {:?}",p.notice);Ok(())
 }
 fn measured(bounds:Option<Bounds<Pixels>>,window:&Window,id:&str)->anyhow::Result<()> {
@@ -64,7 +64,7 @@ fn marker(path:&Path,value:&serde_json::Value)->anyhow::Result<()> {
     let pending=path.with_extension("pending");std::fs::write(&pending,serde_json::to_vec(value)?)?;std::fs::rename(pending,path)?;Ok(())
 }
 fn shot(view:&Entity<Player>,window:&mut Window,cx:&mut App,out:&Path,name:&str,captures:&mut Vec<String>)->anyhow::Result<()> {
-    ui_training_run::draw(window,cx);let p=view.read(cx);quiet(p,window)?;
+    ui_training_run::draw(window,cx);let p=view.read(cx);quiet(p,window,cx)?;
     let native=p.last_playback_status.as_ref().map(|s|serde_json::json!({"empty":s.empty_project,"physicalOutputReleased":s.physical_output_released,
         "graph":s.graph_generation,"laneRevision":s.lane_revision,"explicitGraph":s.explicit_graph,"playing":s.playing,"position":s.position}));
     let state=serde_json::json!({"case":name,"viewport":[f32::from(window.viewport_size().width),f32::from(window.viewport_size().height)],"scale":window.scale_factor(),
@@ -92,7 +92,7 @@ pub fn run(handle:AnyWindowHandle,view:Entity<Player>,out:PathBuf,cx:&mut App) {
             let mut captures=vec![];let mut records=vec![];
             macro_rules! wait {($label:expr,$condition:expr)=>{{let deadline=Instant::now()+Duration::from_secs(30);
                 loop {cx.background_executor().timer(Duration::from_millis(20)).await;
-                    if handle.update(cx,|_,window,cx|->anyhow::Result<bool>{ui_training_run::draw(window,cx);let p=view.read(cx);quiet(p,window)?;Ok(($condition)(p,window,cx))})??{break;}
+                    if handle.update(cx,|_,window,cx|->anyhow::Result<bool>{ui_training_run::draw(window,cx);let p=view.read(cx);quiet(p,window,cx)?;Ok(($condition)(p,window,cx))})??{break;}
                     anyhow::ensure!(Instant::now()<deadline,"Drive restore timeout {}: {}",$label,handle.update(cx,|_,window,cx|view.read(cx).drive_projects.read(cx).state(window,cx))?);
                 }
             }};}

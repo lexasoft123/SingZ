@@ -250,7 +250,6 @@ impl Render for PitchStrip {
                 crate::microphone::Phase::Stopping => crate::i18n::t("player.pitch.micStopping"),
                 crate::microphone::Phase::Permission => crate::i18n::t("player.pitch.micBlocked"),
                 crate::microphone::Phase::Error => crate::i18n::t("player.pitch.micUnavailableShort"),
-                crate::microphone::Phase::Monitoring => crate::i18n::t("player.pitch.micMonitoringOwns"),
                 crate::microphone::Phase::Off => crate::i18n::t("player.pitch.micMatch"),
             }
         };

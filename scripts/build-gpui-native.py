@@ -20,7 +20,7 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-HELPERS = ('singz-gpui-audio', 'singz-analyze', 'singz-gpui-input')
+HELPERS = ('singz-gpui-audio', 'singz-analyze')
 RECEIPT = 'codec-runtime-manifest.json'
 
 

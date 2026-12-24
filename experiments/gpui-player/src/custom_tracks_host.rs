@@ -140,7 +140,6 @@ impl Player {
             || self.rename_pending.is_some()
             || self.import_pending.is_some()
             || self.project_library_moving
-            || self.monitor_busy()
             || self.transport_flight.counting_in
             || self.metronome_flight.metronome.is_some()
             || self.metronome_flight.metronome_save_requested

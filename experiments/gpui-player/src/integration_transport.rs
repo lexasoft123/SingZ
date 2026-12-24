@@ -48,8 +48,8 @@ pub(super) const STATUS_IDLE: Duration = Duration::from_millis(500);
 /// decays geometrically and takes tens of seconds to reach exactly zero.
 pub(super) const METER_REST: f32 = 1.0e-4;
 /// How often to ask the helper for status given what the last one reported.
-pub(super) fn status_period_for(status: &Status, monitor_lease: bool, training: bool) -> Duration {
-    if status.playing || status.counting_in || status.cue.active || status.output_peak > METER_REST || monitor_lease || training {
+pub(super) fn status_period_for(status: &Status, monitor_running: bool, training: bool) -> Duration {
+    if status.playing || status.counting_in || status.cue.active || status.output_peak > METER_REST || monitor_running || training {
         STATUS_ACTIVE
     } else {
         STATUS_IDLE
@@ -77,7 +77,6 @@ pub(super) fn run(
     let mut connection: Option<Connection> = None;
     let mut active_training: Option<(u64, u64)> = None;
     let mut capture_cleanup = None;
-    let mut monitor_lease = false;
     let mut poll = Instant::now();
     let mut status_period = STATUS_ACTIVE;
     let mut recovery_inflight = None;
@@ -145,12 +144,12 @@ pub(super) fn run(
             }
         }
         let idle_helper=connection.as_ref().is_some_and(|c|c.project_dir.is_none())
-            && active_training.is_none() && training_intent.load(Ordering::Acquire)==0 && !monitor_lease
+            && active_training.is_none() && training_intent.load(Ordering::Acquire)==0
             && connection.as_ref().is_none_or(|c|!c.voice_busy() && c.awaiting_late_reply.is_none());
         let logical_owner=connection.is_some() && !idle_helper;
-        owner_busy.store(logical_owner || pending_recovery.is_some() || monitor_lease || active_training.is_some(),Ordering::Release);
+        owner_busy.store(logical_owner || pending_recovery.is_some() || active_training.is_some(),Ordering::Release);
         provider_state.publish(&events,latest.load(Ordering::Acquire),logical_owner || pending_recovery.is_some(),
-            monitor_lease,active_training.is_some(),training_intent.load(Ordering::Acquire),idle_helper);
+            active_training.is_some(),training_intent.load(Ordering::Acquire),idle_helper);
         // Cancellation intent bypasses the bounded command queue. Navigation
         // must still retire a live cue if that queue is full.
         if let Some((epoch, generation)) = active_training {
@@ -243,7 +242,7 @@ pub(super) fn run(
             Ok(Request::Voice(epoch, request, reply, _lease)) => {
                 let result = (|| {
                     ensure_project_load_current(epoch, &latest)?;
-                    ensure!(!monitor_lease && !provider_inflight, "Native audio is busy");
+                    ensure!(!provider_inflight, "Native audio is busy");
                     if connection.is_none() {
                         let (child, _) = Connection::open(
                             None, epoch, latest.clone(), alive.clone(), copy_handoff.clone(),
@@ -279,7 +278,6 @@ pub(super) fn run(
                 let epoch = latest.load(Ordering::Acquire);
                 let result = (|| {
                     if begin && connection.is_none() {
-                        anyhow::ensure!(!monitor_lease, "Stop microphone monitoring before opening capture");
                         anyhow::ensure!(pending_recovery.is_none(), "Audio recovery is in progress");
                         let (child, _) = Connection::open(
                             None, epoch, latest.clone(), alive.clone(), copy_handoff.clone(),
@@ -379,11 +377,6 @@ pub(super) fn run(
                 let _ = ack.send(());
             }
             #[cfg(test)]
-            Ok(Request::SetTestMonitor(leased, ack)) => {
-                monitor_lease = leased;
-                let _ = ack.send(());
-            }
-            #[cfg(test)]
             Ok(Request::InstallTestConnection(child, ack)) => {
                 connection = Some(child);
                 let _ = ack.send(());
@@ -405,10 +398,6 @@ pub(super) fn run(
                 }
                 let mut refused=false;
                 let result = (|| -> Result<Option<Status>> {
-                    anyhow::ensure!(
-                        !monitor_lease,
-                        "Stop microphone monitoring before playing training audio"
-                    );
                     if connection.is_none() {
                         let (child, _) = Connection::open(
                             None,
@@ -498,44 +487,6 @@ pub(super) fn run(
                     result.map_err(|e| format!("{e:#}")),
                 ));
             }
-            Ok(Request::Park(epoch, serial, parked)) => {
-                let result = (|| -> Result<Option<Status>> {
-                    anyhow::ensure!(
-                        epoch == latest.load(Ordering::Acquire),
-                        "Playback project changed during monitoring handoff"
-                    );
-                    if let Some(child) = connection.as_mut().filter(|c| c.epoch == epoch) {
-                        let status = child.command(if parked { "park" } else { "unpark" })?;
-                        anyhow::ensure!(
-                            status.parked == parked && (!parked || status.physical_output_released),
-                            "Playback output release was not confirmed"
-                        );
-                        Ok(Some(status))
-                    } else {
-                        Ok(None)
-                    }
-                })();
-                if result.is_ok() {
-                    monitor_lease = parked;
-                }
-                if result.is_err() {
-                    monitor_lease = false;
-                    // Refuse uncertain song ownership while preserving independent voice.
-                    // An idle helper is reaped before publishing the failure.
-                    discard_connection(&mut connection,ConnectionEnd::CommandFailure);
-                    publish_connection_failure(&mut connection,&events,Event::TransportFailed(
-                        epoch,
-                        "Native playback handoff failed; retry the output route in Settings".into(),
-                    ));
-                }
-                *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                let _ = events.send(Event::Parked(
-                    epoch,
-                    serial,
-                    parked,
-                    result.map_err(|e| format!("{e:#}")),
-                ));
-            }
             #[cfg(feature = "ui-tests")]
             Ok(Request::FailOwnedAudio(epoch)) => {
                 if epoch == latest.load(Ordering::Acquire)
@@ -573,7 +524,7 @@ pub(super) fn run(
                     Ok(OwnedAudioProbe {
                         epoch,
                         helper_pid,
-                        monitor_leased: monitor_lease,
+                        monitor_leased: child.voice.monitor_generation != 0,
                         active_training,
                         status,
                     })
@@ -590,9 +541,9 @@ pub(super) fn run(
                     ));
                     continue;
                 }
-                let result = if monitor_lease || active_training.is_some() {
+                let result = if active_training.is_some() {
                     Err(RateFailure::Refused(
-                        "Release microphone monitoring/training before changing tempo".into(),
+                        "Stop training before changing tempo".into(),
                     ))
                 } else {
                     match connection.as_mut().filter(|c| c.epoch == epoch) {
@@ -646,9 +597,9 @@ pub(super) fn run(
                     ));
                     continue;
                 }
-                let result = if monitor_lease || active_training.is_some() {
+                let result = if active_training.is_some() {
                     Err(LaneReplaceFailure::Refused(
-                        "Release microphone monitoring/training before changing Carry the line"
+                        "Stop training before changing Carry the line"
                             .into(),
                     ))
                 } else {
@@ -728,10 +679,6 @@ pub(super) fn run(
                 };
                 let mut refused=false;
                 let result = (|| -> Result<Status> {
-                    anyhow::ensure!(
-                        !monitor_lease,
-                        "Stop microphone monitoring before changing metronome audio"
-                    );
                     let child = connection
                         .as_mut()
                         .filter(|c| c.epoch == epoch)
@@ -746,7 +693,7 @@ pub(super) fn run(
                         CommandOutcome::Fault(error)=>Err(error),
                     }
                 })();
-                if result.is_err() && !monitor_lease && !refused {
+                if result.is_err() && !refused {
                     retire_failed_connection(&mut connection,result.as_ref().unwrap_err());
                     *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     publish_connection_failure(&mut connection,&events,Event::TransportFailed(
@@ -866,8 +813,8 @@ pub(super) fn run(
                 if epoch != latest.load(Ordering::Acquire) {
                     continue;
                 }
-                let result = if monitor_lease || active_training.is_some() {
-                    Err(RateFailure::Refused("Release microphone monitoring/training before changing the playback region".into()))
+                let result = if active_training.is_some() {
+                    Err(RateFailure::Refused("Stop training before changing the playback region".into()))
                 } else {
                     match connection.as_mut().filter(|c| c.epoch == epoch) {
                         Some(child) => child.region(target, duration),
@@ -933,24 +880,6 @@ pub(super) fn run(
                     manifest,
                     pending: _pending,
                 } = prepared;
-                if monitor_lease {
-                    let _ = events.send(Event::Error(
-                        epoch,
-                        "Stop microphone monitoring before opening a project".into(),
-                        Severity::Fatal,
-                    ));
-                    if pending_adoption == Some(PendingAdoption::Open(epoch)) {
-                        reject_deferred_with_error(
-                            &mut deferred,
-                            retire_adoption(&mut pending_adoption, &mut pending_lane_met),
-                            &events,
-                            "Stop microphone monitoring before opening a project",
-                            true,
-                        );
-                    }
-                    continue;
-                }
-
                 if !adopt_current(epoch, None, &latest, &alive) {
                     continue;
                 }
@@ -1098,11 +1027,11 @@ pub(super) fn run(
                     ));
                     continue;
                 };
-                if monitor_lease || active_training.is_some() {
+                if active_training.is_some() {
                     let _ = events.send(Event::LanesReplaced(
                         epoch,
                         serial,
-                        Err("Release microphone monitoring/training before editing tracks".into()),
+                        Err("Stop training before editing tracks".into()),
                     ));
                     continue;
                 }
@@ -1163,8 +1092,7 @@ pub(super) fn run(
                     }
                     continue;
                 };
-                if monitor_lease
-                    || active_training.is_some()
+                if active_training.is_some()
                     || child.loaded_lanes != previous
                     || child.loaded_stamps != stamps
                 {
@@ -1397,7 +1325,6 @@ pub(super) fn run(
                     provider,
                     state,
                     connection.is_some(),
-                    monitor_lease,
                     active_training.is_some(),
                 ));
             }
@@ -1419,7 +1346,6 @@ pub(super) fn run(
                     &events,
                     latest.load(Ordering::Acquire),
                     connection.is_some(),
-                    monitor_lease,
                     active_training.is_some(),
                     training_intent.load(Ordering::Acquire),
                     false,
@@ -1432,10 +1358,6 @@ pub(super) fn run(
             Ok(Request::Output(uid)) => {
                 let epoch = connection.as_ref().map_or(0, |c| c.epoch);
                 let result = (|| -> Result<Option<Status>> {
-                    anyhow::ensure!(
-                        !monitor_lease,
-                        "Stop microphone monitoring before changing playback output"
-                    );
                     anyhow::ensure!(
                         uid.len() <= 2000 && !uid.contains('\0'),
                         "Invalid output device"
@@ -1486,7 +1408,7 @@ pub(super) fn run(
                 }
             }
             Ok(Request::OutputProbed(uid, result)) => {
-                if connection.is_some() || monitor_lease {
+                if connection.is_some() {
                     let _ = events.send(Event::OutputChanged(
                         0,
                         output_uid.clone(),
@@ -1536,10 +1458,6 @@ pub(super) fn run(
                     anyhow::ensure!(
                         alive.load(Ordering::Acquire) && latest.load(Ordering::Acquire) == epoch,
                         "Output recovery superseded"
-                    );
-                    anyhow::ensure!(
-                        !monitor_lease,
-                        "Stop microphone monitoring before recovering playback output"
                     );
                     anyhow::ensure!(
                         uid.len() <= 2000 && !uid.contains('\0'),
@@ -1736,7 +1654,7 @@ pub(super) fn run(
                 let epoch = child.epoch;
                 match child.command("status") {
                     Ok(s) => {
-                        status_period = status_period_for(&s, monitor_lease, active_training.is_some());
+                        status_period = status_period_for(&s, child.voice.monitor_generation != 0, active_training.is_some());
                         if child.voice_recording() {
                             status_period = STATUS_ACTIVE;
                             if let Err(error) = child.sample_voice() {
@@ -1811,7 +1729,6 @@ fn reject_deferred_with_error(
             Request::Carry(e, s, _, _) => Event::Carry(e, s, Err(error)),
             Request::Region(e, s, ..) => Event::Region(e, s, Err(error)),
             Request::Training(e, phrase) => Event::Training(e, phrase.generation, Err(error)),
-            Request::Park(e, s, parked) => Event::Parked(e, s, parked, Err(error)),
             Request::Voice(_, _, reply, _lease) => {
                 let _ = reply.send(Err(error));
                 continue;

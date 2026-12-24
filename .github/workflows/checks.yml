@@ -392,7 +392,7 @@ jobs:
       # has no ctest targets. The helpers' session tests (D-07, C-80a) are
       # native_playback_session_tests (the playback session singz-gpui-audio
       # drives, with its three failure-mode runs) and shared_audio_service_tests
-      # (the service singz-gpui-input shares), plus the cue-plan and contract
+      # (the common audio service), plus the cue-plan and contract
       # tests that read the same session. A second, tests-on configure builds
       # those targets and the real helper for the macOS voice actor test.
       - name: Helper session tests (ctest)

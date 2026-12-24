@@ -211,7 +211,6 @@ mod transport;
 mod transport_timing;
 mod transport_host;
 mod metronome_host;
-mod monitor_host;
 mod inflight;
 mod updater_manifest;
 mod updater_apply;
@@ -275,10 +274,6 @@ mod ui_beat_detection;
 mod ui_microphone;
 #[cfg(feature = "ui-tests")]
 mod ui_models;
-#[cfg(feature = "ui-tests")]
-mod ui_monitor;
-#[cfg(feature = "ui-tests")]
-mod ui_monitor_publication;
 #[cfg(feature="ui-tests")]
 mod ui_drive;
 #[cfg(feature="ui-tests")]
@@ -464,15 +459,6 @@ enum Screen {
     Models,
 }
 
-enum DeferredAudio {
-    Region(u64),
-    Rate(f32, i32),
-    Command(String, bool),
-    Seek(f64),
-    Output(String),
-    Open(std::path::PathBuf),
-    SourceOutput(source_jobs::Output, Option<SourceResume>, u64),
-}
 #[derive(Clone)]
 struct SourceResume {
     restart_cycle: restart_cycle::RestartCycle,
@@ -725,6 +711,7 @@ struct Player {
     focus_after_title: bool,
     source_working: bool,
     source_target: Option<source_jobs::Target>,
+    deferred_source_open: Option<(source_jobs::Output, Option<SourceResume>, u64)>,
     source_pending: Option<(u64, bool, Option<source_jobs::Target>, Option<SourceResume>, std::path::PathBuf)>,
     log_panel: Entity<log_panel::LogPanel>,
     diagnostics:Option<diagnostics::Service>,
@@ -819,7 +806,6 @@ struct Player {
     transport_flight: transport_host::TransportFlight,
     metronome_flight: metronome_host::MetronomeFlight,
     carry_flight: carry_line_host::CarryFlight,
-    monitor_flight: monitor_host::MonitorFlight,
     lyrics_flight: lyrics_sidebar_host::LyricsFlight,
     tracks_flight: custom_tracks_host::TracksFlight,
     delete_flight: project_delete_host::DeleteFlight,
@@ -1015,7 +1001,7 @@ impl Player {
                 }
                 metronome::Event::Redetect => this.start_beat_detection(true, cx),
                 metronome::Event::Preview(accent) => {
-                    if this.backend.is_some() && !this.monitor_flight.monitor_requested && this.project.is_some() {
+                    if this.backend.is_some() && this.project.is_some() {
                         this.native_command(format!("met-preview {}", u8::from(*accent)), cx);
                     }
                 }
@@ -1223,19 +1209,7 @@ impl Player {
         let settings_subscription = cx.subscribe(&settings, |this, _, event, cx| {
             match event {
                 settings::SettingsEvent::InputPrefs(prefs) => {
-                    let mut prefs = prefs.clone();
-                    let old = &this.mic_prefs;
-                    if prefs.input != old.input
-                        || prefs.channel != old.channel
-                        || prefs.monitor_output != old.monitor_output
-                        || prefs.outputs != old.outputs
-                    {
-                        prefs.headphones = false;
-                        this.monitor_flight.monitor_requested = false;
-                    }
-                    if !prefs.headphones {
-                        this.monitor_flight.monitor_requested = false;
-                    }
+                    let prefs = prefs.clone();
                     this.mic_pref_seq += 1;
                     this.mic_prefs = prefs.clone();
                     this.mic_prefs_valid = true;
@@ -1252,22 +1226,6 @@ impl Player {
                 settings::SettingsEvent::EnableMicrophone => {
                     this.mic_permission_requested = true;
                     this.mic_serial += 1;
-                }
-                settings::SettingsEvent::Monitor => {
-                    if this.provider_flight.audio_provider.is_some() {return;}
-                    if this.monitor_busy() {
-                        this.monitor_flight.monitor_requested = false;
-                    } else if !this.loading && !this.rate_busy() && this.mic_prefs_valid {
-                        match this.settings.read(cx).monitor_route() {
-                            Ok(()) => {
-                                this.monitor_flight.monitor_requested = true;
-                                this.mic_serial += 1;
-                            }
-                            Err(error) => this
-                                .settings
-                                .update(cx, |s, cx| s.set_monitor_state(false, Some(error), cx)),
-                        }
-                    }
                 }
                 settings::SettingsEvent::Voice(tag, command) => {
                     let tag = *tag;
@@ -1297,11 +1255,6 @@ impl Player {
             this.cancel_delete_inspection();
             if !matches!(event,header::HeaderEvent::Language){this.language_menu.update(cx,|s,cx|s.close(window,cx));}
             match event {
-                header::HeaderEvent::StopMonitor=>{
-                    this.monitor_flight.monitor_requested=false;this.mic_prefs.headphones=false;
-                    this.settings.update(cx,|s,cx|s.set_input_prefs(this.mic_prefs.clone(),cx));
-                    if this.screen==Screen::Player{this.focus_player=true;}
-                },
                 header::HeaderEvent::TitleClosed => this.focus_after_title=true,
                 header::HeaderEvent::Rename(name) => this.rename_title(name.clone(), cx),
                 header::HeaderEvent::Songs => {
@@ -1504,7 +1457,6 @@ impl Player {
             transport_flight: Default::default(),
             metronome_flight: Default::default(),
             carry_flight: Default::default(),
-            monitor_flight: Default::default(),
             lyrics_flight: Default::default(),
             tracks_flight: Default::default(),
             delete_flight: Default::default(),
@@ -1697,6 +1649,7 @@ impl Player {
             focus_after_title: false,
             source_working: false,
             source_target: None,
+            deferred_source_open: None,
             source_pending: None,
             log_panel,
             diagnostics,diagnostics_revision:0,diagnostics_session:0,
@@ -1938,10 +1891,7 @@ impl Player {
             source_jobs::Job::RefreshLyrics { .. } => self.source_split,
             _ => None,
         };
-        // A storage-only Save must leave the independent monitor lease alone.
-        // Its playback graph is already parked, or is being parked by that
-        // handoff. Publication restoration waits for an explicit monitor Stop.
-        if split.is_none() && self.project.is_some() && !(saving && self.monitor_busy()) {
+        if split.is_none() && self.project.is_some() {
             self.native_command("pause".into(), cx);
         }
         if let Some(service) = &self.source_service {
@@ -2013,7 +1963,7 @@ impl Player {
                 self.source_split_handoff = Some(handoff);
                 return;
             };
-            self.monitor_flight.monitor_actions.retain(|a| { if let DeferredAudio::SourceOutput(output, _, _) = a { if output.working && self.project.as_ref().is_none_or(|project| project.dir != output.path) { source_jobs::discard_working_copy(&output.path); } false } else { true } });
+            self.discard_deferred_source_open();
             // Reopening the retained original revokes the pending candidate's
             // native epoch. Its late Opened/Error cannot replace this rollback.
             self.open_source_output(output, Some(resume), cx);
@@ -2052,8 +2002,7 @@ impl Player {
         self.source_cancelling = None;
         self.source_split_handoff = None;
         self.transport.update(cx, |t, cx| t.set_progress(None, cx));
-        self.monitor_flight.monitor_actions
-            .retain(|a| { if let DeferredAudio::SourceOutput(output, _, _) = a { if output.working && self.project.as_ref().is_none_or(|project| project.dir != output.path) { source_jobs::discard_working_copy(&output.path); } false } else { true } });
+        self.discard_deferred_source_open();
         cx.notify();
     }
     fn source_blocks_player(&self) -> bool { self.rate_busy() || self.source_blocks_except_rate() }
@@ -2149,14 +2098,36 @@ impl Player {
             if let Some(project) = &self.project { source_jobs::retain_edited_working_copy(&project.dir); }
         }
     }
+    fn discard_deferred_source_open(&mut self) {
+        if let Some((output, _, _)) = self.deferred_source_open.take() {
+            if output.working && self.project.as_ref().is_none_or(|project| project.dir != output.path) {
+                source_jobs::discard_working_copy(&output.path);
+            }
+        }
+    }
     fn poll_sources(&mut self, cx: &mut Context<Self>) {
+        if self.deferred_source_open.as_ref().is_some_and(|(_, _, epoch)| *epoch != self.native_epoch) {
+            self.discard_deferred_source_open();
+        }
+        if !self.project_delete.read(cx).is_open() && self.delete_flight.delete.is_none()
+            && !self.loading && self.audio_recovery.is_none() && !self.rate_busy() && self.notice.is_none()
+        {
+            if let Some((output, mut resume, _)) = self.deferred_source_open.take() {
+                if let (Some(resume), Some(project)) = (&mut resume, &self.project) {
+                    resume.mix = self.current_mix(project);
+                    resume.position = self.playhead.position();
+                    resume.dirty |= self.edit_seq != self.saved_seq;
+                }
+                self.open_source_output(output, resume, cx);
+            }
+        }
         self.retain_source_edits();
         if !self.source_writer_busy() {
             let mut keep = Vec::new();
             if let Some(project) = &self.project { keep.push(project.dir.clone()); }
             if let Some((_, _, _, _, path)) = &self.source_pending { keep.push(path.clone()); }
             if let Some(handoff) = &self.source_split_handoff { keep.push(handoff.rollback.0.path.clone()); }
-            for action in &self.monitor_flight.monitor_actions { if let DeferredAudio::SourceOutput(output, _, _) = action { keep.push(output.path.clone()); } }
+            if let Some((output, _, _)) = &self.deferred_source_open { keep.push(output.path.clone()); }
             source_jobs::release_unowned_working_copies(&keep);
         }
         if !self.source_writer_busy() && !self.loading && self.project.is_none() {
@@ -2209,7 +2180,7 @@ impl Player {
         if self.source_job.is_none() && self.source_pending.is_none() {
             if let Some(output) = snapshot.result.as_ref().filter(|output| output.working
                 && self.project.as_ref().is_none_or(|project| project.dir != output.path)
-                && !self.monitor_flight.monitor_actions.iter().any(|action| matches!(action, DeferredAudio::SourceOutput(candidate, _, _) if candidate.path == output.path)))
+                && self.deferred_source_open.as_ref().is_none_or(|(candidate, _, _)| candidate.path != output.path))
             { source_jobs::discard_working_copy(&output.path); }
         }
         if self.source_job.is_some_and(|id| id != snapshot.generation) {
@@ -2350,16 +2321,10 @@ impl Player {
                     mode, self.source_split_combined, (rollback, rollback_resume))
             })
         } else {
-            // A delayed monitor-cleanup rollback retains its cancellation owner.
+            // A deferred rollback retains its cancellation owner.
             self.source_split_handoff.clone().filter(|handoff| handoff.cancelling && handoff.epoch == self.native_epoch)
         };
         if let Some(handoff) = handoff.clone() { self.source_split_handoff = Some(handoff); }
-        if self.defer_monitor(
-            DeferredAudio::SourceOutput(output.clone(), resume.clone(), self.native_epoch),
-            cx,
-        ) {
-            return;
-        }
         let epoch = self.native_epoch;
         // This is the completion of an owned Save/split/rename, not a new
         // user navigation. Preserve any destination waiting behind that Save.
@@ -2378,7 +2343,7 @@ impl Player {
             }
         } else if attempt == source_jobs::OpenAttempt::Deferred {
             // No backend request was issued. Keep the output for a later poll.
-            self.monitor_flight.monitor_actions.push_back(DeferredAudio::SourceOutput(output, resume, self.native_epoch));
+            self.deferred_source_open = Some((output, resume, self.native_epoch));
         } else {
             source_jobs::discard_failed_source_open(&pending_path, attempt, self.source_pending.as_ref().map(|(_, _, _, _, path)| path.as_path()), self.project.as_ref().map(|project| project.dir.as_path()));
         }
@@ -2568,8 +2533,6 @@ impl Player {
         if !self.library_import_open||self.import_pending.is_some(){return;}
         let error=if self.native_epoch!=self.library_import_epoch||self.loading||self.source_working {
             Some("The project changed. Reopen Add to library before continuing.")
-        }else if self.monitor_busy(){
-            Some("Stop microphone monitoring before adding this project to your library.")
         }else if self.saving||self.source_job.is_some()||self.rename_pending.is_some()
             ||self.metronome_flight.metronome.is_some()||self.metronome_flight.metronome_save_requested||self.metronome_flight.metronome_save_waiting
             ||self.transport_flight.counting_in||self.project_library_pending.is_some(){
@@ -2722,34 +2685,8 @@ impl Player {
         })
         .detach();
     }
-    fn monitor_busy(&self) -> bool {
-        self.monitor_flight.monitor_requested
-            || self.monitor_flight.monitor_parked
-            || self.monitor_flight.monitor.is_some()
-            || self.mic_intent.as_ref().is_some_and(|i| i.monitor)
-    }
-    fn defer_monitor(&mut self, action: DeferredAudio, cx: &mut Context<Self>) -> bool {
-        if !self.monitor_busy() {
-            return false;
-        }
-        self.monitor_flight.monitor_requested = false;
-        if self.monitor_flight.monitor_actions.len() < 128 {
-            self.monitor_flight.monitor_actions.push_back(action);
-        } else {
-            self.notice = Some(Notice::error("Native handoff command queue is full"));
-        }
-        cx.notify();
-        true
-    }
     fn select_output(&mut self, uid: String, cx: &mut Context<Self>) {
         self.pause_practice(cx);
-        self.mic_prefs.headphones = false;
-        self.settings.update(cx, |settings, cx| {
-            settings.set_input_prefs(self.mic_prefs.clone(), cx)
-        });
-        if self.defer_monitor(DeferredAudio::Output(uid.clone()), cx) {
-            return;
-        }
         if self.source_publication.is_some() {
             self.retry_source_publication(uid, cx);
             return;
@@ -2803,9 +2740,6 @@ impl Player {
     }
     fn open_project_with_overlay(&mut self,path:std::path::PathBuf,confirmed:Option<project_delete::Target>,overlay:Option<integration::OpenCustomOverlay>,cx:&mut Context<Self>) -> source_jobs::OpenAttempt {
         if self.project_delete.read(cx).is_open() || self.delete_flight.delete.is_some() { return source_jobs::OpenAttempt::Deferred; }
-        if (confirmed.is_some()||overlay.is_some()) && self.monitor_busy() {
-            return source_jobs::OpenAttempt::Deferred;
-        }
         self.retain_source_edits();
         self.cancel_delete_inspection();
         diagnostics::event("projects",format!("Opening saved project {}",path.display()),diagnostics::Level::Info);
@@ -2825,9 +2759,6 @@ impl Player {
         self.stop_training(cx);
         self.training_test=continuing_cue;
         self.training.update(cx, |s, cx| s.clear_song(cx));
-        if self.defer_monitor(DeferredAudio::Open(path.clone()), cx) {
-            return source_jobs::OpenAttempt::Deferred;
-        }
         if let Some(backend) = &self.backend {
             let fallback=self.met_prefs_ready.then(|| self.metronome.clone());
             let request=backend.open_with_overlay(path.clone(),fallback,confirmed,overlay);
@@ -3029,45 +2960,6 @@ impl Player {
                         }
                     }
                 }
-                integration::Event::Parked(epoch, serial, parked, result)
-                    if epoch == self.native_epoch
-                        && self.monitor_flight.monitor.is_current(serial)
-                        && self.monitor_flight.monitor.payload() == Some(&parked) =>
-                {
-                    self.monitor_flight.monitor.settle(epoch, serial);
-                    match result {
-                        Ok(status) => {
-                            self.monitor_flight.monitor_parked = parked;
-                            if !parked {
-                                self.mic_prefs.headphones = false;
-                                self.settings.update(cx, |settings, cx| {
-                                    settings.set_input_prefs(self.mic_prefs.clone(), cx)
-                                });
-                            }
-                            if let Some(status) = status {
-                                self.settings.update(cx, |settings, cx| settings.set_playback_status(Some(&status), cx));
-                                self.native_graph=status.graph_generation;
-                                self.native_lane_revision=status.lane_revision;
-                                #[cfg(feature="ui-tests")]
-                                {self.last_playback_status=Some(status.clone());}
-
-                                self.playing = false;
-                                self.playhead.reset(status.position);
-                                self.playhead.admit((&status).into(), Instant::now());
-                            }
-                            if !parked {
-                                self.restore_monitor_publication(cx);
-                            }
-                        }
-                        Err(error) => {
-                            self.monitor_flight.monitor_publication_epoch = None;
-                            self.monitor_flight.monitor_requested = false;
-                            self.monitor_flight.monitor_parked = false;
-                            self.monitor_flight.monitor_actions.clear();
-                            self.cancel_deferred_rate(error, cx);
-                        }
-                    }
-                }
                 integration::Event::InputPrefsSaved(sequence, error) => {
                     if sequence == self.mic_pref_seq {
                         self.settings.update(cx, |settings, cx| {
@@ -3126,7 +3018,7 @@ impl Player {
                 integration::Event::HelperExited(epoch,error,position,os_error) if epoch==self.native_epoch => {
                     self.transport_failed_with_diagnostic(epoch,error,playback_failure::Diagnostic::HelperExit(os_error),cx);
                     if self.mic_intent.as_ref().is_some_and(|intent| {
-                        !intent.monitor && intent.owner != training_capture::TRAINING_OWNER
+                        intent.owner != training_capture::TRAINING_OWNER
                     }) {
                         // Replay a requested preview only after the replacement
                         // has restored playback. A failed exercise still pauses.
@@ -3761,7 +3653,6 @@ impl Player {
         self.poll_stem_export(cx);
         self.poll_engine_setup(cx);
         self.poll_diagnostics(cx);
-        self.poll_project_delete(cx);
         self.flush_beat_detection(cx);
         self.flush_rate_intents(cx);
         self.flush_metronome_intents(cx);
@@ -3780,7 +3671,7 @@ impl Player {
         // document, rather than losing recovery to a transient busy refusal.
         if self.saving || self.source_job.is_some() || self.source_publication.is_some()
             || self.tracks_flight.tracks_pending.is_some() || self.carry_flight.carry.is_some()
-            || self.metronome_flight.metronome.is_some() || self.rate_busy() || self.loading || self.monitor_busy() {return;}
+            || self.metronome_flight.metronome.is_some() || self.rate_busy() || self.loading {return;}
         if !self.helper_recovery_budget.permits(epoch) {
             // HelperExited already surfaced the existing retained-project
             // failure state. Leave manual Settings retry available.
@@ -3897,7 +3788,6 @@ impl Player {
     fn sync_microphone(&mut self, cx: &mut Context<Self>) {
         let available = self.backend.is_some()
             && !self.loading
-            && !self.monitor_busy()
             && self.training_output_ready()
             && self.notice.is_none();
         self.training
@@ -3910,11 +3800,6 @@ impl Player {
         }
         let settings_visible = self.screen == Screen::Settings;
         self.settings.update(cx, |s, cx| s.set_visible(settings_visible, cx));
-        // Confirmed monitoring owns its route independently of the Settings
-        // preview; its persistent header Stop stays available on other screens.
-        if self.notice.is_some() || self.loading {
-            self.monitor_flight.monitor_requested = false;
-        }
         let Some(service) = &self.microphone else {
             return;
         };
@@ -3926,20 +3811,6 @@ impl Player {
             && self.karaoke
             && self.mic_requested;
         let snapshot = service.snapshot();
-        let was_monitor = self.mic_intent.as_ref().is_some_and(|i| i.monitor);
-        if self.monitor_flight.monitor_requested
-            && was_monitor
-            && matches!(
-                snapshot.phase,
-                microphone::Phase::Error | microphone::Phase::Permission | microphone::Phase::Off
-            )
-        {
-            self.monitor_flight.monitor_requested = false;
-            self.settings.update(cx, |s, cx| {
-                s.set_monitor_state(true, snapshot.error.clone(), cx)
-            });
-        }
-        let busy = self.monitor_busy();
         let capture_blocked = self.loading || self.notice.is_some()
             || self.helper_recovery.is_some() || self.audio_recovery.is_some()
             || self.tracks_audio_failed;
@@ -3948,24 +3819,7 @@ impl Player {
                 || (self.screen == Screen::Player && self.mic_requested && intent.owner == 2))
                 && matches!(snapshot.phase, microphone::Phase::Starting | microphone::Phase::Live)
         });
-        let intent = if busy {
-            if self.monitor_flight.monitor_requested
-                && self.monitor_flight.monitor_parked
-                && self.monitor_flight.monitor.is_none()
-                && (was_monitor
-                    || (self.mic_intent.is_none() && snapshot.phase == microphone::Phase::Off))
-            {
-                Some(microphone::Intent {
-                    prefs: self.mic_prefs.clone(),
-                    request_permission: true,
-                    owner: 3,
-                    serial: self.mic_serial,
-                    monitor: true,
-                })
-            } else {
-                None
-            }
-        } else if capture_blocked {
+        let intent = if capture_blocked {
             retained_preview.cloned()
         } else if self.mic_prefs_valid
             && (settings
@@ -3973,13 +3827,8 @@ impl Player {
                 || self.screen == Screen::Training
                     && self.practice.as_ref().is_some_and(|r| r.needs_microphone()))
         {
-            let mut prefs = self.mic_prefs.clone();
-            prefs.monitor_output.clear();
-            prefs.outputs = [0, 1];
-            prefs.gain = -18.;
-            prefs.headphones = false;
             Some(microphone::Intent {
-                prefs,
+                prefs: self.mic_prefs.clone(),
                 request_permission: if settings {
                     self.mic_permission_requested
                 } else {
@@ -3993,25 +3842,10 @@ impl Player {
                     training_capture::TRAINING_OWNER
                 },
                 serial: self.mic_serial,
-                monitor: false,
             })
         } else {
             None
         };
-        if let (Some(previous), Some(next)) = (&self.mic_intent, &intent) {
-            if previous.monitor && next.monitor {
-                let mut equalized = previous.clone();
-                equalized.prefs.gain = next.prefs.gain;
-                if equalized == *next && previous.prefs.gain != next.prefs.gain {
-                    if let Err(error) = service.gain(next.prefs.gain) {
-                        self.notice = Some(Notice::error(error.to_string()));
-                    } else {
-                        self.mic_intent = intent.clone();
-                    }
-                }
-            }
-        }
-        let mut cleanup_error = None;
         if self.mic_intent != intent {
             let result = if let Some(intent) = &intent {
                 service.start(intent.clone())
@@ -4020,92 +3854,10 @@ impl Player {
             };
             match result {
                 Ok(()) => self.mic_intent = intent,
-                Err(error) => {
-                    if was_monitor && intent.is_none() {
-                        self.monitor_flight.monitor_actions.clear();
-                        cleanup_error = Some(error.to_string());
-                    } else {
-                        self.notice = Some(Notice::error(error.to_string()));
-                    }
-                }
+                Err(error) => self.notice = Some(Notice::error(error.to_string())),
             }
         }
         let mut view = service.snapshot();
-        if let Some(error) = cleanup_error {
-            self.cancel_deferred_rate(error, cx);
-        }
-        if busy
-            && self.mic_intent.is_none()
-            && view.phase == microphone::Phase::Off
-            && self.monitor_flight.monitor.is_none()
-        {
-            let target = self.monitor_flight.monitor_requested;
-            if target != self.monitor_flight.monitor_parked {
-                let serial = self.monitor_flight.monitor.reserve();
-                match self
-                    .backend
-                    .as_ref()
-                    .unwrap()
-                    .park(self.native_epoch, serial, target)
-                {
-                    Ok(()) => self.monitor_flight.monitor.activate(self.native_epoch, serial, target),
-                    Err(error) => {
-                        self.monitor_flight.monitor_requested = false;
-                        self.monitor_flight.monitor_actions.clear();
-                        self.cancel_deferred_rate(error.to_string(), cx);
-                    }
-                }
-            }
-        }
-        self.settings.update(cx, |s, cx| {
-            s.set_monitor_state(self.monitor_busy(), None, cx)
-        });
-        if !self.monitor_busy() {
-            self.restore_monitor_publication(cx);
-            while let Some(action) = self.monitor_flight.monitor_actions.front() {
-                // Open and typed rate preparation complete asynchronously. Keep
-                // later commands until the new connection or accepted rate is
-                // ready instead of popping them into dispatch guards.
-                if self.project_delete.read(cx).is_open() || self.delete_flight.delete.is_some() { break; }
-                if self.loading || self.audio_recovery.is_some() || self.monitor_flight.monitor_publication_epoch.is_some() || self.notice.is_some() {
-                    break;
-                }
-                let ready_rate = matches!(action, DeferredAudio::Rate(_, _))
-                    && self.transport_flight.native_rate_pending.is_none()
-                    && self.transport_flight.native_rate_queued.is_none();
-                if self.rate_busy() && !ready_rate {
-                    break;
-                }
-                let action = self.monitor_flight.monitor_actions.pop_front().unwrap();
-                match action {
-                    DeferredAudio::Rate(rate, transpose) => {
-                        self.dispatch_deferred_rate(rate, transpose, cx)
-                    }
-                    DeferredAudio::Region(epoch) => {
-                        if epoch==self.native_epoch {self.dispatch_region(cx);}
-                    }
-                    DeferredAudio::Command(command, user_initiated) => self.native_command_with_origin(command, user_initiated, cx),
-                    DeferredAudio::Seek(position) => {
-                        self.playhead.seek(position);
-                        self.seek_native(cx);
-                    }
-                    DeferredAudio::Output(uid) => self.select_output(uid, cx),
-                    DeferredAudio::Open(path) => self.open_project(path, cx),
-                    DeferredAudio::SourceOutput(output, mut resume, epoch) => {
-                        if epoch == self.native_epoch {
-                            if let (Some(resume), Some(project)) = (&mut resume, &self.project) {
-                                // Cleanup can take long enough for accepted mix
-                                // edits to supersede the source-job snapshot.
-                                resume.mix = self.current_mix(project);
-                                resume.position = self.playhead.position();
-                                resume.dirty |= self.edit_seq != self.saved_seq;
-                            }
-                        }
-                        self.open_source_output(output, resume, cx)
-                    }
-                }
-            }
-        }
         if let Some(error) = &self.mic_pref_error {
             view.phase = microphone::Phase::Error;
             view.error = Some(error.clone());
@@ -4143,12 +3895,6 @@ impl Player {
             self.transport_flight.native_play.retire_at(serial);
             if self.playing {self.restart_cycle.reset();}
             self.playing=false;self.playhead.stop_projection();cx.notify();return;
-        }
-        if self.defer_monitor(DeferredAudio::Command(command.clone(), user_initiated), cx) {
-            if self.notice.is_none() && let Some(target) = play_intent {
-                self.mark_native_play_intent(serial, target, user_initiated);
-            }
-            return;
         }
         if !self.audio_available()&&!command.starts_with("master ")&&!command.starts_with("rate "){return;}
         if (command != "pause" && (self.loading || self.source_blocks_except_rate())) || self.project.is_none() {
@@ -4193,7 +3939,6 @@ impl Player {
     fn test_training(&mut self, sound: usize, volume: f32, cx: &mut Context<Self>) {
         if self.screen != Screen::Training
             || self.loading
-            || self.monitor_busy()
             || self.notice.is_some()
             || !self.training_output_ready()
         {
@@ -4256,7 +4001,6 @@ impl Player {
         if self.screen != Screen::Training
             || self.backend.is_none()
             || self.loading
-            || self.monitor_busy()
             || !self.training_output_ready()
         {
             return;
@@ -4354,7 +4098,7 @@ impl Player {
             && self.source_publication.is_none())
     }
     fn continue_practice(&mut self, cx: &mut Context<Self>) {
-        if !self.training_output_ready() || self.monitor_busy() || self.loading || self.notice.is_some() {
+        if !self.training_output_ready() || self.loading || self.notice.is_some() {
             return;
         }
         if let Some(run) = &mut self.practice {
@@ -4371,7 +4115,6 @@ impl Player {
         if self.screen == Screen::Training
             && self.notice.is_none()
             && !self.loading
-            && !self.monitor_busy()
             && self.training_output_ready()
         {
             match run.tick(&self.mic_view) {
@@ -4625,7 +4368,6 @@ impl Player {
         if self.backend.is_some()
             && (self.loading
                 || self.source_blocks_player()
-                || self.monitor_flight.monitor_requested
                 || self.project.is_none())
         {
             self.notice =
@@ -4779,12 +4521,6 @@ impl Player {
     fn seek_native(&mut self, cx: &mut Context<Self>) {
         if !self.audio_available() { self.playhead.seek_refused(); return; }
         let requested = self.playhead.position();
-        if self.defer_monitor(DeferredAudio::Seek(requested), cx) {
-            // The deferred action retains the target. Draw the real clock until
-            // the transport can actually queue it, including a full handoff queue.
-            self.playhead.seek_refused();
-            return;
-        }
         if self.loading || self.source_blocks_except_rate() || self.project.is_none() {
             self.playhead.seek_refused();
             return;
@@ -4825,7 +4561,7 @@ impl Player {
             );
         }
     }
-    fn mute_native_karaoke_guide(&mut self, cx: &mut Context<Self>) -> bool {
+    fn mute_native_karaoke_guide(&mut self) -> bool {
         // Source openKaraoke leaves the guide under Carry's schedule when armed.
         if self.carry.enabled || self.muted[0] {
             return true;
@@ -4835,14 +4571,7 @@ impl Player {
                 return true;
             };
         let command = format!("lane {lane} {} 1 {}", self.gain[0] as f32 / 100., u8::from(self.solo[0]));
-        let queued = self.monitor_flight.monitor_actions.len();
-        if self.defer_monitor(DeferredAudio::Command(command.clone(), false), cx) {
-            if self.monitor_flight.monitor_actions.len() == queued {
-                return false;
-            }
-            // Deferred commands receive their dirty stamp when the restored
-            // native graph admits them, as with the ordinary mixer controls.
-        } else if let Some(backend) = &self.backend {
+        if let Some(backend) = &self.backend {
             if let Err(error) = backend.control(self.native_epoch, command) {
                 self.notice = Some(Notice::error(error.to_string()));
                 return false;
@@ -4919,7 +4648,7 @@ impl Player {
                 self.native_command(format!("master {value}"), cx);
             }
             Karaoke => {
-                if !self.karaoke && !self.mute_native_karaoke_guide(cx) {
+                if !self.karaoke && !self.mute_native_karaoke_guide() {
                     self.transport.update(cx, |transport, cx| transport.set_karaoke(self.karaoke, cx));
                     cx.notify();
                     return;
@@ -5955,15 +5684,7 @@ impl Render for Player {
         let base_catalog = self.screen == Screen::Library
             || matches!(self.screen, Screen::Settings | Screen::Log | Screen::Models)
                 && self.previous_screen == Screen::Library;
-        let monitor_owned=self.monitor_busy();
-        let monitor_attention=monitor_owned&&self.mic_view.error.is_some();
-        let monitor_stopping=monitor_owned&&!self.monitor_flight.monitor_requested&&!monitor_attention;
-        let monitor_label=monitor_owned.then(||if monitor_attention {"Monitor needs attention"}
-            else if monitor_stopping {"Stopping monitor"}
-            else if self.mic_view.phase==microphone::Phase::Monitoring {"Mic monitoring"}
-            else {"Starting monitor"}.to_owned());
         self.header.update(cx, |header, cx| {
-            header.set_monitor_state(monitor_label,monitor_stopping,monitor_attention,cx);
             header.set_import_available(!self.rate_busy()&&self.tracks_flight.tracks_pending.is_none()&&!self.tracks_audio_failed&&self.project.as_ref().is_some_and(|p|!self.source_working&&!p.dir.starts_with(&self.catalog_root)),cx);
             header.set_rename_enabled(
                 !self.rate_busy() && !self.loading
@@ -7037,20 +6758,10 @@ fn main() {
             assert!(background&&std::env::var("SINGZ_MUTE").as_deref()==Ok("1")&&!integration::fixture_mode());
             ui_drive::run(window_handle,view.clone(),directory.into(),cx);
         }
-        #[cfg(feature="ui-tests")]
-        if let Some(directory) = std::env::var_os("SINGZ_GPUI_MONITOR_TEST") {
-            assert!(background && std::env::var_os("SINGZ_MUTE").is_some());
-            ui_monitor::run(window_handle, view.clone(), directory.into(), cx);
-        }
         #[cfg(feature = "ui-tests")]
         if let Some(directory) = gated_env!("SINGZ_GPUI_UI_VOICE_TAKES") {
             assert!(background && std::env::var("SINGZ_MUTE").as_deref() == Ok("1"));
             ui_voice_takes::run(window_handle, view.clone(), directory.into(), cx);
-        }
-        #[cfg(feature = "ui-tests")]
-        if let Some(directory) = std::env::var_os("SINGZ_GPUI_MONITOR_PUBLICATION_TEST") {
-            assert!(background && std::env::var("SINGZ_MUTE").as_deref()==Ok("1"));
-            ui_monitor_publication::run(window_handle, view.clone(), directory.into(), cx);
         }
         #[cfg(feature = "ui-tests")]
         if let Some(directory) = std::env::var_os("SINGZ_GPUI_MICROPHONE_TEST") {

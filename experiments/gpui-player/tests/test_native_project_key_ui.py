@@ -31,7 +31,7 @@ with tempfile.TemporaryDirectory(prefix='singz-native-key-') as folder:
         case=out/name;case.mkdir(exist_ok=True)
         env={k:v for k,v in os.environ.items() if not k.startswith('SINGZ_GPUI_')}
         env.update(SINGZ_GPUI_BACKGROUND='1',SINGZ_MUTE='1',SINGZ_NO_SYNC='1',SINGZ_GPUI_CONFIG_DIR=str(root/(name+'-prefs')),SINGZ_GPUI_PROJECTS_ROOT=str(root/'library'),SINGZ_GPUI_TEST_PROJECT=str(project),SINGZ_GPUI_PROJECT_KEY_TEST=str(case))
-        env.update(SINGZ_GPUI_AUDIO_HELPER=str(tools/('singz-gpui-audio'+suffix)),SINGZ_GPUI_ANALYZER=str(tools/('singz-analyze'+suffix)),SINGZ_GPUI_INPUT_HELPER=str(tools/('singz-gpui-input'+suffix)))
+        env.update(SINGZ_GPUI_AUDIO_HELPER=str(tools/('singz-gpui-audio'+suffix)),SINGZ_GPUI_ANALYZER=str(tools/('singz-analyze'+suffix)))
         before=front();seen={before}
         with (case/'app.log').open('w') as log:
             p=subprocess.Popen([str(app)],env=env,stdout=log,stderr=subprocess.STDOUT);deadline=time.monotonic()+65
