@@ -80,8 +80,6 @@ export const app: Translation<AppStrings> = {
   "app.training.unavailableBody": "Data pelatihan yang disimpan tidak diubah.",
   "app.retry": "Coba lagi",
   "app.training.saveError": "Profil pelatihan atau sejarah sesi tidak disimpan: {error}",
-  "app.edit.cut": "Potong",
-  "app.edit.paste": "Tempel",
   "app.drop.release": "Pembebasan untuk dimuat",
   "app.analysis.readingMelody": "Membaca melodi",
   "app.analysis.findingBeat": "Menemukan beat",

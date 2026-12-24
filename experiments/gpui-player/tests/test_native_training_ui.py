@@ -17,16 +17,22 @@ out = Path(sys.argv[2]).resolve()
 out.mkdir(parents=True, exist_ok=True)
 with tempfile.TemporaryDirectory(prefix='singz-training-ui-') as folder:
     root = Path(folder)
-    project = root / 'song'
+    library = root / 'library'
+    project = library / 'song'
     (project / 'stems').mkdir(parents=True)
-    with wave.open(str(project / 'stems/vocals.wav'), 'wb') as audio:
+    vocals = project / 'stems/vocals.wav'
+    with wave.open(str(vocals), 'wb') as audio:
         audio.setparams((1, 2, 48000, 0, 'NONE', 'not compressed'))
         audio.writeframes(b''.join(struct.pack('<h', int(4000 * math.sin(i * math.tau * 220 / 48000))) for i in range(48000 * 12)))
+    with wave.open(str(vocals), 'rb') as audio:
+        assert (audio.getnchannels(), audio.getsampwidth(), audio.getframerate(), audio.getnframes()) == (1, 2, 48000, 48000 * 12)
     metadata = project / 'project.json'
     metadata.write_text(json.dumps({'version': 2, 'name': 'Training audio lifecycle fixture', 'settings': {'melody': {'detVersion': 4, 'hopSec': .025, 'f0': ' '.join(['2400'] * 480)}}}))
     original = hashlib.sha256(metadata.read_bytes()).hexdigest()
     env = {k: v for k, v in os.environ.items() if not k.startswith('SINGZ_GPUI_')}
-    env.update(SINGZ_MUTE='1', SINGZ_GPUI_BACKGROUND='1', SINGZ_GPUI_CONFIG_DIR=str(root / 'prefs'), SINGZ_GPUI_TEST_PROJECT=str(project), SINGZ_GPUI_TRAINING_AUDIO_TEST=str(out))
+    env.update(SINGZ_MUTE='1', SINGZ_NO_SYNC='1', SINGZ_GPUI_BACKGROUND='1',
+               SINGZ_GPUI_CONFIG_DIR=str(root / 'prefs'), SINGZ_GPUI_PROJECTS_ROOT=str(library),
+               SINGZ_GPUI_TEST_PROJECT=str(project), SINGZ_GPUI_TRAINING_AUDIO_TEST=str(out))
     with (out / 'training-audio-ui.log').open('w') as log:
         result = subprocess.run([str(app)], env=env, stdout=log, stderr=subprocess.STDOUT, timeout=90)
     assert result.returncode == 0, (out / 'training-audio-ui.log').read_text()

@@ -3,6 +3,8 @@ import type { native as en } from '../en/native'
 import type { Translation } from '../types'
 
 export const native: Translation<typeof en> = {
+  "app.edit.cut": "Cắt",
+  "app.edit.paste": "Dán",
   "app.crash.previous": "SingZ đã đóng đột ngột lần trước. Chi tiết đã được lưu vào nhật ký.",
   "app.crash.internal": "Đã xảy ra lỗi nội bộ. Hãy khởi động lại SingZ sau khi lưu xong.",
   "library.progress.updatingLyrics": "Đang cập nhật lời bài hát…",

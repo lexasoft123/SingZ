@@ -3,6 +3,8 @@ import type { native as en } from '../en/native'
 import type { Translation } from '../types'
 
 export const native: Translation<typeof en> = {
+  "app.edit.cut": "切り取り",
+  "app.edit.paste": "貼り付け",
   "app.crash.previous": "前回 SingZ が予期せず終了しました。詳細はログに保存されました。",
   "app.crash.internal": "内部エラーが発生しました。保存が完了したら SingZ を再起動してください。",
   "library.progress.updatingLyrics": "歌詞を更新中…",

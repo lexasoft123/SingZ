@@ -172,7 +172,7 @@ impl TrainingScreen {
                                     )
                                     .absolute()
                                     .left(px(mid - interval_label_width / 2.))
-                                    .top(px(6. * scale))
+                                    .top(px(15.5 * scale - interval_label_size / 2.))
                                     .w(px(interval_label_width))
                                     .text_center()
                                 }))

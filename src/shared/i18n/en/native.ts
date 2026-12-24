@@ -1,6 +1,8 @@
 /* English strings used only by the native GPUI app. The Electron renderer never
  * imports this file; the native build reads it through build_i18n.rs. */
 export const native = {
+  'app.edit.cut': 'Cut',
+  'app.edit.paste': 'Paste',
   "app.crash.previous": "SingZ closed unexpectedly last time. Details were saved to the log.",
   "app.crash.internal": "An internal error occurred. Please restart SingZ after your saves finish.",
   "library.progress.updatingLyrics": "Updating lyrics…",

@@ -260,7 +260,7 @@ fn melody_scoring_and_lock_match_electron() {
 }
 
 #[test]
-fn melody_cue_timing_matches_electron_phrase_onsets() {
+fn melody_cue_timing_matches_electron_voices() {
     let vectors: Vec<Value> =
         serde_json::from_str(include_str!("../tests/fixtures/training-melody/cues.json")).unwrap();
     let milliseconds = |seconds: f32| (seconds * 1000.).round() as u64;
@@ -294,10 +294,9 @@ fn melody_cue_timing_matches_electron_phrase_onsets() {
             .map(|index| index.map_or(-1, |i| i as i32))
             .collect();
         assert_eq!(json!(targets), case["targetIndexes"]);
-        for (reference, expected) in references
-            .iter()
-            .zip(case["references"].as_array().unwrap())
-        {
+        let expected_references = case["references"].as_array().unwrap();
+        assert_eq!(references.len(), expected_references.len());
+        for (reference, expected) in references.iter().zip(expected_references) {
             let (purpose, articulation, notes) = cue_fields(&reference.cue);
             assert_eq!(
                 json!([
@@ -320,8 +319,8 @@ fn melody_cue_timing_matches_electron_phrase_onsets() {
         };
         let plan = run.tick(&mic).unwrap().unwrap();
         assert_eq!(
-            plan.cues,
-            references.iter().map(|r| r.cue.clone()).collect::<Vec<_>>()
+            plan.cues.iter().map(cue_fields).collect::<Vec<_>>(),
+            references.iter().map(|r| cue_fields(&r.cue)).collect::<Vec<_>>()
         );
         assert_eq!(Some(plan.countdown), case["countdown"].as_f64());
         assert_eq!(
@@ -332,17 +331,22 @@ fn melody_cue_timing_matches_electron_phrase_onsets() {
             milliseconds(plan.timing.answer_gap),
             case["answerGapMs"].as_u64().unwrap()
         );
+        assert_eq!(
+            milliseconds(plan.timing.context_gap),
+            case["contextGapMs"].as_u64().unwrap()
+        );
         let mut cursor = 0;
         let mut voices = Vec::new();
-        for (index, reference) in references.iter().enumerate() {
-            let duration = milliseconds(reference.duration_seconds);
-            let starts = reference
-                .cue
+        for (index, cue) in plan.cues.iter().enumerate() {
+            let duration = milliseconds(
+                cue.duration.map_or(plan.timing.note_duration, |d| d.as_secs_f32()),
+            );
+            let starts = cue
                 .notes
                 .iter()
                 .enumerate()
                 .map(|(i, note)| {
-                    let offset = if reference.cue.together {
+                    let offset = if cue.together {
                         0
                     } else {
                         i as u64 * (duration + milliseconds(plan.timing.sequence_gap))
@@ -355,19 +359,12 @@ fn melody_cue_timing_matches_electron_phrase_onsets() {
                 })
                 .collect::<Vec<_>>();
             cursor = starts.last().unwrap()[2];
-            if index == 0 {
-                cursor += case["contextGapMs"].as_u64().unwrap();
-                // The single-duration transport makes the context chord shorter,
-                // but the first answer still starts at the same instant.
-                assert_eq!(
-                    cursor,
-                    milliseconds(plan.timing.note_duration) + milliseconds(plan.timing.context_gap)
-                );
-            } else {
-                assert_eq!(duration, milliseconds(plan.timing.note_duration));
-                if index + 1 < references.len() {
-                    cursor += milliseconds(plan.timing.answer_gap);
-                }
+            if index + 1 < plan.cues.len() {
+                cursor += milliseconds(if cue.purpose == Purpose::Context {
+                    plan.timing.context_gap
+                } else {
+                    plan.timing.answer_gap
+                });
             }
             voices.push(starts);
         }

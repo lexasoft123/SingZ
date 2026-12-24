@@ -80,8 +80,6 @@ export const app: Translation<AppStrings> = {
   "app.training.unavailableBody": "Ang iyong nai-save na data sa pagsasanay ay hindi naiiba. Subukan muli kapag ang pag-iimbak ay magagamit.",
   "app.retry": "Subukan muli",
   "app.training.saveError": "Hindi nai-save ang profile ng pagsasanay o kasaysayan ng sesyon: {error}",
-  "app.edit.cut": "Gupitin",
-  "app.edit.paste": "I-paste",
   "app.drop.release": "Pag-iwas sa pag-load",
   "app.analysis.readingMelody": "Nagbabasa ng awit",
   "app.analysis.findingBeat": "Paghahanap ng beat",
