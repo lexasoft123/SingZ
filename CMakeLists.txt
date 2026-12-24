@@ -725,6 +725,18 @@ if(SINGZ_CORE_TESTS)
         set_tests_properties(gpui_voice_capture_contract PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
       endif()
     endif()
+    if(_gpui_contract_cargo)
+      add_test(NAME gpui_voice_actor_real_helper COMMAND "${CMAKE_COMMAND}" -E env
+        "CARGO_BUILD_JOBS=4" "SINGZ_MUTE=1"
+        "SINGZ_WP3_NATIVE_AUDIO=$<TARGET_FILE:singz-gpui-audio>"
+        "${_gpui_contract_cargo}" test --locked
+        --manifest-path "${SINGZ_REPO_ROOT}/experiments/gpui-player/Cargo.toml"
+        --config profile.test.package.singz-gpui-player.opt-level=0
+        --bin singz-gpui-player
+        -- --ignored --exact integration::actor_tests::voice_actor_real_helper_runtime --nocapture)
+      set_tests_properties(gpui_voice_actor_real_helper PROPERTIES
+        TIMEOUT 900 FAIL_REGULAR_EXPRESSION "running 0 tests")
+    endif()
     add_dependencies(gpui_voice_tests gpui_voice_singleton_negative)
   endif()
 endif()
