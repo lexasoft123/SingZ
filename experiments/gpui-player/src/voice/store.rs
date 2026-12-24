@@ -595,6 +595,76 @@ pub(super) mod tests {
         fs::create_dir(&p).unwrap();
         p
     }
+    fn unfinalized_fixture() -> Vec<u8> {
+        let mut bytes = include_bytes!("../../tests/fixtures/voice-takes/orphan.wav").to_vec();
+        bytes[4..8].copy_from_slice(&36u32.to_le_bytes());
+        bytes[40..44].fill(0);
+        bytes
+    }
+
+    #[test]
+    fn recover_header_refuses_an_active_reservation() {
+        let root = scratch();
+        let store = Store::new(&root).unwrap();
+        let reservation = store.reserve("song", "take").unwrap();
+        let path = reservation.dir().unwrap().join("take.wav");
+        fs::write(&path, unfinalized_fixture()).unwrap();
+        assert!(!wav_info(&path).unwrap().header_complete);
+        let error = store
+            .recover_header("song", "take", |_| panic!("active take reached repair"))
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Take is still recording or finalizing");
+        drop(reservation);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recover_header_does_not_launch_the_helper_for_a_complete_wav() {
+        let root = scratch();
+        let store = Store::new(&root).unwrap();
+        let path = store.song_dir("song", true).unwrap().join("take.wav");
+        let bytes = include_bytes!("../../tests/fixtures/voice-takes/orphan.wav");
+        fs::write(&path, bytes).unwrap();
+        let result = store
+            .recover_header("song", "take", |_| panic!("complete WAV reached repair"))
+            .unwrap();
+        assert!(result.header_complete);
+        assert_eq!((result.frames, result.rate), (480, 48_000));
+        assert_eq!(fs::read(path).unwrap(), bytes);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn reject_recovery_receipt(frames: u64, rate: u32) {
+        let root = scratch();
+        let store = Store::new(&root).unwrap();
+        let path = store.song_dir("song", true).unwrap().join("take.wav");
+        let bytes = include_bytes!("../../tests/fixtures/voice-takes/orphan.wav");
+        fs::write(&path, unfinalized_fixture()).unwrap();
+        let before = wav_info(&path).unwrap();
+        assert!(!before.header_complete);
+        assert_eq!((before.frames, before.rate), (480, 48_000));
+
+        let error = store.recover_header("song", "take", |repair_path| {
+            assert_eq!(repair_path, path);
+            fs::write(repair_path, bytes)?;
+            Ok((frames, rate))
+        }).unwrap_err();
+        assert_eq!(error.to_string(), "Invalid take recovery receipt");
+        assert!(wav_info(&path).unwrap().header_complete);
+        assert_eq!(fs::read(path).unwrap(), bytes);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recover_header_rejects_a_receipt_with_the_wrong_frame_count() {
+        reject_recovery_receipt(481, 48_000);
+    }
+
+    #[test]
+    fn recover_header_rejects_a_receipt_with_the_wrong_sample_rate() {
+        reject_recovery_receipt(480, 44_100);
+    }
+
     #[test]
     fn wav_without_sidecar_lists_recovered_and_does_not_mutate_source() {
         let root = scratch();
