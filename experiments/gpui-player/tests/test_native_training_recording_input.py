@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Actual native capture/recording protocol; PCM replay, no hardware/Node/UI input.
 
-Parent builds/runs this explicitly. Arguments: INPUT_HELPER CREPE_MODEL OUTPUT_DIR.
+Parent builds/runs this explicitly. Arguments: AUDIO_HELPER CREPE_MODEL OUTPUT_DIR.
 The 30-second take makes the entire suite roughly 33 seconds; hard timeout 44s.
 """
 import hashlib
@@ -20,6 +20,7 @@ import wave
 
 helper, model, out = map(lambda p: Path(p).resolve(), sys.argv[1:4])
 assert helper.is_file() and model.is_file()
+assert model == helper.with_name('pitch') / 'crepe-tiny.bin', 'CREPE model must be staged beside the audio helper'
 out.mkdir(parents=True, exist_ok=True)
 started = time.monotonic()
 # Every source sample has an independent expected PCM16 value. Use positive
@@ -38,15 +39,15 @@ processes = []
 
 class Input:
     def __init__(self, *, paused=False, monitoring=False):
-        args = [str(helper), '--generation', '7001']
+        args = [str(helper)]
         if monitoring:
-            args += ['--monitor', '--test-fake-host']
+            args += ['--test-fake-host']
         else:
-            args += ['--model', str(model), '--test-input', str(fixture)]
+            args += ['--test-capture-fixture', str(fixture)]
             if paused:
-                args += ['--test-paused']
+                args += ['--test-capture-fixture-paused']
         self.process = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                        stderr=subprocess.PIPE, text=True,
+                                        stderr=subprocess.PIPE, text=True, encoding='utf-8',
                                         env={**os.environ, 'SINGZ_MUTE': '1'})
         processes.append(self.process)
         self.messages = queue.Queue()
@@ -59,8 +60,16 @@ class Input:
             self.messages.put(EOFError('native helper closed stdout'))
         threading.Thread(target=read, daemon=True).start()
         ready = self.read()
-        assert ready['ok'] and ready['active'], ready
-        assert ready['monitoring'] == monitoring, ready
+        assert ready['ok'] and ready['voice'] == 1 and not ready['captureArmed'], ready
+        if monitoring:
+            monitor = self.command('monitor-begin 7002 - 0 -18')
+            if sys.platform == 'darwin':
+                assert monitor['ok'] and monitor['monitorActive'], monitor
+            else:
+                assert not monitor['ok'] and monitor['reason'] == 'platform', monitor
+        else:
+            armed = self.command('capture-begin 7001 - 0 passive')
+            assert armed['ok'] and armed['captureArmed'] and armed['generation'] == 7001, armed
     def read(self, timeout=5):
         value = self.messages.get(timeout=timeout)
         if isinstance(value, Exception):
@@ -70,7 +79,9 @@ class Input:
     def command(self, text):
         self.process.stdin.write(text + '\n')
         self.process.stdin.flush()
-        return self.read()
+        reply = self.read()
+        assert reply['voiceCommand'] == text.split()[0], (text, reply)
+        return reply
     def record(self, take, path, generation=7001):
         return self.command(f'record {generation} {take} {json.dumps(str(path), ensure_ascii=False)}')
     def finish(self, take, generation=7001):
@@ -78,12 +89,11 @@ class Input:
     def quit(self, expect_take=None):
         self.process.stdin.write('quit\n')
         self.process.stdin.flush()
-        if expect_take is not None:
-            saved = self.read()
-            assert saved['ok'] and saved['recording']['state'] == 'finished', saved
-            assert saved['recording']['takeId'] == expect_take, saved
         stopped = self.read()
-        assert stopped['ok'] and not stopped['active'], stopped
+        if expect_take is not None:
+            assert stopped['recording']['state'] == 'finished', stopped
+            assert stopped['recording']['id'] == expect_take, stopped
+        assert stopped['ok'] and not stopped['captureArmed'] and not stopped['monitorActive'], stopped
         assert self.process.wait(timeout=5) == 0
 
 def path_for(root, take):
@@ -93,6 +103,7 @@ def assert_audio(path, receipt, capped=False):
     assert path.is_file()
     info = receipt['recording']
     assert info['path'] == str(path) and info['filename'] == path.name, info
+    assert info['generation'] == 7001 and info['id'] > 0, info
     assert info['sampleRate'] == 8000, info  # CREPE operates at16k; raw recording mustnot.
     with wave.open(str(path), 'rb') as stream:
         assert stream.getnchannels() == 1 and stream.getsampwidth() == 2
@@ -140,7 +151,7 @@ try:
         assert app.record(5, auto)['ok']
         time.sleep(0.18)
         app.quit(expect_take=5)
-        assert_audio(auto, next(row for row in reversed(receipts) if row.get('recording', {}).get('takeId') == 5 and row['recording']['state'] == 'finished'))
+        assert_audio(auto, next(row for row in reversed(receipts) if row.get('recording', {}).get('id') == 5 and row['recording']['state'] == 'finished'))
         empty = Input(paused=True)
         empty_path = path_for(root, 6)
         assert empty.record(6, empty_path)['ok']
@@ -162,8 +173,8 @@ try:
         assert cap_saved['ok'], cap_saved
         assert_audio(cap_path, cap_saved, capped=True)
         # The cap stops raw append, not capture or native analysis.
-        status = cap.command('status')
-        assert status['ok'] and status['active'], status
+        status = cap.command('capture-stats')
+        assert status['ok'] and status['captureArmed'] and status['state'] == 'running', status
         cap.quit()
         shutil.copy2(original, out / 'raw-short-take.wav')
         shutil.copy2(auto, out / 'raw-stop-finished-take.wav')

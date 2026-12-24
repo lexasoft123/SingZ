@@ -347,6 +347,36 @@ fn read_project_mode_overlay(path:&Path,full:bool,overlay:Option<&OpenCustomOver
 pub fn library_root() -> PathBuf {
     crate::project_library::library_root()
 }
+pub(crate) fn audio_helper_path() -> Result<PathBuf> {
+    #[cfg(test)]
+    if let Some(path) = voice_runtime::real_test_helper() {
+        return Ok(path);
+    }
+    if let Some(path)=gated_env!("SINGZ_GPUI_AUDIO_HELPER") {return Ok(path.into());}
+    Ok(std::env::current_exe()?.with_file_name(if cfg!(windows) {
+        "singz-gpui-audio.exe"
+    } else {
+        "singz-gpui-audio"
+    }))
+}
+#[cfg(all(unix, feature = "ui-tests"))]
+pub(super) fn retain_crash_fixture_helper() -> Result<()> {
+    let path=gated_env!("SINGZ_GPUI_AUDIO_HELPER")
+        .or_else(||gated_env!("SINGZ_GPUI_INPUT_HELPER"))
+        .context("Crash test requires an explicit helper stub")?;
+    let (helper, output)=Helper::spawn(&mut Command::new(path),Arc::new(AtomicU64::new(0)))?;
+    let (send, receive)=mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let mut line=Vec::new();
+        let result=BufReader::new(output).take(65537).read_until(b'\n',&mut line);
+        let _=send.send(result.map(|_|line));
+    });
+    let line=receive.recv_timeout(Duration::from_secs(10))??;
+    let ready:Value=serde_json::from_slice(&line)?;
+    anyhow::ensure!(line.len()<=65536 && ready["ok"]==true,"Crash fixture helper did not start");
+    std::mem::forget(helper);
+    Ok(())
+}
 pub fn fixture_mode() -> bool {
     #[cfg(feature = "ui-tests")]
     { gated_env!("SINGZ_GPUI_DEMO").is_some()
@@ -854,6 +884,7 @@ pub struct OwnedAudioProbe {
 enum Request {
     Voice(u64, crate::voice::Request, crate::voice::ResponseSender, provider_control::PendingWork),
     RecoverVoiceTake(String, String, crate::voice::ResponseSender),
+    Microphone(capture::Command, SyncSender<Result<capture::Reply>>, Option<provider_control::PendingWork>),
     #[cfg(test)]
     ProbeVoiceLeases(SyncSender<Option<(u32,u64,u64,bool)>>),
     Wake,
@@ -970,6 +1001,10 @@ impl Backend {
         self.requests.try_send(Request::RecoverVoiceTake(song, take, reply))
             .map_err(|_| anyhow::anyhow!("Native job queue is full"))?;
         Ok(responses)
+    }
+
+    pub(crate) fn microphone_transport(&self) -> capture::Transport {
+        capture::Transport::new(self)
     }
     pub fn current_epoch(&self) -> u64 {
         self.epoch.load(Ordering::Acquire)
@@ -2021,13 +2056,27 @@ const VOICE_QUARANTINE_LIMIT:Duration=Duration::from_secs(2);
 struct LateReply {
     load_id:u64,
     take_generation:Option<u64>,
+    capture_command:Option<&'static str>,
     started:Instant,
     failure_reported:bool,
     voice_ticket:Option<crate::voice::protocol::Ticket>,
     voice_cleanup:Option<crate::voice::protocol::Command>,
 }
 impl LateReply {
-    fn new(load_id:u64,take_generation:Option<u64>)->Self {Self{load_id,take_generation,started:Instant::now(),failure_reported:false,voice_ticket:None,voice_cleanup:None}}
+    fn new(load_id: u64, take_generation: Option<u64>) -> Self {
+        Self {
+            load_id,
+            take_generation,
+            capture_command: None,
+            started: Instant::now(),
+            failure_reported: false,
+            voice_ticket: None,
+            voice_cleanup: None,
+        }
+    }
+    fn capture(load_id:u64,command:&'static str)->Self {
+        Self{capture_command:Some(command),..Self::new(load_id,None)}
+    }
 }
 fn publish_connection_failure(connection:&mut Option<Connection>,events:&mpsc::Sender<Event>,event:Event) {
     let first=connection.as_mut().and_then(|c|c.awaiting_late_reply.as_mut()).is_none_or(|q|!std::mem::replace(&mut q.failure_reported,true));
@@ -2090,12 +2139,16 @@ impl Connection {
         graph_manifest:Option<jobs::Manifest>,
     ) -> Result<(Self, Value)> {
         crate::audio_devices::validate_output_uid(provider,output_uid,cfg!(windows))?;
-        let helper = voice_runtime::helper_path();
-        let mut command = Command::new(helper);
+        let mut command = Command::new(audio_helper_path()?);
         #[cfg(test)]
         if voice_runtime::real_test_helper().is_some() { command.arg("--test-fake-host"); }
         anyhow::ensure!(project.is_some_and(|p|p.graph.is_some())==graph_manifest.is_some(),"Native graph admission differs from the saved project request");
         if cfg!(windows){command.arg("--provider").arg(provider.as_str());}
+        #[cfg(feature = "ui-tests")]
+        if let Some(path)=std::env::var_os("SINGZ_GPUI_CAPTURE_FIXTURE") {
+            anyhow::ensure!(std::env::var("SINGZ_MUTE").as_deref()==Ok("1"),"Capture fixtures must be silent");
+            command.arg("--test-capture-fixture").arg(path);
+        }
         command.arg("--output").arg(output_uid);
         #[cfg(windows)]
         {
@@ -2440,6 +2493,7 @@ impl Connection {
             for _ in 0..4 {match self.replies.try_recv() {
                 Ok(Ok(value))=>{
                     if value["loadId"].as_u64()==Some(fence.load_id)
+                        && fence.capture_command.is_none_or(|action|value["voiceCommand"]==action)
                         && fence.voice_ticket.is_none_or(|ticket|value.ticket==Some(ticket))
                         && (fence.voice_ticket.is_some() || fence.take_generation.is_none_or(|generation|
                             value["voiceCommand"]=="take-finish" && value["generation"].as_u64()==Some(generation))) {
@@ -2606,6 +2660,8 @@ fn flush_metronome_adoptions(
 
 #[path="integration_jobs.rs"]
 mod jobs;
+#[path="integration_capture.rs"]
+pub(crate) mod capture;
 #[path="integration_transport.rs"]
 mod transport_actor;
 #[path="integration_voice.rs"]

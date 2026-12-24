@@ -14,7 +14,7 @@ with tempfile.TemporaryDirectory(prefix='singz-microphone-ui-') as folder:
     (project/'project.json').write_text(json.dumps({'version':2,'name':'Native microphone fixture','settings':{'melody':{'detVersion':4,'hopSec':.025,'f0':' '.join(['2400']*480)}}}))
     (project/'lyrics.json').write_text(json.dumps({'source':'edited','lines':[{'start':0,'end':4,'text':'Hold the note softly'},{'start':4,'end':8,'text':'Sing with the melody'},{'start':8,'end':12,'text':'Stay with the music'}]}))
     env={k:v for k,v in os.environ.items() if not k.startswith('SINGZ_GPUI_')}
-    config=root/'preferences';env.update(SINGZ_MUTE='1',SINGZ_GPUI_BACKGROUND='1',SINGZ_GPUI_CONFIG_DIR=str(config),SINGZ_GPUI_TEST_PROJECT=str(project),SINGZ_GPUI_CAPTURE_FIXTURE=str(fixture),SINGZ_GPUI_MICROPHONE_TEST=str(out))
+    config=root/'preferences';env.update(SINGZ_MUTE='1',SINGZ_NO_SYNC='1',SINGZ_NO_SYSTEM_ENGINES='1',SINGZ_GPUI_BACKGROUND='1',SINGZ_GPUI_CONFIG_DIR=str(config),SINGZ_GPUI_PROJECTS_ROOT=str(root/'library'),SINGZ_GPUI_TEST_PROJECT=str(project),SINGZ_GPUI_CAPTURE_FIXTURE=str(fixture),SINGZ_GPUI_MICROPHONE_TEST=str(out))
     with (out/'native-microphone.log').open('w') as log:
         result=subprocess.run([str(app)],env=env,stdout=log,stderr=subprocess.STDOUT,timeout=90)
     assert result.returncode==0,(out/'native-microphone.log').read_text()

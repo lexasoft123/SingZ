@@ -1430,7 +1430,9 @@ impl Player {
         let stem_export_service=backend.as_ref().map(|_|stem_export::Service::new(
             gated_env!("SINGZ_GPUI_AUDIO_HELPER").map(std::path::PathBuf::from)
                 .unwrap_or_else(||std::env::current_exe().unwrap_or_default().with_file_name(if cfg!(windows){"singz-gpui-audio.exe"}else{"singz-gpui-audio"}))));
-        let microphone = backend.as_ref().map(|_| microphone::Service::new());
+        let microphone = backend.as_ref().map(|backend| {
+            microphone::Service::new(backend.microphone_transport())
+        });
         let training_store = backend.as_ref().map(|_| training_store::Service::new());
         let training_recording_store = backend.as_ref().map(|_| training_recording_store::Service::new(audio_devices::directory().join("training-recordings")));
         let model_service = backend.as_ref().map(|_| model_service::Service::new());
@@ -3095,6 +3097,13 @@ impl Player {
                 integration::Event::TransportFailed(epoch,error) => self.transport_failed(epoch,error,cx),
                 integration::Event::HelperExited(epoch,error,position,os_error) if epoch==self.native_epoch => {
                     self.transport_failed_with_diagnostic(epoch,error,playback_failure::Diagnostic::HelperExit(os_error),cx);
+                    if self.mic_intent.as_ref().is_some_and(|intent| {
+                        !intent.monitor && intent.owner != training_capture::TRAINING_OWNER
+                    }) {
+                        // Replay a requested preview only after the replacement
+                        // has restored playback. A failed exercise still pauses.
+                        self.mic_intent = None;
+                    }
                     // A dead process cannot advance the projected wall clock.
                     // Restore its last acknowledged native position exactly.
                     if let Some(position)=position {self.playhead.reset(position);}
@@ -3900,6 +3909,14 @@ impl Player {
             });
         }
         let busy = self.monitor_busy();
+        let capture_blocked = self.loading || self.notice.is_some()
+            || self.helper_recovery.is_some() || self.audio_recovery.is_some()
+            || self.tracks_audio_failed;
+        let retained_preview = self.mic_intent.as_ref().filter(|intent| {
+            ((settings && intent.owner == 1)
+                || (self.screen == Screen::Player && self.mic_requested && intent.owner == 2))
+                && matches!(snapshot.phase, microphone::Phase::Starting | microphone::Phase::Live)
+        });
         let intent = if busy {
             if self.monitor_flight.monitor_requested
                 && self.monitor_flight.monitor_parked
@@ -3917,8 +3934,9 @@ impl Player {
             } else {
                 None
             }
+        } else if capture_blocked {
+            retained_preview.cloned()
         } else if self.mic_prefs_valid
-            && self.notice.is_none()
             && (settings
                 || player
                 || self.screen == Screen::Training

@@ -17,11 +17,13 @@ namespace tools {
 class GpuiVoice final {
  public:
   struct Options {
-    bool fake{false}; // Explicit --test-fake-host only; never probes permission.
+    bool fake{false}; // Explicit fixture mode only; never probes permission.
     std::string modelPath;
     VoiceMonitorCapture::BackendFactory captureFactory{createPlatformAudioInputBackend};
     std::function<const char*(bool)> permission;
     std::function<void(uint64_t,uint64_t)> prepareCues;
+    std::string captureFixture;
+    bool captureFixturePaused{false};
   };
   GpuiVoice(SharedAudioService&, NativePlaybackSession&, Options);
   ~GpuiVoice();
@@ -31,6 +33,7 @@ class GpuiVoice final {
   // Returns JSON object members (without braces), or nullopt for nonvoice commands.
   std::optional<std::string> command(const std::string&, std::istream&);
   void writeStatus(std::ostream&, bool includeTakeState = true) const;
+  void writeClosingRecording(std::ostream&) const;
   void refreshMonitor();
   bool active() const;
   bool monitoring() const;
@@ -42,7 +45,8 @@ class GpuiVoice final {
  private:
   struct State;
   State& ensureState();
-  std::string permission(bool request) const;
+  std::vector<AudioInputDevice> inputDevices() const;
+  std::string permission(bool request, bool async = false) const;
   std::string buffers();
   std::string finishTake(bool cancel);
   std::string finishRecording();

@@ -7,18 +7,6 @@ use crate::voice::{
     protocol::{Command as VoiceCommand, Helper as VoiceHelper, Reply, Ticket},
 };
 
-pub(super) fn helper_path() -> PathBuf {
-    #[cfg(test)]
-    if let Some(path) = real_test_helper() { return path; }
-    gated_env!("SINGZ_GPUI_AUDIO_HELPER").map(PathBuf::from).unwrap_or_else(|| {
-        std::env::current_exe().unwrap_or_default().with_file_name(if cfg!(windows) {
-            "singz-gpui-audio.exe"
-        } else {
-            "singz-gpui-audio"
-        })
-    })
-}
-
 #[cfg(test)]
 pub(super) fn real_test_helper() -> Option<PathBuf> {
     (std::env::var("SINGZ_C17_CASE").as_deref() == Ok("voice_actor_real_helper_runtime"))
@@ -27,7 +15,7 @@ pub(super) fn real_test_helper() -> Option<PathBuf> {
 
 pub(super) fn recover_take(song: &str, take: &str) -> Result<voice::store::WavInfo> {
     let store = voice::store::Store::new(crate::audio_devices::directory())?;
-    store.recover_header(song, take, |path| voice::conform::recover_header(&helper_path(), path))
+    store.recover_header(song, take, |path| voice::conform::recover_header(&audio_helper_path()?, path))
 }
 
 #[derive(Debug)]

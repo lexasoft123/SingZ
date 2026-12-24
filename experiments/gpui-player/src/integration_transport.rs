@@ -76,6 +76,7 @@ pub(super) fn run(
     let _exit = ActorExit::new(events.clone(), latest.clone(), alive.clone());
     let mut connection: Option<Connection> = None;
     let mut active_training: Option<(u64, u64)> = None;
+    let mut capture_cleanup = None;
     let mut monitor_lease = false;
     let mut poll = Instant::now();
     let mut status_period = STATUS_ACTIVE;
@@ -98,6 +99,16 @@ pub(super) fn run(
             *telemetry.lock().unwrap_or_else(|e|e.into_inner())=None;
         }
         if let Some(child) = connection.as_mut() { child.cleanup_late_voice_begin(); }
+        if let Some(generation) = capture_cleanup {
+            // A timed-out begin/end may already have applied. Drain its reply
+            // before retrying the same generation's release on this pipe.
+            if connection.as_mut().is_none_or(|child| {
+                child.end_capture(generation).is_ok()
+                    || child.pipe_closed.load(Ordering::Acquire)
+            }) {
+                capture_cleanup = None;
+            }
+        }
         let current_epoch = latest.load(Ordering::Acquire);
         if pending_adoption.is_some_and(|pending| pending.epoch() != current_epoch) {
             reject_deferred(
@@ -153,7 +164,9 @@ pub(super) fn run(
         }
         let request = if let Some(request) = ready.pop_front() {
             Ok(request)
-        } else if connection.as_ref().is_none_or(|c|c.project_dir.is_none()&&!c.voice_busy()&&c.awaiting_late_reply.is_none()) && active_training.is_none() {
+        } else if connection.as_ref().is_none_or(|child| {
+            child.project_dir.is_none() && !child.voice_busy() && child.awaiting_late_reply.is_none()
+        }) && active_training.is_none() && capture_cleanup.is_none() {
             #[cfg(test)]
             jobs.hooks.idle_recv.store(true, Ordering::Release);
             let received = requests
@@ -248,6 +261,51 @@ pub(super) fn run(
                     let _ = events.send(Event::HelperExited(epoch, HelperEof.to_string(), position, None));
                 }
                 let _ = reply.send(result.map_err(|error| error.to_string()));
+            }
+            Ok(Request::Microphone(command, reply, _permit)) => {
+                let begin = matches!(&command, capture::Command::Begin(..));
+                let cleanup = match &command {
+                    capture::Command::Begin(generation,..) | capture::Command::End(generation) => Some(*generation),
+                    _ => None,
+                };
+                let epoch = latest.load(Ordering::Acquire);
+                let result = (|| {
+                    if begin && connection.is_none() {
+                        anyhow::ensure!(!monitor_lease, "Stop microphone monitoring before opening capture");
+                        anyhow::ensure!(pending_recovery.is_none(), "Audio recovery is in progress");
+                        let (child, _) = Connection::open(
+                            None, epoch, latest.clone(), alive.clone(), copy_handoff.clone(),
+                            &output_uid,
+                            crate::audio_devices::Provider::from_code(provider_selected.load(Ordering::Acquire)),
+                            provider_retired.clone(), None,
+                        )?;
+                        connection = Some(child);
+                    }
+                    anyhow::ensure!(!begin || capture_cleanup.is_none(), "Previous microphone release is pending");
+                    connection.as_mut().ok_or(capture::OwnerGone)?.capture_request(command)
+                })();
+                if let Err(error) = &result {
+                    if connection.as_ref().is_some_and(|child| {
+                        helper_exited(error) || child.pipe_closed.load(Ordering::Acquire)
+                    }) {
+                        let failed_epoch = connection.as_ref().unwrap().epoch;
+                        let failure = transport_failure_event(failed_epoch, &HelperEof.into(), last_native_position(&connection));
+                        discard_connection(&mut connection, ConnectionEnd::HelperExit);
+                        capture_cleanup = None;
+                        active_training = None;
+                        training_intent.store(0, Ordering::Release);
+                        *telemetry.lock().unwrap_or_else(|e|e.into_inner()) = None;
+                        if failed_epoch == latest.load(Ordering::Acquire) {
+                            let _ = events.send(failure);
+                        }
+                        let _ = reply.send(Err(capture::OwnerGone.into()));
+                        continue;
+                    }
+                    if capture_cleanup.is_none() && connection.is_some() {
+                        capture_cleanup = cleanup;
+                    }
+                }
+                let _ = reply.send(result);
             }
             Ok(Request::OpenPreparationFailed(epoch, error)) => {
                 if pending_adoption == Some(PendingAdoption::Open(epoch)) {
