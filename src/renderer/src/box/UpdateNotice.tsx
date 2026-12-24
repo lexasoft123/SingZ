@@ -17,8 +17,9 @@ export function UpdateNotice({ installFailure, ...rest }: Parameters<typeof Upda
 
 function UpdateNoticeBody({ notice, postponeError, onLater, onInstallNow, onSeen, onRetryLater }: {
   notice: BoxUpdateNotice | null
-  /** The host did not confirm Later: the version stays quiet locally and this offers to try again. */
-  postponeError?: { version: string } | null
+  /** Either the host did not confirm Later (Try again delivers it) or the saved choices could not be read (Try again reads
+   * them; Later is offered as a choice of its own). The version does not install by itself meanwhile. */
+  postponeError?: { version: string; unreadable?: true } | null
   onLater: () => void
   onInstallNow: () => void
   onSeen: () => void
@@ -63,9 +64,10 @@ function UpdateNoticeBody({ notice, postponeError, onLater, onInstallNow, onSeen
   }, [kind, onSeen])
   if (!notice && postponeError) {
     return <section className="box-update-notice" role="alert" data-surface="update-postpone-error">
-      <div><p>{tJourney('journey.update.postponeError', { version: postponeError.version })}</p></div>
+      <div><p>{tJourney(postponeError.unreadable ? 'journey.update.postponeUnreadable' : 'journey.update.postponeError', { version: postponeError.version })}</p></div>
       <div className="box-update-notice-actions">
         <Button autoFocus data-journey-primary data-focus="update-postpone-retry" onClick={onRetryLater}>{tJourney('journey.update.retry')}</Button>
+        {postponeError.unreadable && <Button data-focus="update-postpone-later" onClick={onLater}>{tJourney('journey.update.later')}</Button>}
       </div>
     </section>
   }

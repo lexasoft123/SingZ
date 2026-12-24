@@ -38,22 +38,30 @@ export async function requestPlatformCommand(
   return answered(() => api.platformCommand(command))
 }
 
+/** Failures made here because main said nothing (as opposed to main's own `platform-timeout` answer about the updater). */
+const silences = new WeakSet<object>()
+
 /** A call to main with no answer (or none that makes sense) is a failure the screen can show, never a wait without end. */
 async function answered(call: () => Promise<BoxResult<BoxPlatformSnapshot>>): Promise<BoxResult<BoxPlatformSnapshot>> {
   try {
     const result = await bounded(call(), ACTION_INVOKE_MS)
     if (typeof result?.ok === 'boolean') return result
   } catch { /* reported below */ }
-  return { ok: false, code: 'platform-timeout', error: requestCodeText('platform-timeout') }
+  const silent: BoxResult<BoxPlatformSnapshot> = { ok: false, code: 'platform-timeout', error: requestCodeText('platform-timeout') }
+  silences.add(silent)
+  return silent
 }
 
-/** Later is kept until main answers: after a first silence the screen says so, and it is sent again until it is recorded. */
+/**
+ * Later is kept until main answers: after a first silence the screen says so, and it is sent again until it is recorded. Only
+ * this renderer's own silence is retried: a `platform-timeout` that main answered means main has the choice and delivers it itself.
+ */
 async function deliverLater(api: Pick<BoxAPI, 'platformCommand'>, command: BoxPlatformCommand): Promise<BoxResult<BoxPlatformSnapshot>> {
   const first = await answered(() => api.platformCommand(command))
-  if (first.ok || first.code !== 'platform-timeout') return first
+  if (first.ok || !silences.has(first)) return first
   const again = (): void => {
     setTimeout(() => {
-      void answered(() => api.platformCommand(command)).then((next) => { if (!next.ok && next.code === 'platform-timeout') again() })
+      void answered(() => api.platformCommand(command)).then((next) => { if (!next.ok && silences.has(next)) again() })
     }, ACTION_RETRY_MS)
   }
   again()

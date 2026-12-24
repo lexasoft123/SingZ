@@ -18,7 +18,7 @@ const UPDATER_REFUSAL_CODES = [
 // Texts kept for codes older updater builds or this app's rollback texts use; no longer part of the updater's list.
 const REQUEST_CODES = [...UPDATER_REFUSAL_CODES, 'low-disk', 'snapshot-too-large', 'internal']
 // Codes this app raises itself before or instead of asking the host.
-const LOCAL_CODES = ['not-ready', 'unsupported', 'unavailable', 'playback-active', 'playback-unknown', 'update-committed', 'platform-timeout', 'platform-error', 'invalid-response', 'invalid-input']
+const LOCAL_CODES = ['not-ready', 'unsupported', 'unavailable', 'playback-active', 'playback-unknown', 'update-committed', 'platform-timeout', 'platform-error', 'invalid-response', 'invalid-input', 'already-requested']
 const STAGING_ERRORS = [
   'network', 'manifest-invalid', 'unsupported-schema', 'signature-invalid', 'wrong-target', 'wrong-channel', 'downgrade',
   'version-conflict', 'host-level', 'contract-level', 'archive-size', 'archive-hash', 'low-disk', 'snapshot-too-large', 'internal', 'load-failed', 'image-id-mismatch'
@@ -42,7 +42,8 @@ const required = (): string[] => [
   'journey.update.recovery.failed', 'journey.update.recovery.restored', 'journey.update.recovery.stateRestored',
   'journey.update.recovery.stateKept', 'journey.update.codeUnknown', 'journey.dialog.rollbackLoses', 'journey.update.previous',
   'journey.update.policy', 'journey.update.policyAuto', 'journey.update.policyConfirm', 'journey.update.policySetAuto',
-  'journey.update.policySetConfirm', 'journey.update.progressOf', 'journey.update.never'
+  'journey.update.policySetConfirm', 'journey.update.progressOf', 'journey.update.never',
+  'journey.update.postponeError', 'journey.update.postponeUnreadable'
 ]
 
 const dictionaries: Array<[string, Record<string, string>]> = [
@@ -92,7 +93,7 @@ describe('H M2 2.9 text', () => {
   it('keeps each line short enough for the 4K layouts', () => {
     for (const [name, dictionary] of dictionaries) {
       for (const key of required()) {
-        const limit = key.includes('.code.') || key.includes('.error.') || key.includes('.reason.') || key.includes('.unavailable.') || key.includes('notice.body') || key.includes('deferred') || key.includes('blocked') || key.includes('recovery') || key.includes('rollbackLoses') ? 120 : 64
+        const limit = key.includes('.code.') || key.includes('.error.') || key.includes('.reason.') || key.includes('.unavailable.') || key.includes('notice.body') || key.includes('deferred') || key.includes('blocked') || key.includes('recovery') || key.includes('rollbackLoses') || key.includes('postpone') ? 120 : 64
         expect(dictionary[key]!.length, `${name} ${key}`).toBeLessThanOrEqual(limit)
       }
     }

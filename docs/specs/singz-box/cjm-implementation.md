@@ -41,7 +41,8 @@ filesystem paths. Playback and mixing wait for authoritative engine acceptance.
 
 System mutations require a fresh platform snapshot and capability/playback
 preflight. Once installation or rollback commits, further mutation and outward
-navigation remain locked until a later snapshot reports completion. QR codes
+navigation remain locked until a later snapshot reports completion, or until the updater
+has given no valid answer for 60 s (it restarts within seconds, so it is then gone). QR codes
 encode backend-provided validated URLs; the renderer does not synthesize
 connection, approval, update or recovery outcomes.
 
@@ -100,12 +101,16 @@ the production component and CSS in a headless browser.
   remote-only reachability, the review's cases (a song the audio host still plays
   after a restart, a key racing the final host read, a Drive sync starting during the
   countdown, a refused first `ready`, a refused Later, a malformed host answer, the
-  input lock while the host installs, direction keys inside the notice, Later on S23
+  input lock while the host installs and on a page reloaded during an install, an
+  unreadable postponement file (Try again only reads; Later is reached by remote),
+  direction keys inside the notice, Later on S23
   with a refusing updater, an early accepted ready with a late trial, and a refused
   heartbeat), a ZH 4K capture and
   `requestAnimationFrame` frame intervals while the snapshot is polled. Also
   checks the phone URL port with `SINGZ_BOX_PHONE_PORT`. On Linux one scenario
   runs against the real Box audio host instead of the fake one.
+  Linux CI runs it with the other packaged Box drivers (`scripts/ci/linux-package.sh`,
+  report `box-updates-e2e.log`); it takes about nine minutes, well inside the job's limit.
 - `tests/e2e/box-audio-host-smoke.cjs`: independent headless native host/socket
   controls, reconnect identity and shutdown. Alone it does not cover renderer
   close/restore.

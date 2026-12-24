@@ -208,7 +208,7 @@ NODE
     2>&1 | tee "$report/box-chromium-install.log"
   # Ubuntu AppArmor restricts Chromium's user namespaces; relax it only on the ephemeral hosted runner.
   if [[ ${GITHUB_ACTIONS:-} == true && -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]; then sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0; fi
-  for driver in box-smoke box-cjm-smoke box-lyrics box-catalog-metadata box-microphone-persistence; do
+  for driver in box-smoke box-cjm-smoke box-lyrics box-catalog-metadata box-microphone-persistence box-updates; do
     E2E_PACKAGED=/opt/singz-box/singz-box \
       SINGZ_BOX_E2E_DRIVERLESS=1 \
       SINGZ_E2E_HIDDEN=1 \

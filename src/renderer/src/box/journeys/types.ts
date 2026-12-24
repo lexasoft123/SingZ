@@ -26,6 +26,8 @@ export interface JourneyHubProps {
   songLoaded?: boolean
   /** Why main would refuse a manual Install right now (not ready, playback known or unknown); null when it would accept. */
   installIssue?: string | null
+  /** Main's one committed lock (an install or a rollback is running): the hub follows it and derives nothing from the phase of a cached answer. */
+  committed?: 'installing' | 'rollback' | null
   onSafeAreaChange: (percent: SafeAreaPercent) => void
   /** What the hub shows that the install policy must not interrupt: a dialog, first setup, a Wi-Fi flow, or background work. */
   onActivity?: (activity: { screen: boolean; background: boolean }) => void

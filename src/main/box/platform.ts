@@ -119,7 +119,6 @@ export class BoxPlatformService {
   private readonly range: { min: number; max: number }
   private operations: Promise<void> = Promise.resolve()
   private negotiated: number | null = null
-  private last: { snapshot: BoxPlatformSnapshot; at: number } | null = null
   private gate: InstallGate | null = null
   private confirm: InstallConfirm | null = null
   /** Versions whose install the host accepted in this process: asked once, by whichever path got there first. */
@@ -144,11 +143,6 @@ export class BoxPlatformService {
   /** Contract level of the last good answer; null before one arrived. */
   level(): number | null {
     return this.negotiated
-  }
-
-  /** The last good snapshot and when it arrived (the service's own clock). */
-  lastSnapshot(): { snapshot: BoxPlatformSnapshot; at: number } | null {
-    return this.last
   }
 
   configured(): boolean {
@@ -181,7 +175,7 @@ export class BoxPlatformService {
     if (!this.options.socketPath) return failure('No Box platform service is configured.', 'unavailable')
     if (this.negotiated !== null && this.negotiated < 2) return failure('The Box host does not accept reports.', 'unsupported')
     const { event, instance, version, ...rest } = report
-    return this.requestSnapshot({ contract: this.range.max, type: 'report', report: { event, instance, version, ...rest } }, false)
+    return this.requestSnapshot({ contract: this.range.max, type: 'report', report: { event, instance, version, ...rest } })
   }
 
   private async runCommand(
@@ -243,7 +237,7 @@ export class BoxPlatformService {
       if (!last.ok) return { error: last.error, code: last.code }
       if (!Number.isFinite(last.idleMs)) return { error: 'The idle time is not known.', code: 'not-idle' }
       return { contract: this.range.max, type: 'command', command: { ...wire, idleMs: Math.max(0, Math.floor(last.idleMs)) } }
-    }, true, finalQuestion)
+    }, finalQuestion)
     if (reply.ok) this.afterCommand(command, reply.value)
     return reply
   }
@@ -276,7 +270,7 @@ export class BoxPlatformService {
   }
 
   private async requestSnapshot(
-    request: Record<string, unknown> | (() => Record<string, unknown> | CommandIssue), remember = true, finalQuestion: InstallConfirm | null = null
+    request: Record<string, unknown> | (() => Record<string, unknown> | CommandIssue), finalQuestion: InstallConfirm | null = null
   ): Promise<BoxResult<BoxPlatformSnapshot>> {
     if (!this.options.socketPath) return { ok: true, value: this.unavailable('No Box platform service is configured.') }
     const response = await this.socketRequest(request, finalQuestion)
@@ -286,16 +280,16 @@ export class BoxPlatformService {
     }
     const answer = parsePlatformAnswer(response.value, this.range, context)
     if (!answer.ok) {
-      if (answer.code !== 'invalid-response' && answer.snapshot) this.remember(answer.snapshot, answer.level, remember)
+      if (answer.code !== 'invalid-response' && answer.snapshot) this.remember(answer.snapshot, answer.level)
       const refused = failure<BoxPlatformSnapshot>(answer.error, answer.code === 'invalid-response' ? 'invalid-response' : answer.level >= 2 ? answer.code : 'platform-error')
       // A level 2 refusal can carry the host's state as it is now: the caller sees it, it is the newest word there is.
       return answer.code !== 'invalid-response' && answer.snapshot ? Object.assign(refused, { snapshot: answer.snapshot }) : refused
     }
-    this.remember(answer.snapshot, answer.level, remember)
+    this.remember(answer.snapshot, answer.level)
     return { ok: true, value: answer.snapshot }
   }
 
-  private remember(snapshot: BoxPlatformSnapshot, level: number, store: boolean): void {
+  private remember(snapshot: BoxPlatformSnapshot, level: number): void {
     this.negotiated = level
     // An accepted install that shows up again as staged with a NEW update.error failed before it stopped anything (C.3e):
     // the version is no longer "already handed over", so the owner can install it again.
@@ -303,7 +297,6 @@ export class BoxPlatformService {
       const failedAt = failedAttemptAt(snapshot, held)
       if (failedAt !== null && failedAt !== acceptedWith) this.requested.delete(held)
     }
-    if (store) this.last = { snapshot, at: this.now() }
   }
 
   private privateInterfaces(): { name: string; address: string }[] {

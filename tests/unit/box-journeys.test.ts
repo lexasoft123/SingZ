@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
@@ -84,16 +86,13 @@ describe('JourneyHub Back and setup return policy', () => {
     expect(journeyBack(pending).state).toBe(pending)
   })
 
-  it('locks Back and navigation only during committed installing/rollback snapshots', () => {
-    const installing = journeyReducer(atPage('system'), {
-      type: 'platform', snapshot: platform({ update: { state: 'installing', currentVersion: '1.2.3' } })
-    })
+  // Round 10 item 2: the hub follows main's one committed lock; it no longer derives a lock from the phase of an answer.
+  it('locks Back and navigation only while main holds the committed lock', () => {
+    const installing = journeyReducer(atPage('system'), { type: 'lock', committed: 'installing' })
     expect(installing.committed).toBe('installing')
     expect(journeyBack(installing).effect).toBe('locked')
     expect(journeyReducer(installing, { type: 'open', page: 'privacy' })).toBe(installing)
-    const finished = journeyReducer(installing, {
-      type: 'platform', snapshot: platform({ update: { state: 'idle', currentVersion: '1.3.0' } })
-    })
+    const finished = journeyReducer(installing, { type: 'lock', committed: null })
     expect(finished.committed).toBeNull()
     expect(journeyBack(finished).effect).toBe('consumed')
   })
@@ -222,16 +221,20 @@ describe('JourneyHub stale results and backend data guards', () => {
 describe('JourneyHub review regressions', () => {
   const idle = { preferences: false, platform: false, phones: false, storage: false, drive: false }
 
-  it('locks against authoritative committed state before the navigation reducer effect runs', () => {
+  it('takes its lock from main only: an answer that says installing does not lock the hub, main\'s lock does', () => {
     const state = atPage('system')
     expect(state.committed).toBeNull()
+    expect(journeyInteractionLocked(state, idle)).toBe(false)
     for (const phase of ['installing', 'rollback'] as const) {
-      const snapshot = platform({ update: { state: phase, currentVersion: '1.2.3' } })
-      expect(journeyInteractionLocked(state, idle, snapshot)).toBe(true)
-      // The former reducer-only check misses this interval.
-      expect(journeyInteractionLocked(state, idle)).toBe(false)
+      expect(journeyInteractionLocked(journeyReducer(state, { type: 'lock', committed: phase }), idle), phase).toBe(true)
     }
-    expect(journeyInteractionLocked(state, idle, platform())).toBe(false)
+  })
+
+  it('JourneyHub hands main\'s lock to the model and App passes updates.committed', () => {
+    const hub = readFileSync(join(__dirname, '..', '..', 'src', 'renderer', 'src', 'box', 'journeys', 'JourneyHub.tsx'), 'utf8')
+    expect(hub).toContain("dispatch({ type: 'lock', committed: committedByMain })")
+    expect(hub).not.toMatch(/update\.state === 'installing'/)
+    expect(readFileSync(join(__dirname, '..', '..', 'src', 'renderer', 'src', 'box', 'App.tsx'), 'utf8')).toContain('committed={updates.committed}')
   })
 
   it('locks owner confirmations and each applying operation while leaving idle browsing unlocked', () => {
@@ -248,11 +251,11 @@ describe('JourneyHub review regressions', () => {
   it('clears a settled confirmation during installation without unlocking the committed operation', () => {
     let state = journeyReducer(atPage('system'), { type: 'confirm', confirmation: { kind: 'update-install', version: '1.3.0' } })
     state = journeyReducer(state, { type: 'confirm-start' })
-    state = journeyReducer(state, { type: 'platform', snapshot: platform({ update: { state: 'installing', currentVersion: '1.2.3' } }) })
+    state = journeyReducer(state, { type: 'lock', committed: 'installing' })
     state = journeyReducer(state, { type: 'confirm-finish' })
     expect(state.confirmation).toBeNull()
     expect(journeyInteractionLocked(state, idle)).toBe(true)
-    state = journeyReducer(state, { type: 'platform', snapshot: platform() })
+    state = journeyReducer(state, { type: 'lock', committed: null })
     expect(journeyInteractionLocked(state, idle)).toBe(false)
   })
 

@@ -196,8 +196,8 @@ export default function BoxApp(): React.JSX.Element {
   }), [snapshot.starting, snapshot.loadingName, snapshot.playing, active, hydrated, pendingSwitch, signOutConfirm, signOutBusy, route, hubActivity, collectionSnapshot.download, retainedShown]))
   const actOnUpdate = updates.act
   const onUpdateSeen = useCallback(() => actOnUpdate('seen'), [actOnUpdate])
-  const updateRefs = useRef({ notice: updates.notice, rollback: updates.rollbackAttention, committed: updates.committed })
-  updateRefs.current = { notice: updates.notice, rollback: updates.rollbackAttention, committed: updates.committed }
+  const updateRefs = useRef({ notice: updates.notice, rollback: updates.rollbackAttention, lock: updates.inputLock })
+  updateRefs.current = { notice: updates.notice, rollback: updates.rollbackAttention, lock: updates.inputLock }
   const latest = useRef({ route, mixOpen, pendingSwitch, signOutConfirm, signOutBusy, controlsVisible, snapshot, selectedId, hydrated })
   latest.current = { route, mixOpen, pendingSwitch, signOutConfirm, signOutBusy, controlsVisible, snapshot, selectedId, hydrated }
   const latestPhone = useRef({ entries: allEntries, refs: queueRefs, rows: collectionSnapshot.rows, snapshot })
@@ -231,7 +231,7 @@ export default function BoxApp(): React.JSX.Element {
   const interactionLocked = useCallback((): boolean => {
     // An install or rollback under way locks every input path on every screen: keys, the phone and the pointer.
     return interactionLockedFor({
-      committed: updateRefs.current.committed, hydrated: latest.current.hydrated, metronomePending: metronomePending.current,
+      committed: updateRefs.current.lock, hydrated: latest.current.hydrated, metronomePending: metronomePending.current,
       applyingOutput: transport.getSnapshot().applyingOutput, pendingSwitch: latest.current.pendingSwitch !== null,
       signOutConfirm: latest.current.signOutConfirm, signOutBusy: latest.current.signOutBusy, hubLocked: hubInteractionLocked()
     })
@@ -684,7 +684,7 @@ export default function BoxApp(): React.JSX.Element {
     const keyDown = (event: KeyboardEvent): void => {
       // Any key is a person at the TV for the install policy, mapped or not (see key-intake.ts for the order of the steps).
       const noticeOpen = updateRefs.current.notice?.kind === 'countdown'
-      if (intakeKey({ noticeOpen, committed: updateRefs.current.committed !== null, report: source => { noteScreenInput(); boxApi.reportInput(source) } }, event) === 'blocked') return
+      if (intakeKey({ noticeOpen, committed: updateRefs.current.lock !== null, report: source => { noteScreenInput(); boxApi.reportInput(source) } }, event) === 'blocked') return
       if (event.altKey || event.ctrlKey || event.metaKey) return
       const current = latest.current
       const recoveryScope = tvRef.current ? remoteScope(tvRef.current) : null
@@ -772,7 +772,7 @@ export default function BoxApp(): React.JSX.Element {
     // Mouse use counts as activity, so visible controls do not hide under the pointer.
     const pointerDown = (event: PointerEvent): void => {
       noteScreenInput()
-      if (updateRefs.current.committed !== null) {
+      if (updateRefs.current.lock !== null) {
         boxApi.reportInput()
         event.preventDefault()
         event.stopPropagation()
@@ -790,7 +790,7 @@ export default function BoxApp(): React.JSX.Element {
     window.addEventListener('pointerdown', pointerDown, true)
     // A press that was swallowed must not click either.
     const click = (event: MouseEvent): void => {
-      if (updateRefs.current.committed === null) return
+      if (updateRefs.current.lock === null) return
       event.preventDefault()
       event.stopPropagation()
     }
@@ -963,6 +963,7 @@ export default function BoxApp(): React.JSX.Element {
             playbackActive={snapshot.playing || snapshot.starting}
             songLoaded={active !== null || snapshot.starting}
             installIssue={updates.manualInstall.ok ? null : updates.manualInstall.code}
+            committed={updates.committed}
             onBack={() => {
               const target = hubReturn.current
               if (target === 'player' && !latest.current.snapshot.active) setRoute('catalog')
@@ -1105,7 +1106,7 @@ export default function BoxApp(): React.JSX.Element {
         postponeError={updates.postponeError}
         installFailure={updates.installFailure}
         onRetryLater={() => updates.act('retry-later')}
-        onLater={() => updates.act('later', updates.notice?.version)}
+        onLater={() => updates.act('later', updates.notice?.version ?? updates.postponeError?.version)}
         onInstallNow={() => updates.act('install-now', updates.notice?.version)}
         onSeen={onUpdateSeen}
       />

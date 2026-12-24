@@ -6,8 +6,10 @@ import { backendExpiry, validBackendUrl } from './model'
 import type { PlatformCommand } from './usePlatform'
 import { EmptyState, ErrorNotice, ExpiryText, LoadingNotice, PageFrame, QrCode } from './ui'
 
-export function NetworkPage({ snapshot, loading, error, busy, now, onRefresh, onCommand, onBack }: {
+export function NetworkPage({ snapshot, locked = false, loading, error, busy, now, onRefresh, onCommand, onBack }: {
   snapshot: BoxPlatformSnapshot | null
+  /** Main holds the screen locked for an install or rollback. */
+  locked?: boolean
   loading: boolean
   error: string | null
   busy: PlatformCommand | null
@@ -20,8 +22,9 @@ export function NetworkPage({ snapshot, loading, error, busy, now, onRefresh, on
   const url = validBackendUrl(handoff?.url)
   const expired = backendExpiry(handoff?.expiresAt, now).expired
   const wifi = Boolean(snapshot?.available && snapshot.capabilities.wifi)
+  // Back follows main's one lock; the Wi-Fi buttons still check the phase just read.
   const committed = snapshot?.update.state === 'installing' || snapshot?.update.state === 'rollback'
-  return <PageFrame title={tJourney('journey.network.title')} subtitle={tJourney('journey.network.subtitle')} onBack={onBack} backDisabled={committed}>
+  return <PageFrame title={tJourney('journey.network.title')} subtitle={tJourney('journey.network.subtitle')} onBack={onBack} backDisabled={locked}>
     <ErrorNotice error={error ?? snapshot?.network.error ?? snapshot?.reason ?? null} />
     <LoadingNotice active={loading && !snapshot} />
     <div className="network-summary">

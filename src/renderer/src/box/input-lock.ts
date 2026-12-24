@@ -2,8 +2,8 @@ import type { BoxAPI } from '../../../shared/box-contract'
 
 /** Everything that stops the Box from taking input on any screen. */
 export type InteractionLockInputs = {
-  /** The host is installing or rolling back: nothing may start another action (keys, phone, pointer). */
-  committed: 'installing' | 'rollback' | null
+  /** The host is installing or rolling back, or the page does not know yet: nothing may start another action (keys, phone, pointer). */
+  committed: 'installing' | 'rollback' | 'unknown' | null
   hydrated: boolean
   metronomePending: boolean
   applyingOutput: boolean

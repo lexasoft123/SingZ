@@ -9,7 +9,7 @@ import { BoxUpdateAgent, DISPOSE_DRAIN_MS, type BoxUpdateAgentOptions, type Post
 import { requestPlatformCommand } from '../../src/renderer/src/box/journeys/platform-command'
 import { requestCodeText } from '../../src/renderer/src/box/journeys/update-text'
 import {
-  ALIVE_INVOKE_MS, createNoticeWitness, installFailureText, noteScreenInput, sendNoticeAction, startHeartbeat, startReadyReports, watchAgentState
+  ALIVE_INVOKE_MS, createNoticeWitness, installFailureText, noteScreenInput, sendNoticeAction, sendTracked, startHeartbeat, startReadyReports, watchAgentState
 } from '../../src/renderer/src/box/update-client'
 import type { BoxAPI, BoxPlatformSnapshot, BoxResult, BoxUpdateAgentState, BoxUpdateInfo } from '../../src/shared/box-contract'
 
@@ -101,8 +101,10 @@ type Op = 'read' | 'mkdir' | 'write' | 'rename' | 'remove'
 /** The real file system done synchronously (fake timers do not move real I/O), with a hold or a failure on any operation. */
 function faultyDisk() {
   const held = new Map<Op, Promise<void>>()
+  const counts = new Map<Op, number>()
   const failures = new Map<Op, { times: number; code: string }>()
   const pass = async (op: Op): Promise<void> => {
+    counts.set(op, (counts.get(op) ?? 0) + 1)
     const failure = failures.get(op)
     if (failure && failure.times > 0) { failure.times--; throw Object.assign(new Error(`${failure.code}: ${op}`), { code: failure.code }) }
     await held.get(op)
@@ -122,6 +124,8 @@ function faultyDisk() {
   }
   return {
     storage,
+    /** How many times the operation was attempted (failed ones count). */
+    count: (op: Op): number => counts.get(op) ?? 0,
     hold(op: Op): () => void {
       let release!: () => void
       held.set(op, new Promise<void>(resolve => { release = resolve }))
@@ -243,7 +247,7 @@ describe('F2 a postponement file that cannot be read is not an empty one', () =>
     platform.commandFailures['update-postpone'] = 'internal'
     const updates = await agent({ dir })
     await start(updates)
-    expect(updates.state().postponeError).toEqual({ version: A })
+    expect(updates.state().postponeError).toEqual({ version: A, unreadable: true })
     await untilInstalled(updates)
     await quietFor(updates, 90_000)
     expect(platform.autos()).toEqual([])
@@ -268,23 +272,28 @@ describe('F2 a postponement file that cannot be read is not an empty one', () =>
     const updates = await agent({ dir })
     await start(updates)
     await quietFor(updates, 40_000)
-    expect(updates.state().postponeError, 'no automatic re-read').toEqual({ version: A })
+    expect(updates.state().postponeError, 'no automatic re-read').toEqual({ version: A, unreadable: true })
     expect(platform.commands('update-postpone')).toHaveLength(0)
+    expect(disk.count('read'), 'one read, and it failed').toBe(1)
     await updates.noticeAction('retry-later')
     await quietFor(updates, 5000)
+    expect(disk.count('read'), 'Try again read the file again').toBe(2)
+    // The read succeeded and the file holds a pending Later for A, which the host then refuses: the message is that one now.
+    expect(updates.state().postponeError).toEqual({ version: A })
     expect(platform.commands('update-postpone').length, 'the choice is sent').toBeGreaterThanOrEqual(1)
     expect(platform.autos()).toEqual([])
     expect(holdsOnDisk(dir)).toEqual([expect.objectContaining({ version: A })])
   })
 
-  it('a successful Try again postpones at the host and clears the warning; the next staged version installs', async () => {
+  // Round 11 R2: Try again on an unreadable file only reads; the way out of a broken file is a Later the person chooses.
+  it('an explicit Later on a broken file postpones at the host and clears the warning; the next staged version installs', async () => {
     const dir = await newDir()
     seed(dir, '{')
     platform.value = staged()
     const updates = await agent({ dir })
     await start(updates)
     platform.commandValue = postponed()
-    await updates.noticeAction('retry-later')
+    await updates.noticeAction('later', A)
     platform.value = postponed()
     await settle(1100)
     expect(platform.commands('update-postpone')).toHaveLength(1)
@@ -293,6 +302,37 @@ describe('F2 a postponement file that cannot be read is not an empty one', () =>
     await quietFor(updates, 40_000)
     await untilInstalled(updates)
     expect(platform.autos()).toEqual([B])
+  })
+
+  it('Try again after a one-off read error with nothing saved sends nothing: the state is known and the normal rules apply', async () => {
+    const dir = await newDir()
+    disk.fail('read', 1, 'EIO')
+    platform.value = staged()
+    const updates = await agent({ dir })
+    await start(updates)
+    expect(updates.state().postponeError).toEqual({ version: A, unreadable: true })
+    await updates.noticeAction('retry-later')
+    expect(updates.state().postponeError, 'readable now').toBeNull()
+    await quietFor(updates, 40_000)
+    expect(platform.commands('update-postpone'), 'nobody chose Later').toEqual([])
+    await untilInstalled(updates)
+    expect(platform.autos()).toEqual([A])
+  })
+
+  it('Try again on a corrupt file, twice, sends nothing and the notice stays', async () => {
+    const dir = await newDir()
+    seed(dir, '{')
+    platform.value = staged()
+    const updates = await agent({ dir })
+    await start(updates)
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await updates.noticeAction('retry-later')
+      await quietFor(updates, 40_000)
+      expect(updates.state().postponeError).toEqual({ version: A, unreadable: true })
+    }
+    expect(platform.commands('update-postpone')).toEqual([])
+    expect(platform.autos()).toEqual([])
+    expect(disk.count('read'), 'each Try again read it again').toBe(3)
   })
 
   it('a real staged replacement ends the doubt: the new version installs and the file is written over', async () => {
@@ -784,6 +824,18 @@ describe('F10 a choice made on an old notice does nothing to the new one, and no
     expect(calls, 'recorded: no more retries').toBe(2)
   })
 
+  it('an S23 Later that main answered with platform-timeout is not sent again by the screen (main retries it itself)', async () => {
+    let calls = 0
+    let result: BoxResult<BoxPlatformSnapshot> | undefined
+    void requestPlatformCommand({
+      platformSnapshot: async () => ({ ok: true, value: staged() }),
+      platformCommand: async () => { calls++; return { ok: false, error: 'The updater did not answer in time.', code: 'platform-timeout' } }
+    }, { type: 'update-postpone', version: A }, () => false, () => undefined).then(value => { result = value })
+    await settle(60_000)
+    expect(result).toMatchObject({ ok: false, code: 'platform-timeout' })
+    expect(calls, 'main had the choice: one send, no resend').toBe(1)
+  })
+
   it('any other command that gets no answer fails instead of hanging', async () => {
     let result: BoxResult<BoxPlatformSnapshot> | undefined
     void requestPlatformCommand({
@@ -882,7 +934,7 @@ describe('round 9 B1 a postponement file that is not exactly valid is an unknown
     platform.commandFailures['update-postpone'] = 'internal'
     const updates = await agent({ dir })
     await start(updates)
-    expect(updates.state().postponeError).toEqual({ version: A })
+    expect(updates.state().postponeError).toEqual({ version: A, unreadable: true })
     await untilInstalled(updates)
     await quietFor(updates, 90_000)
     expect(platform.autos()).toEqual([])
@@ -916,7 +968,7 @@ describe('round 9 B2 a temporary file left by a cut write means the hold state i
     platform.commandFailures['update-postpone'] = 'internal'
     const updates = await agent({ dir })
     await start(updates)
-    expect(updates.state().postponeError).toEqual({ version: A })
+    expect(updates.state().postponeError).toEqual({ version: A, unreadable: true })
     await untilInstalled(updates)
     expect(platform.autos()).toEqual([])
   })
@@ -926,9 +978,9 @@ describe('round 9 B2 a temporary file left by a cut write means the hold state i
     platform.value = staged()
     const updates = await agent({ dir })
     await start(updates)
-    expect(updates.state().postponeError).toEqual({ version: A })
+    expect(updates.state().postponeError).toEqual({ version: A, unreadable: true })
     platform.commandValue = postponed()
-    await updates.noticeAction('retry-later') // a successful Try again: the host confirms and the file is written afresh
+    await updates.noticeAction('later', A) // the person chooses Later: the host confirms and the file is written afresh
     platform.value = postponed()
     await settle(3000)
     expect(updates.state().postponeError).toBeNull()
@@ -1026,5 +1078,103 @@ describe('round 9 a countdown opens only when playback is known now', () => {
     await start(updates)
     await untilInstalled(updates)
     expect(platform.autos()).toEqual([A])
+  })
+})
+
+// ---- Round 10 item 2: one committed lock, owned by main, with no age bound while the updater answers ----------------------
+
+describe('the committed lock: stays while the updater says installing or rollback, ends after a minute without a valid answer', () => {
+  it('a normal install stays locked throughout, however long it takes, and ends when the host leaves installing', async () => {
+    platform.value = installing()
+    const updates = await agent()
+    await start(updates)
+    expect(updates.state().committed).toBe('installing')
+    const mark = pushed.length
+    for (let minute = 1; minute <= 6; minute++) { await settle(60_000); expect(updates.state().committed, `after ${minute} min`).toBe('installing') }
+    // Not even for an instant: no state published in those six minutes let go of the lock.
+    expect(pushed.slice(mark).filter(state => state.committed !== 'installing'), 'a published state without the lock').toEqual([])
+    platform.value = trial()
+    await settle(2000)
+    expect(updates.state().committed).toBeNull()
+  })
+
+  it('a rollback is locked the same way', async () => {
+    platform.value = snapshotOf({ state: 'rollback', currentVersion: '0.26.0', previous: { version: '0.26.0', keepsState: true }, progress: { step: 'restore' } })
+    const updates = await agent()
+    await start(updates)
+    await settle(3 * 60_000)
+    expect(updates.state().committed).toBe('rollback')
+  })
+
+  it('the updater dies after answering installing: the lock holds for the first minute of silence and ends after it', async () => {
+    platform.value = installing()
+    const updates = await agent()
+    await start(updates)
+    expect(updates.state().committed).toBe('installing')
+    platform.failSnapshots = true
+    await settle(55_000)
+    expect(updates.state().committed, 'still inside the minute').toBe('installing')
+    await settle(10_000)
+    expect(updates.state().committed, 'a minute with no valid answer').toBeNull()
+  })
+
+  it('malformed answers are no valid answers: the lock ends a minute after the last good one', async () => {
+    platform.value = installing()
+    const updates = await agent()
+    await start(updates)
+    platform.invalidSnapshots = true
+    await settle(50_000)
+    expect(updates.state().committed).toBe('installing')
+    await settle(20_000)
+    expect(updates.state().committed).toBeNull()
+  })
+
+  it('every valid answer pushes the end out again', async () => {
+    platform.value = installing()
+    const updates = await agent()
+    await start(updates)
+    platform.failSnapshots = true
+    await settle(50_000)
+    platform.failSnapshots = false // the updater answers again, still installing
+    await settle(5000)
+    platform.failSnapshots = true
+    await settle(50_000)
+    expect(updates.state().committed, '55 s of silence since the last valid answer').toBe('installing')
+  })
+
+  it('the new app, with every poll failing, is never locked', async () => {
+    platform.value = installing()
+    const updates = await agent({ appVersion: A })
+    await start(updates)
+    expect(updates.state().committed, 'it is the version being installed').toBeNull()
+    platform.failSnapshots = true
+    for (let step = 0; step < 4; step++) { await settle(30_000); expect(updates.state().committed).toBeNull() }
+  })
+})
+
+// ---- Round 10 item 5: nothing is left running or remembered after it has done its job -------------------------------------
+
+describe('cleanup', () => {
+  it('a single audio sample does not keep its timeout alive', async () => {
+    const updates = await agent()
+    const before = vi.getTimerCount()
+    await (updates as unknown as { sampleAudio(): Promise<void> }).sampleAudio()
+    expect(vi.getTimerCount(), 'the sample added no timer that outlives it').toBe(before)
+    await updates.dispose()
+  })
+
+  it('the screen forgets the stop function of an action main has answered, and of an install-now once it settled', async () => {
+    const stops = new Set<() => void>()
+    const answered = { updateNoticeAction: () => Promise.resolve({ ok: true as const, value: null }) }
+    sendTracked(stops, answered, 'later', A, () => undefined)
+    sendTracked(stops, answered, 'install-now', A, () => undefined)
+    expect(stops.size, 'both sent').toBe(2)
+    await settle(1000)
+    expect(stops.size, 'both answered').toBe(0)
+    // A Later that gets no answer keeps its stop while it is still being retried.
+    sendTracked(stops, { updateNoticeAction: () => new Promise<never>(() => undefined) }, 'later', A, () => undefined)
+    await settle(20_000)
+    expect(stops.size).toBe(1)
+    for (const stop of stops) stop()
   })
 })

@@ -23,6 +23,11 @@ export const READY_AUDIO_TIMEOUT_MS = 5000
 export const AUDIO_POLL_MS = 5000
 /** A countdown opens only on an audio answer this young: a silent audio host must not get a notice out of an older one. */
 export const AUDIO_OPEN_FRESH_MS = 1000
+/**
+ * The screen lock for an install or a rollback has no age bound while the updater keeps answering; it ends when no valid answer
+ * has come for this long (the updater restarts within seconds, so a minute of silence means it is really gone).
+ */
+export const COMMITTED_SILENCE_MS = 60_000
 export const AUDIO_STALE_MS = 15_000
 /** A Later the host did not confirm keeps the version quiet this long (epoch time, persisted). */
 export const POSTPONE_INHIBIT_MS = 24 * 3_600_000
@@ -224,6 +229,7 @@ export class BoxUpdateAgent {
   private installHold = 0
   /** The host is installing or rolling back; kept apart from the last good answer so a malformed reply cannot lift the screen lock. */
   private committedPhase: 'installing' | 'rollback' | null = null
+  private lockTimer: ReturnType<typeof setTimeout> | undefined
   /** Per version: the update.error the host showed when an install was accepted. A different one means the attempt failed before it stopped anything. */
   private readonly attemptError = new Map<string, number | null>()
   /** Unconfirmed (and confirmed-but-not-yet-seen) Later choices, one per version: another version's choice never touches this one. */
@@ -275,7 +281,7 @@ export class BoxUpdateAgent {
   dispose(): Promise<void> {
     if (!this.disposed) {
       this.disposed = true
-      for (const timer of [this.pollTimer, this.noticeTimer, this.audioTimer, this.postponeTimer, this.saveTimer]) clearTimeout(timer)
+      for (const timer of [this.pollTimer, this.noticeTimer, this.audioTimer, this.postponeTimer, this.saveTimer, this.lockTimer]) clearTimeout(timer)
       // Not "no gate": an install that is in flight must still be refused.
       ;(this.options.platform as { setInstallGate?: (gate: InstallGate | null) => void }).setInstallGate?.(
         () => ({ ok: false, error: 'The updater agent has stopped.', code: 'unavailable' }))
@@ -343,7 +349,10 @@ export class BoxUpdateAgent {
     const ticket = ++this.ticket
     const result = await this.options.platform.command(raw)
     if (this.disposed) return result
-    this.apply(result, ticket)
+    // An accepted install or rollback takes a new number when it is received: a report or read started before the host took it
+    // saw the host from before, and can neither lift the lock nor replace this answer. Other replies keep the start order.
+    const type = (raw as { type?: unknown } | null)?.type
+    this.apply(result, result.ok && (type === 'update-install' || type === 'rollback') ? ++this.ticket : ticket)
     return result
   }
 
@@ -404,6 +413,21 @@ export class BoxUpdateAgent {
     }
   }
 
+  /** The lock ends when the updater has said nothing valid for `COMMITTED_SILENCE_MS`; every valid answer pushes that out again. */
+  private armLockRelease(): void {
+    clearTimeout(this.lockTimer)
+    if (this.committedPhase === null || this.disposed) return
+    const silent = this.good ? this.mono() - this.good.at : 0
+    this.lockTimer = setTimeout(() => {
+      if (this.committedPhase === null || this.disposed) return
+      if ((this.good ? this.mono() - this.good.at : Infinity) < COMMITTED_SILENCE_MS) { this.armLockRelease(); return }
+      this.committedPhase = null
+      this.publish()
+      void this.evaluate()
+    }, Math.max(1, COMMITTED_SILENCE_MS - silent))
+    this.lockTimer.unref?.()
+  }
+
   private accept(snapshot: BoxPlatformSnapshot, newer = true): void {
     const wasFast = this.fast()
     this.good = { snapshot, at: this.mono() }
@@ -413,6 +437,7 @@ export class BoxUpdateAgent {
     // The screen is locked for the app that is being replaced. The app that IS the version being installed is already the new
     // one: the host finishing its switch (the answer to its own `ready`) is no reason to lock it.
     this.committedPhase = update.state === 'rollback' || (update.state === 'installing' && update.version !== this.options.appVersion) ? update.state : null
+    this.armLockRelease()
     this.seeStaged(update)
     this.confirmPostpone(snapshot)
     this.releaseFailedAttempt(snapshot)
@@ -579,15 +604,18 @@ export class BoxUpdateAgent {
     const startedAt = this.mono()
     const pending = (async (): Promise<void> => {
       let answer: { session: HostSession; ok: boolean }
+      let timeout: ReturnType<typeof setTimeout> | undefined
       try {
         // A host that does not answer in time is not answering; its late answer is dropped.
         const snapshot = await Promise.race([
           read(),
-          new Promise<never>((_resolve, reject) => { const timer = setTimeout(() => reject(new Error('audio host timed out')), READY_AUDIO_TIMEOUT_MS); timer.unref?.() })
+          new Promise<never>((_resolve, reject) => { timeout = setTimeout(() => reject(new Error('audio host timed out')), READY_AUDIO_TIMEOUT_MS); timeout.unref?.() })
         ])
         answer = { session: hostSessionOf(snapshot), ok: true }
       } catch {
         answer = { session: 'unknown', ok: false }
+      } finally {
+        clearTimeout(timeout)
       }
       if (this.disposed) return
       this.audio = { ...answer, at: this.mono(), startedAt }
@@ -740,9 +768,18 @@ export class BoxUpdateAgent {
       return { ok: true, value: null }
     }
     if (action === 'retry-later') {
-      const version = this.postponeErrorState()?.version
-      if (!version) return { ok: true, value: null }
-      // The person asks: whatever is stuck is tried now, the disk too.
+      const shownError = this.postponeErrorState()
+      if (!shownError) return { ok: true, value: null }
+      const { version } = shownError
+      // An unreadable file: nobody chose Later just now, so this only reads it again. A saved hold that the read brings in
+      // applies and is delivered; without one nothing is put off; still unreadable and the notice stays (Later is offered there).
+      if (shownError.unreadable) {
+        await this.loadPostpone()
+        if (!this.postpones.get(version)?.pending) return { ok: true, value: null }
+        const delivered = await this.deliverPostpone(version)
+        return delivered.ok ? { ok: true, value: null } : delivered
+      }
+      // A Later the host did not confirm: whatever is stuck is tried now, the disk too.
       if (this.loadState === 'unreadable') void this.loadPostpone()
       else if (this.changeGen !== this.savedGen) void this.persistPostpone()
       const reply = this.postpones.has(version) ? await this.deliverPostpone(version) : await this.later(version)
@@ -769,10 +806,13 @@ export class BoxUpdateAgent {
     return join(this.options.userDataDir, 'update-postpone.json')
   }
 
-  private postponeErrorState(): { version: string } | null {
-    // An unreadable file may hold a Later for what is staged: the screen says so and offers to try again.
-    const version = this.latestPostponeError() ?? (this.loadState === 'unreadable' ? this.stagedSeen : null)
-    return version ? { version } : null
+  /** What the screen's notice about Later says: an unconfirmed choice, or a file of choices that could not be read. */
+  private postponeErrorState(): { version: string; unreadable?: true } | null {
+    // A Later the owner chose and the host did not confirm.
+    const chosen = this.latestPostponeError()
+    if (chosen) return { version: chosen }
+    // An unreadable file may hold a Later for what is staged: nobody chose anything now, and the screen says only that.
+    return this.loadState === 'unreadable' && this.stagedSeen ? { version: this.stagedSeen, unreadable: true } : null
   }
 
   private latestPostponeError(): string | null {
@@ -784,7 +824,7 @@ export class BoxUpdateAgent {
   /**
    * One read of what a previous run left. Fail closed: anything but a file that is exactly valid, or no file at all next to
    * no leftover of a save, makes the holds unknown, and nothing is recovered from a temporary file. Unknown ends only when
-   * the owner presses Try again and the read succeeds, a different version is staged, or a fresh choice is saved.
+   * the owner presses Try again and the read succeeds, a different version is staged, or the host confirms a postponement.
    */
   private async loadPostpone(): Promise<void> {
     let saved: SavedHold[]

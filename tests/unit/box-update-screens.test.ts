@@ -10,6 +10,7 @@ import type { BoxPlatformSnapshot } from '../../src/shared/box-contract'
 import { journeyEnglish, tJourney, type JourneyKey } from '../../src/renderer/src/box/journeys/i18n'
 import { systemCommandIssue } from '../../src/renderer/src/box/journeys/model'
 import { SystemPage } from '../../src/renderer/src/box/journeys/SystemPage'
+import { NetworkPage } from '../../src/renderer/src/box/journeys/NetworkPage'
 import { UpdateNotice } from '../../src/renderer/src/box/UpdateNotice'
 import { commandFailureText, requestCodeText, unavailableReasonText } from '../../src/renderer/src/box/journeys/update-text'
 
@@ -269,7 +270,58 @@ describe('the failed Install now line', () => {
     expect(both).toContain('data-surface="update-notice"')
     expect(markup({ installFailure: null })).not.toContain('update-install-failed')
   })
+  it('says the saved choices could not be read when nobody chose Later, and that a choice could not be saved when somebody did', () => {
+    const unreadable = markup({ postponeError: { version: '0.27.0', unreadable: true } })
+    const chosen = markup({ postponeError: { version: '0.27.0' } })
+    for (const locale of LOCALES) {
+      setLocale(locale)
+      const read = tJourney('journey.update.postponeUnreadable', { version: '0.27.0' })
+      const save = tJourney('journey.update.postponeError', { version: '0.27.0' })
+      expect(read).not.toBe(save)
+      expect(markup({ postponeError: { version: '0.27.0', unreadable: true } }), locale).toContain(read.replace(/'/g, '&#x27;'))
+      expect(markup({ postponeError: { version: '0.27.0' } }), locale).toContain(save.replace(/'/g, '&#x27;'))
+      expect(markup({ postponeError: { version: '0.27.0', unreadable: true } }), locale).not.toContain(save.replace(/'/g, '&#x27;'))
+    }
+    setLocale('en')
+    expect(unreadable).not.toBe(chosen)
+    // Later is a choice of its own only where nobody has chosen it: on the unreadable file.
+    expect(unreadable).toContain('data-focus="update-postpone-later"')
+    expect(chosen).not.toContain('data-focus="update-postpone-later"')
+    const app = readFileSync(join(__dirname, '..', '..', 'src', 'renderer', 'src', 'box', 'App.tsx'), 'utf8')
+    expect(app).toContain("onLater={() => updates.act('later', updates.notice?.version ?? updates.postponeError?.version)}")
+  })
   it('the app hands the hook\'s failure to the notice', () => {
     expect(readFileSync(join(__dirname, '..', '..', 'src', 'renderer', 'src', 'box', 'App.tsx'), 'utf8')).toContain('installFailure={updates.installFailure}')
+  })
+})
+
+describe('round 11 R1 Back and the "controls are locked" text follow main\'s lock, mutations the phase just read', () => {
+  const installing = (): BoxPlatformSnapshot => fixture('level2-installing.json')
+  const system = (locked: boolean): string => renderToStaticMarkup(createElement(SystemPage, {
+    snapshot: installing(), locked, playbackActive: false, loading: false, error: null, busy: null,
+    onRefresh: vi.fn(), onCommand: vi.fn(), onConfirm: vi.fn(), onBack: vi.fn()
+  }))
+  const network = (locked: boolean): string => renderToStaticMarkup(createElement(NetworkPage, {
+    snapshot: installing(), locked, loading: false, error: null, busy: null, now: 0, onRefresh: vi.fn(), onCommand: vi.fn(), onBack: vi.fn()
+  }))
+  const backDisabled = (html: string): boolean => /<button[^>]*data-journey-back[^>]*disabled|<button[^>]*disabled[^>]*data-journey-back/.test(html)
+
+  it('a released lock over a cached installing answer: Back works and nothing claims the controls are locked', () => {
+    expect(backDisabled(system(false))).toBe(false)
+    expect(backDisabled(network(false))).toBe(false)
+    expect(system(false)).not.toContain(tJourney('journey.system.committed'))
+    // A mutation still checks the phase that was read.
+    expect(hasButton(system(false), 'journey.system.rollbackAction')).toBe(false)
+  })
+
+  it('NC: with main holding the lock, Back is disabled and the text is shown', () => {
+    expect(backDisabled(system(true))).toBe(true)
+    expect(backDisabled(network(true))).toBe(true)
+    expect(system(true)).toContain(tJourney('journey.system.committed'))
+  })
+
+  it('the hub hands both pages main\'s lock', () => {
+    const hub = readFileSync(join(__dirname, '..', '..', 'src', 'renderer', 'src', 'box', 'journeys', 'JourneyHub.tsx'), 'utf8')
+    expect(hub.match(/locked=\{committedByMain !== null\}/g)).toHaveLength(2)
   })
 })

@@ -28,7 +28,8 @@ export type JourneyAction =
   | { type: 'setup-step'; delta: -1 | 1 }
   | { type: 'confirm'; confirmation: Confirmation }
   | { type: 'confirm-start' | 'confirm-finish' | 'confirm-cancel' }
-  | { type: 'platform'; snapshot: BoxPlatformSnapshot }
+  /** Main's committed lock (the one source of it); the hub never derives it from the phase of an answer it read. */
+  | { type: 'lock'; committed: 'installing' | 'rollback' | null }
 export const setupStages: readonly SetupStage[] = ['boot', 'welcome', 'remote', 'network', 'audio', 'account', 'done']
 /** The Settings row "Setup, remote & display" promises language first (J03: S02 → S03), so a
  * finished owner re-enters at the language step; a first run keeps its own position. */
@@ -42,8 +43,8 @@ const focus = (state: JourneyState, patch: Partial<JourneyState>): JourneyState 
   ({ ...state, ...patch, focusRevision: state.focusRevision + 1 })
 
 export function journeyReducer(state: JourneyState, action: JourneyAction): JourneyState {
-  if (state.committed && !['platform', 'confirm-finish', 'confirm-cancel'].includes(action.type)) return state
-  if (state.confirmation && !['platform', 'confirm-start', 'confirm-finish', 'confirm-cancel'].includes(action.type)) return state
+  if (state.committed && !['lock', 'confirm-finish', 'confirm-cancel'].includes(action.type)) return state
+  if (state.confirmation && !['lock', 'confirm-start', 'confirm-finish', 'confirm-cancel'].includes(action.type)) return state
   switch (action.type) {
     case 'open': {
       const networkReturn = action.page === 'network' ? (state.page === 'setup' ? 'setup' : 'home') : state.networkReturn
@@ -62,11 +63,7 @@ export function journeyReducer(state: JourneyState, action: JourneyAction): Jour
       ? { ...state, confirmation: { ...state.confirmation, pending: true } } : state
     case 'confirm-finish': return focus(state, { confirmation: null })
     case 'confirm-cancel': return state.confirmation?.pending ? state : focus(state, { confirmation: null })
-    case 'platform': {
-      const phase = action.snapshot.update.state
-      const committed = phase === 'installing' || phase === 'rollback' ? phase : null
-      return state.committed === committed ? state : { ...state, committed }
-    }
+    case 'lock': return state.committed === action.committed ? state : { ...state, committed: action.committed }
   }
 }
 
@@ -96,9 +93,8 @@ export function journeyInteractionLocked(state: JourneyState, busy: {
   phones: boolean
   storage: boolean
   drive: boolean
-}, snapshot: BoxPlatformSnapshot | null = null): boolean {
+}): boolean {
   return state.confirmation !== null || state.committed !== null ||
-    snapshot?.update.state === 'installing' || snapshot?.update.state === 'rollback' ||
     busy.preferences || busy.platform || busy.phones || busy.storage || busy.drive
 }
 

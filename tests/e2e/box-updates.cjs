@@ -1360,6 +1360,37 @@ scenario('R2 a Later the updater refused is not forgotten: error with a retry, n
   check(installs().length === 0, 'the delivered postponement clears the error and installs nothing')
 }, 150)
 
+scenario('an unreadable postponement file: Try again sends nothing, and the remote reaches Later, which does', async () => {
+  resetHost(staged())
+  host.policy = { ...POLICY, idleMs: 600000 }
+  await launch()
+  await waitCatalog()
+  await closeApp()
+  fs.writeFileSync(path.join(userData, 'update-postpone.json'), '{')
+  await launch({ keepProfile: true })
+  await waitCatalog()
+  const notice = page.locator('[data-surface="update-postpone-error"]')
+  await notice.waitFor({ timeout: 30000 })
+  await delay(1500)
+  const trail = [await activeFocus()]
+  for (let step = 0; step < 12 && trail[trail.length - 1] !== 'update-postpone-retry'; step++) {
+    await key('ArrowDown')
+    await delay(150)
+    trail.push(await activeFocus())
+  }
+  check(trail[trail.length - 1] === 'update-postpone-retry', `the remote reaches Try again (${trail.join(' > ')})`)
+  await key('Enter')
+  await delay(2000)
+  check(await notice.count() === 1 && host.commands().length === 0, 'Try again on a broken file: the notice stays and nothing is sent')
+  await key('ArrowRight')
+  check(await activeFocus() === 'update-postpone-later', 'the remote reaches Later from Try again')
+  await key('Enter')
+  const [postpone] = await until('update-postpone', () => host.commands('update-postpone'), list => list.length === 1)
+  check(postpone.request.command.version === '0.27.0', 'Later is sent for the staged version')
+  await until('notice gone', () => notice.count(), count => count === 0, 10000)
+  check(true, 'the confirmed Later ends the notice')
+}, 180)
+
 scenario('R5 a malformed host answer withdraws what was offered: no stale Install button, no countdown', async () => {
   resetHost(staged())
   host.policy = { ...POLICY, idleMs: 600000 } // keep the countdown out of this walk-through
@@ -1445,6 +1476,52 @@ scenario('R7 while the host installs, no key, click or phone command reaches any
   check(host.commands().length === 0, 'and nothing was sent')
 }, 240)
 
+
+scenario('a page reloaded while the host installs takes no input, even before main has told it so', async () => {
+  resetHost(staged())
+  host.policy = { ...POLICY, idleMs: 600000 }
+  await ensureSong()
+  await launch()
+  await waitCatalog()
+  await page.waitForSelector('.box-song-row', { timeout: 60000 })
+  host.set({ state: 'installing', version: '0.27.0', previous: PREVIOUS, progress: { step: 'stop' } })
+  await readUntilAgent('the app knows the host is installing', state => state.committed === 'installing')
+  // Main keeps its lock across a reload; what the new page is told is held back, so it has nothing but its own doubt.
+  await app.evaluate(({ ipcMain, BrowserWindow }) => {
+    const handlers = ipcMain._invokeHandlers
+    const original = handlers.get('box:update-state')
+    let open
+    const gate = new Promise(resolve => { open = resolve })
+    const contents = BrowserWindow.getAllWindows()[0].webContents
+    const send = contents.send.bind(contents)
+    let held = true
+    contents.send = (channel, ...args) => { if (!held || channel !== 'box:update-agent-state') send(channel, ...args) }
+    handlers.set('box:update-state', async (...args) => { await gate; return original(...args) })
+    globalThis.__releaseState = () => { held = false; open() }
+  })
+  await page.reload()
+  await waitCatalog()
+  await page.waitForSelector('.box-song-row', { timeout: 60000 })
+  const row = page.locator('.box-song-row', { hasText: 'Updates Song' })
+  await row.focus()
+  await key('Enter')
+  await delay(600)
+  check(await page.locator('[data-surface="details"]').count() === 0, 'Enter on the reloaded page opens nothing while main has not been heard')
+  await app.evaluate(() => globalThis.__releaseState())
+  await delay(1500)
+  await row.focus()
+  await key('Enter')
+  await delay(600)
+  check(await page.locator('[data-surface="details"]').count() === 0, 'and nothing once the page knows the host is installing')
+  resetHost(staged())
+  host.policy = { ...POLICY, idleMs: 600000 }
+  await readUntilAgent('the lock is gone', state => state.committed === null)
+  await delay(300)
+  await row.focus()
+  await key('Enter')
+  await page.waitForSelector('[data-surface="details"]', { timeout: 8000 })
+  check(true, 'NC: once the host is no longer installing the same Enter opens the details')
+}, 180)
 
 /**
  * A Drive that signs the app in and then never answers the library listing until released: a sync that is running

@@ -18,6 +18,10 @@ export const READY_INVOKE_MS = 5000
 export const STATE_INVOKE_MS = 4000
 /** The state is also read this often: one lost or overtaken push must not leave the screen behind. */
 export const STATE_RECONCILE_MS = 5000
+/** Until the first state from main arrives the screen does not know whether the Box is locked: it asks this often. */
+export const STATE_UNKNOWN_POLL_MS = 1000
+/** With no state for this long the screen takes input again: a broken channel must not lock the TV for good. */
+export const STATE_UNKNOWN_OPEN_MS = 10_000
 /** A notice choice can wait for the host and the audio host before it answers. */
 export const ACTION_INVOKE_MS = 15_000
 export const ACTION_RETRY_MS = 2000
@@ -149,15 +153,44 @@ export function sendNoticeAction(
 }
 
 /**
+ * `sendNoticeAction` that also keeps its stop function in `stops` only while it can still do something: a Later that main has
+ * answered, or any other action once it settled, has nothing left to stop.
+ */
+export function sendTracked(
+  stops: Set<() => void>, api: Pick<BoxAPI, 'updateNoticeAction'>, action: BoxUpdateNoticeAction, version: string | undefined,
+  settled: (answered: boolean, failure?: { code?: string }) => void
+): void {
+  // A call that throws settles before there is a stop function to hold.
+  let stop: (() => void) | undefined
+  let over = false
+  stop = sendNoticeAction(api, action, version, (answered, failure) => {
+    if (answered || action !== 'later') {
+      over = true
+      if (stop) stops.delete(stop)
+    }
+    settled(answered, failure)
+  })
+  if (!over) stops.add(stop)
+}
+
+/**
  * Mirrors main's update state. A push and a read race each other, so anything older than what is on screen is dropped; the
  * state is also read again now and then, so a push that never arrived does not leave the screen behind.
  */
 export function watchAgentState(
-  api: Pick<BoxAPI, 'updateAgentState' | 'onUpdateAgentState'>, show: (state: BoxUpdateAgentState) => void
+  api: Pick<BoxAPI, 'updateAgentState' | 'onUpdateAgentState'>, show: (state: BoxUpdateAgentState) => void,
+  settled?: () => void
 ): () => void {
   let live = true
   let seen = 0
   let shown = ''
+  let known = false
+  // Called once: the first state from main, or the wait for one given up.
+  const settle = (): void => {
+    if (known || !live) return
+    known = true
+    settled?.()
+  }
   const accept = (next: BoxUpdateAgentState | null | undefined): void => {
     if (!live || !next || typeof next.trial !== 'boolean') return
     if (typeof next.seq === 'number') {
@@ -165,9 +198,11 @@ export function watchAgentState(
       seen = next.seq
     }
     const text = JSON.stringify(next)
-    if (text === shown) return
-    shown = text
-    show(next)
+    if (text !== shown) {
+      shown = text
+      show(next)
+    }
+    settle()
   }
   const read = (): void => {
     try {
@@ -176,7 +211,13 @@ export function watchAgentState(
   }
   const stop = api.onUpdateAgentState(accept)
   read()
-  const reconcile = setInterval(read, STATE_RECONCILE_MS)
+  // One timer: it reads every second while nothing has been heard (and gives up waiting), then at the reconcile pace.
+  let ticks = 0
+  const reconcile = setInterval(() => {
+    ticks++
+    if (ticks * STATE_UNKNOWN_POLL_MS >= STATE_UNKNOWN_OPEN_MS) settle()
+    if (!known || ticks % (STATE_RECONCILE_MS / STATE_UNKNOWN_POLL_MS) === 0) read()
+  }, STATE_UNKNOWN_POLL_MS)
   return () => { live = false; clearInterval(reconcile); stop() }
 }
 
@@ -209,6 +250,11 @@ export function installFailureText(answered: boolean, failure?: { code?: string 
 }
 
 export type BoxUpdates = BoxUpdateAgentState & {
+  /**
+   * What gates keys, the pointer and the phone: main's committed lock, or 'unknown' while this page has not heard from main
+   * yet (a reloaded page must not take input during an install). 'unknown' shows nothing on the screen.
+   */
+  inputLock: 'installing' | 'rollback' | 'unknown' | null
   act: (action: BoxUpdateNoticeAction, version?: string) => void
   /** Install now from the notice failed: the localized reason, shown for a few seconds. */
   installFailure: string | null
@@ -223,10 +269,11 @@ export function useBoxUpdates(api: BoxAPI, activity: BoxActivityContext): BoxUpd
   const [state, setState] = useState<BoxUpdateAgentState>(NONE)
   const [unsent, setUnsent] = useState<{ version: string } | null>(null)
   const [installFailure, setInstallFailure] = useState<string | null>(null)
+  const [heard, setHeard] = useState(false)
   const latest = useRef(activity)
   latest.current = activity
 
-  useEffect(() => watchAgentState(api, setState), [api])
+  useEffect(() => watchAgentState(api, setState, () => setHeard(true)), [api])
 
   useEffect(() => {
     api.reportActivity(activity)
@@ -250,10 +297,10 @@ export function useBoxUpdates(api: BoxAPI, activity: BoxActivityContext): BoxUpd
   const stops = useRef(new Set<() => void>())
   useEffect(() => () => { for (const stop of stops.current) stop() }, [])
   const act = useCallback((action: BoxUpdateNoticeAction, version?: string) => {
-    stops.current.add(sendNoticeAction(api, action, version, (answered, failure) => {
+    sendTracked(stops.current, api, action, version, (answered, failure) => {
       if (action === 'later' && version !== undefined) setUnsent(answered ? null : { version })
       if (action === 'install-now') setInstallFailure(installFailureText(answered, failure))
-    }))
+    })
   }, [api])
   useEffect(() => {
     if (installFailure === null) return
@@ -266,5 +313,5 @@ export function useBoxUpdates(api: BoxAPI, activity: BoxActivityContext): BoxUpd
     return startHeartbeat(api)
   }, [api, state.trial])
 
-  return { ...state, postponeError: state.postponeError ?? unsent, installFailure, act }
+  return { ...state, inputLock: heard ? state.committed : 'unknown', postponeError: state.postponeError ?? unsent, installFailure, act }
 }

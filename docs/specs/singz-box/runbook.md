@@ -68,67 +68,81 @@ with a 60 s notice when the Box is idle. `reboot` and `reset` stay unavailable.
 
 The decision to install is made in one place, in the main process: the platform
 service reads the host snapshot, and the install gate judges that very reply (and judges
-again in the step that writes the request, with no await in between) against input time,
-the playback of both the screen and the Box audio host (unknown, restoring or retained
-playback is not idle), pairing, Drive sync (`syncing` and `pending` hold an install;
-`retrying` and `blocked` do not), the notice's own token (Later, any other key, losing
-the screen and a suspend all cancel it) and accepted readiness. All ages and deadlines
-use a monotonic clock. A manual install needs the same readiness and no loaded song
-(the click is itself recent input); only the idle time and the `auto` policy are
-waived. `ready` is retried with a growing pause (2 s up to 30 s) until the updater
-accepts it, and pauses while the host answers only at level 1. A Later the updater did
-not confirm keeps that version quiet locally (24 h, kept across a restart) and offers
-Try again on screen. A version that was staged but whose install failed before anything
-stopped (`update.error` with `low-disk`, `snapshot-too-large`, `internal` or
-`load-failed`) is not installed by itself until a newer successful check.
+again in the step that writes the request, with no await in between). Any doubt counts as
+busy. The parts of that decision follow.
 
-Round 4 additions to the same rules. Before an install request (automatic or manual)
-the app reads the audio host's playback again, and no background read can start
-until the request is written; a read still outstanding, failed or newer than the
-answer in hand counts as busy at the write. Moving between the notice's buttons
-(direction keys, Tab, a press inside it) is input: the notice stays as a prompt
-(Install now and Later), nothing installs by itself, and it closes after one
-countdown length without input. Later is one operation for the countdown and S23:
-the hold (per version, monotonic clock, kept across a restart) is set before the host
-is asked, a refusal never lifts it (only a snapshot showing another staged version
-does), and delivery is retried with visible feedback. A Drive run that is still in
-flight counts as syncing even after the account was disabled. `ready` is
-acknowledged only by a reply that itself speaks level 2; the loop resumes when a
-level 1 host is upgraded. While the host says installing the app polls every second,
-and the heartbeat is retried every second after a refusal or a lost answer. An
-accepted install that comes back staged with a new `update.error` can be installed
-by hand again and by itself after a newer successful check. A malformed host answer
-keeps the install lock on the screen until a newer valid answer.
+How the pieces fit, as the code does it today.
 
-Two rules hold over all of the above. An automatic install is possible only when the
-postponements are positively known (the file was read, or it does not exist), no change
-to them is still waiting for the disk, no Later for any version is unconfirmed, and every
-live source is known and calm at the moment of the write. Health and choices never wait
-for the disk: `ready`, the trial state, the heartbeat and delivering a Later go ahead
-while the file is slow, hung or unreadable. A failed save or removal is retried. The
-countdown starts only when the screen says the notice is painted. A notice action
-carries the version it was shown for. Shutdown waits up to 4 s for a queued save and a
-Later in flight.
-
-Round 9 replaced several of the mechanisms above with simpler ones.
-- **Health:** `ready` is sent once per app start and retried until accepted; it is never
-  restated. From the moment it is accepted the renderer sends `alive` about every 9 s in
-  every phase (the updater counts a beat only inside a trial and ignores it otherwise),
-  so the app no longer has to discover that a trial began. The app that is itself the
-  version being installed is not locked by the host's `installing` answer.
-- **Point of no return:** an automatic install opens the socket first; when every other
+- **Health.** `ready` is sent once per app start and retried until the updater accepts a
+  reply that itself speaks level 2; it is never restated, and the loop pauses while the
+  host answers only at level 1 and resumes on an upgrade. From the moment it is accepted
+  the renderer sends `alive` about every 9 s in every phase (the updater counts a beat
+  only inside a trial and ignores it otherwise), so the app never has to discover that a
+  trial began. A refused or lost beat is retried within the same interval. While the host
+  says installing the app polls every second. The app that is itself the version being
+  installed is not locked by the host's `installing` answer.
+- **Point of no return.** An automatic install opens the socket first. When every other
   step is done the screen is asked whether anything touched it (the updater gives the
-  client 300 ms from accept; the bound is 150 ms), and on a quiet answer the
-  newest snapshot (refusals carry one too), the newest policy, the input counters and
-  every live veto are read, gated and written with no await in between. Input after the
-  answer is late by design.
-- **Storage fails closed:** a postponement file is valid only in the current or the legacy
-  shape with nothing else in it, versions accepted by the host's own validator,
-  non-negative safe-integer dates and unique versions; a temp file left by a cut write is
-  never parsed and also makes the state unknown. Unknown blocks automatic installs and
-  is cleared only by Install now, a successful Try again, a newly staged version or a
-  successful save of a fresh choice; the next successful save removes stale temp files.
-  There is no background re-read.
+  client 300 ms from accept; the bound is 150 ms). On a quiet answer the newest snapshot
+  (a refusal can carry one too), the newest policy, the input counters and every live veto are
+  read, gated and written with no await in between. Input after the answer is late by
+  design. Before an install request, automatic or manual, the audio host's playback is
+  read again, and a read still outstanding, failed or newer than the answer in hand
+  counts as busy at the write.
+- **The notice.** The countdown starts only when the screen says the notice is painted.
+  Moving between its buttons (direction keys, Tab, a press inside it) is input: the notice
+  stays as a prompt (Install now and Later), nothing installs by itself, and it closes
+  after one countdown length without input. A notice action carries the version it was
+  shown for.
+- **Later.** One operation for the countdown and S23. The hold (per version, monotonic
+  clock) is set before the host is asked; a refusal never lifts it, and only a snapshot
+  that shows another staged version, or the host's confirmed postponement, ends it.
+  Delivery is retried with visible feedback. An unconfirmed Later never expires locally, and
+  survives a restart once it is on disk (see below); the 24 h deadline belongs to the host
+  once it confirms.
+- **Storage fails closed.** The postponement file is valid only in the current or the
+  legacy shape with nothing else in it, versions accepted by the host's own validator,
+  non-negative safe-integer dates and unique versions. A temp file left by a cut write is
+  never parsed and also makes the state unknown. Unknown blocks automatic installs. It is
+  cleared by a Try again whose read succeeds, by a different version being staged during
+  the run, or by the host confirming a postponement for the staged version (a fresh Later
+  chosen on the notice ends it this way; nothing is written over an unreadable file before
+  that). Install now does not clear it: it installs once, but the next automatic install
+  stays blocked until one of those happens. There is no background re-read. Temp files
+  are removed after a successful save, on a best-effort basis. A choice survives a
+  restart once its save has reached the disk or the host has recorded it; a process lost
+  before both has no such guarantee.
+- **The two Later notices.** When the saved choices could not be read, nobody chose
+  Later: Try again only reads the file again (a saved choice that it brings in applies and
+  is delivered; without one nothing is postponed), and the notice also offers Later as a
+  choice of its own, which is the way out of a permanently broken file. A Later that was
+  chosen and not confirmed shows "could not save your choice to wait", and Try again
+  delivers it again.
+
+- **Health and choices never wait for the disk.** `ready`, the trial state, the heartbeat
+  and delivering a Later go ahead while the file is slow, hung or unreadable. A failed save
+  or removal is retried. Shutdown waits up to 4 s for a queued save and a Later in flight.
+- **Gate inputs.** Input time, the playback of both the screen and the Box audio host
+  (unknown, restoring or retained playback is not idle), pairing, Drive sync (`syncing` and
+  `pending` hold an install, a run still in flight counts even after the account was
+  disabled; `retrying` and `blocked` do not), the notice's own token (Later, any other key,
+  losing the screen and a suspend all cancel it) and accepted readiness. Idle time
+  and the lock's age use a monotonic clock; deadlines stored in the file are epoch times,
+  converted on load. A manual install still needs the accepted readiness, a host state that
+  permits it and no loaded song; it skips the checks that are only about installing by
+  itself (idle time, the `auto` policy, a pending Later, pairing, sync, the countdown). A version that was
+  staged but whose install failed before anything stopped (`update.error` with `low-disk`,
+  `snapshot-too-large`, `internal` or `load-failed`) is not installed by itself until a
+  newer successful check, and by hand it can be tried again.
+- **The install lock.** Main owns one committed lock. It stays while the updater's answers
+  say installing or rollback, however long that takes, and it ends when no valid answer has
+  come for 60 s (a malformed answer is not a valid one). The Settings hub, keys, pointer and
+  phone commands all follow that one lock, as do the Back buttons and the "controls are
+  locked" text; the app that is the version being installed is not locked. An accepted
+  install or rollback answer outranks anything asked before the host took the command (a
+  heartbeat, a read), so those can neither suppress nor lift the lock. A reloaded page does
+  not know the lock until main answers: until then keys, the pointer and the phone are
+  held, with nothing shown, it asks every second, and after 10 s without any state it opens.
 
 | Variable | Meaning |
 | --- | --- |

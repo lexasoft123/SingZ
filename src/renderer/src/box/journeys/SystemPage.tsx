@@ -14,12 +14,14 @@ import { ErrorNotice, LoadingNotice, PageFrame } from './ui'
  * S23 (versions and what is waiting), S24 (progress of staging, installing and the trial) and S25 (recovery after a
  * rollback) are three views of the one System page, picked from the host snapshot.
  */
-export function SystemPage({ snapshot, playbackActive, songLoaded = playbackActive, installIssue = null, loading, error, busy, onRefresh, onCommand, onConfirm, onBack }: {
+export function SystemPage({ snapshot, playbackActive, songLoaded = playbackActive, installIssue = null, locked = false, loading, error, busy, onRefresh, onCommand, onConfirm, onBack }: {
   snapshot: BoxPlatformSnapshot | null
   playbackActive: boolean
   songLoaded?: boolean
   /** Main's own answer to "would a manual Install be accepted": the screen offers Install only when it would, and says why when not. */
   installIssue?: string | null
+  /** Main holds the screen locked for an install or rollback. */
+  locked?: boolean
   loading: boolean
   error: string | null
   busy: PlatformCommand | null
@@ -31,6 +33,7 @@ export function SystemPage({ snapshot, playbackActive, songLoaded = playbackActi
   const issue = (command: SystemCommand): boolean => systemCommandIssue(command, snapshot, playbackActive, songLoaded) !== null
   const update = snapshot?.update
   const phase = update?.state
+  // Navigation and the "controls are locked" text follow main's one lock; a mutation still checks the phase just read.
   const committed = phase === 'installing' || phase === 'rollback'
   const screen = updateScreen(snapshot)
   const staged = phase === 'staged' && update?.version !== undefined && !update.blocked
@@ -77,7 +80,7 @@ export function SystemPage({ snapshot, playbackActive, songLoaded = playbackActi
 
   if (screen === 'progress') {
     const step = update?.progress
-    return <PageFrame title={tJourney('journey.system.title')} subtitle={tJourney('journey.system.subtitle')} onBack={onBack} backDisabled={committed}>
+    return <PageFrame title={tJourney('journey.system.title')} subtitle={tJourney('journey.system.subtitle')} onBack={onBack} backDisabled={locked}>
       <ErrorNotice error={error ?? hostError ?? rawReason} />
       <div className="journey-metrics">
         <div><span>{tJourney('journey.system.current')}</span><strong>{update?.currentVersion}</strong></div>
@@ -93,14 +96,14 @@ export function SystemPage({ snapshot, playbackActive, songLoaded = playbackActi
           <span>{tJourney('journey.update.progressOf', { done: formatBytes(step.doneBytes ?? 0), total: formatBytes(step.totalBytes ?? 0) })}</span>
         </>}
       </div>
-      {committed && <div className="journey-status-block" role="status"><strong>{tJourney('journey.system.committed')}</strong><span>{tJourney('journey.system.globalGuard')}</span></div>}
+      {locked && <div className="journey-status-block" role="status"><strong>{tJourney('journey.system.committed')}</strong><span>{tJourney('journey.system.globalGuard')}</span></div>}
       <div className="journey-actions system-actions">
         <Button data-journey-primary disabled={loading || busy !== null} onClick={onRefresh}>{tJourney('journey.refresh')}</Button>
       </div>
     </PageFrame>
   }
 
-  return <PageFrame title={tJourney('journey.system.title')} subtitle={tJourney('journey.system.subtitle')} onBack={onBack} backDisabled={committed}>
+  return <PageFrame title={tJourney('journey.system.title')} subtitle={tJourney('journey.system.subtitle')} onBack={onBack} backDisabled={locked}>
     <ErrorNotice error={error ?? hostError ?? rawReason} />
     <LoadingNotice active={loading && !snapshot} />
     <div className="journey-metrics" data-update-view="summary">

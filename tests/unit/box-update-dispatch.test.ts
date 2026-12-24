@@ -69,7 +69,8 @@ async function host(): Promise<Rig> {
       // Every read made while an install is being decided is injected: a poll that lands in between must not hide the race.
       if (request.type === 'snapshot' && rig.installing) reply = rig.onInstallRead(++rig.reads)
       // A promise holds this answer back: something else can reach the host and be answered first.
-      void Promise.resolve(reply).then(value => { socket.end(`${JSON.stringify(value ?? rig.answer(request))}\n`) })
+      // `answer` may hold its reply back too.
+      void Promise.resolve(reply).then(value => value ?? rig.answer(request)).then(value => { socket.end(`${JSON.stringify(value)}\n`) })
     })
   })
   await new Promise<void>(resolve => server.listen(path, resolve))
@@ -397,4 +398,81 @@ describe('round 9 B3 the platform service hands a refusal\'s snapshot to its cal
     expect(bare.ok).toBe(false)
     expect((bare as { snapshot?: unknown }).snapshot).toBeUndefined()
   })
+})
+
+// ---- Round 11 B1: an accepted manual install or rollback is newer than anything asked before the host took it -----------------
+
+describe('round 11 B1 a heartbeat started before the host accepted a command can neither suppress nor lift its lock', () => {
+  const confirm = { install: 'confirm', idleMs: 250, pausedIdleMs: 2000, countdownMs: 700 }
+  const manual = (update: Record<string, unknown> = {}): Record<string, unknown> => level2({ policy: confirm, ...update })
+  const accepted = {
+    installing: () => manual({ state: 'installing', progress: { step: 'stop' } }),
+    rollback: () => manual({ state: 'rollback', version: undefined, progress: { step: 'restore' } })
+  }
+  const commands = {
+    installing: { type: 'update-install', version: '0.27.0', requestId: 'req-install' },
+    rollback: { type: 'rollback', version: '0.26.0', requestId: 'req-rollback' }
+  }
+  const stagedInRefusal = (): Record<string, unknown> => ({ ok: false, contract: 2, code: 'invalid-state', error: 'Not now.', snapshot: (manual() as { snapshot: unknown }).snapshot })
+  const heartbeats = {
+    'a report answered before the command answer': { reply: manual, early: true },
+    'a report answered after the command answer': { reply: manual, early: false },
+    'a refusal that carries staged, answered after the command answer': { reply: stagedInRefusal, early: false },
+    'a refusal that carries staged, answered before the command answer': { reply: stagedInRefusal, early: true },
+    'a malformed report answered before the command answer': { reply: (): Record<string, unknown> => ({ ok: true, contract: 2 }), early: true }
+  }
+
+  for (const kind of ['installing', 'rollback'] as const) {
+    for (const [name, heartbeat] of Object.entries(heartbeats)) {
+      it(`${kind}: ${name}`, async () => {
+        const r = await rig()
+        let phase = manual
+        let holdPreflight: ((value: unknown) => void) | undefined
+        let preflightAsked: (() => void) | undefined
+        let holdReport: ((value: unknown) => void) | undefined
+        let armed = false
+        let beat = false
+        r.host.answer = request => {
+          if (request.type === 'command') { phase = accepted[kind]; return accepted[kind]() }
+          if (request.type === 'report') {
+            if (!beat || (request.report as { event?: string }).event !== 'alive') return phase()
+            beat = false
+            // The host captures its state now, before it has taken the command; only the delivery may be late.
+            const captured = heartbeat.reply()
+            return heartbeat.early ? captured : new Promise(resolve => { holdReport = () => resolve(captured) })
+          }
+          if (armed) {
+            armed = false
+            const captured = phase()
+            preflightAsked?.()
+            return new Promise(resolve => { holdPreflight = () => resolve(captured) })
+          }
+          return phase()
+        }
+        // Heartbeats are wanted once ready was accepted; a manual install also needs the screen's report and an audio answer.
+        const settled = (): boolean => r.updates.state().trial && r.updates.state().manualInstall.ok
+        for (const stopAt = Date.now() + 8000; !settled() && Date.now() < stopAt;) await wait(20)
+        expect(settled(), 'ready accepted and a manual install would be taken').toBe(true)
+        expect(r.updates.state().committed).toBeNull()
+
+        const asked = new Promise<void>(resolve => { preflightAsked = resolve })
+        armed = true
+        const command = r.updates.command(commands[kind])
+        await asked
+        beat = true
+        const report = r.updates.alive()
+        if (heartbeat.early) await report
+        else await wait(150)
+        holdPreflight?.(undefined)
+        await expect(command).resolves.toMatchObject({ ok: true })
+        if (!heartbeat.early) { holdReport?.(undefined); await report }
+        await wait(100)
+
+        const locks: Array<string | null> = [null]
+        for (const state of r.states) if (state.committed !== locks[locks.length - 1]) locks.push(state.committed)
+        expect(locks.slice(1), 'every lock the screen was told, first publication included').toEqual([kind])
+        expect(r.updates.state().committed).toBe(kind)
+      })
+    }
+  }
 })
