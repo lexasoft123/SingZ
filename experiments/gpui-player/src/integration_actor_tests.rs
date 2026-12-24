@@ -2081,7 +2081,8 @@ fn voice_failed_output_route_keeps_actor_helper_and_lease_generations() {
     let backend=Backend::new(cx.text_system().clone());backend.epoch.store(1,Ordering::Release);
     let mut child=fixture_connection_mode(&backend,None,"voice-route");child.command("status").unwrap();let pid=child.helper.id().unwrap();
     let (ack,ready)=mpsc::sync_channel(1);backend.requests.send(Request::InstallTestConnection(child,ack)).unwrap();ready.recv_timeout(Duration::from_secs(5)).unwrap();
-    backend.output("missing-output".into()).unwrap();
+    // Windows output IDs carry their provider; without it the request is refused before it reaches the helper.
+    backend.output(if cfg!(windows) {"wasapi:missing-output"} else {"missing-output"}.into()).unwrap();
     let deadline=Instant::now()+Duration::from_secs(5);let mut failed=false;
     while !failed {failed=backend.drain().into_iter().any(|e|matches!(e,Event::TransportFailed(..)));assert!(Instant::now()<deadline);thread::sleep(Duration::from_millis(2));}
     let (reply,received)=mpsc::sync_channel(1);backend.requests.send(Request::ProbeVoiceLeases(reply)).unwrap();
