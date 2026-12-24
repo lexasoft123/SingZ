@@ -520,10 +520,11 @@ pub(super) fn quarantine_publication(
 /// Save progress. No writer/commit/cancellation behavior is claimed by this frame.
 fn notice_above_progress(view:&Entity<Player>,window:&mut Window,cx:&mut App,out:&Path)->anyhow::Result<()> {
     let previous=view.update(cx,|p,cx|->anyhow::Result<_>{
-        anyhow::ensure!(p.source_job.is_none()&&p.notice.is_some(),"Progress overlap adapter requires an idle retained failure");
+        anyhow::ensure!(p.source_job.is_none()&&p.playback_failure_reason().is_some(),"Progress overlap adapter requires an idle retained failure");
         let previous=(p.source_saving,p.source_status.clone());
         p.source_job=Some(u64::MAX);p.source_saving=true;
         p.source_status=Arc::new(source_jobs::Snapshot{generation:u64::MAX,busy:true,label:"Saving project…".into(),percent:40.,..(*previous.1).clone()});
+        p.notice=Some(Notice::error("Asynchronous error above Save progress"));
         cx.notify();Ok(previous)
     })?;
     draw(window,cx);
@@ -975,6 +976,37 @@ fn write_result(out: &Path, value: Value) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn press_failure(view: &Entity<Player>, window: &mut Window, cx: &mut App, id: &str) -> anyhow::Result<()> {
+    draw(window, cx);
+    let bounds = view.read(cx).playback_failure.control_bounds(id).with_context(|| format!("{id} was not rendered"))?;
+    anyhow::ensure!(
+        bounds.left() >= px(0.) && bounds.top() >= px(0.)
+            && bounds.right() <= window.viewport_size().width && bounds.bottom() <= window.viewport_size().height,
+        "{id} fell outside the viewport: {bounds:?}"
+    );
+    click(window, cx, bounds.center());
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn failure_tree(window: &mut Window, cx: &mut App, out: &Path, state: &str) -> anyhow::Result<Value> {
+    use super::ui_accessibility_routes::native_ax;
+    native_ax(); // Activate the in-process platform adapter without raising the window.
+    draw(window, cx);
+    let tree = window.debug_a11y_tree_json().context("Missing playback failure accessibility tree")?;
+    std::fs::write(out.join(format!("{state}.tree.json")), &tree)?;
+    let native = Value::Array(native_ax());
+    std::fs::write(out.join(format!("{state}.native.json")), serde_json::to_vec_pretty(&native)?)?;
+    Ok(serde_json::from_str(&tree)?)
+}
+
+#[cfg(target_os = "macos")]
+fn failure_ax_node<'a>(tree: &'a Value, id: &str) -> anyhow::Result<&'a Value> {
+    let element = format!("Name({id:?})");
+    tree["nodes"].as_object().and_then(|nodes| nodes.values().find(|node| node["element_id"] == element))
+        .with_context(|| format!("Missing accessibility node {id}"))
+}
+
 fn probe_value(probe: &integration::OwnedAudioProbe, stage: &str, index: usize) -> Value {
     let status=&probe.status;
     json!({"stage":stage,"index":index,"epoch":probe.epoch,"helperPid":probe.helper_pid,
@@ -1000,6 +1032,8 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
     assert!(std::env::var_os("SINGZ_GPUI_BACKGROUND").is_some());
     assert!(std::env::var("SINGZ_MUTE").as_deref() == Ok("1"));
     assert!(!integration::fixture_mode());
+    let panel_phase = std::env::var("SINGZ_GPUI_AUDIO_RECOVERY_PHASE").as_deref() == Ok("panel");
+    let clipboard = panel_phase.then(|| cx.read_from_clipboard()).flatten();
     cx.spawn(async move |cx| {
         let result: anyhow::Result<()> = async {
             std::fs::create_dir_all(&out)?;
@@ -1069,6 +1103,163 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
             }
 
             match phase.as_str() {
+                "panel" => {
+                    use super::ui_training_run::settle_whats_new;
+                    handle.update(cx, |_, w, cx| {
+                        w.resize(size(px(1280.), px(800.)));
+                        view.update(cx, |p, cx| p.open_project(saved.clone(), cx));
+                    })?;
+                    wait!(30, p, w, a => !p.loading && p.screen == Screen::Player && p.last_playback_status.is_some());
+                    settle_whats_new(handle, &view, cx).await?;
+                    let before = probe!();
+                    let valid_uid = handle.update(cx, |_, w, a| -> anyhow::Result<String> {
+                        draw(w, a);
+                        view.read(a).focus_handle.clone().focus(w, a);
+                        let p = view.read(a);
+                        p.backend.as_ref().context("Missing playback backend")?.fail_owned_audio(p.native_epoch)?;
+                        Ok(p.settings.read(a).output_uid())
+                    })??;
+                    wait!(10, p, w, a => p.playback_failure_reason().is_some() && p.last_playback_status.is_none());
+                    handle.update(cx, |_, w, a| -> anyhow::Result<()> {
+                        let p = view.read(a);
+                        anyhow::ensure!(p.focus_handle.is_focused(w) && !p.playback_failure.retry_focused(w),
+                            "Background failure stole focus");
+                        #[cfg(target_os = "macos")]
+                        {
+                            let tree = failure_tree(w, a, &out, "panel-idle")?;
+                            let panel = failure_ax_node(&tree, "playback-failure")?;
+                            anyhow::ensure!(panel["aria"]["role"] == "AlertDialog" && panel["aria"]["label"] == "Playback needs attention");
+                            let live = failure_ax_node(&tree, "live-playback-failure")?;
+                            anyhow::ensure!(live["aria"]["role"] == "Alert" && live["aria"]["value"] == i18n::t("player.failure.prepare"));
+                            for (id, label) in [("playback-retry", "Retry"), ("playback-device", "Choose device"),
+                                ("playback-copy", "Copy details"), ("playback-details", "Technical details")] {
+                                let button = failure_ax_node(&tree, id)?;
+                                anyhow::ensure!(button["aria"]["role"] == "Button" && button["aria"]["label"] == label);
+                            }
+                            anyhow::ensure!(failure_ax_node(&tree, "playback-details")?["aria"]["expanded"] == false);
+                            anyhow::ensure!(failure_ax_node(&tree, "playback-failure-technical").is_err());
+                        }
+                        Ok(())
+                    })??;
+                    shot!("panel-idle-1280");
+
+                    // Deliver a failure while a Play receipt is outstanding. The
+                    // real UI handler must focus Retry and keep raw text out of
+                    // its expandable detail and clipboard.
+                    handle.update(cx, |_, w, a| -> anyhow::Result<()> {
+                        view.update(a, |p, cx| {
+                            let epoch = p.native_epoch;
+                            p.mark_native_play_intent(p.transport_flight.native_play.serial() + 1, true, true);
+                            p.transport_failed(epoch, "Native fault at /private/fixture/secret.wav token=fixture-secret".into(), cx);
+                        });
+                        draw(w, a);
+                        anyhow::ensure!(view.read(a).playback_failure.retry_focused(w), "Play failure did not focus Retry");
+                        press_failure(&view, w, a, "playback-details")?;
+                        w.dispatch_keystroke(Keystroke::parse("space").unwrap(), a);
+                        #[cfg(target_os = "macos")]
+                        {
+                            let tree = failure_tree(w, a, &out, "panel-collapsed")?;
+                            anyhow::ensure!(failure_ax_node(&tree, "playback-details")?["aria"]["expanded"] == false);
+                            anyhow::ensure!(failure_ax_node(&tree, "playback-failure-technical").is_err());
+                        }
+                        press_failure(&view, w, a, "playback-details")?;
+                        press_failure(&view, w, a, "playback-copy")?;
+                        let expected = "prepare-failed\nNative transport lost its playback connection.";
+                        let copied = a.read_from_clipboard().and_then(|item| item.text());
+                        anyhow::ensure!(copied.as_deref() == Some(expected), "Clipboard did not contain exactly the shareable diagnostic");
+                        #[cfg(target_os = "macos")]
+                        {
+                            let tree = failure_tree(w, a, &out, "panel-expanded")?;
+                            anyhow::ensure!(failure_ax_node(&tree, "playback-details")?["aria"]["expanded"] == true);
+                            anyhow::ensure!(failure_ax_node(&tree, "playback-copy")?["aria"]["label"] == "Copied");
+                            anyhow::ensure!(failure_ax_node(&tree, "playback-failure-technical")?["aria"]["value"] == expected);
+                        }
+                        Ok(())
+                    })??;
+                    shot!("panel-expanded-1280");
+
+                    handle.update(cx, |_, w, a| press_failure(&view, w, a, "playback-device"))??;
+                    wait!(6, p, w, a => p.screen == Screen::Settings && p.settings.read(a).focused_control(w, a) == Some("settings-output"));
+                    shot!("panel-choose-device-1280");
+                    handle.update(cx, |_, w, a| {
+                        // Seed a configured output that has disappeared.
+                        let settings = view.read(a).settings.clone();
+                        settings.update(a, |s, cx| s.set_route(MISSING_ROUTE.into(), None, None, cx));
+                        escape(w, a);
+                        w.resize(size(px(1060.), px(640.)));
+                    })?;
+                    wait!(6, p, w, a => p.screen == Screen::Player && w.viewport_size() == size(px(1060.), px(640.)));
+                    let serial = handle.update(cx, |_, w, a| -> anyhow::Result<u64> {
+                        let before_retry = view.read(a).audio_recovery_serial;
+                        view.update(a, |p, cx| { p.saving = true; cx.notify(); });
+                        press_failure(&view, w, a, "playback-retry")?;
+                        anyhow::ensure!(view.read(a).audio_recovery_serial == before_retry,
+                            "Retry admitted while a project operation owned the document");
+                        view.update(a, |p, cx| { p.saving = false; cx.notify(); });
+                        press_failure(&view, w, a, "playback-retry")?;
+                        anyhow::ensure!(view.read(a).audio_recovery.is_some(), "Retry did not admit output recovery");
+                        let serial = view.read(a).audio_recovery_serial;
+                        #[cfg(target_os = "macos")]
+                        {
+                            let tree = failure_tree(w, a, &out, "panel-busy")?;
+                            anyhow::ensure!(failure_ax_node(&tree, "playback-retry")?["aria"]["label"] == "Retrying…");
+                            let native: Value = serde_json::from_slice(&std::fs::read(out.join("panel-busy.native.json"))?)?;
+                            for id in ["playback-retry", "playback-device"] {
+                                let node = native.as_array().unwrap().iter().find(|node| node["id"] == id)
+                                    .with_context(|| format!("Missing disabled native AX control {id}"))?;
+                                anyhow::ensure!(node["enabled"] == false, "{id} stayed enabled during recovery");
+                            }
+                        }
+                        capture(&view, w, a, &out, "panel-busy-1060")?;
+                        press_failure(&view, w, a, "playback-retry")?;
+                        press_failure(&view, w, a, "playback-device")?;
+                        let p = view.read(a);
+                        anyhow::ensure!(p.audio_recovery_serial == serial && p.screen == Screen::Player, "A busy action was admitted");
+                        Ok(serial)
+                    })??;
+                    wait!(15, p, w, a => p.audio_recovery.is_none() && p.tracks_audio_failed
+                        && p.playback_failure_reason().is_some() && p.playback_failure.retry_focused(w));
+                    shot!("panel-retry-failed-1060");
+                    handle.update(cx, |_, w, a| {
+                        let settings = view.read(a).settings.clone();
+                        settings.update(a, |s, cx| s.set_route(valid_uid.clone(), None, None, cx));
+                        w.dispatch_keystroke(Keystroke::parse("enter").unwrap(), a);
+                    })?;
+                    wait!(20, p, w, a => p.audio_recovery_serial > serial && p.audio_recovery.is_none()
+                        && !p.tracks_audio_failed && p.last_playback_status.as_ref().is_some_and(|s| !s.playing)
+                        && p.playback_failure_reason().is_none());
+                    let recovered = probe!();
+                    anyhow::ensure!(recovered.epoch == before.epoch && recovered.helper_pid != before.helper_pid
+                        && recovered.status.lane_ids == before.status.lane_ids && !recovered.status.playing);
+                    shot!("panel-recovered-1060");
+
+                    handle.update(cx, |_, w, a| open_editor(&view, w, a))??;
+                    wait!(10, p, w, a => p.lyrics_editor_open && !p.lyrics_editor.read(a).rows().is_empty());
+                    handle.update(cx, |_, w, a| replace_first_row(&view, w, a, DRAFT))??;
+                    wait!(5, p, w, a => p.lyrics_editor.read(a).rows()[0].text == DRAFT
+                        && p.lyrics_editor.read(a).text_input_focused(w, a));
+                    handle.update(cx, |_, w, a| -> anyhow::Result<()> {
+                        view.update(a, |p, cx| {
+                            p.mark_native_play_intent(p.transport_flight.native_play.serial() + 1, true, true);
+                            p.transport_failed(p.native_epoch, "Native Play failed in the lyrics editor".into(), cx);
+                        });
+                        draw(w, a);
+                        anyhow::ensure!(view.read(a).notice.is_some(), "The lyrics editor never showed its failure alert");
+                        escape(w, a);
+                        draw(w, a);
+                        let p = view.read(a);
+                        anyhow::ensure!(p.notice.is_none() && p.lyrics_editor_open, "Dismissing the alert closed the lyrics editor");
+                        anyhow::ensure!(p.lyrics_editor.read(a).rows()[0].text == DRAFT, "Dismissing the alert lost the lyric draft");
+                        anyhow::ensure!(p.lyrics_editor.read(a).text_input_focused(w, a)
+                            && !p.playback_failure.retry_focused(w), "The failure panel stole focus from the open lyrics editor");
+                        Ok(())
+                    })??;
+                    write_result(&out, json!({"sizes":[[1280,800],[1060,640]],"backgroundFocusPreserved":true,
+                        "playFailureFocusedRetry":true,"detailsToggle":true,"clipboardExactAndPrivate":true,
+                        "settingsOutputFocus":true,"retryBusyAndDisabled":true,"retryBlockedByProjectOperation":true,
+                        "editorFocusPreserved":true,"retryFailureRefocused":true,
+                        "retryRecoveredSameProjectPaused":true,"nativeAccessibility":cfg!(target_os = "macos")}))?;
+                }
                 "retained" => {
                     handle.update(cx, |_, window, _| window.resize(size(px(1280.), px(800.))))?;
                     wait!(5, player, window, app => window.viewport_size() == size(px(1280.), px(800.)));
@@ -1160,7 +1351,21 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
                     anyhow::ensure!((failed.position - before.position).abs() < 0.0001, "Stopped clock advanced after helper death: {} -> {}", before.position, failed.position);
                     shot!("retained-draft-audio-failed-1280");
                     if publication_fault {
-                        handle.update(cx,|_,w,cx|->anyhow::Result<()>{draw(w,cx);let p=view.read(cx);anyhow::ensure!(!p.lyrics_editor.read(cx).text_input_focused(w,cx),"Error notice left its underlying lyric input focused");w.dispatch_event(PlatformInput::KeyDown(KeyDownEvent{keystroke:Keystroke::parse("space").unwrap(),is_held:false,prefer_character_input:false}),cx);Ok(())})??;
+                        handle.update(cx, |_, w, cx| -> anyhow::Result<()> {
+                            draw(w, cx);
+                            anyhow::ensure!(!view.read(cx).lyrics_editor.read(cx).text_input_focused(w, cx),
+                                "Error notice left its underlying lyric input focused");
+                            // A fresh Space activates the focused Close button.
+                            // A held Space still probes the song shortcut without dismissing the alert.
+                            w.dispatch_event(PlatformInput::KeyDown(KeyDownEvent {
+                                keystroke: Keystroke::parse("space").unwrap(),
+                                is_held: true,
+                                prefer_character_input: false,
+                            }), cx);
+                            let p = view.read(cx);
+                            anyhow::ensure!(p.notice.is_some() && !p.playing, "Held Space escaped the error notice");
+                            Ok(())
+                        })??;
                         let guarded=handle.update(cx,|_,_,cx|retained(&view,cx))?;
                         ensure_retained(&failed,&guarded,"Notice keyboard barrier")?;
                         handle.update(cx,|_,w,cx|escape(w,cx))?;
@@ -1580,7 +1785,8 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
                         && !player.playing
                         && !player.lyrics_editor_open
                         && player.last_playback_status.is_none()
-                        && player.notice.as_ref().is_some_and(|notice| notice.contains("retained")));
+                        && player.playback_failure_reason().is_some()
+                        && player.settings.read(app).native_snapshot().3.is_some_and(|notice|notice.contains("retained")));
                     let failed = handle.update(cx, |_, _, cx| retained(&view, cx))?;
                     ensure_retained(&before, &failed, "Working helper death")?;
                     anyhow::ensure!((failed.position - before.position).abs() < 0.0001, "Working stopped clock advanced");
@@ -1793,6 +1999,9 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
             }
             Ok(())
         }.await;
+        if panel_phase {
+            let _ = cx.update(|cx| cx.write_to_clipboard(clipboard.unwrap_or(ClipboardItem { entries: vec![] })));
+        }
         match result {
             Ok(()) => {
                 eprintln!("NATIVE_AUDIO_RECOVERY passed: owned helper loss, retained documents/drafts, native route recovery and isolated persistence");

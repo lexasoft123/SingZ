@@ -25,7 +25,7 @@ fn automatic_recovery_stops_after_three_admissions_and_resets_on_success_or_epoc
 fn helper_eof_and_broken_pipe_request_recovery_but_protocol_refusals_do_not() {
     for error in [anyhow::Error::from(HelperEof),
         anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::BrokenPipe))] {
-        assert!(matches!(transport_failure_event(7,&error,Some(2.5)),Event::HelperExited(7,ref notice,Some(position))
+        assert!(matches!(transport_failure_event(7,&error,Some(2.5)),Event::HelperExited(7,ref notice,Some(position),_)
             if position==2.5 && *notice==HelperEof.to_string() && !notice.contains("os error")));
     }
     assert!(matches!(transport_failure_event(7,&anyhow::anyhow!("malformed protocol"),None),Event::TransportFailed(7,_)));

@@ -1,5 +1,6 @@
 //! Audio ownership can fail while the document and editor remain valid.
 use super::*;
+use playback_failure::Diagnostic;
 
 pub(super) struct PendingRecovery {
     epoch: u64,
@@ -17,10 +18,25 @@ pub(super) struct PendingPublication {
 }
 
 impl Player {
+    pub(super) fn playback_recovery_pending(&self) -> bool {
+        self.audio_recovery.is_some()
+            || self.source_publication.as_ref().is_some_and(|p| p.route.is_some() && p.reading)
+    }
+
     pub(super) fn transport_failed(&mut self, epoch: u64, error: String, cx: &mut Context<Self>) {
+        self.transport_failed_with_diagnostic(epoch, error, Diagnostic::Transport, cx);
+    }
+
+    pub(super) fn transport_failed_with_diagnostic(
+        &mut self, epoch: u64, error: String, diagnostic: Diagnostic, cx: &mut Context<Self>,
+    ) {
         if epoch != self.native_epoch || self.loading {
             return;
         }
+        let user_initiated = self.screen == Screen::Player
+            && self.active_layers(cx).is_empty()
+            && self.transport_flight.play_started_by_user
+            && self.transport_flight.native_play.payload() == Some(&true);
         // Retain the error before cue cancellation revokes its generation. The
         // worker sends TransportFailed before its generation-specific error.
         let exercise_failed = self.practice.as_ref().is_some_and(|run| run.phase != training_run::Phase::Summary)
@@ -55,6 +71,7 @@ impl Player {
         self.carry_flight.carry_stamp = None;
         self.carry_flight.carry_attempt_stamp = None;
         self.pause_practice(cx);
+        self.transport.update(cx, |transport, cx| { transport.dismiss_popovers(cx); });
         if exercise_failed {
             if let Some(run) = &mut self.practice {
                 run.fail(error.clone());
@@ -92,22 +109,33 @@ impl Player {
             self.settings
                 .update(cx, |s, cx| s.route_failed(message.clone(), cx));
         }
-        self.notice = Some(Notice::error(message));
+        if self.project.is_some() && !exercise_failed && self.audio_recovery.is_none() {
+            self.playback_failure.show(epoch, diagnostic, user_initiated);
+        }
+        if exercise_failed || self.project.is_none() || self.lyrics_editor_open
+            || matches!(self.screen, Screen::Training | Screen::Library)
+            || queued_save
+        {
+            self.notice = Some(Notice::error(message));
+        }
         cx.notify();
     }
 
-    pub(super) fn begin_audio_recovery(&mut self, uid: String, cx: &mut Context<Self>) {
-        if self.audio_recovery.is_some() {
-            return;
-        }
-        if self.saving
+    pub(super) fn project_operation_blocks_recovery(&self) -> bool {
+        self.saving
             || self.source_job.is_some()
             || self.tracks_flight.tracks_pending.is_some()
             || self.carry_flight.carry.is_some()
             || self.metronome_flight.metronome.is_some()
             || self.rate_busy()
             || self.loading
-        {
+    }
+
+    pub(super) fn begin_audio_recovery(&mut self, uid: String, cx: &mut Context<Self>) {
+        if self.audio_recovery.is_some() {
+            return;
+        }
+        if self.project_operation_blocks_recovery() {
             self.settings.update(cx, |s, cx| {
                 s.route_failed(
                     "Wait for the current project operation before retrying output.".into(),
@@ -187,6 +215,7 @@ impl Player {
                 self.playhead.reset(status.position);
                 if !self.playhead.admit((&status).into(), Instant::now()) { return; }
                 self.tracks_audio_failed = false;
+                self.playback_failure.clear();
                 self.settings.update(cx, |settings, cx| settings.set_playback_status(Some(&status), cx));
                 self.native_graph = status.graph_generation;
                 self.native_lane_revision = status.lane_revision;
@@ -247,9 +276,12 @@ impl Player {
                 self.settings
                     .update(cx, |s, cx| s.set_route(uid, None, Some(error.clone()), cx));
                 if epoch == self.native_epoch && !self.loading && self.tracks_audio_failed {
-                    self.notice = Some(Notice::error(format!(
-                        "Output recovery failed: {error}. Your project and edits are retained."
-                    )));
+                    self.playback_failure.show(epoch, Diagnostic::recovery(&error), false);
+                    if self.lyrics_editor_open || matches!(self.screen, Screen::Training | Screen::Library) {
+                        self.notice = Some(Notice::error(format!(
+                            "Output recovery failed: {error}. Your project and edits are retained."
+                        )));
+                    }
                 }
             }
         }

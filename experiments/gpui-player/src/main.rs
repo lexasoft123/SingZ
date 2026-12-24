@@ -143,6 +143,7 @@ mod integration;
 mod tracks;
 mod custom_tracks_host;
 mod audio_recovery_host;
+mod playback_failure;
 mod empty_project_host;
 mod carry_line;
 mod carry_line_host;
@@ -458,7 +459,7 @@ enum Screen {
 enum DeferredAudio {
     Region(u64),
     Rate(f32, i32),
-    Command(String),
+    Command(String, bool),
     Seek(f64),
     Output(String),
     Open(std::path::PathBuf),
@@ -749,6 +750,7 @@ struct Player {
 
     tracks_audio_failed: bool,
     audio_recovery: Option<audio_recovery_host::PendingRecovery>,
+    playback_failure: playback_failure::Panel,
     audio_recovery_serial: u64,
     helper_recovery: Option<u64>,
     helper_recovery_budget: integration::AutomaticRecoveryBudget,
@@ -1679,6 +1681,7 @@ impl Player {
 
             tracks_audio_failed: false,
             audio_recovery: None,
+            playback_failure: playback_failure::Panel::new(cx),
             audio_recovery_serial: 0,
             helper_recovery: None,
             helper_recovery_budget: Default::default(),
@@ -2349,7 +2352,7 @@ impl Player {
         // A newer explicit Pause (for example opening Catalog during Rename)
         // supersedes the playing intent captured before this native handoff.
         if resume.playing && seek_queued && resume.play_serial==self.transport_flight.native_play.serial() {
-            self.native_command("play-flat".into(), cx);
+            self.native_command_with_origin("play-flat".into(), false, cx);
         }
         if resume.mode.is_none() {
             // Internal rename/import recovery pauses/reopens the native graph,
@@ -3024,8 +3027,8 @@ impl Player {
                 integration::Event::SourceSeekRestored(epoch,status) if epoch==self.native_epoch => { self.source_seek_receipt=Some(status); },
                 integration::Event::Region(epoch,serial,result) => self.region_applied(epoch,serial,result,cx),
                 integration::Event::TransportFailed(epoch,error) => self.transport_failed(epoch,error,cx),
-                integration::Event::HelperExited(epoch,error,position) if epoch==self.native_epoch => {
-                    self.transport_failed(epoch,error,cx);
+                integration::Event::HelperExited(epoch,error,position,os_error) if epoch==self.native_epoch => {
+                    self.transport_failed_with_diagnostic(epoch,error,playback_failure::Diagnostic::HelperExit(os_error),cx);
                     // A dead process cannot advance the projected wall clock.
                     // Restore its last acknowledged native position exactly.
                     if let Some(position)=position {self.playhead.reset(position);}
@@ -3107,6 +3110,7 @@ impl Player {
                     } else { None };
                     diagnostics::event("projects",format!("Loaded {}",project.name),diagnostics::Level::Info);
                     self.track_rename=None;self.tracks_flight.tracks_pending.cancel();self.tracks_audio_failed=false;
+                    self.playback_failure.clear();
                     self.settings.update(cx, |settings, cx| settings.set_playback_status(Some(&status), cx));
                     self.native_graph=status.graph_generation;self.native_lane_revision=status.lane_revision;
                     #[cfg(feature="ui-tests")]
@@ -3965,7 +3969,7 @@ impl Player {
                     DeferredAudio::Region(epoch) => {
                         if epoch==self.native_epoch {self.dispatch_region(cx);}
                     }
-                    DeferredAudio::Command(command) => self.native_command(command, cx),
+                    DeferredAudio::Command(command, user_initiated) => self.native_command_with_origin(command, user_initiated, cx),
                     DeferredAudio::Seek(position) => {
                         self.playhead.seek(position);
                         self.seek_native(cx);
@@ -4010,6 +4014,9 @@ impl Player {
         }
     }
     fn native_command(&mut self, command: String, cx: &mut Context<Self>) {
+        self.native_command_with_origin(command, true, cx);
+    }
+    fn native_command_with_origin(&mut self, command: String, user_initiated: bool, cx: &mut Context<Self>) {
         let play_intent = match command.as_str() {"play"|"play-flat"=>Some(true),"pause"=>Some(false),_=>None};
         if play_intent==Some(false) {self.region.play_requested=false;}
         let serial=self.transport_flight.native_play.serial()+1;
@@ -4022,8 +4029,10 @@ impl Player {
             if self.playing {self.restart_cycle.reset();}
             self.playing=false;self.playhead.stop_projection();cx.notify();return;
         }
-        if self.defer_monitor(DeferredAudio::Command(command.clone()), cx) {
-            if self.notice.is_none() {if let Some(target)=play_intent {self.transport_flight.native_play.begin_at(self.native_epoch,serial,target);if self.playing!=target {self.restart_cycle.reset();}if target {self.playhead.play_intent(Instant::now());} else {self.playhead.pause_intent(Instant::now());}self.playing=target;}}
+        if self.defer_monitor(DeferredAudio::Command(command.clone(), user_initiated), cx) {
+            if self.notice.is_none() && let Some(target) = play_intent {
+                self.mark_native_play_intent(serial, target, user_initiated);
+            }
             return;
         }
         if !self.audio_available()&&!command.starts_with("master ")&&!command.starts_with("rate "){return;}
@@ -4039,7 +4048,9 @@ impl Player {
             let result=if play_intent.is_some(){backend.playback(self.native_epoch,serial,command)}else{backend.control(self.native_epoch,command)};
             match result {
                 Ok(()) => {
-                    if let Some(target)=play_intent {self.transport_flight.native_play.begin_at(self.native_epoch,serial,target);if self.playing!=target {self.restart_cycle.reset();}if target {self.playhead.play_intent(Instant::now());} else {self.playhead.pause_intent(Instant::now());}self.playing=target;}
+                    if let Some(target) = play_intent {
+                        self.mark_native_play_intent(serial, target, user_initiated);
+                    }
                     if edited {
                         self.edit_seq += 1;
                     }
@@ -4050,6 +4061,19 @@ impl Player {
                 }
             }
         }
+    }
+    fn mark_native_play_intent(&mut self, serial: u64, target: bool, user_initiated: bool) {
+        self.transport_flight.native_play.begin_at(self.native_epoch, serial, target);
+        self.transport_flight.play_started_by_user = user_initiated;
+        if self.playing != target {
+            self.restart_cycle.reset();
+        }
+        if target {
+            self.playhead.play_intent(Instant::now());
+        } else {
+            self.playhead.pause_intent(Instant::now());
+        }
+        self.playing = target;
     }
     fn test_training(&mut self, sound: usize, volume: f32, cx: &mut Context<Self>) {
         if self.screen != Screen::Training
@@ -4696,7 +4720,7 @@ impl Player {
             };
         let command = format!("lane {lane} {} 1 {}", self.gain[0] as f32 / 100., u8::from(self.solo[0]));
         let queued = self.monitor_flight.monitor_actions.len();
-        if self.defer_monitor(DeferredAudio::Command(command.clone()), cx) {
+        if self.defer_monitor(DeferredAudio::Command(command.clone(), false), cx) {
             if self.monitor_flight.monitor_actions.len() == queued {
                 return false;
             }
@@ -6051,6 +6075,7 @@ impl Render for Player {
                 self.track_probe("zoom-fit".into(),a11y::button(singz_uikit::zoom_button("zoom-fit",i18n::t("player.stack.full"),self.view_start==0.&&self.view_end==1.),i18n::t("player.stack.showWholeSongTitle"))).on_click(cx.listener(|this,_,_,cx|this.timeline_input(timeline_viewport::Input::Fit,cx))),
             ])));
         self.backdrop_clock.painted(self.native_epoch, self.playhead.position());
+        let playback_failure = self.render_playback_failure(window,cx);
         let content = match base_screen {
             Screen::Training => self.training.clone().into_any_element(),
             Screen::Library => self.library.clone().into_any_element(),
@@ -6125,7 +6150,8 @@ impl Render for Player {
                             })))))
                         .when(self.backend.is_some(),|sidebar|sidebar.child(self.lyrics_sidebar.clone()))
                         .when(self.backend.is_none()||self.lyrics_sidebar.read(cx).shows_lyrics(),|sidebar|sidebar.child(self.lyrics(cx))))))
-                .child(self.transport.clone()).into_any_element(),
+                .when(playback_failure.is_none(), |player| player.child(self.transport.clone()))
+                .children(playback_failure).into_any_element(),
         };
         // While an overlay that owns input is up (`overlay_owns_input`, the overlay part of the predicate behind
         // `modal_open`: a project loading, a source job, a dialog, a notice) and focus rests on the player root, gpui-component's `Root`
