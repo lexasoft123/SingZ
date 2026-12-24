@@ -4208,6 +4208,7 @@ impl Player {
                 purpose: training_audio::Purpose::Answer,
                 together: false,
                 notes: vec![60],
+                duration: None,
             }],
         };
         match backend.training_phrase(self.native_epoch, &phrase) {

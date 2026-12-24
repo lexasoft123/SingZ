@@ -524,22 +524,22 @@ impl Run {
                 })
                 .sum();
             let melody = self.session.config().kind == domain::Kind::Melody;
-            // cue-timed takes one note duration for the command. Use 650 ms
-            // and a 230 ms context gap to preserve Electron's phrase onset
-            // (700 ms + 180 ms). Matching the release needs a duration per cue.
-            let (seconds, context_gap) = if melody {
-                let phrase = references[1].duration_seconds;
-                (phrase, REFERENCE_CUE_GAP_SECONDS + (references[0].duration_seconds - phrase))
-            } else {
-                (references[0].duration_seconds, REFERENCE_CUE_GAP_SECONDS)
-            };
+            let seconds = references[0].duration_seconds;
             self.phase = Phase::Cue;
             return Ok(Some(CuePlan {
-                cues: references.into_iter().map(|r| r.cue).collect(),
+                cues: references
+                    .into_iter()
+                    .map(|r| {
+                        let mut cue = r.cue;
+                        cue.duration = (r.duration_seconds != seconds)
+                            .then(|| Duration::from_secs_f32(r.duration_seconds));
+                        cue
+                    })
+                    .collect(),
                 timing: audio::Timing {
                     note_duration: seconds,
                     sequence_gap: 0.1,
-                    context_gap,
+                    context_gap: REFERENCE_CUE_GAP_SECONDS,
                     question_gap: REFERENCE_CUE_GAP_SECONDS,
                     answer_gap: REFERENCE_CUE_GAP_SECONDS,
                     attack: 0.032,

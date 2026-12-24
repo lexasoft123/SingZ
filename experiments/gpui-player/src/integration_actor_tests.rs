@@ -676,6 +676,7 @@ fn cancelled_pending_training_settles_with_a_retained_helper() {
             purpose: crate::training_audio::Purpose::Question,
             together: false,
             notes: vec![60],
+            duration: None,
         }],
     };
     backend.training_phrase(1, &phrase).unwrap();
@@ -1704,7 +1705,8 @@ fn c18_refusal_row(name: &str, row: &str) {
                                 crate::training_audio::Cue {
                                     purpose: crate::training_audio::Purpose::Question,
                                     together: false,
-                                    notes: vec![60; 32]
+                                    notes: vec![60; 32],
+                                    duration: None,
                                 };
                                 8
                             ],
