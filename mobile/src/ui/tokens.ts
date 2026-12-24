@@ -33,7 +33,10 @@ export const KIT = {
   accentInk: tokens['accent-ink'],
   surfaceRaised: tokens['surface-raised'],
   danger: tokens.danger,
-  success: tokens.success
+  success: tokens.success,
+  dangerSurface: tokens['danger-surface'],
+  dangerSurfaceText: tokens['danger-surface-text'],
+  dangerSurfaceLine: tokens['danger-surface-line']
 } as const
 
 /** Per-stem hues. The desktop draws the same project in these. */

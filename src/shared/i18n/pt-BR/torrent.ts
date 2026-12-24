@@ -16,7 +16,7 @@ export const torrent: Translation<typeof en> = {
 
   // ── RuTracker account ──
   'torrent.account.connectedTitle': "Conectado ao RuTracker",
-  'torrent.account.connectedBody': "Pesquise e baixe como de costume. Se o RuTracker disser que sua sessão expirou, entre de novo; saia para trocar de conta.",
+  'torrent.account.connectedBody': "Pesquise e baixe como de costume. Saia para trocar de conta.",
   'torrent.account.signInTitle': "Entrar no RuTracker",
   'torrent.account.signInBody': "O SingZ abre o site do RuTracker em uma janela própria. Entre por lá, incluindo qualquer verificação que ele pedir. Sua senha fica apenas com o site.",
   'torrent.account.notFinished': "A entrada não foi concluída. Tente de novo quando estiver pronto.",
@@ -24,6 +24,11 @@ export const torrent: Translation<typeof en> = {
   'torrent.account.signInAgain': "Entrar de novo",
   'torrent.account.back': "Voltar para a pesquisa",
   'torrent.account.signOut': "Sair",
+  'torrent.account.openCheck': "Abrir a verificação",
+  'torrent.account.checkTitle': "Verificação do RuTracker",
+  'torrent.account.checkNotFinished': "A verificação não foi concluída. Abra de novo quando estiver pronto.",
+  'torrent.account.unconfirmedTitle': "Sessão do RuTracker não confirmada",
+  'torrent.account.unconfirmedBody': "O SingZ não conseguiu confirmar a sessão agora. A pesquisa continua funcionando se você já tiver entrado.",
 
   // ── the two switches above every search ──
   'torrent.search.kindLabel': "Tipo de pesquisa",
@@ -110,6 +115,7 @@ export const torrent: Translation<typeof en> = {
 
   // ── what went wrong, in words ──
   'torrent.error.sessionExpired': "Sua sessão do RuTracker expirou. Entre de novo para continuar baixando.",
+  'torrent.error.challenge': "O RuTracker quer confirmar que é você antes de responder.",
   'torrent.error.unfamiliarPage': "O RuTracker retornou uma página que o SingZ não reconhece. Tente novamente mais tarde.",
   'torrent.error.unreachable': "Não foi possível acessar o RuTracker. Verifique sua conexão e tente novamente.",
   'torrent.error.redirected': "O RuTracker redirecionou para outro site, então a solicitação foi interrompida.",

@@ -16,7 +16,7 @@ export const torrent: Translation<typeof en> = {
 
   // ── RuTracker account ──
   'torrent.account.connectedTitle': "Disambungkan ke RuTracker",
-  'torrent.account.connectedBody': "Cari dan muat turun seperti biasa. Jika RuTracker menyatakan sesi anda telah tamat, log masuk semula; log keluar untuk menukar akaun.",
+  'torrent.account.connectedBody': "Cari dan muat turun seperti biasa. Log keluar untuk menukar akaun.",
   'torrent.account.signInTitle': "Log masuk ke RuTracker",
   'torrent.account.signInBody': "SingZ membuka laman web RuTracker dalam tetingkapnya sendiri. Log masuk di sana, termasuk sebarang semakan yang diminta. Kata laluan anda kekal pada laman tersebut.",
   'torrent.account.notFinished': "Log masuk belum selesai. Cuba lagi apabila anda sudah bersedia.",
@@ -24,6 +24,11 @@ export const torrent: Translation<typeof en> = {
   'torrent.account.signInAgain': "Log masuk semula",
   'torrent.account.back': "Kembali ke carian",
   'torrent.account.signOut': "Log keluar",
+  'torrent.account.openCheck': "Buka semakan",
+  'torrent.account.checkTitle': "Semakan RuTracker",
+  'torrent.account.checkNotFinished': "Semakan belum selesai. Buka semula apabila anda sudah bersedia.",
+  'torrent.account.unconfirmedTitle': "Sesi RuTracker belum disahkan",
+  'torrent.account.unconfirmedBody': "SingZ tidak dapat mengesahkan sesi buat masa ini. Carian masih berfungsi jika anda sudah log masuk.",
 
   // ── the two switches above every search ──
   'torrent.search.kindLabel': "Jenis carian",
@@ -110,6 +115,7 @@ export const torrent: Translation<typeof en> = {
 
   // ── what went wrong, in words ──
   'torrent.error.sessionExpired': "Sesi RuTracker anda telah tamat. Log masuk semula untuk terus memuat turun.",
+  'torrent.error.challenge': "RuTracker mahu memastikan ini anda sebelum menjawab.",
   'torrent.error.unfamiliarPage': "RuTracker mengembalikan halaman yang tidak dikenali oleh SingZ. Cuba lagi nanti.",
   'torrent.error.unreachable': "Tidak dapat menghubungi RuTracker. Semak sambungan anda dan cuba lagi.",
   'torrent.error.redirected': "RuTracker mengalihkan ke laman lain, jadi permintaan dihentikan.",

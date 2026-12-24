@@ -21,8 +21,27 @@ desktop that is **Open in SingZ** on the Downloads screen, which loads a copy as
 a loose song (save it from the player to put it in the library; the original
 stays under Ready to open until removed).
 
-Phones default to MP3 release searches; All formats includes lossless audio.
-Desktop exposes the same choice and defaults to All formats. MP3 adds the
+The phone screen (`mobile/src/ui/TorrentScreen.tsx`) has Search and Downloads
+tabs under a glass header whose account button carries the site state (see
+[Site session and Cloudflare](#site-session-and-cloudflare)) and opens the
+account page. Like Player and Train's pages, it paints no fill of its own: the
+app's scene gradient shows through, and the search form (one field for an
+artist, track or album, the MP3 only chip and the search action) sits in one
+glass card as on Train. A request that needs the site session reports an
+expired session as a banner with **Sign in again**, and a Cloudflare check as a
+banner with **Open the check**, not a dead end; the account page always offers
+sign-in. A search runs beside the rest of the screen: Downloads, Pause and
+adding a found song stay live while it reads releases, because adding a match
+takes no busy lock and site requests (searches, file lists, connect, verify,
+sign-out) queue in order on the native site slot (`serializeSiteRequests` in
+`src/shared/torrent-song-session.ts`). The screen speaks the phone's language:
+the desktop dialog's `torrent.*` strings plus its own `torrent.phone.*` ones,
+registered by `mobile/src/ui/TorrentStrings.ts` so that store builds, which
+drop the feature module, carry none of them. Error texts come from the table
+the desktop shares (`src/shared/torrent-errors.ts`).
+
+Phones default to MP3 release searches; turning MP3 only off includes lossless
+audio. Desktop exposes the same choice and defaults to All formats. MP3 adds the
 format keyword to the site search while preserving seeders-descending order.
 Opening a release checks its actual metadata and offers only .mp3 files in
 MP3 mode. A release title is not treated as proof of its contents; a release
@@ -38,9 +57,41 @@ frames at `challenges.cloudflare.com` and `about:blank`/`about:srcdoc` are
 allowed as embedded frames; main-page navigation remains on RuTracker. Passwords are not stored in
 SingZ settings or passed to the torrent engine.
 
-## Direct artist and song search
+## One-field search on phones
 
-Songs is the default search mode on desktop and phones. Enter an artist and a
+The phone has one search field and no modes (`src/shared/torrent-find.ts`,
+`src/shared/torrent-find-session.ts`, `mobile/src/ui/TorrentFind.tsx`). Type an
+artist, a track, an album or any mix ("Creedence Bad Moon Rising",
+"Кино группа крови"; `artist - track` splits at the dash). RuTracker searches
+release titles only, and a whole artist-plus-track query usually matches none,
+so the finder asks a ladder of title scopes at once — all words, then the first
+two, then the first — in one `searches` batch of up to three queries. It reads
+the matching releases' file lists in waves of five, at most two waves per
+pass (`filesMany` takes up to ten, five fetched at a time in the page), and keeps every audio file whose path (release
+title, folders and file name together) contains every query word. Exact matches
+come first.
+
+Results are grouped into one card per release: its title, size and seeders,
+and how many files matched; tapping the header opens the release's file picker
+without another site request. Each row shows the cleaned track title, the album
+it belongs to, and a context line for the folders around it, so versions of
+one song are told apart: generic folders such as `CD 1`, `Disc 2`, `MP3` or
+`320 kbps` are skipped when choosing the album label, and the disc stays in the
+row (`1969 - Green River · CD 1`, with an edition such as `20-Bit K2, JAPAN` in
+the context line). Six rows show per release with **Show all**; at most 200
+rows are kept. Progress names the stage (finding releases, reading files), a
+note appears after five slow seconds, and **Search more** names the next scope.
+A release whose file list fails twice is set aside and disclosed. Adding a row
+rechecks that the queued file still has the same name and size.
+
+Every RuTracker request costs about 20 s before the site answers. Batching is
+what keeps a search usable: three title searches take about 20 s together, and
+five file lists about 20 s together where they took about 100 s one by one
+(measured on desktop, signed in, 2026-12-15).
+
+## Direct artist and song search (desktop)
+
+Songs is the default search mode in the desktop dialog. Enter an artist and a
 song title, then Find song. SingZ searches artist releases in seeder order and
 reads their actual torrent metadata; matching audio basenames appear as
 individual result cards with file size, album/path, source release and seeders.
@@ -115,6 +166,53 @@ RuTracker login. The account panel shows Back to search and Sign out for a
 connected session. `mobile/scripts/test-torrent-session.sh` exercises the iOS
 cookie policy; the TypeScript unit suite covers reopening and logout.
 
+## Site session and Cloudflare
+
+A cookie only says a session may exist. Each page the site browser reads is
+classified as signed in, signed out, a Cloudflare check, or unknown
+(`szClassify` in `src/shared/torrent.ts`), and only a signed-out page is
+reported as an expired session. The phone's account dot is green only when the
+site confirmed the session, red only when it proved signed out, and dim while
+unconfirmed. The screen asks the site (`verify`) when it opens and, quietly,
+when no request has succeeded for ten minutes while it stays open; nothing runs
+in the background.
+
+Cloudflare gates paths, not the site. Measured on 2026-12-15: `login.php`,
+`tracker.php`, `viewtopic.php` and `dl.php` answer a client without
+`cf_clearance` with a 403 and `cf-mitigated: challenge` in about 0.3 s, while
+`index.php` is never challenged. A session without a valid clearance therefore
+fails every search and download while the main page says signed in. So every
+recovery navigation, `verify` and the check sheet use the **gate**, bare
+`/forum/tracker.php` (`RUTRACKER_GATE_URL`), never `index.php`:
+
+- Requests run as in-page fetches on the page the hidden site browser holds;
+  it navigates only when it holds no usable page, or once after a fetch was
+  challenged. Navigations are judged as soon as the page commits, with a 75 s
+  budget and 15 s of grace for a check that solves itself.
+- A navigation that ends signed out answers the expired failure at once
+  (`RUTRACKER_GATE_SCRIPT`); no body runs.
+- A check that needs the person shows **Open the check**. The check sheet keeps
+  the challenge page or loads the gate, and closes only on a page from a gated
+  path (`passed` in `RUTRACKER_PAGE_SCRIPT`). Done on a page that proves
+  nothing reports the check as not finished, and the stopped search is not
+  repeated.
+- The sign-in sheet starts at `login.php`, itself gated, so signing in also
+  passes the check. On the iOS simulator, WKWebView does not pass the check by
+  itself; it ends at an interactive "Verify you are human".
+- On desktop, a sheet that loads no new page for five minutes
+  (`SHEET_IDLE_MS`) closes as unfinished. The clock restarts on every page, so
+  the time to type a password or solve the check counts per page, not from when
+  the sheet opened. No sheet stays open longer than 30 minutes (`SHEET_MAX_MS`),
+  even on a page that keeps reloading itself.
+
+The decision logic lives in pure drivers tested against path-gated fake sites
+with a virtual clock: `mobile/ios/SingzTorrent/SiteWait.h`
+(`mobile/scripts/test-torrent-site-wait.sh`, with `--controls` for the
+negative controls), `mobile/android/.../TorrentSiteWait.kt`
+(`TorrentSiteWaitTest`) and `src/main/torrent-site-wait.ts`
+(`tests/unit/torrent-site-wait.test.ts`). Each includes the `index-loop`
+control: the same driver pointed at `index.php` never reaches results.
+
 ## Lifecycle and storage
 
 Inspection only fetches torrent metadata. Every payload filename is mapped to
@@ -172,6 +270,18 @@ cmake --build .engines-src/torrent/tests --parallel 4
 ctest --test-dir .engines-src/torrent/tests --output-on-failure
 ```
 
+The phone screen's states have Jest coverage (`mobile/__tests__/torrent-*.test.*`,
+including gates that the views use `@singz/ui/native` and translated strings).
+To look at one on a simulator without the site or the engine, a Debug build with
+torrents enabled takes a fixture: over the debugger, set
+`globalThis.__test.torrentFixture` to a scenario of `mobile/src/ui/TorrentFixture.ts`
+(signed-out, expired, challenge, challenge-unfinished, challenge-signed-out,
+verify-signed-out, unconfirmed, idle, find-searching, find-results, find-empty,
+find-album, find-artist, find-versions, picker, queue, failed, ready,
+importing) and call
+`globalThis.__test.openTorrent()` from the catalog. Release builds never load
+the fixture.
+
 Run `mobile/scripts/test-torrent-navigation.sh` on macOS for the iOS navigation
 allowlist regression cases (including Cloudflare frames and blocked external
 main-page/popup navigation).
@@ -179,7 +289,11 @@ main-page/popup navigation).
 The test-only peer connector is excluded from production builds. Device E2E
 uses fixture provider responses and the real native downloader, then drives
 the existing Add song handoff. Live RuTracker authentication/search requires
-a user's own site session and was not verified with real account credentials.
+a user's own site session. On 2026-12-15 the desktop driver was verified live
+with a real account (sign-in, verify, batched searches and file lists through
+the gate), and the iOS driver live as a guest (verify, the signed-out rule and
+the sign-in sheet meeting Cloudflare's check); a signed-in phone run and
+Android against the live site remain unverified.
 
 
 ## Search by filename across torrents
