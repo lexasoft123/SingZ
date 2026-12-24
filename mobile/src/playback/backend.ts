@@ -225,6 +225,15 @@ export interface PlaybackBackend {
   setTraining(spec: TrainingSpec | null): void
   previewClick(accent?: boolean): void
   unload(reason?: string): Promise<void>
+  /**
+   * Song paused or not started (ADR 0020 decision 5). Releases the native
+   * generation and parks the shared output, awaits `change`, prepares again at
+   * the same position and stays paused. Queued with the transport commands, so a
+   * Play issued meanwhile starts on the new generation. Rejects, leaving the song
+   * stopped with its error, if `change` or the prepare fails. Absent where a
+   * session change needs no reopen (legacy); a native Android song just runs it.
+   */
+  reopenAroundSessionChange?(change: () => Promise<void>): Promise<void>
 }
 
 const LEGACY_CAPABILITIES: PlaybackCapabilities = {
@@ -828,6 +837,15 @@ export class IosNativePlaybackBackend implements PlaybackBackend {
   previewClick(accent = false): void {
     if (!this.capabilities.previewClick) return this.unsupported('preview-click')
     this.serialize(() => this.handle.previewClick(accent)).catch(() => undefined)
+  }
+
+  reopenAroundSessionChange(change: () => Promise<void>): Promise<void> {
+    const reopenable = this.handle as NativePlaybackHandle & {
+      reopenAroundSessionChange?: (change: () => Promise<void>) => Promise<void>
+    }
+    return this.serialize(() =>
+      reopenable.reopenAroundSessionChange ? reopenable.reopenAroundSessionChange(change) : change()
+    )
   }
 
   async unload(reason = 'player closed'): Promise<void> {

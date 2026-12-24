@@ -16,6 +16,26 @@ export const player: Translation<typeof en> = {
   'phone.player.output.resetClip': "Сбросить индикатор перегрузки",
   'phone.player.output.mute': "Выключить или включить звук песни",
 
+  // ── "Hear my voice" (phone voice monitoring, ADR 0020) ──
+  'phone.player.monitor.title': "Слышать себя",
+  'phone.player.monitor.switchA11y': "Слышать себя, пока играет песня",
+  'phone.player.monitor.levelLabel': "Громкость голоса",
+  'phone.player.monitor.lineOff': "Слышите себя в проводных наушниках, пока поёте",
+  'phone.player.monitor.lineReady': "Включено. Вы услышите себя, когда начнётся песня",
+  'phone.player.monitor.lineEngaged': "Ваш голос включён, задержка около {ms} мс",
+  'phone.player.monitor.lineEngagedNoDelay': "Ваш голос звучит в наушниках",
+  'phone.player.monitor.lineSpeaker': "Подключите проводные наушники, чтобы слышать себя",
+  'phone.player.monitor.lineWireless': "Недоступно в беспроводных наушниках: слишком большая задержка",
+  'phone.player.monitor.lineCar': "Недоступно через аудиосистему автомобиля",
+  'phone.player.monitor.lineLatency': "Задержка на этом выходе слишком велика, чтобы слышать себя",
+  'phone.player.monitor.lineUnknown': "Недоступно на этом аудиовыходе: подключите проводные наушники",
+  'phone.player.monitor.lineNoInput': "У этого подключения нет микрофона",
+  'phone.player.monitor.lineLegacySong': "Недоступно для этой песни",
+  'phone.player.monitor.linePermission': "Доступ к микрофону выключен",
+  'phone.player.monitor.openSettings': "Открыть настройки",
+  'phone.player.monitor.lineBusy': "Микрофон сейчас занят",
+  'phone.player.monitor.lineError': "Не удалось включить: выключите и включите снова",
+
   // ── "not available in native playback yet" alert ──
   'phone.player.unsupported.title': 'Пока нет в нативном режиме',
   'phone.player.unsupported.message': '«{operation}» недоступно, пока не подключено нативное DSP-управление.',

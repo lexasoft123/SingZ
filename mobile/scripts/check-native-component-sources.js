@@ -1,13 +1,15 @@
 #!/usr/bin/env node
 'use strict'
 
-const { readFileSync } = require('node:fs')
+const { existsSync, readFileSync, readdirSync } = require('node:fs')
 const { execFileSync } = require('node:child_process')
 const { join } = require('node:path')
 const {
   iosAudioHostCallbackFiles,
   nativePlaybackCallbackFiles,
+  nativePlaybackMonitorFiles,
   nativePlaybackSessionFiles,
+  nativePlaybackSessionSupportFiles,
   signalsmithTimePitchFiles,
   zcoreDeviceCallbackFiles,
   zdspHostAdapterFiles,
@@ -145,11 +147,37 @@ compareExact(
     .map((entry) => entry.replace(/^native\//, '')),
   nativePlaybackSessionFiles
 )
+const monitorSources = [
+  ...addLibraryMembers(rootCmake, 'singz_voice_monitor_client'),
+  ...addLibraryMembers(rootCmake, 'singz_voice_monitor_source'),
+].map((entry) => entry.replace(/^native\//, ''))
+compareExact(
+  'native playback monitor',
+  [...monitorSources, ...monitorSources.map((entry) => entry.replace(/\.cpp$/, '.h')),
+    'playback/phone_monitor_policy.h'],
+  nativePlaybackMonitorFiles
+)
 compareExact(
   'Signalsmith time/pitch wrapper',
   addLibraryMembers(thirdPartyCmake, 'singz_signalsmith_time_pitch')
     .map((entry) => entry.replace(/^\$\{SINGZ_REPO_ROOT\}\/native\//, '')),
   signalsmithTimePitchFiles
 )
+
+// The pod glob compiles every matching file in this generated directory.
+// Check leftovers when the copy exists, including before a sync can prune them.
+const playbackPod = join(repoRoot, 'mobile', 'ios', 'SingzPlaybackSession', 'native', 'playback')
+if (existsSync(playbackPod)) {
+  const allowed = new Set([
+    ...nativePlaybackSessionFiles, ...nativePlaybackSessionSupportFiles,
+    ...nativePlaybackMonitorFiles, ...signalsmithTimePitchFiles,
+  ])
+  const unexpected = readdirSync(playbackPod)
+    .map((entry) => `playback/${entry}`)
+    .filter((entry) => /\.(h|cpp)$/.test(entry) && !allowed.has(entry))
+  if (unexpected.length) {
+    throw new Error(`native playback session pod has unlisted sources: ${unexpected.join(', ')}`)
+  }
+}
 
 console.log('native-component-sources: zCore ownership and iOS manifests match exactly')

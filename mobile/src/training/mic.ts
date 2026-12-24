@@ -22,6 +22,7 @@ import {
   type IosAudioInputLease
 } from '../ios-audio-input-session'
 import { log } from '../log'
+import { releaseVoiceMonitorForMic } from '../playback/voice-monitor'
 import { describeOutput, getRouteLatency } from '../latency'
 import { PitchDiagnosticWindow } from './diagnostics'
 import { TrainingPitchContinuity } from './pitch-continuity'
@@ -107,11 +108,14 @@ const nativeDependencies: TrainingMicDependencies = {
   androidCore:
     Platform.OS === 'android'
       ? {
-          acquire: () =>
-            acquireAndroidAudioInputSession({
+          // "Hear my voice" holds the one Android capture owner; it lets go first.
+          acquire: async () => {
+            await releaseVoiceMonitorForMic()
+            return acquireAndroidAudioInputSession({
               owner: 'vocal-training',
               requestPermission: true
-            }),
+            })
+          },
           subscribeFrames: subscribeAndroidAudioInputFrames,
           subscribeState: subscribeAndroidAudioInputState,
           stats: androidAudioInputStats,
@@ -121,7 +125,11 @@ const nativeDependencies: TrainingMicDependencies = {
   iosCore:
     Platform.OS === 'ios'
       ? {
-          acquire: (preferBuiltIn, shouldContinue, preferCarPlay) => acquireIosAudioInputSession({ requestPermission: true, fallbackToBuiltIn: true, preferBuiltIn, shouldContinue, preferCarPlay }),
+          // "Hear my voice" holds the one iOS capture lease; it lets go first.
+          acquire: async (preferBuiltIn, shouldContinue, preferCarPlay) => {
+            await releaseVoiceMonitorForMic()
+            return acquireIosAudioInputSession({ requestPermission: true, fallbackToBuiltIn: true, preferBuiltIn, shouldContinue, preferCarPlay })
+          },
           subscribeFrames: subscribeIosAudioInputFrames,
           subscribeState: subscribeIosAudioInputState
         }

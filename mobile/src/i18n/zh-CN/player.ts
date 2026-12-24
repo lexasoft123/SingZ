@@ -16,6 +16,26 @@ export const player: Translation<typeof en> = {
   'phone.player.output.resetClip': "重置削波提示",
   'phone.player.output.mute': "静音或取消静音",
 
+  // ── "Hear my voice" (phone voice monitoring, ADR 0020) ──
+  'phone.player.monitor.title': "听到自己的声音",
+  'phone.player.monitor.switchA11y': "歌曲播放时听到自己的声音",
+  'phone.player.monitor.levelLabel': "人声音量",
+  'phone.player.monitor.lineOff': "唱歌时通过有线耳机听到自己的声音",
+  'phone.player.monitor.lineReady': "已开启。歌曲播放时你会听到自己的声音",
+  'phone.player.monitor.lineEngaged': "你的声音已开启，延迟约 {ms} 毫秒",
+  'phone.player.monitor.lineEngagedNoDelay': "你的声音正在耳机中播放",
+  'phone.player.monitor.lineSpeaker': "插入有线耳机即可听到自己的声音",
+  'phone.player.monitor.lineWireless': "无线耳机不可用：延迟太长",
+  'phone.player.monitor.lineCar': "车载音频不可用",
+  'phone.player.monitor.lineLatency': "此输出的延迟太长，无法听到自己的声音",
+  'phone.player.monitor.lineUnknown': "此音频输出不可用：请插入有线耳机",
+  'phone.player.monitor.lineNoInput': "此连接没有可用的麦克风",
+  'phone.player.monitor.lineLegacySong': "此歌曲不可用",
+  'phone.player.monitor.linePermission': "麦克风访问已关闭",
+  'phone.player.monitor.openSettings': "打开设置",
+  'phone.player.monitor.lineBusy': "麦克风正在使用中",
+  'phone.player.monitor.lineError': "无法启动：请关闭后重新开启",
+
   // ── "not available in native playback yet" alert ──
   'phone.player.unsupported.title': '原生播放暂不支持',
   'phone.player.unsupported.message': '在原生 DSP 控制接入之前，{operation}将保持禁用。',

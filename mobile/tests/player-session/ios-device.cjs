@@ -47,7 +47,11 @@ const { connect, sleep } = require('./cdp.cjs')
 const { hooksExpr } = require('./scenario.cjs')
 const { current: watchdog } = require('../../../tests/shared/watchdog.cjs')
 
-const BUNDLE = 'io.s-dev.singz'
+/* A driver that must not touch the installed app (voice-monitor-ios-device.cjs)
+   installs a Debug build under its own bundle id and names it here. Unset, this
+   is SingZ's own id, exactly as before. Read once at load: set the variable
+   before requiring this file. */
+const BUNDLE = process.env.IOS_BUNDLE_ID || 'io.s-dev.singz'
 
 /** devicectl only speaks JSON through a FILE — its own help says that is the
  *  one supported interface for scripts, and stdout carries progress chatter
