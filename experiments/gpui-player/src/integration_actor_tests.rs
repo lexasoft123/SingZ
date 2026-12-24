@@ -2458,9 +2458,34 @@ fn voice_actor_real_helper_runtime() {
     assert_eq!(native(&backend, VoiceCommand::BuffersBegin(1))["ok"], true);
     assert_eq!(native(&backend, VoiceCommand::BuffersAdd { uid: uid.into(), frames: 128 })["ok"], true);
     assert_eq!(native(&backend, VoiceCommand::BuffersApply)["preferences"][uid], 128);
-    let Response::Armed(arm) = voice(&backend, VoiceRequest::Arm { uid: String::new(), channel: 0 })
+    let Response::Armed(held) = voice(&backend, VoiceRequest::Arm { uid: String::new(), channel: 0 })
         else { panic!("No capture"); };
     let pid = leases(&backend).0;
+    assert_eq!(leases(&backend).1, held);
+    let closed = |backend: &Backend, what: &str| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while leases(backend).1 != 0 {
+            assert!(Instant::now() < deadline, "{what} left the microphone open");
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    // Refused before the service sees it: the strip shows off, so the held input must close.
+    let stale = backend.voice_in_epoch(backend.current_epoch() + 1, VoiceRequest::Arm { uid: String::new(), channel: 0 });
+    assert!(stale.unwrap().recv_timeout(Duration::from_secs(6)).unwrap().is_err());
+    closed(&backend, "A refused arm");
+    // Held while a song opens, then dropped because another song replaces it.
+    assert!(matches!(voice(&backend, VoiceRequest::Arm { uid: String::new(), channel: 0 }), Response::Armed(_)));
+    backend.open(a.clone()).unwrap();
+    let held = backend.voice(VoiceRequest::Arm { uid: String::new(), channel: 0 }).unwrap();
+    // Requests are answered in order, so after this probe the arm is waiting for that song.
+    leases(&backend);
+    assert!(held.try_recv().is_err(), "The arm was not held");
+    let replaced = backend.open(b.clone()).unwrap();
+    assert!(held.recv_timeout(Duration::from_secs(6)).unwrap().is_err());
+    event(&backend, |value| matches!(value, Event::Opened(e, ..) if e == replaced).then_some(()));
+    closed(&backend, "A superseded arm");
+    let Response::Armed(arm) = voice(&backend, VoiceRequest::Arm { uid: String::new(), channel: 0 })
+        else { panic!("No capture"); };
     let monitor = voice::next_generation().unwrap();
     assert_eq!(native(&backend, VoiceCommand::MonitorBegin {
         generation: monitor, uid: String::new(), channel: 0, gain_db: -12.,

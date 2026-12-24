@@ -192,6 +192,10 @@ pub(super) fn run(
                 .as_ref()
                 .is_ok_and(|request| pending_adoption.is_some_and(|pending| pending.holds(request)))
         {
+            // Whatever ends this wait, the previous input is no longer wanted.
+            if matches!(&request, Ok(Request::Voice(_, crate::voice::Request::Arm { .. }, ..))) {
+                voice_session.forget_arm();
+            }
             deferred.push_back(request.unwrap().admitted(admission.take()));
             continue;
         }
@@ -241,6 +245,7 @@ pub(super) fn run(
             }
             Ok(Request::Wake) => {}
             Ok(Request::Voice(epoch, request, reply, _lease)) => {
+                let arming = matches!(request, crate::voice::Request::Arm { .. });
                 let result = (|| {
                     ensure_project_load_current(epoch, &latest)?;
                     ensure!(!provider_inflight, "Native audio is busy");
@@ -255,6 +260,7 @@ pub(super) fn run(
                     let child = connection.as_mut().filter(|child| child.epoch == epoch).context("Voice song changed")?;
                     voice_session.request(child, &events, request)
                 })();
+                if arming && result.is_err() { voice_session.forget_arm(); }
                 if let Err(error) = &result {
                     if error.is::<take_lane::Fault>() && connection.is_some() {
                         let event = transport_failure_event(epoch,error,last_native_position(&connection));

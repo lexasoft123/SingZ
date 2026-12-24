@@ -286,6 +286,7 @@ impl Drop for Connection {
 #[derive(Default)]
 pub(super) struct Session {
     armed: Option<(String, u32)>,
+    release_forgotten: bool,
     process: Option<u64>,
     pub(super) idle_epoch: Option<u64>,
     idle_restarted: bool,
@@ -312,7 +313,22 @@ impl Session {
 
     pub(super) fn has_buffers(&self) -> bool { self.buffers.is_some() }
 
+    /// The strip shows the microphone off after any refused arm, even one
+    /// refused before the service saw it. Nothing may then stay open or reopen.
+    pub(super) fn forget_arm(&mut self) {
+        self.armed = None;
+        self.release_forgotten = true;
+    }
+
     pub(super) fn restore(&mut self, child: &mut Connection, events: &mpsc::Sender<Event>) {
+        if self.release_forgotten && !child.voice_recording() {
+            self.release_forgotten = false;
+            if child.voice_service.as_ref().and_then(Service::capture_generation).is_some()
+                && let Err(error) = child.with_voice(|service| service.disarm())
+            {
+                child.voice_notice(voice::Notice::Failed(error.to_string()));
+            }
+        }
         self.idle_epoch = child.project_dir.is_none().then_some(child.epoch);
         if self.idle_epoch.is_none() { self.idle_restarted = false; }
         if self.process == Some(child.voice_wire.epoch) { return; }
@@ -359,6 +375,7 @@ impl Session {
                 let result = child.with_voice(|service| service.arm(&uid, channel));
                 if result.is_ok() {
                     self.armed = Some((uid, channel));
+                    self.release_forgotten = false;
                     self.idle_restarted = false;
                 } else if child.voice_service.as_ref().and_then(Service::capture_generation).is_none() {
                     self.armed = None;
