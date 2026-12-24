@@ -464,3 +464,33 @@ fn converted_native_strings_stay_out_of_shipped_rust_source() {
     }
     assert!(found.is_empty(), "user-visible text is typed in Rust again:\n{}", found.join("\n"));
 }
+#[test]
+fn voice_and_buffer_keys_reach_every_locale_and_are_translated() {
+    // The lazy `voice` namespace and `settings.buffer.*` are reused unchanged from the desktop.
+    let keys = [
+        "player.voice.monitorOff", "player.voice.monitorOn", "player.voice.monitorBadge",
+        "player.voice.monitorLevel", "player.voice.monitorHint", "player.voice.announceMonitorOn",
+        "player.voice.monReasonPlatform", "player.voice.monReasonLatency", "player.voice.monReasonError",
+        "settings.buffer.label", "settings.buffer.option", "settings.buffer.pending", "settings.buffer.unsupported",
+    ];
+    for key in keys {
+        let english = lookup(Locale::En, key, &[]);
+        assert!(!english.is_empty() && english != key, "English is missing {key}");
+        for locale in Locale::ALL {
+            let text = lookup(locale, key, &[]);
+            assert!(!text.is_empty() && text != key, "{} is missing {key}", locale.as_str());
+        }
+    }
+    assert_eq!(lookup(Locale::En, "player.voice.monitorBadge", &[("ms", "12".into())]), "12 ms");
+}
+#[test]
+fn referenced_voice_keys_are_found_and_unknown_ones_are_detected() {
+    let source = r#"t("player.voice.monReasonPlatform") + tv("settings.buffer.option", &[]) + "player.voice.ghostKey.""#;
+    let keys = extraction::referenced_keys(source);
+    assert_eq!(keys, ["player.voice.monReasonPlatform", "player.voice.ghostKey", "settings.buffer.option"]);
+    let english = &dictionaries()["en"];
+    let missing: Vec<_> = keys.iter().filter(|key| !english.contains_key(key.as_str())).collect();
+    assert_eq!(missing, ["player.voice.ghostKey"], "the check must reject a key the dictionary lacks");
+    // A bare namespace prefix is not a key.
+    assert!(extraction::referenced_keys("starts_with(\"player.voice.\")").is_empty());
+}

@@ -247,6 +247,29 @@ with tempfile.TemporaryDirectory(prefix='singz-locale-ui-') as temporary:
                         assert row['actual'] >= row['needed'] - 0.5, f'Header pill narrower than its label at {narrow[0]}: {name} {row}'
                     if route == 'title':
                         assert data['titleEditor'] is not None and data['titleEditor'] >= 96, f'Title editor too small at {narrow[0]}: {name} {data["titleEditor"]}'
+                    if route == 'settings':
+                        # The monitor and buffer lines, in their longest states, fit the page in every locale.
+                        for state in ('on', 'reason'):
+                            fit = json.loads((out/stage/f'{prefix}-voice-{state}-{language}.json').read_text())
+                            left, top, right, bottom = fit['viewport']
+                            rows = {row['id']: row for row in fit['rows']}
+                            expected = {'on': {'settings-voice-monitor', 'settings-voice-gain', 'settings-voice-latency', 'settings-voice-warning-0', 'settings-voice-warning-1',
+                                               'settings-voice-warning-2', 'settings-voice-high-gain', 'settings-voice-hint', 'settings-buffer-pending', 'settings-buffer-output', 'settings-buffer-failed'},
+                                        'reason': {'settings-voice-monitor', 'settings-voice-gain', 'settings-voice-reason', 'settings-buffer-unsupported'}}[state]
+                            assert expected <= set(rows) and 'settings-buffer-size' in rows and 'settings-buffer-hint' in rows, (name, state, 'a line was not drawn', sorted(expected - set(rows)))
+                            if state == 'reason':
+                                assert not {'settings-voice-latency', 'settings-voice-hint', 'settings-voice-high-gain'} & set(rows), (name, 'stale line from the previous state')
+                            for row in rows.values():
+                                assert row['left'] >= left - 0.5 and row['right'] <= right + 0.5, f'Voice line leaves the page at {narrow[0]}: {name} {state} {row} {fit["viewport"]}'
+                                assert row['width'] > 0 and row['height'] > 0, (name, state, row)
+                                if row['id'].startswith(('settings-voice-warning', 'settings-voice-reason', 'settings-voice-high-gain', 'settings-voice-hint', 'settings-buffer-')) and row['id'] != 'settings-buffer-size':
+                                    assert row['height'] <= 16 * 7, f'Voice line wraps past seven lines at {narrow[0]}: {name} {state} {row}'
+                            label, slider, value = rows['settings-voice-gain-label'], rows['settings-voice-gain'], rows['settings-voice-gain-value']
+                            assert label['right'] <= slider['left'] + 0.5 and slider['right'] <= value['left'] + 0.5, f'Level row overlaps at {narrow[0]}: {name} {label} {slider} {value}'
+                            assert slider['width'] >= 100 - 0.5, f'Level slider squeezed to {slider["width"]} at {narrow[0]}: {name}'
+                            if state == 'on':
+                                pill, badge = rows['settings-voice-monitor'], rows['settings-voice-latency']
+                                assert badge['left'] >= pill['right'] - 0.5 or badge['top'] >= pill['bottom'] - 0.5, f'Delay pill overlaps the Speaker at {narrow[0]}: {name} {pill} {badge}'
                     # Nothing is pushed out of the window or onto its neighbour.
                     placed = sorted(pills, key=lambda row: row['left'])
                     assert placed[-1]['right'] <= narrow[0] + 0.5, f'Header pill leaves the window at {narrow[0]}: {name} {placed[-1]}'

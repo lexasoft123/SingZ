@@ -68,6 +68,8 @@ mod native_build_info;
 #[path="../build_config.rs"]
 mod build_config;
 mod audio_devices;
+mod audio_buffer;
+mod voice_monitor_ui;
 mod audio_provider_host;
 mod audio_tags;
 mod diagnostics;
@@ -360,6 +362,8 @@ mod ui_space_focus;
 mod ui_played_edge;
 #[cfg(feature = "ui-tests")]
 mod ui_settings_relaunch;
+#[cfg(feature = "ui-tests")]
+mod ui_voice_monitor;
 mod waveform;
 mod window_chrome;
 use gpui_kit::prelude::FluentBuilder;
@@ -1215,6 +1219,14 @@ impl Player {
                                 .update(cx, |s, cx| s.set_monitor_state(false, Some(error), cx)),
                         }
                     }
+                }
+                settings::SettingsEvent::Voice(tag, command) => {
+                    let tag = *tag;
+                    let result = match &this.backend {
+                        Some(backend) => backend.voice(voice::Request::Native(command.clone())).map_err(|e| e.to_string()),
+                        None => Err("Audio is not running".to_owned()),
+                    };
+                    this.settings.update(cx, |s, cx| s.voice_sent(tag, result, cx));
                 }
                 settings::SettingsEvent::Output(uid) => this.select_output(uid.clone(), cx),
                 settings::SettingsEvent::Provider(provider) => this.select_audio_provider(*provider, cx),
@@ -3804,6 +3816,8 @@ impl Player {
         if self.screen != Screen::Settings {
             self.mic_permission_requested = false;
         }
+        let settings_visible = self.screen == Screen::Settings;
+        self.settings.update(cx, |s, cx| s.set_visible(settings_visible, cx));
         // Confirmed monitoring owns its route independently of the Settings
         // preview; its persistent header Stop stays available on other screens.
         if self.notice.is_some() || self.loading {
@@ -6684,6 +6698,11 @@ fn main() {
         if let Some(directory) = std::env::var_os("SINGZ_GPUI_PLAYED_EDGE_TEST") {
             assert!(background && std::env::var("SINGZ_MUTE").as_deref() == Ok("1"));
             ui_played_edge::run(window_handle, view.clone(), directory.into(), cx);
+        }
+        #[cfg(feature = "ui-tests")]
+        if let Some(directory) = std::env::var_os("SINGZ_GPUI_VOICE_MONITOR_TEST") {
+            assert!(background && std::env::var("SINGZ_MUTE").as_deref() == Ok("1"));
+            ui_voice_monitor::run(window_handle, view.clone(), directory.into(), cx);
         }
         #[cfg(feature = "ui-tests")]
         if let Some(directory) = std::env::var_os("SINGZ_GPUI_SETTINGS_RELAUNCH_TEST") {

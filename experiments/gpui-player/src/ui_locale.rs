@@ -171,6 +171,18 @@ pub fn run(handle:AnyWindowHandle,view:Entity<Player>,out:PathBuf,cx:&mut App){l
     handle.update(cx,|_,w,cx|->anyhow::Result<()>{draw(w,cx);let header=view.read(cx).header.clone();let b=header.read(cx).rename_bounds.get().ok_or_else(||anyhow::anyhow!("Title pencil missing"))?;click(w,cx,b.center());draw(w,cx);anyhow::ensure!(header.read(cx).is_editing(),"Title editor did not open");let bounds=header.read(cx).guides.get("title-editor").ok_or_else(||anyhow::anyhow!("Title editor bounds missing"))?;let _=bounds;shot(&view,w,cx,&out,&format!("{}-title-{}",prefix,language.as_str()))?;key(w,cx,"escape");Ok(())})??;
     handle.update(cx,|_,w,cx|header(&view,w,cx,"settings"))??;wait!(p,w,app=>p.screen==Screen::Settings);
     handle.update(cx,|_,w,cx|shot(&view,w,cx,&out,&format!("{}-settings-{}",prefix,language.as_str())))??;
+    // The monitor and buffer lines in their longest states: every note on, then the longest typed reason.
+    handle.update(cx,|_,w,cx|->anyhow::Result<()>{
+     let longest=crate::voice_monitor_ui::Reason::ALL.into_iter().max_by_key(|r|r.text().chars().count()).unwrap();
+     for (kind,on,reason) in [("on",Some(true),None),("reason",None,Some(longest))] {
+      view.read(cx).settings.clone().update(cx,|s,cx|s.set_voice_fixture(on,reason,cx));
+      draw(w,cx);draw(w,cx);
+      let mut fit=view.read(cx).settings.read(cx).voice_fit();fit["state"]=kind.into();fit["longestReason"]=longest.token().into();
+      std::fs::write(out.join(format!("{prefix}-voice-{kind}-{}.json",language.as_str())),serde_json::to_vec_pretty(&fit)?)?;
+      if matches!(language.as_str(),"en"|"ru"|"de"|"ja") {w.render_to_image()?.save(out.join(format!("{prefix}-voice-{kind}-{}.png",language.as_str())))?;}
+     }
+     view.read(cx).settings.clone().update(cx,|s,cx|s.set_voice_fixture(None,None,cx));Ok(())
+    })??;
     handle.update(cx,|_,w,cx|key(w,cx,"escape"))?;wait!(p,w,app=>p.screen==Screen::Player);
     handle.update(cx,|_,w,cx|header(&view,w,cx,"catalog"))??;wait!(p,w,app=>p.screen==Screen::Library);
     handle.update(cx,|_,w,cx|shot(&view,w,cx,&out,&format!("{}-library-{}",prefix,language.as_str())))??;

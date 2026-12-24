@@ -23,6 +23,7 @@ DRIVERS = {
     'publication-live': 'test_native_audio_recovery.py',
     'monitor-publication': 'test_native_monitor_publication.py',
     'monitor': 'test_native_monitor_ui.py',
+    'voice-monitor': 'test_native_voice_monitor_ui.py',
     'training-recovery': 'test_native_training_recovery.py',
     'training-recovery-song': 'test_native_training_recovery.py',
     'training-run': 'test_native_training_run.py',

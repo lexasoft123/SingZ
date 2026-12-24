@@ -19,7 +19,7 @@ use std::{
 mod provider;
 pub use provider::{Provider,ProviderAvailability,Providers,ProviderSnapshot,windows_provider,restored_provider,validate_output_uid,scoped_output_uid,verify_provider_receipt};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Device {
     pub uid: String,
     pub label: String,
@@ -27,6 +27,10 @@ pub struct Device {
     pub outputs: usize,
     pub input_probe_busy: bool,
     pub output_probe_busy: bool,
+    /// Nominal sample rate in Hz, 0 when the host did not report one.
+    pub sample_rate: f64,
+    /// Supported buffer sizes; all zero when the host did not report a range.
+    pub buffer: crate::audio_buffer::Range,
 }
 #[derive(Clone, Debug, Default)]
 pub struct Inventory {
@@ -54,6 +58,7 @@ impl Inventory {
                 "Invalid native device"
             );
             ensure!(seen.insert(uid), "Ambiguous native device UID");
+            let frames = |name: &str| d[name].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n <= 1 << 20).unwrap_or(0);
             let channels = |name: &str| -> Result<usize> {
                 let n = d[name].as_u64().context("Invalid device channel count")?;
                 ensure!(n <= 1024, "Too many device channels");
@@ -66,6 +71,12 @@ impl Inventory {
                 outputs: channels("outputChannels")?,
                 input_probe_busy: d["inputProbeBusy"].as_bool().unwrap_or(false),
                 output_probe_busy: d["outputProbeBusy"].as_bool().unwrap_or(false),
+                sample_rate: d["sampleRate"].as_f64().filter(|n| n.is_finite() && *n > 0.).unwrap_or(0.),
+                buffer: crate::audio_buffer::Range {
+                    minimum: frames("bufferMin"),
+                    maximum: frames("bufferMax"),
+                    fundamental: frames("bufferFundamental"),
+                },
             });
         }
         Ok(Self {
@@ -405,6 +416,53 @@ pub fn save_karaoke(enabled: bool) -> Result<Value> {
 pub(crate) fn save_karaoke_at(directory: &Path, enabled: bool) -> Result<Value> {
     patch_at(directory, json!({"karaoke":enabled}))
 }
+/// The saved live-monitor level in dB (`voiceMonitorGainDb`), clamped to the slider's range.
+/// Its own key: the retired duplex monitor's `gain` is never read for the voice monitor.
+pub fn voice_monitor_gain() -> Result<f64> {
+    Ok(crate::voice_monitor_ui::clamp_gain(
+        load()?.get("voiceMonitorGainDb").and_then(Value::as_f64).unwrap_or(crate::voice_monitor_ui::GAIN_DEFAULT_DB),
+    ))
+}
+pub fn save_voice_monitor_gain(db: f64) -> Result<()> {
+    ensure!(db.is_finite(), "Invalid monitor level");
+    patch_at(&directory(), json!({"voiceMonitorGainDb": crate::voice_monitor_ui::clamp_gain(db)})).map(|_| ())
+}
+/// The saved per-device buffer sizes (`bufferFrames`), filtered by main's rules.
+pub fn buffer_preferences() -> Result<crate::audio_buffer::Preferences> {
+    Ok(crate::audio_buffer::preferences(load()?.get("bufferFrames").unwrap_or(&Value::Null)))
+}
+/// Saves `frames` for every device in `uids` and returns the whole saved map. Compare-and-swap
+/// on the file's current value, so a concurrent writer is never overwritten with a stale map.
+pub fn save_buffer_size(uids: &[String], frames: u32) -> Result<crate::audio_buffer::Preferences> {
+    save_buffer_size_at(&directory(), uids, frames)
+}
+fn save_buffer_size_at(dir: &Path, uids: &[String], frames: u32) -> Result<crate::audio_buffer::Preferences> {
+    ensure!(crate::audio_buffer::valid_size(u64::from(frames)), "Invalid buffer size");
+    ensure!(
+        uids.iter().all(|uid| !uid.is_empty() && uid.len() <= 4096 && !uid.contains('\0')),
+        "Invalid audio device"
+    );
+    for _ in 0..4 {
+        let before = load_at(dir)?.get("bufferFrames").cloned();
+        let map = crate::audio_buffer::with_size(
+            &crate::audio_buffer::preferences(before.as_ref().unwrap_or(&Value::Null)),
+            uids,
+            frames,
+        );
+        ensure!(map.len() <= 256, "Too many saved buffer sizes");
+        let mut changed = false;
+        let result = patch_at_checked(dir, json!({"bufferFrames": map}), |current| {
+            changed = current.get("bufferFrames") != before.as_ref();
+            !changed
+        });
+        match result {
+            Ok(_) => return Ok(map),
+            Err(_) if changed => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    anyhow::bail!("Audio preferences kept changing")
+}
 fn patch_at(dir: &Path, patch: Value) -> Result<Value> {
     patch_at_checked(dir, patch, |_| true)
 }
@@ -452,6 +510,56 @@ fn patch_at_checked(dir: &Path, patch: Value, accept: impl FnOnce(&Value) -> boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("singz-buffer-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_buffer_size_is_saved_per_device_and_keeps_everything_else() {
+        let dir = scratch("save");
+        fs::write(dir.join("audio.json"), br#"{"outputUid":"keep","futureKey":{"a":1},"bufferFrames":{"other":512}}"#).unwrap();
+        let map = save_buffer_size_at(&dir, &["out".into(), "in".into()], 256).unwrap();
+        assert_eq!(map, crate::audio_buffer::Preferences::from([("in".into(), 256), ("other".into(), 512), ("out".into(), 256)]));
+        let raw: Value = serde_json::from_slice(&fs::read(dir.join("audio.json")).unwrap()).unwrap();
+        assert_eq!(raw["outputUid"], "keep");
+        assert_eq!(raw["futureKey"], json!({"a": 1}));
+        assert_eq!(raw["bufferFrames"], json!({"in": 256, "other": 512, "out": 256}));
+        // The next process reads the same map back, filtered by main's rules.
+        fs::write(dir.join("audio.json"), br#"{"bufferFrames":{"good":64,"bad":100,"":128}}"#).unwrap();
+        let reread = crate::audio_buffer::preferences(&load_at(&dir).unwrap()["bufferFrames"]);
+        assert_eq!(reread, crate::audio_buffer::Preferences::from([("good".into(), 64)]));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_invalid_size_or_device_is_refused_and_the_file_is_untouched() {
+        let dir = scratch("refuse");
+        let original = br#"{"bufferFrames":{"a":128}}"#;
+        fs::write(dir.join("audio.json"), original).unwrap();
+        for frames in [0, 8, 100, 8192] {
+            assert!(save_buffer_size_at(&dir, &["a".into()], frames).is_err(), "{frames}");
+        }
+        assert!(save_buffer_size_at(&dir, &["".into()], 128).is_err());
+        assert!(save_buffer_size_at(&dir, &["a\0b".into()], 128).is_err());
+        assert!(save_buffer_size_at(&dir, &["x".repeat(4097)], 128).is_err());
+        assert_eq!(fs::read(dir.join("audio.json")).unwrap(), original);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_full_map_refuses_one_more_device() {
+        let dir = scratch("cap");
+        let full: serde_json::Map<String, Value> = (0..256).map(|n| (format!("u{n:03}"), json!(128))).collect();
+        fs::write(dir.join("audio.json"), serde_json::to_vec(&json!({"bufferFrames": full})).unwrap()).unwrap();
+        assert!(save_buffer_size_at(&dir, &["one-more".into()], 64).is_err());
+        assert!(save_buffer_size_at(&dir, &["u007".into()], 64).is_ok(), "an existing device can still change");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn preference_lease_unlocks_before_a_forked_child_drops_its_descriptor() {

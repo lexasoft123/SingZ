@@ -7,7 +7,7 @@ param(
     [ValidateSet('key','graph','drive','drive-retirement','drive-empty','adoption','provider','title','import','delete','recording',
         'recording-publication','recording-publication-helper','recording-recovery',
         'training-input-cue','training-input-completing','training-output',
-        'training-output-standalone','training-output-song','training-run')][string]$Case = 'graph'
+        'training-output-standalone','training-output-song','training-run','voice-monitor')][string]$Case = 'graph'
 )
 $ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue'
 [Console]::OutputEncoding=[Text.Encoding]::UTF8
@@ -80,6 +80,7 @@ $driverName=switch($Case){
  'training-output-standalone'{'test_native_training_recovery.py'}
  'training-output-song'{$driverExtraArguments=@('--song-backed');'test_native_training_recovery.py'}
  'training-run'{'test_native_training_run.py'}
+ 'voice-monitor'{'test_native_voice_monitor_ui.py'}
 }
 $driver=Join-Path $PSScriptRoot $driverName
 $driverOut=Join-Path $Out 'workflow'

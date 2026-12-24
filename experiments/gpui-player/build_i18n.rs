@@ -3,6 +3,31 @@ use std::{collections::BTreeMap, fs, path::Path};
 pub const LOCALES: [&str; 15] = [
     "en", "ru", "zh-CN", "hi", "ja", "ko", "th", "id", "vi", "fil", "ms", "zh-TW", "tr", "es-419", "pt-BR",
 ];
+/// One explicit list: namespaces the desktop registers lazily rather than in `base`.
+/// GPUI reuses them unchanged, in all 15 locales.
+pub const LAZY_NAMESPACES: [&str; 1] = ["voice"];
+/// Key prefixes whose every literal use in GPUI source must exist in the English dictionary.
+pub const CHECKED_KEY_PREFIXES: [&str; 2] = ["player.voice.", "settings.buffer."];
+/// Keys under a checked prefix that the given source text names, in order of appearance.
+pub fn referenced_keys(source: &str) -> Vec<String> {
+    let mut found = vec![];
+    for prefix in CHECKED_KEY_PREFIXES {
+        let mut rest = source;
+        while let Some(at) = rest.find(prefix) {
+            let tail = &rest[at..];
+            let end = tail
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '_'))
+                .unwrap_or(tail.len());
+            let key = tail[..end].trim_end_matches('.');
+            // A bare prefix is a namespace test, not a key.
+            if key.len() > prefix.len() && !found.iter().any(|k| k == key) {
+                found.push(key.to_owned());
+            }
+            rest = &tail[end.max(1)..];
+        }
+    }
+    found
+}
 struct Parser<'a> {
     text: &'a str,
     pos: usize,
@@ -286,6 +311,19 @@ pub fn extract(root: &Path) -> Result<BTreeMap<String, BTreeMap<String, String>>
                 .map_err(|error| format!("{}: {error}", path.display()))?;
             dictionary
                 .extend(parse(&text).map_err(|error| format!("{}: {error}", path.display()))?);
+        }
+        // Namespaces the Electron renderer registers lazily (typed in index.ts, not
+        // spread into `base`). Parsed after the base parts and before native.ts, so
+        // the same duplicate-key guard applies to them.
+        for namespace in LAZY_NAMESPACES {
+            let path = root.join(locale).join(format!("{namespace}.ts"));
+            let text = fs::read_to_string(&path)
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+            for (key, value) in parse(&text).map_err(|error| format!("{}: {error}", path.display()))? {
+                if dictionary.insert(key.clone(), value).is_some() {
+                    return Err(format!("{}: {key} is also defined in a shared namespace", path.display()));
+                }
+            }
         }
         // Native-only strings live outside the merge list so the Electron
         // renderer, which imports index.ts, never bundles them.
