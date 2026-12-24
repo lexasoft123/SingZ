@@ -397,6 +397,10 @@ pub fn save_karaoke(enabled: bool) -> Result<Value> {
 pub(crate) fn save_karaoke_at(directory: &Path, enabled: bool) -> Result<Value> {
     patch_at(directory, json!({"karaoke":enabled}))
 }
+pub(crate) fn save_pitch_view(height: f32, note_bars: bool) -> Result<()> {
+    patch_at(&directory(), json!({"pitchHeight": height, "pitchNoteBars": note_bars})).map(|_| ())
+}
+
 /// The saved live-monitor level in dB (`voiceMonitorGainDb`), clamped to the slider's range.
 /// Its own key: the retired duplex monitor's `gain` is never read for the voice monitor.
 pub fn voice_monitor_gain() -> Result<f64> {

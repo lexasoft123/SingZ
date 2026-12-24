@@ -896,6 +896,9 @@ pub(super) fn run(
                         voice_session.restore_buffers(&mut child, &events)?;
                         connection=Some(child);
                     }
+                    if !project.original && project.has_audio() {
+                        let _ = events.send(Event::Opening(epoch, OpenStage::ReadingStems));
+                    }
                     let value=connection.as_mut().unwrap().load_project(&project,epoch,manifest)?;
                     let value=checked_delete_recovery(&path,confirmed.as_ref(),value)?;
                     let child=connection.as_mut().unwrap();
@@ -931,6 +934,9 @@ pub(super) fn run(
                             looping: project.looping,
                         };
                         child.command(&target.command(status.duration))?;
+                    }
+                    if !project.original && project.has_audio() {
+                        let _ = events.send(Event::Opening(epoch, OpenStage::DrawingWaveforms));
                     }
                     let peaks = peaks_from(&value, true)?;
                     let status = if let Some(carry) =
@@ -995,7 +1001,13 @@ pub(super) fn run(
                         if connection.as_ref().is_some_and(Connection::voice_busy) {
                             publish_connection_failure(&mut connection,&events,Event::TransportFailed(epoch,error.clone()));
                         }
-                        let _ = events.send(Event::Error(epoch, error, Severity::Fatal));
+                        let message = e.downcast_ref::<ProjectLoadRefused>()
+                            .and_then(ProjectLoadRefused::reason_copy)
+                            .map_or_else(|| error.clone(), |reason| {
+                                crate::diagnostics::event("audio", error.clone(), crate::diagnostics::Level::Warn);
+                                reason
+                            });
+                        let _ = events.send(Event::Error(epoch, message, Severity::Fatal));
                     }
                 }
             }
@@ -1369,7 +1381,10 @@ pub(super) fn run(
                         let routed = child.output_route(&uid);
                         let status = match routed {
                             Ok(status) => status,
-                            Err(LaneReplaceFailure::Refused(error)) => bail!("{error}"),
+                            Err(LaneReplaceFailure::Refused(error)) => {
+                                crate::diagnostics::event("audio", error.clone(), crate::diagnostics::Level::Warn);
+                                bail!("{} {error}", crate::i18n::t("player.failure.routeRefused"));
+                            }
                             Err(
                                 LaneReplaceFailure::Disconnected(error)
                                 | LaneReplaceFailure::Committed(error),

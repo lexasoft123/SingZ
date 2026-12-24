@@ -424,15 +424,15 @@ impl Player {
                     .update(cx, |t, cx| t.set_duration(status.duration, cx));
                 if !added.is_empty() {
                     let names = added.join(", ");
-                    self.notice = Some(Notice::information(if status.duration > previous + 0.05 {
-                        format!(
-                            "Added {names}. The song now ends at {}:{:02}.",
-                            (status.duration / 60.) as u32,
-                            status.duration as u32 % 60
-                        )
+                    let message = if status.duration > previous + 0.05 {
+                        i18n::tv("app.tracks.addedExtends", &[
+                            ("names", names),
+                            ("end", format!("{}:{:02}", status.duration as u32 / 60, status.duration as u32 % 60)),
+                        ])
                     } else {
-                        format!("Added {names}, aligned from the start of the song.")
-                    }));
+                        i18n::tv("app.tracks.addedAligned", &[("names", names)])
+                    };
+                    self.success_toast.update(cx, |toast, cx| toast.show(message, cx));
                 }
                 self.pitch_strip.update(cx, |strip, cx| {
                     strip.update_native_timeline(project.pitch.clone(), cx)

@@ -8,6 +8,15 @@ use gpui_kit::{
 };
 use singz_uikit::{self as ui, tokens::*};
 use std::{cell::RefCell, collections::HashMap, rc::Rc, time::Instant};
+pub(crate) fn update_error(current: &Metronome, requested: &Metronome, error: String) -> String {
+    let key = if current != requested {
+        "app.native.metronomeNotApplied"
+    } else {
+        "app.native.beatNotApplied"
+    };
+    tv(key, &[("error", error)])
+}
+
 #[derive(Clone)]
 pub enum Event {
     Change(Metronome, Option<Beats>),
@@ -354,8 +363,21 @@ impl MetPopover {
         enabled: &[bool],
         cx: &mut Context<Self>,
     ) -> Div {
+        let has_grid = self.grid.is_some();
         ui::mode_group().children(labels.iter().enumerate().map(|(i, label)| {
             let id = format!("met-{key}-{i}");
+            let hint = match (key, i, has_grid) {
+                ("click" | "grid", 1, false) => Some("player.metronome.needsTempo"),
+                ("click", 1, true) => Some("player.metronome.clickTitle"),
+                ("grid", 1, true) => Some("player.metronome.gridViewOnTitle"),
+                ("accent", 0, _) => Some("player.metronome.accentOnTitle"),
+                ("accent", 1, _) => Some("player.metronome.accentOffTitle"),
+                ("count", 1, true) => Some("player.metronome.countInBarTitle"),
+                ("count", 2, true) => Some("player.metronome.countIn2BarTitle"),
+                ("count", 1, false) => Some("player.metronome.countInSecTitle"),
+                ("count", 2, false) => Some("player.metronome.countIn2SecTitle"),
+                _ => None,
+            };
             self.button(
                 &id,
                 enabled[i],
@@ -370,7 +392,7 @@ impl MetPopover {
                     ),
                     (*label).to_owned(),
                     selected == i,
-                ),
+                ).when_some(hint, |d, key| crate::a11y::hint(d, t(key))),
                 move |s, w, cx| {
                     s.finish_draft(w, cx);
                     if enabled_for(key, i, s) {
@@ -389,10 +411,17 @@ impl MetPopover {
         enabled: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let title = t(match id {
+            "met-half" => "player.metronome.halfTime",
+            "met-double" => "player.metronome.doubleTime",
+            "met-earlier" => "player.metronome.nudgeEarlierTitle",
+            "met-later" => "player.metronome.nudgeLaterTitle",
+            _ => "player.metronome.rotateAccentTitle",
+        });
         self.button(
             id,
             enabled,
-            ui::metronome_chip(id, label, enabled),
+            crate::a11y::hint(ui::metronome_chip(id, label, enabled).aria_label(title.clone()), title),
             move |s, w, cx| {
                 s.finish_draft(w, cx);
                 if let Some(g) = &s.grid {
@@ -590,6 +619,21 @@ impl Render for MetPopover {
                 } else {
                     tv("player.metronome.newerLabel", &[("ver", ver.clone())])
                 };
+                let version_hint = if g.source != "auto" {
+                    t("player.metronome.handTunedTitle")
+                } else if g.det_version.unwrap_or(0.) < version() {
+                    tv("player.metronome.staleTitle", &[
+                        ("saved", g.det_version.map_or("?".into(), |n| n.to_string())),
+                        ("current", version().to_string()),
+                    ])
+                } else if g.det_version == Some(version()) {
+                    t("player.metronome.currentTitle")
+                } else {
+                    tv("player.metronome.newerTitle", &[
+                        ("saved", ver.clone()),
+                        ("current", version().to_string()),
+                    ])
+                };
                 let color = if g.source != "auto" || g.det_version.unwrap_or(0.) > version() {
                     0x7adc96
                 } else if g.det_version.unwrap_or(0.) < version() {
@@ -599,13 +643,14 @@ impl Render for MetPopover {
                 };
                 d.child(
                     ui::transport_setting_row(t("player.metronome.gridData"))
-                        .child(div().text_size(px(12.)).text_color(rgb(color)).child(text))
+                        .child(crate::a11y::hint(crate::a11y::text_region("met-grid-version", text.clone()).text_size(px(12.)).text_color(rgb(color)).child(text), version_hint))
                         .when_some(g.user_bars.as_ref().filter(|v| !v.is_empty()), |d, b| {
-                            d.child(div().text_size(px(12.)).text_color(rgb(0x7adc96)).child(tn(
-                                "player.metronome.userBars",
-                                b.len() as f64,
-                                &[],
-                            )))
+                            let label = tn("player.metronome.userBars", b.len() as f64, &[]);
+                            d.child(crate::a11y::hint(
+                                crate::a11y::text_region("met-user-bars", label.clone())
+                                    .text_size(px(12.)).text_color(rgb(0x7adc96)).child(label),
+                                t("player.metronome.userBarsTitle"),
+                            ))
                         }),
                 )
             })
@@ -632,11 +677,11 @@ impl Render for MetPopover {
             )
             .child(
                 ui::transport_setting_row(t("player.metronome.tempo"))
-                    .child(ui::metronome_bpm_input(&self.input))
+                    .child(crate::a11y::hint(div().id("met-tempo-field").child(ui::metronome_bpm_input(&self.input)), t("player.metronome.tempoTitle")))
                     .child(self.button(
                         "met-tap",
                         true,
-                        ui::small_ghost_pill("met-tap", t("player.metronome.tap")),
+                        crate::a11y::hint(ui::small_ghost_pill("met-tap", t("player.metronome.tap")), t("player.metronome.tapTitle")),
                         |s, w, cx| s.tap(w, cx),
                         cx,
                     ))
@@ -676,7 +721,14 @@ impl Render for MetPopover {
                         d.child(self.button(
                             "met-redetect",
                             true,
-                            ui::small_ghost_pill("met-redetect", t("player.metronome.redetect")),
+                            crate::a11y::hint(
+                                ui::small_ghost_pill("met-redetect", t("player.metronome.redetect")),
+                                t(if self.grid.as_ref().and_then(|g| g.user_bars.as_ref()).is_some_and(|bars| !bars.is_empty()) {
+                                    "player.metronome.redetectKeepBarsTitle"
+                                } else {
+                                    "player.metronome.redetectTitle"
+                                }),
+                            ),
                             |s, w, cx| {
                                 if s.can_detect {
                                     s.finish_draft(w, cx);

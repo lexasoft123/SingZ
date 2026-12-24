@@ -10,6 +10,25 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::{cell::{Cell, RefCell}, rc::Rc};
+const DEFAULT_PITCH_HEIGHT: f32 = 172.;
+const PITCH_TOOLBAR_HEIGHT: f32 = 34.;
+
+fn pitch_height(height: f32) -> f32 {
+    if height.is_finite() { height.round().clamp(120., 420.) } else { DEFAULT_PITCH_HEIGHT }
+}
+
+#[derive(Clone, Copy)]
+struct Resize {
+    start_y: Pixels,
+    start_height: f32,
+}
+
+impl Resize {
+    fn height_at(self, y: Pixels) -> f32 {
+        pitch_height(self.start_height + f32::from(self.start_y - y))
+    }
+}
+
 pub enum PitchEvent {
     ToggleMic,
     Viewport(crate::timeline_viewport::Input),
@@ -58,6 +77,11 @@ pub struct PitchStrip {
     data: Option<Arc<crate::project_pitch::Pitch>>,
     beat_tempo: Option<f64>,
     beat_progress: Option<f32>,
+    melody_progress: Option<f32>,
+    settings_owns_mic: bool,
+    height: f32,
+    resize: Option<Resize>,
+    preference_write: Option<async_channel::Receiver<()>>,
     rate: f32,
     transpose: i32,
     position: f64,
@@ -68,6 +92,10 @@ pub struct PitchStrip {
 }
 impl PitchStrip {
     pub fn new(position: f64, _: &mut Context<Self>) -> Self {
+        let prefs = (!cfg!(test) && !crate::integration::fixture_mode())
+            .then(crate::audio_devices::load)
+            .and_then(Result::ok)
+            .unwrap_or_default();
         Self {
             timeline_bounds: Default::default(),
             #[cfg(feature = "ui-tests")]
@@ -79,10 +107,15 @@ impl PitchStrip {
             data: None,
             beat_tempo: None,
             beat_progress: None,
+            melody_progress: None,
+            settings_owns_mic: false,
+            height: prefs["pitchHeight"].as_f64().map_or(DEFAULT_PITCH_HEIGHT, |n| pitch_height(n as f32)),
+            resize: None,
+            preference_write: None,
             rate: 1.,
             transpose: 0,
             position,
-            note_bars: true,
+            note_bars: prefs["pitchNoteBars"].as_bool().unwrap_or(true),
             fit: true,
             view_start: 0.,
             view_end: 1.,
@@ -90,8 +123,44 @@ impl PitchStrip {
     }
     #[cfg(feature="ui-tests")]
     pub fn timeline_bounds(&self) -> Option<Bounds<Pixels>> { self.timeline_bounds.get() }
-    pub fn set_beat_progress(&mut self, progress: Option<f32>, cx: &mut Context<Self>) {
-        if self.beat_progress != progress {self.beat_progress = progress;cx.notify();}
+    pub fn set_analysis(&mut self, melody: Option<f32>, beat: Option<f32>, settings_owns_mic: bool, cx: &mut Context<Self>) {
+        if (self.melody_progress, self.beat_progress, self.settings_owns_mic) != (melody, beat, settings_owns_mic) {
+            self.melody_progress = melody;
+            self.beat_progress = beat;
+            self.settings_owns_mic = settings_owns_mic;
+            cx.notify();
+        }
+    }
+
+    fn finish_resize(&mut self, y: Option<Pixels>, cx: &mut Context<Self>) {
+        if let Some(resize) = self.resize.take() {
+            if let Some(y) = y {
+                self.height = resize.height_at(y);
+            }
+            if self.height != resize.start_height {
+                self.save_view_preferences(cx);
+            }
+            cx.notify();
+        }
+    }
+
+    fn save_view_preferences(&mut self, cx: &mut Context<Self>) {
+        if cfg!(test) || crate::integration::fixture_mode() {
+            return;
+        }
+        let (finished, pending) = async_channel::bounded(1);
+        let previous = self.preference_write.replace(pending);
+        let (height, note_bars) = (self.height, self.note_bars);
+        cx.background_executor().spawn(async move {
+            if let Some(previous) = previous {
+                let _ = previous.recv().await;
+            }
+            if let Err(error) = crate::audio_devices::save_pitch_view(height, note_bars) {
+                crate::diagnostics::event("pitch", error.to_string(), crate::diagnostics::Level::Warn);
+            }
+            // Dropping the sender also releases a later write if this task unwinds.
+            let _ = finished.try_send(());
+        }).detach();
     }
     pub fn set_microphone(
         &mut self,
@@ -228,21 +297,41 @@ impl PitchStrip {
 }
 impl Render for PitchStrip {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let note = zoom_chip("pitch-note-bars", crate::i18n::t("player.pitch.noteBars"), self.note_bars).on_click(cx.listener(
-            |this, _, _, cx| {
+        use crate::i18n::{t, tv};
+        let melody_ready = self.melody_progress.is_none()
+            && (self.data.as_ref().is_some_and(|d| !d.f0.is_empty()) || crate::integration::fixture_mode());
+        let note = crate::a11y::hint(
+            zoom_chip("pitch-note-bars", t("player.pitch.noteBars"), self.note_bars),
+            t("player.pitch.noteBarsTitle"),
+        ).when(!melody_ready, |d| d.opacity(0.45).cursor_default()
+            .a11y_synthetic_children(|b| b.parent_node().set_disabled()))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            if melody_ready {
                 this.note_bars = !this.note_bars;
+                this.save_view_preferences(cx);
                 cx.notify();
-            },
-        ));
-        let fit = zoom_chip("pitch-fit", crate::i18n::t("player.pitch.fit"), self.fit)
+            }
+        }));
+        let fit = crate::a11y::hint(
+            zoom_chip("pitch-fit", t("player.pitch.fit"), self.fit),
+            t("player.pitch.fitTitle"),
+        )
             .whitespace_nowrap()
             .on_click(cx.listener(|this, _, _, cx| {
                 this.fit = !this.fit;
                 cx.notify();
             }));
         let native = self.data.is_some() && !crate::integration::fixture_mode();
-        let mic_label = if !native {
-            crate::i18n::t("settings.mic.unavailable")
+        let mic_unavailable = if self.settings_owns_mic {
+            Some(t("player.pitch.micUnavailableSettings"))
+        } else if !native {
+            Some(t("settings.mic.unavailable"))
+        } else {
+            None
+        };
+        let mic_enabled = mic_unavailable.is_none() && self.microphone.phase != crate::microphone::Phase::Starting;
+        let mic_label = if let Some(label) = &mic_unavailable {
+            label.clone()
         } else {
             match self.microphone.phase {
                 crate::microphone::Phase::Live => crate::i18n::t("player.pitch.micOn"),
@@ -253,8 +342,12 @@ impl Render for PitchStrip {
                 crate::microphone::Phase::Off => crate::i18n::t("player.pitch.micMatch"),
             }
         };
-        let microphone = small_ghost_pill("pitch-microphone-unavailable", "")
-            .aria_label(mic_label.clone())
+        let microphone = crate::a11y::hint(
+            small_ghost_pill("pitch-microphone-unavailable", ""),
+            mic_unavailable.clone().unwrap_or_else(|| t("player.pitch.micHint")),
+        )
+            .aria_label(mic_unavailable.unwrap_or_else(|| t("player.pitch.micAriaLabel")))
+            .when(!mic_enabled, |d| d.a11y_synthetic_children(|b| b.parent_node().set_disabled()))
             .flex_shrink_1()
             .min_w_0()
             .h(px(24.))
@@ -277,11 +370,9 @@ impl Render for PitchStrip {
                         .text_color(rgb(0x58d68a))
                 },
             )
-            .when(native, |button| button.cursor_pointer())
-            .on_click(cx.listener(|this, _, _, cx| {
-                if this.data.is_some()
-                    && this.microphone.phase != crate::microphone::Phase::Starting
-                {
+            .when(mic_enabled, |button| button.cursor_pointer())
+            .on_click(cx.listener(move |_, _, _, cx| {
+                if mic_enabled {
                     cx.emit(PitchEvent::ToggleMic);
                 }
             }))
@@ -322,7 +413,14 @@ impl Render for PitchStrip {
                 .inset_0(),
             )
         };
+        let progress = self.melody_progress.map(|p| ("player.pitch.readingMelody", p))
+            .or_else(|| self.beat_progress
+                .filter(|_| beat_progress_visible(self.data.as_deref()))
+                .map(|p| ("player.pitch.findingBeat", p)))
+            .map(|(key, p)| (tv(key, &[("percent", (p * 100.).round().to_string())]), p));
+        let owner = cx.weak_entity();
         scene(
+            self.height,
             self.data.clone(),
             self.trail.clone(),
             self.rate,
@@ -358,7 +456,7 @@ impl Render for PitchStrip {
             }
         }))
         .child(hud(
-            self.beat_progress.filter(|_| beat_progress_visible(self.data.as_deref())),
+            progress,
             note,
             fit,
             microphone,
@@ -367,6 +465,46 @@ impl Render for PitchStrip {
             } else {
                 None
             },
+        ))
+        .child(crate::a11y::hint(
+            div().id("pitch-resize").absolute().top_0().left_0().right_0().h(px(7.))
+                .role(gpui_kit::accesskit::Role::Splitter)
+                .cursor(CursorStyle::ResizeUpDown)
+                .hover(|d| d.border_t_1().border_color(rgba(LINE_STRONG)))
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    this.resize = Some(Resize { start_y: event.position.y, start_height: this.height });
+                    cx.stop_propagation();
+                }))
+                .child(canvas(|b, _, _| b, move |_, _, window, _| {
+                    let moving = owner.clone();
+                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                        if phase != DispatchPhase::Capture { return; }
+                        let _ = moving.update(cx, |this, cx| {
+                            let Some(resize) = this.resize else { return };
+                            if event.pressed_button == Some(MouseButton::Left) {
+                                let height = resize.height_at(event.position.y);
+                                if this.height != height {
+                                    this.height = height;
+                                    cx.notify();
+                                }
+                            } else {
+                                this.finish_resize(None, cx);
+                            }
+                            cx.stop_propagation();
+                        });
+                    });
+                    let ending = owner.clone();
+                    window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                        if phase != DispatchPhase::Capture || event.button != MouseButton::Left { return; }
+                        let _ = ending.update(cx, |this, cx| {
+                            if this.resize.is_some() {
+                                this.finish_resize(Some(event.position.y), cx);
+                                cx.stop_propagation();
+                            }
+                        });
+                    });
+                }).absolute().inset_0()),
+            t("player.pitch.resizeTitle"),
         ))
     }
 }
@@ -385,6 +523,7 @@ fn normalized_view(start: f64, end: f64) -> (f64, f64) {
 }
 
 fn scene(
+    height: f32,
     data: Option<Arc<crate::project_pitch::Pitch>>,
     trail: Rc<RefCell<Vec<TrailPoint>>>,
     rate: f32,
@@ -401,6 +540,7 @@ fn scene(
     let key = data
         .as_ref()
         .map_or("G#m".to_owned(), |d| d.key_label(transpose));
+    let original_key = data.as_ref().map(|d| d.key_label(0)).filter(|key| transpose != 0 && key != "—");
     let tempo = beat_tempo
         .map(|b| format!("{:.0}", b * rate as f64))
         .unwrap_or_else(|| {
@@ -428,7 +568,7 @@ fn scene(
     div()
         .relative()
         .flex_none()
-        .h(px(206.))
+        .h(px(height + PITCH_TOOLBAR_HEIGHT))
         .w_full()
         .border_t_1()
         .border_color(rgba(LINE))
@@ -478,14 +618,19 @@ fn scene(
                 .flex()
                 .flex_col()
                 .justify_between()
-                .child(info_row(crate::i18n::t("player.pitch.keyLabel").to_uppercase(), key, true, window))
+                .child(info_row(crate::i18n::t("player.pitch.keyLabel").to_uppercase(), key, true, window)
+                    .when_some(original_key, |row, key| row.child(
+                        div().text_size(px(9.)).text_color(rgb(FAINT)).child(
+                            crate::i18n::tv("player.pitch.fromKey", &[("key", key)])
+                        )
+                    )))
                 .child(info_row(crate::i18n::t("player.pitch.tempoLabel").to_uppercase(), tempo, false, window))
                 .child(info_row(crate::i18n::t("player.pitch.rangeLabel").to_uppercase(), range, false, window))
                 .child(info_row(crate::i18n::t("player.pitch.lengthLabel").to_uppercase(), length, false, window)),
         )
 }
 fn hud(
-    beat_progress: Option<f32>,
+    progress: Option<(String, f32)>,
     note_button: Stateful<Div>,
     fit_button: Stateful<Div>,
     microphone: Stateful<Div>,
@@ -501,7 +646,7 @@ fn hud(
         .items_center()
         .gap(px(10.))
         // A dedicated toolbar stays clear of the key readout and piano roll.
-        .when_some(beat_progress, |hud,p|hud.child(singz_uikit::analysis_progress_note(format!("finding the beat… {}%",(p*100.).round() as u32),p)))
+        .when_some(progress, |hud, (label, p)| hud.child(singz_uikit::analysis_progress_note(label, p)))
         .child(note_button.flex_none().w(px(80.)).whitespace_nowrap())
         .child(fit_button.flex_none())
         .when_some(score, |hud, score| {
@@ -1158,8 +1303,58 @@ fn paint_native_notes(
 }
 #[cfg(test)]
 mod tests {
-    use super::beat_progress_visible;
+    use super::{DEFAULT_PITCH_HEIGHT, Resize, beat_progress_visible, pitch_height, px};
+
+    #[test]
+    fn pitch_resize_follows_the_original_pointer_and_clamps_to_the_supported_range() {
+        let drag = Resize { start_y: px(520.), start_height: DEFAULT_PITCH_HEIGHT };
+        assert_eq!(drag.height_at(px(480.)), 212.);
+        assert_eq!(drag.height_at(px(540.)), 152.);
+        assert_eq!(drag.height_at(px(600.)), 120.);
+        assert_eq!(drag.height_at(px(100.)), 420.);
+        assert_eq!(drag.height_at(px(520.)), DEFAULT_PITCH_HEIGHT);
+        assert_eq!(pitch_height(f32::NAN), DEFAULT_PITCH_HEIGHT);
+    }
+
     use crate::project_pitch::{Pitch, note_name};
+    #[test]
+    fn pitch_handle_shows_the_hint_and_resizes_through_pointer_capture() {
+        use super::{PitchStrip, px};
+        use gpui_kit::{Modifiers, MouseButton, TestAppContext, point};
+        use std::time::Duration;
+
+        let mut app = TestAppContext::single();
+        app.update(|cx| {
+            gpui_kit::init(cx);
+            singz_uikit::init(cx);
+        });
+        let (strip, cx) = app.add_window_view(|_, cx| PitchStrip::new(0., cx));
+        let draw = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+                window.painted_quads().len()
+            })
+        };
+        draw(cx);
+        let home = point(px(150.), px(4.));
+        cx.simulate_mouse_move(home, None, Modifiers::default());
+        let before_tooltip = draw(cx);
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert!(draw(cx) > before_tooltip, "Native tooltip did not paint after hovering the resize handle");
+
+        cx.simulate_mouse_down(home, MouseButton::Left, Modifiers::default());
+        let away = point(px(150.), px(84.));
+        cx.simulate_mouse_move(away, MouseButton::Left, Modifiers::default());
+        draw(cx);
+        cx.simulate_mouse_up(away, MouseButton::Left, Modifiers::default());
+        cx.update(|_, cx| {
+            let strip = strip.read(cx);
+            assert_eq!(strip.height, 120.);
+            assert!(strip.resize.is_none());
+        });
+    }
+
     #[test]
     fn keyboard_octave_and_fixture_labels_are_plain_note_labels() {
         // The roll caches these by MIDI number rather than building a string

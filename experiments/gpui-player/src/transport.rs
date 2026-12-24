@@ -61,6 +61,8 @@ impl EventEmitter<TransportEvent> for Transport {}
 pub struct Transport {
     pub guides: singz_uikit::GuideAnchors,
     pub met_enabled: bool,
+    has_selection: bool,
+    starting: bool,
     carry_enabled: bool,
     carry_ducking: bool,
     duration: f64,
@@ -160,6 +162,8 @@ impl Transport {
         Self {
             guides: Default::default(),
             met_enabled: false,
+            has_selection: false,
+            starting: false,
             carry_enabled: false,
             carry_ducking: false,
             duration: 192.,
@@ -252,12 +256,18 @@ impl Transport {
         self.focus_control_element(id,element,true,cx)
     }
     fn focus_control_element(&self,id:&'static str,element:Stateful<Div>,menu:bool,cx:&mut Context<Self>)->Stateful<Div>{
+        let restart = if self.has_selection { "player.transport.backToSelection" } else { "player.transport.backToStart" };
+        let looping = if self.has_selection { "player.transport.loopSelection" } else { "player.transport.loopSong" };
+        let play = if self.starting { "app.load.startingPlayback" } else if self.playing { "player.transport.pause" } else { "player.transport.play" };
         let element = match id {
-            "transport-restart" => element.aria_label(crate::i18n::t("player.transport.backToStart")),
-            "transport-play" => element.aria_label(crate::i18n::t(if self.playing {"player.transport.pause"} else {"player.transport.play"})),
-            "transport-loop" => element.aria_label(crate::i18n::t("player.transport.loopSong")),
+            "transport-restart" => crate::a11y::hint(element.aria_label(crate::i18n::t(restart)), crate::i18n::t(restart)),
+            "transport-play" => crate::a11y::hint(element.aria_label(crate::i18n::t(play)), crate::i18n::t(play))
+                .when(self.starting, |d| d.a11y_synthetic_children(|b| b.parent_node().set_busy())),
+            "transport-loop" => crate::a11y::hint(element.aria_label(crate::i18n::t(looping)), crate::i18n::t(looping)),
             "transport-met" => element.aria_label(crate::i18n::t("player.transport.metronomeTitle")),
-            "transport-carry" => element.aria_label(crate::i18n::t("player.transport.carryLine")),
+            "transport-carry" => crate::a11y::hint(element.aria_label(crate::i18n::t("player.transport.carryLine")), crate::i18n::t("player.transport.carryLineTitle")),
+            "transport-stem-files" => crate::a11y::hint(element, crate::i18n::t("player.transport.stemFilesTitle")),
+            "transport-split" if self.split && self.can_backing => crate::a11y::hint(element, crate::i18n::t("player.split.backingHint")),
             "transport-transpose-down" | "transport-transpose-up" => element.aria_label(format!("{} {}",crate::i18n::t("player.transport.transposeTitle"),if id.ends_with("down") {"−"} else {"+"})),
             "transport-transpose-reset" => crate::a11y::ButtonSurface::a11y_button(element, crate::i18n::t("player.transport.resetTranspose")),
             "transport-tempo-down" | "transport-tempo-up" => element.aria_label(format!("{} {}",crate::i18n::t("player.transport.speedTitle"),if id.ends_with("down") {"−"} else {"+"})),
@@ -265,7 +275,7 @@ impl Transport {
             "transport-bpm-down" | "transport-bpm-up" => element.aria_label(format!("{} {}",crate::i18n::t("player.bpm.setTitle"),if id.ends_with("down") {"−1"} else {"+1"})),
             "transport-output" => element.aria_label(crate::i18n::tv("player.transport.volumeAt",&[("db",song_gain_label(self.volume))])).aria_expanded(self.output_open),
             "split-cancel" => element.aria_label(crate::i18n::t("player.transport.cancelSplit")),
-            "transport-karaoke" => element.aria_label(crate::i18n::t("player.transport.karaoke"))
+            "transport-karaoke" => crate::a11y::hint(element.aria_label(crate::i18n::t("player.transport.karaoke")), crate::i18n::t("player.transport.karaokeTitle"))
                 .aria_toggled(if self.karaoke { gpui_kit::accesskit::Toggled::True } else { gpui_kit::accesskit::Toggled::False }),
             _ => element,
         };
@@ -518,6 +528,7 @@ impl Transport {
                 }))
         } else {
             disabled_bpm_field("transport-bpm")
+                .when(self.bpm.is_none(), |d| crate::a11y::hint(d, crate::i18n::t("player.bpm.detectHint")))
         };
         self.probe("transport-bpm", d)
     }
@@ -635,6 +646,14 @@ impl Transport {
             cx.notify();
         }
     }
+    pub fn set_play_context(&mut self, has_selection: bool, starting: bool, cx: &mut Context<Self>) {
+        if (self.has_selection, self.starting) != (has_selection, starting) {
+            self.has_selection = has_selection;
+            self.starting = starting;
+            cx.notify();
+        }
+    }
+
     pub fn set_tempo(&mut self, tempo: f32, cx: &mut Context<Self>) {
         if self.tempo != tempo {
             self.tempo = tempo;
@@ -1030,6 +1049,9 @@ impl Render for Transport {
                                     .when(self.split,|d|d
                                         .child(self.probe("split-vocals",self.split_control("split-vocals",singz_uikit::split_action("split-vocals",crate::i18n::t("player.split.separateBacking"),self.can_backing),cx)))
                                         .child(self.probe("split-stems",self.split_control("split-stems",singz_uikit::split_action("split-stems",crate::i18n::t("player.split.resplitStems"),self.can_resplit),cx))))
+                                    .when(self.split && !self.can_backing && !self.can_resplit, |d| d.child(
+                                        div().text_size(px(13.)).text_color(rgb(DIM)).child(crate::i18n::t("player.split.alreadySeparated"))
+                                    ))
                                     .when(!self.split,|d|d
                                         .child(div().text_size(px(13.)).line_height(px(19.5)).text_color(rgb(DIM)).mb(px(14.)).child(crate::i18n::t("player.split.explain")))
                                         .child(div().text_size(px(12.)).line_height(px(18.)).text_color(rgb(DIM)).mt(px(8.)).mb(px(16.)).child(crate::i18n::t("player.split.hint")))

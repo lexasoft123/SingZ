@@ -77,7 +77,7 @@ impl Player {
             Ok(())=>self.region.pending=Some((self.native_epoch,serial,target)),
             Err(error)=>{
                 self.region.requested=None;self.region.save_requested=false;self.region.play_requested=false;
-                self.notice=Some(Notice::error(format!("Could not apply playback region: {error:#}")));
+                self.notice = Some(Notice::error(region_error(format!("{error:#}"))));
             }
         }
         cx.notify();
@@ -95,7 +95,7 @@ impl Player {
                 // A newer pointer target supersedes an older clean refusal.
                 if self.region.requested==Some(target) {
                     self.region.requested=None;self.region.save_requested=false;
-                    self.notice=Some(Notice::error(format!("Could not apply playback region: {error}")));
+                    self.notice = Some(Notice::error(region_error(error)));
                 }
             }
         }
@@ -111,4 +111,8 @@ impl Player {
         if !self.region_busy(){return false;}
         self.region.save_requested=true;true
     }
+}
+
+fn region_error(error: String) -> String {
+    i18n::tv("app.native.loopNotApplied", &[("error", error)])
 }

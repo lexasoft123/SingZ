@@ -1711,7 +1711,8 @@ fn execute_with_engine(
             copy(&path, &dir.join(&song), serial, id)?;
             progress(&crate::i18n::t("library.progress.decodingAudio"), 20.);
             let rendered = dir.join("input44k.wav");
-            render(&dir.join(&song), &rendered, serial, id)?;
+            render(&dir.join(&song), &rendered, serial, id)
+                .with_context(|| crate::i18n::t("app.load.decodeFailed"))?;
             fs::remove_file(rendered)?;
             let raw = json!({"version":2,"name":path.file_stem().and_then(|s|s.to_str()).unwrap_or("Song"),"sourceFileName":path.file_name().and_then(|s|s.to_str()).unwrap_or("Song"),"songFile":song,"settings":{}});
             fs::write(dir.join("project.json"), serde_json::to_vec_pretty(&raw)?)?;
@@ -1815,10 +1816,11 @@ fn execute_with_engine(
                     .as_str()
                     .context("This project has no original song to re-split")?;
                 let input = dir.join("input44k.wav");
-                let source = dir.join(song).canonicalize()?;
+                let reread_failed = || crate::i18n::t("app.split.rereadFailed");
+                let source = dir.join(song).canonicalize().with_context(reread_failed)?;
                 ensure!(source.starts_with(&dir), "Song leaves its project");
                 let inference_input = if engine.needs_pcm() {
-                    render(&source, &input, serial, id)?;
+                    render(&source, &input, serial, id).with_context(reread_failed)?;
                     &input
                 } else {
                     &source

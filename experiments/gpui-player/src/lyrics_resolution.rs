@@ -64,7 +64,7 @@ fn fresh(previous:Option<&Value>,source:&str,lines:Vec<Line>)->Value{
 }
 fn proposal(raw:Value,write:bool,cached:bool,check:Option<Check>,warnings:Vec<String>)->std::result::Result<Proposal,Failure>{
     let document=crate::project_lyrics::from_value(&raw).map_err(failed)?;
-    if document.is_none_or(|d|d.lines.is_empty()){return Err(failed("No words detected. Try a different lyrics version or write your own."));}
+    if document.is_none_or(|d|d.lines.is_empty()){return Err(failed(crate::i18n::t("lyrics.state.noWordsDetected")));}
     if serde_json::to_vec(&raw).map_err(failed)?.len()>8*1024*1024{return Err(failed("Lyrics file is too large"));}
     Ok(Proposal{raw,write,cached,check,warnings})
 }

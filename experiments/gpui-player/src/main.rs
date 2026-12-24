@@ -632,6 +632,7 @@ struct Player {
     native_glows: Rc<RefCell<project_lyrics::GlowCache>>,
     project: Option<integration::Project>,
     loading: bool,
+    open_stage: Option<(u64, integration::OpenStage)>,
     duration: f64,
     screen: Screen,
     #[cfg(feature = "ui-tests")]
@@ -739,6 +740,7 @@ struct Player {
     lyric_countdown_clock: Rc<RefCell<lyrics_countdown::PulseClock>>,
     lyric_extent: Rc<Cell<f32>>,
     lyric_ai_note_top:Rc<Cell<f32>>,
+    lyric_jump_hover: bool,
     lyric_view_height: Rc<Cell<f32>>,
     lyric_horizontal: Rc<Cell<bool>>,
     lyric_scroll_geometry: Rc<Cell<lyric_scroll_geometry::Geometry>>,
@@ -1556,6 +1558,7 @@ impl Player {
             training_stopped: 0,
             project: None,
             loading: false,
+            open_stage: None,
             duration: DURATION,
             screen: if gated_env!("SINGZ_GPUI_PROFILE").is_some() {
                 Screen::Player
@@ -1704,6 +1707,7 @@ impl Player {
             lyric_countdown_clock: Rc::new(RefCell::new(lyrics_countdown::PulseClock::default())),
             lyric_extent: Rc::new(Cell::new(1280.)),
             lyric_ai_note_top:Rc::new(Cell::new(-1.)),
+            lyric_jump_hover: false,
             lyric_view_height: Rc::new(Cell::new(0.)),
             lyric_horizontal: Rc::new(Cell::new(false)),
             lyric_scroll_geometry: Rc::new(Cell::new(Default::default())),
@@ -3100,6 +3104,10 @@ impl Player {
                 },
                 integration::Event::CarryPrefsSaved(epoch,_,error)=>if epoch==self.native_epoch{if let Some(error)=error{self.notice=Some(Notice::error(error));cx.notify();}},
                 integration::Event::LanesReplaced(epoch,serial,result)=>self.replaced_custom_lanes(epoch,serial,result,cx),
+                integration::Event::Opening(epoch, stage) if epoch == self.native_epoch && self.loading => {
+                    self.open_stage = Some((epoch, stage));
+                    cx.notify();
+                }
                 integration::Event::Opened(epoch, project, status, peaks)
                     if epoch == self.native_epoch =>
                 {
@@ -3215,6 +3223,7 @@ impl Player {
                     self.karaoke = false;
                     self.lyric_document = project.lyrics.clone().unwrap_or_default();
                     self.lyric_ai_note_top.set(-1.);
+                    self.lyric_jump_hover = false;
                     self.native_glows.borrow_mut().clear();
                     *self.layout_cache.borrow_mut() = None;
                     self.shape_cache.borrow_mut().clear();
@@ -3254,6 +3263,9 @@ impl Player {
                         pitch.set_native(project.pitch.clone(), cx);
                         pitch.set_effects(status.rate, status.transpose, cx);
                     });
+                    if !project.track_warnings.is_empty() {
+                        self.success_toast.update(cx, |toast, cx| toast.show(project.track_warnings.join("\n"), cx));
+                    }
                     self.project = Some(project);
                     self.opened_carry(&status,cx);
                     self.sidebar_context(cx);
@@ -3271,7 +3283,11 @@ impl Player {
                     self.lane_entered=self.project.as_ref().unwrap().lane_specs.iter().map(|lane|(lane.id.clone(),self.started)).collect();
                     let mute_karaoke_guide=resume.as_ref().is_none_or(|handoff|handoff.mode.is_some());
                     if let Some(resume) = resume {
+                        let backing_ready = self.source_working && resume.mode == Some(source_jobs::Mode::Vocals);
                         self.resume_project_audio(resume, cx);
+                        if backing_ready {
+                            self.success_toast.update(cx, |toast, cx| toast.show(i18n::t("app.split.backingReady"), cx));
+                        }
                     }
                     // Fresh loads/splits enter Karaoke. Same-song rename/import/
                     // deletion recovery keeps its restored mixer, including a
@@ -3310,7 +3326,9 @@ impl Player {
                             self.beats = beat;
                             self.paint_beats = self.beats.as_ref().map(|g| Rc::new(g.clone()));
                         }
-                        Err(e) if latest => self.notice = Some(Notice::error(e)),
+                        Err(error) if latest => self.notice = Some(Notice::error(
+                            metronome::update_error(&self.metronome, &met, error),
+                        )),
                         _ => {}
                     }
                     // Older successes are still the engine's accepted state. Only
@@ -3550,7 +3568,7 @@ impl Player {
                     if self.source_split_handoff.as_ref().is_some_and(|handoff| handoff.epoch == epoch && !handoff.cancelling) {
                         diagnostics::event("audio", error.clone(), diagnostics::Level::Error);
                         self.cancel_source(cx);
-                        self.notice = Some(Notice::error(error));
+                        self.notice = Some(Notice::error(i18n::t("app.split.loadStemsFailed")));
                         cx.notify();
                         continue;
                     }
@@ -4352,7 +4370,7 @@ impl Player {
                         grid.user_bars = self.beats.as_ref().and_then(|g|g.user_bars.clone());
                         grid = grid.apply_user_bars();
                         self.apply_beat_grid(grid, !explicit, cx);
-                    } else if explicit {self.notice = Some(Notice::information("No steady beat found in the drums."));}
+                    } else if explicit {self.notice = Some(Notice::information(i18n::t("app.beat.notFound")));}
                 }
             }
         }
@@ -4390,7 +4408,10 @@ impl Player {
                     self.metronome_flight.metronome_requested = Some((serial, met, beats));
                     self.restore_metronome_widget(cx);
                 }
-                Err(e) => {self.notice = Some(Notice::error(e.to_string()));self.restore_metronome_widget(cx);}
+                Err(error) => {
+                    self.notice = Some(Notice::error(metronome::update_error(&self.metronome, &met, error.to_string())));
+                    self.restore_metronome_widget(cx);
+                }
             }
         } else {
             self.metronome = met;
@@ -4773,8 +4794,23 @@ impl Player {
         let owner = cx.entity().downgrade();
         let layout = self.lyric_hits.clone();
         let hits = layout.clone();
+        let hover_hits = hits.clone();
         div()
             .id("lyrics-body")
+            .when(self.lyric_jump_hover, |d| a11y::hint(d, i18n::t("lyrics.panel.lines.jumpHere")))
+            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                let over_line = hover_hits.borrow().iter().any(|(_, bounds)| bounds.contains(&event.position));
+                if this.lyric_jump_hover != over_line {
+                    this.lyric_jump_hover = over_line;
+                    cx.notify();
+                }
+            }))
+            .on_hover(cx.listener(|this, inside: &bool, _, cx| {
+                if !inside && this.lyric_jump_hover {
+                    this.lyric_jump_hover = false;
+                    cx.notify();
+                }
+            }))
             .relative()
             .flex_1()
             .min_h_0()
@@ -5222,9 +5258,19 @@ impl Player {
                 .bottom(px(if horizontal { 10. } else { 0. })),
             )
             .when(show_ai_note&&self.lyric_ai_note_top.get()>=0.,|body|body.child(
-                singz_uikit::lyrics_sidebar_note().absolute().left(px(6.)).right(px(16.))
+                lyrics_sidebar::whisper_note()
+                    .absolute().left(px(6.)).right(px(16.))
                     .top(px(self.lyric_ai_note_top.get()-self.lyric_scroll.get()))
-                    .child(singz_uikit::lyrics_sidebar_note_link("lyrics-ai-fix").on_mouse_down(MouseButton::Left,|_,_,cx|cx.stop_propagation())
+                    .child(a11y::button(singz_uikit::lyrics_sidebar_link("lyrics-ai-fix", i18n::t("lyrics.panel.whisperNote.fix"), true),
+                        i18n::t("lyrics.panel.whisperNote.fix"))
+                        .focusable().tab_index(0)
+                        .on_mouse_down(MouseButton::Left,|_,_,cx|cx.stop_propagation())
+                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
+                            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                this.open_lyrics_editor(w, cx);
+                                cx.stop_propagation();
+                            }
+                        }))
                         .on_click(cx.listener(|this,_,w,cx|this.open_lyrics_editor(w,cx))))
             ))
             .child(
@@ -5266,6 +5312,7 @@ impl Player {
         let editing=lane_spec.is_some_and(|s|self.track_rename.as_ref().is_some_and(|(epoch,id)|*epoch==self.native_epoch&&*id==s.id));
         let label=self.lane_label(i);
         let lane_name=label.to_string();
+        let your_turn = lane_spec.is_some_and(|lane| self.lane_is_ducked(&lane.id));
         let grid = self.paint_beats.clone().filter(|_| self.metronome.grid);
         let beat_cache = self.beat_cache.clone();
         let position = self.display_position();
@@ -5325,12 +5372,19 @@ impl Player {
                                         vec![glow(color, 0.7, 10.)]
                                     }),
                             )
-                            .when(editing,|row|row.child(singz_uikit::track_name_input(&self.track_name_input,color).accessibility_id("track-name").aria_label(i18n::t("player.lane.renameTitle"))))
+                            .when(editing,|row|row.child(singz_uikit::track_name_input(&self.track_name_input,color).accessibility_id("track-name").aria_label(i18n::tv("player.lane.nameOf", &[("track", lane_name.clone())]))))
                             .when(!editing,|row|row.child(
                                 singz_uikit::track_name_label(("lane-name",i),label,if fade>0.5{TEXT}else{FAINT})
                                     .when(custom,|d|d.cursor_text().on_click(cx.listener(move|this,event:&ClickEvent,w,cx|{
                                         if event.click_count()==2{this.begin_track_name(i,w,cx);}
                                     }))),
+                            ))
+                            .when(your_turn && !editing, |row| row.child(
+                                a11y::text_region(("lane-your-turn", i), i18n::t("player.lane.yourTurn"))
+                                    .ml(px(8.)).px(px(8.)).py(px(2.)).rounded_full()
+                                    .text_size(px(10.)).font_family(singz_uikit::tokens::DISPLAY_700)
+                                    .text_color(rgb(0x12100d)).bg(rgb(color)).whitespace_nowrap()
+                                    .child(i18n::t("player.lane.yourTurn"))
                             ))
                             .when(custom&&!editing,|row|row
                                 .child(self.track_probe(format!("edit-{i}"),singz_uikit::track_action(("lane-edit",i),"✎",false)
@@ -5391,6 +5445,7 @@ impl Player {
             .child(
                 div()
                     .id(("wave", i))
+                    .when(your_turn, |wave| wave.opacity(0.35))
                     .on_scroll(cx.listener(|this,event:&ScrollEvent,window,cx| {if let Some(bounds)=this.region.bounds.get(){this.timeline_scroll(event,bounds,window,cx);}}))
                     .on_pinch(cx.listener(|this,event:&PinchEvent,_,cx| {if let Some(bounds)=this.region.bounds.get(){this.timeline_pinch(event,bounds,cx);}}))
                     .flex_1()
@@ -5669,7 +5724,9 @@ impl Render for Player {
         self.restart_cycle.observe_component(transport_mounted);
         self.restart_cycle.observe(self.region_target().selection,self.playing);
         let transport_rate = self.requested_rate();
-        let region_looping=self.region_target().looping;
+        let region = self.region_target();
+        let region_looping = region.looping;
+        let starting = self.transport_flight.native_play.payload() == Some(&true) && !self.playing;
         let output_mounted=(self.screen==Screen::Player
             ||(matches!(self.screen,Screen::Settings|Screen::Log|Screen::Models)&&self.previous_screen==Screen::Player))
             &&(!self.loading||self.source_pending.is_some()||self.audio_recovery.is_some());
@@ -5682,6 +5739,7 @@ impl Render for Player {
                 region_looping,
                 cx,
             );
+            transport.set_play_context(region.selection.is_some(), starting, cx);
             transport.set_karaoke(self.karaoke, cx);
             transport.set_tempo(transport_rate.0, cx);
         });
@@ -5888,9 +5946,9 @@ impl Render for Player {
             self.lyrics_editor.update(cx,|s,cx|s.context_playback(self.playhead.position() as f64,self.duration as f64,self.playing,if self.backend.is_some()&&!self.transport_flight.counting_in&&self.playhead.pending_seek().is_none()&&self.capture_file.is_none(){self.playhead.anchor().map(|(p,t)|(p as f64,t))}else{None},self.native_rate as f64,self.playhead.loop_range().map(|(s,e)|(s as f64,e as f64)),cx));
         }
         self.pitch_strip.update(cx, |s, cx| {
-            s.set_beat_tempo(self.beats.as_ref().map(|g| g.bpm), cx)
+            s.set_beat_tempo(self.beats.as_ref().map(|g| g.bpm), cx);
+            s.set_analysis(self.analysis_progress, self.beat_job.map(|_| self.beat_progress), self.screen == Screen::Settings, cx);
         });
-        self.pitch_strip.update(cx, |s,cx|s.set_beat_progress(self.beat_job.map(|_|self.beat_progress),cx));
         self.transport.update(cx, |t, cx| {
             let enabled = self.metronome.click || self.metronome.grid;
             if t.met_enabled != enabled {
@@ -5934,7 +5992,7 @@ impl Render for Player {
                         .child(div().relative().flex_1().min_h_0().overflow_hidden().pl(px(10.)).pr(px(22.)).pt(px(4.)).pb(px(10.)).flex().flex_col()
                             .child(div().h(px(30.)).flex_shrink_0().flex()
                                 .child(div().w(px(timeline_host::LANE_CONTROLS_WIDTH)).pl(px(14.)).flex().gap(px(5.)).items_center()
-                                    .child(singz_uikit::song_button_with_focus(self.track_probe("add".into(),a11y::button(singz_uikit::ruler_button("add-track",i18n::t("player.stack.addTrack"),false,false),i18n::t("player.stack.addTrack"))),self.track_header_focus[0].clone(),true,{
+                                    .child(singz_uikit::song_button_with_focus(self.track_probe("add".into(),a11y::hint(a11y::button(singz_uikit::ruler_button("add-track",i18n::t("player.stack.addTrack"),false,false),i18n::t("player.stack.addTrack")), i18n::t("player.stack.addTrackTitle"))),self.track_header_focus[0].clone(),true,{
                                         let entity=cx.entity().downgrade();
                                         move|w,cx| {let _=entity.update(cx,|this,cx| {
                                             // Source Add blurs before invoking its chooser.
@@ -5943,7 +6001,8 @@ impl Render for Player {
                                     }))
                                     .children(["M","S","↓"].into_iter().enumerate().map(|(i,label)| {
                                         let disabled=match i {0=>!self.muted.iter().any(|value|*value),1=>!self.solo.iter().any(|value|*value),_=>self.backend.is_some()&&!self.audio_available()};
-                                        let button=self.track_probe(if i==2{"export".into()}else{format!("all-track-{i}")},a11y::button(singz_uikit::ruler_button(("all-track",i),label,true,disabled),i18n::t(["player.stack.unmuteAll","player.stack.unsoloAll","player.stack.export"][i])));
+                                        let button=self.track_probe(if i==2{"export".into()}else{format!("all-track-{i}")},a11y::button(singz_uikit::ruler_button(("all-track",i),label,true,disabled),i18n::t(["player.stack.unmuteAll","player.stack.unsoloAll","player.stack.exportTitle"][i]))
+                                            .when(i==2, |d| a11y::hint(d, i18n::t("player.stack.exportTitle"))));
                                         if i<2 {
                                             let entity=cx.entity().downgrade();
                                             singz_uikit::song_button_with_focus(button,self.track_reset_focus[i].clone(),!disabled,move|_,cx| {
@@ -5987,7 +6046,7 @@ impl Render for Player {
                     .when(self.karaoke,|row|row.child(div().w(px(360.)).flex_shrink_0().border_l_1().border_color(rgba(0xfff0d614)).bg(rgba(0x1b181466)).flex().flex_col()
                         .child(div().h(px(53.)).flex_shrink_0().when(true,|d|self.quick_start.read(cx).anchors.track_box(d,"lyrics",[0.,0.,0.,1.])).px(px(18.)).pt(px(14.)).pb(px(12.)).flex().items_center().justify_between().border_b_1().border_color(rgba(0xfff0d614))
                             .child(singz_uikit::tracked_text(i18n::t("lyrics.panel.title"),"SingZ Display 800",15.,0.3,TEXT))
-                            .child(pill("guide",i18n::t("lyrics.panel.guide.label"),!self.muted[0]).h(px(26.)).rounded(px(7.)).px(px(10.)).text_size(px(11.)).shadow(vec![]).bg(if self.muted[0]{rgba(0)}else{rgba(0xffa02821)}).border_color(if self.muted[0]{rgba(0xfff0d614)}else{rgba(0xffa0288c)}).on_click(cx.listener(|this,_,_,cx| { if (this.tracks_flight.tracks_pending.is_some()||this.carry_flight.carry.is_some())||this.tracks_audio_failed{return;}this.muted[0]=!this.muted[0];this.sync_lane(0,cx);cx.notify(); }))))
+                            .child(a11y::hint(pill("guide",i18n::t("lyrics.panel.guide.label"),!self.muted[0]), i18n::t(if self.muted[0] {"lyrics.panel.guide.titleOff"} else {"lyrics.panel.guide.titleOn"})).h(px(26.)).rounded(px(7.)).px(px(10.)).text_size(px(11.)).shadow(vec![]).bg(if self.muted[0]{rgba(0)}else{rgba(0xffa02821)}).border_color(if self.muted[0]{rgba(0xfff0d614)}else{rgba(0xffa0288c)}).on_click(cx.listener(|this,_,_,cx| { if (this.tracks_flight.tracks_pending.is_some()||this.carry_flight.carry.is_some())||this.tracks_audio_failed{return;}this.muted[0]=!this.muted[0];this.sync_lane(0,cx);cx.notify(); }))))
                         .when(self.backend.is_none(),|sidebar|sidebar.child(div().h(px(59.)).flex_shrink_0().px(px(18.)).py(px(9.)).border_b_1().border_color(rgba(0xfff0d614)).flex().flex_col().gap(px(4.))
                             .child(div().flex().items_center().gap(px(8.)).child(singz_uikit::source_badge(if self.project.is_none(){"Edited"}else{match self.lyric_document.source.as_str(){"lrclib"=>"Synced","whisper"=>"AI transcribed",_=>"Edited"}},true)).child(div().flex_1().text_size(px(11.5)).text_color(rgb(DIM)).child(if self.project.is_none(){"Demo lyrics".to_owned()}else if self.lyric_document.credit.is_empty(){"Saved lyrics".to_owned()}else{self.lyric_document.credit.clone()})).child(singz_uikit::lyrics_action("lyric-check",i18n::t("lyrics.panel.checkAlign.label"))))
                             .child(div().flex().gap(px(8.)).children([i18n::t("lyrics.panel.precise.label"),i18n::t("lyrics.panel.edit.label"),i18n::t("lyrics.panel.change.label")].into_iter().enumerate().map(|(i,label)| {
@@ -6280,11 +6339,15 @@ impl Render for Player {
             root.child(ui_text_phase::overlay())
         });
         let root = root.when(self.loading && !self.source_split_loading(), |root| {
+            let key = self.open_stage
+                .filter(|(epoch, _)| *epoch == self.native_epoch)
+                .map_or("app.load.opening", |(_, stage)| stage.label());
+            let text = i18n::t(key);
             root.child(
-                singz_uikit::modal_scrim().id("loading-scrim").a11y_dialog("Opening project…").child(
+                singz_uikit::modal_scrim().id("loading-scrim").a11y_dialog(text.clone()).child(
                     singz_uikit::modal_card()
                         .w(px(360.))
-                        .child("Opening project…"),
+                        .child(text),
                 ),
             )
         });

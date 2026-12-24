@@ -27,6 +27,14 @@ pub fn expose_id(mut element: Stateful<Div>) -> Stateful<Div> {
     element
 }
 
+/// A localized hover tip with the same description available to assistive technology.
+pub fn hint(element: Stateful<Div>, text: impl Into<SharedString>) -> Stateful<Div> {
+    let text = text.into();
+    element.aria_description(text.clone()).tooltip(move |window, cx| {
+        gpui_kit::component::tooltip::Tooltip::new(text.clone()).build(window, cx)
+    })
+}
+
 /// A control a keyboard user reaches: button role, a localized name, and its id.
 pub trait ButtonSurface: Sized {
     fn a11y_button(self, name: impl Into<SharedString>) -> Self;
