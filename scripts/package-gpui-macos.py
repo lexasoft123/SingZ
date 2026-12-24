@@ -338,7 +338,7 @@ def sign_bundle(bundle: Path, dependencies: list[dict], identity: str, run=comma
     for relative in sorted(paths, key=stage):
         path = bundle / relative
         suffix = ids.get(path.name)
-        sign(path, BUNDLE_ID + '.' + suffix if suffix else None, suffix == 'input')
+        sign(path, BUNDLE_ID + '.' + suffix if suffix else None, suffix in ('input', 'audio'))
     sign(bundle, entitlement=True)
     run(['/usr/bin/codesign', '--verify', '--deep', '--strict', str(bundle)])
 

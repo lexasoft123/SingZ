@@ -92,6 +92,10 @@ pub(super) fn run(
     let mut deferred = std::collections::VecDeque::<Request>::new();
     let mut ready = std::collections::VecDeque::<Request>::new();
     while alive.load(Ordering::Acquire) {
+        if expire_voice_quarantine(&mut connection,&events,&latest) {
+            active_training=None;training_intent.store(0,Ordering::Release);
+            *telemetry.lock().unwrap_or_else(|e|e.into_inner())=None;
+        }
         let current_epoch = latest.load(Ordering::Acquire);
         if pending_adoption.is_some_and(|pending| pending.epoch() != current_epoch) {
             reject_deferred(
@@ -109,7 +113,8 @@ pub(super) fn run(
             recovery_inflight = None;
         }
         let idle_helper=connection.as_ref().is_some_and(|c|c.project_dir.is_none())
-            && active_training.is_none() && training_intent.load(Ordering::Acquire)==0 && !monitor_lease;
+            && active_training.is_none() && training_intent.load(Ordering::Acquire)==0 && !monitor_lease
+            && connection.as_ref().is_none_or(|c|!c.voice.active());
         let logical_owner=connection.is_some() && !idle_helper;
         owner_busy.store(logical_owner || pending_recovery.is_some() || monitor_lease || active_training.is_some(),Ordering::Release);
         provider_state.publish(&events,latest.load(Ordering::Acquire),logical_owner || pending_recovery.is_some(),
@@ -127,7 +132,7 @@ pub(super) fn run(
         }
         let request = if let Some(request) = ready.pop_front() {
             Ok(request)
-        } else if connection.as_ref().is_none_or(|c|c.project_dir.is_none()) && active_training.is_none() {
+        } else if connection.as_ref().is_none_or(|c|c.project_dir.is_none()&&!c.voice.active()) && active_training.is_none() {
             #[cfg(test)]
             jobs.hooks.idle_recv.store(true, Ordering::Release);
             let received = requests
@@ -256,6 +261,10 @@ pub(super) fn run(
                 let _ = jobs.send(jobs::Job::Forward(request, _provider_work.take()));
             }
             #[cfg(test)]
+            Ok(Request::ProbeVoiceLeases(reply)) => {
+                let _=reply.send(connection.as_ref().map(|c|(c.helper.id().unwrap(),c.voice.capture_generation,c.voice.monitor_generation,c.voice.take_generation.is_some())));
+            }
+            #[cfg(test)]
             Ok(Request::ActorBarrier(ack)) => {
                 let _ = ack.send(());
             }
@@ -328,7 +337,7 @@ pub(super) fn run(
                 if let Err(error) = &result && !refused {
                     retire_failed_connection(&mut connection,error);
                     *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                    let _ = events.send(Event::TransportFailed(epoch, format!("{error:#}")));
+                    publish_connection_failure(&mut connection,&events,Event::TransportFailed(epoch, format!("{error:#}")));
                 }
                 if let Ok(Some(status))=&result {
                     active_training = Some((epoch, generation));
@@ -370,7 +379,7 @@ pub(super) fn run(
                 if let Err(error) = &result {
                     retire_failed_connection(&mut connection,error);
                     *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                    let _ = events.send(Event::TransportFailed(epoch, format!("{error:#}")));
+                    publish_connection_failure(&mut connection,&events,Event::TransportFailed(epoch, format!("{error:#}")));
                 }
                 *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 let _ = events.send(Event::Training(
@@ -401,10 +410,10 @@ pub(super) fn run(
                 }
                 if result.is_err() {
                     monitor_lease = false;
-                    // Never leave an uncertain live output behind a failed handoff.
-                    // Connection Drop kills/waits before the failure is published.
-                    drop(connection.take());
-                    let _ = events.send(Event::TransportFailed(
+                    // Refuse uncertain song ownership while preserving independent voice.
+                    // An idle helper is reaped before publishing the failure.
+                    discard_connection(&mut connection,ConnectionEnd::CommandFailure);
+                    publish_connection_failure(&mut connection,&events,Event::TransportFailed(
                         epoch,
                         "Native playback handoff failed; retry the output route in Settings".into(),
                     ));
@@ -426,11 +435,11 @@ pub(super) fn run(
                         // Fault only this backend's child, and reap/publish before
                         // a queued command can misclassify its resulting broken pipe.
                         let _ = child.helper.kill();
-                        drop(connection.take());
+                        discard_connection(&mut connection,ConnectionEnd::HelperExit);
                         *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         training_intent.store(0, Ordering::Release);
                         active_training = None;
-                        let _ = events.send(Event::TransportFailed(epoch, crate::i18n::t("player.failure.providerFailure")));
+                        publish_connection_failure(&mut connection,&events,Event::TransportFailed(epoch, crate::i18n::t("player.failure.providerFailure")));
                     }
                 }
             }
@@ -509,10 +518,10 @@ pub(super) fn run(
                         let _ = events.send(Event::Rate(epoch, serial, Err(error)));
                     }
                     Err(RateFailure::Transport(error)) => {
-                        drop(connection.take());
+                        discard_connection(&mut connection,ConnectionEnd::CommandFailure);
                         let _ = jobs.send(jobs::Job::Stop(epoch));
                         *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                        let _ = events.send(Event::RateTransportFailed(epoch, serial, error));
+                        publish_connection_failure(&mut connection,&events,Event::RateTransportFailed(epoch, serial, error));
                     }
                 }
             }
@@ -572,16 +581,16 @@ pub(super) fn run(
                         let _ = events.send(Event::Carry(epoch, serial, Err(error)));
                     }
                     Err(LaneReplaceFailure::Disconnected(error)) => {
-                        drop(connection.take());
+                        discard_connection(&mut connection,ConnectionEnd::CommandFailure);
                         let _ = jobs.send(jobs::Job::Stop(epoch));
                         *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                        let _ = events.send(Event::CarryTransportFailed(epoch, serial, error));
+                        publish_connection_failure(&mut connection,&events,Event::CarryTransportFailed(epoch, serial, error));
                     }
                     Err(LaneReplaceFailure::Committed(error)) => {
-                        drop(connection.take());
+                        discard_connection(&mut connection,ConnectionEnd::CommandFailure);
                         let _ = jobs.send(jobs::Job::Stop(epoch));
                         *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                        let _ = events.send(Event::CarryCommittedFailed(
+                        publish_connection_failure(&mut connection,&events,Event::CarryCommittedFailed(
                             epoch,
                             serial,
                             plan.desired,
@@ -630,7 +639,7 @@ pub(super) fn run(
                 if result.is_err() && !monitor_lease && !refused {
                     retire_failed_connection(&mut connection,result.as_ref().unwrap_err());
                     *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                    let _ = events.send(Event::TransportFailed(
+                    publish_connection_failure(&mut connection,&events,Event::TransportFailed(
                         epoch,
                         "Native metronome update failed; retry the output route in Settings".into(),
                     ));
@@ -710,7 +719,7 @@ pub(super) fn run(
                         *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         if alive.load(Ordering::Acquire) && epoch == latest.load(Ordering::Acquire)
                         {
-                            let _ = events.send(failure);
+                            publish_connection_failure(&mut connection,&events,failure);
                         }
                     }
                 }
@@ -732,11 +741,11 @@ pub(super) fn run(
                             Some((epoch, status));
                     }
                     Err(error) => {
-                        drop(connection.take());
+                        discard_connection(&mut connection,ConnectionEnd::CommandFailure);
                         *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         training_intent.store(0, Ordering::Release);
                         active_training = None;
-                        let _ = events.send(Event::TransportFailed(
+                        publish_connection_failure(&mut connection,&events,Event::TransportFailed(
                             epoch,
                             format!("Native source restoration failed: {error:#}"),
                         ));
@@ -765,9 +774,9 @@ pub(super) fn run(
                         let _ = events.send(Event::Region(epoch, serial, Err(error)));
                     }
                     Err(RateFailure::Transport(error)) => {
-                        drop(connection.take());
+                        discard_connection(&mut connection,ConnectionEnd::CommandFailure);
                         *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                        let _ = events.send(Event::TransportFailed(epoch, error));
+                        publish_connection_failure(&mut connection,&events,Event::TransportFailed(epoch, error));
                     }
                 }
             }
@@ -798,7 +807,7 @@ pub(super) fn run(
                             *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
                             training_intent.store(0, Ordering::Release);
                             active_training = None;
-                            let _ = events.send(failure);
+                            publish_connection_failure(&mut connection,&events,failure);
                         }
                     }
                 }
@@ -940,9 +949,12 @@ pub(super) fn run(
                         }
                         if e.is::<ProjectLoadRefused>() {
                             if let Some(child)=connection.as_mut() {
-                                if child.unload_project(epoch).is_err(){drop(connection.take());}
+                                if let Err(error)=child.unload_project(epoch){retire_failed_connection(&mut connection,&error);}
                             }
                         }else {retire_failed_connection(&mut connection,&e);}
+                        if connection.as_ref().is_some_and(|c|c.voice.active()) {
+                            publish_connection_failure(&mut connection,&events,Event::TransportFailed(epoch,error.clone()));
+                        }
                         let _ = events.send(Event::Error(epoch, error, Severity::Fatal));
                     }
                 }
@@ -1116,15 +1128,14 @@ pub(super) fn run(
                         let _ = jobs.send(jobs::Job::Restart(refused_analysis, epoch));
                     }
                     Err(LaneReplaceFailure::Disconnected(error)) => {
-                        drop(connection.take());
+                        discard_connection(&mut connection,ConnectionEnd::CommandFailure);
                         *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                        let _ = events.send(Event::LanesTransportFailed(epoch, serial, error));
+                        publish_connection_failure(&mut connection,&events,Event::LanesTransportFailed(epoch, serial, error));
                     }
                     Err(LaneReplaceFailure::Committed(error)) => {
-                        drop(connection.take());
+                        discard_connection(&mut connection,ConnectionEnd::CommandFailure);
                         *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                        let _ = events
-                            .send(Event::LanesCommittedFailed(epoch, serial, candidate, error));
+                        publish_connection_failure(&mut connection,&events,Event::LanesCommittedFailed(epoch, serial, candidate, error));
                     }
                 }
                 if pending_adoption == Some(PendingAdoption::Lanes(epoch, serial)) {
@@ -1157,7 +1168,7 @@ pub(super) fn run(
                         child.epoch = epoch;
                     }
                 } else if let Some(child)=connection.as_mut() {
-                    if let Err(error)=child.unload_project(epoch){retire_failed_connection(&mut connection,&error);}
+                    if let Err(error)=child.unload_project(epoch){retire_failed_project_connection(&mut connection,&error,epoch,&events);}
                 }
                 let _ =
                     copy_handoff.compare_exchange(epoch, 0, Ordering::AcqRel, Ordering::Acquire);
@@ -1179,7 +1190,7 @@ pub(super) fn run(
                 if !adopt_current(epoch, None, &latest, &alive) {
                     continue;
                 }
-                if let Some(child)=connection.as_mut(){if let Err(error)=child.unload_project(epoch){retire_failed_connection(&mut connection,&error);}}
+                if let Some(child)=connection.as_mut(){if let Err(error)=child.unload_project(epoch){retire_failed_project_connection(&mut connection,&error,epoch,&events);}}
                 *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 let _ = jobs.send(jobs::Job::Rename(
                     epoch,
@@ -1204,7 +1215,7 @@ pub(super) fn run(
                             "Project changed before deletion could start"
                         );
                         active_training = None;
-                        if let Some(child)=connection.as_mut(){if let Err(error)=child.unload_project(epoch){retire_failed_connection(&mut connection,&error);}}
+                        if let Some(child)=connection.as_mut(){if let Err(error)=child.unload_project(epoch){retire_failed_project_connection(&mut connection,&error,epoch,&events);}}
                         copy_handoff.store(0, Ordering::Release);
                         *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     } else {
@@ -1235,6 +1246,12 @@ pub(super) fn run(
                 ));
             }
             Ok(Request::Provider(serial, revision, epoch, renderer, provider)) => {
+                if connection.as_ref().is_some_and(|c|c.voice.active()) {
+                    provider_state.snapshot.revision+=1;
+                    let mut refused=provider_state.snapshot.clone();refused.request=serial;
+                    refused.can_change=false;refused.error=provider_control::require_voice_idle(true).err().map(|e|e.to_string());
+                    let _=events.send(Event::Provider(refused));continue;
+                }
                 // Keep admission reserved across the complete jobs round trip;
                 // new owners must never see a new provider with the old UID.
                 if provider_inflight || provider_state.reserved.load(Ordering::Acquire) {
@@ -1250,7 +1267,7 @@ pub(super) fn run(
                 // Provider factories are process-fixed. Reap an idle helper
                 // only for an explicitly admitted provider-change request.
                 if idle_helper && revision==provider_state.snapshot.revision && epoch==latest.load(Ordering::Acquire) {
-                    retire_connection(&mut connection);
+                    if let Ok(Some(child))=take_connection(&mut connection,ConnectionEnd::ProviderChange){child.retire();}
                 }
                 let state = provider_state.clone();
                 {
@@ -1324,9 +1341,9 @@ pub(super) fn run(
                                 LaneReplaceFailure::Disconnected(error)
                                 | LaneReplaceFailure::Committed(error),
                             ) => {
-                                drop(connection.take());
+                                discard_connection(&mut connection,ConnectionEnd::CommandFailure);
                                 *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                                let _ = events.send(Event::TransportFailed(epoch, error.clone()));
+                                publish_connection_failure(&mut connection,&events,Event::TransportFailed(epoch, error.clone()));
                                 bail!("{error}");
                             }
                         };
@@ -1428,14 +1445,14 @@ pub(super) fn run(
                                 LaneReplaceFailure::Disconnected(error)
                                 | LaneReplaceFailure::Committed(error),
                             ) => {
-                                drop(connection.take());
+                                discard_connection(&mut connection,ConnectionEnd::CommandFailure);
                                 *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
                                 bail!("{error}");
                             }
                         };
                         (status, None, None)
                     } else {
-                        let existing=connection.take();
+                        let existing=take_connection(&mut connection,ConnectionEnd::RecoveryTransfer)?;
                         *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         active_training = None;
                         training_intent.store(0, Ordering::Release);
@@ -1478,7 +1495,7 @@ pub(super) fn run(
                     && connection.is_none()
                     && epoch == latest.load(Ordering::Acquire)
                 {
-                    let _ = events.send(Event::TransportFailed(
+                    publish_connection_failure(&mut connection,&events,Event::TransportFailed(
                         epoch,
                         "Native output is unavailable".into(),
                     ));
@@ -1548,10 +1565,15 @@ pub(super) fn run(
                                     &events,
                                 );
                             }
-                            drop(connection.take());
+                            discard_connection(&mut connection,ConnectionEnd::CommandFailure);
                             *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
                             let error = format!("Recovered playback lane IDs differed from the loaded project (expected {}, received {})", expected_lane_ids.len(), recovered.status.lane_ids.len());
                             let _ = events.send(Event::OutputRecovered(epoch, serial, uid, Err(error)));
+                            continue;
+                        }
+                        if connection.as_ref().is_some_and(|c|c.voice.active()) {
+                            child.retire();
+                            let _=events.send(Event::OutputRecovered(epoch,serial,uid,Err(provider_control::VoiceActive.to_string())));
                             continue;
                         }
                         connection = Some(child);
@@ -1572,7 +1594,7 @@ pub(super) fn run(
                                 &events,
                             );
                         }
-                        drop(connection.take());
+                        discard_connection(&mut connection,ConnectionEnd::CommandFailure);
                         *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         let _ = events.send(Event::OutputRecovered(epoch, serial, uid, Err(error)));
                     }
@@ -1608,7 +1630,7 @@ pub(super) fn run(
                         // transport failure for either adopted epoch.
                         if alive.load(Ordering::Acquire) && epoch == latest.load(Ordering::Acquire)
                         {
-                            let _ = events.send(failure);
+                            publish_connection_failure(&mut connection,&events,failure);
                         }
                     }
                 }

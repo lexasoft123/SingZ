@@ -54,24 +54,49 @@ fn fixture_connection_mode(backend: &Backend, log: Option<&Path>, mode: &str) ->
         .unwrap()
         .0;
     }
-    let script = r#"import sys,json,time
+    let script = r#"import sys,json,time,os,struct
 v={"loadId":1,"protocol":1,"provider":"coreaudio","backendProvider":"fake","fixture":True,"ok":True,"state":3,"duration":600,"position":2,"playing":False,"graphGeneration":1,"laneSetRevision":1,"carryRevision":1,"transportGeneration":1,"transportCommandsQueued":0,"transportCommandsApplied":0,"cueGeneration":0,"cueStartHostNs":"0","cueEndHostNs":"0","cueNowHostNs":"0","cueActive":False,"cueOutputLatencyMs":0,"cueNotes":[]}
 v['provider']=sys.argv[1]
 mode=sys.argv[3] if len(sys.argv)>3 else ''
 if mode=='retained-training':v.update(state=0,duration=0,position=0,trainingOnly=True,cueGeneration=1)
+if mode.startswith('voice'):
+ v.update(voice=1,voiceActive=True,captureArmed=True,monitorActive=True,takeActive=mode in ('voice-take','voice-timeout-take'),captureGeneration=17,monitorGeneration=29,takeId='old-song',takeDirectory='/old-song')
 for line in sys.stdin:
  c=line.strip()
  if len(sys.argv)>2 and sys.argv[2]!='-':
   with open(sys.argv[2],"a") as log:print(c,file=log,flush=True)
  if c=='quit':sys.exit(0)
  if mode=='unload-disconnect' and c.startswith('project-unload '):sys.exit(0)
+ if mode.startswith('voice-eof-'):
+  trigger={'rate':'rate ','region':'region ','lanes':'lanes-begin ','output':'output ','restore':'seek ','recovery':'output '}[mode.removeprefix('voice-eof-')]
+  if c.startswith(trigger):sys.exit(0)
+ if mode=='voice-broken-pipe' and c=='test-close-input':
+  os.close(0);print(json.dumps(v),flush=True)
+  while True:time.sleep(.01)
+ if mode.startswith('voice-timeout') and c.startswith('region '):
+  if mode=='voice-timeout-take':
+   with open(sys.argv[2]+'.wav','wb') as f:f.write(struct.pack('<4sI4s4sIHHIIHH4sI',b'RIFF',36,b'WAVE',b'fmt ',16,1,1,48000,96000,2,16,b'data',0)+bytes(2048))
+  with open(sys.argv[2]+'.blocked','w') as f:f.write(c)
+  while not os.path.exists(sys.argv[2]+'.release'):time.sleep(.002)
+  print(json.dumps(dict(v,loadId=0,position=77)),flush=True)
+  print(json.dumps(dict(v,position=99)),flush=True);continue
  if mode=='stall-status' and c=='status':time.sleep(.1)
- if not mode or mode=='stall-status':
+ if not mode or mode in ('stall-status','voice-timeout'):
   if c in ('play','pause'):
    v['playing']=c=='play';v['transportCommandsQueued']+=1;v['transportCommandsApplied']=v['transportCommandsQueued']
   if c.startswith('seek '):v['position']=float(c.split()[1]);v['seekCount']=v.get('seekCount',0)+1
+ if mode.startswith('voice') and c.startswith('take-finish '):
+  v.update(takeActive=False,lastTake=dict(ok=True,path='/old-song/old-song.wav',frames=1024))
+  if mode=='voice-timeout-take':
+   with open(sys.argv[2]+'.wav','r+b') as f:
+    f.seek(4);f.write(struct.pack('<I',36+2048));f.seek(40);f.write(struct.pack('<I',2048))
  reply=v.copy()
- if mode not in ('','stall-status','retained-training') and (c.startswith(('seek ','cue ','cue-timed ')) or c in ('play','met-apply') or (mode=='met-first' and c.startswith('met-begin '))):
+ if mode.startswith('voice') and c.startswith('take-finish '):reply.update(voiceCommand='take-finish',generation=int(c.split()[1]))
+ if mode.startswith('voice') and c.startswith(('project-begin ','project-unload ','output ')):
+  reply.update(ok=False,error='Injected project cleanup or route failure')
+  if c.startswith('project-begin '):v['loadId']=int(c.split()[1]);reply['loadId']=v['loadId']
+  if mode=='voice-route' and c.startswith('output '):v['graphGeneration']+=1
+ if mode not in ('','stall-status','retained-training','voice-timeout') and (c.startswith(('seek ','cue ','cue-timed ')) or c in ('play','met-apply') or (mode=='met-first' and c.startswith('met-begin '))):
   reply['ok']=False;reply['error']='scripted command refusal'
   if c=='met-apply':reply['error']='Metronome count-in exceeds the cue event limit'
   if c.startswith(('cue ','cue-timed ')):reply['error']='Native training cue capacity exceeded'
@@ -94,17 +119,25 @@ for line in sys.stdin:
         .unwrap();
     let (helper, output) = Helper::adopt(child, backend.provider_retired.clone()).unwrap();
     let (tx, replies) = mpsc::channel();
+    let pipe_closed=Arc::new(AtomicBool::new(false));
+    let reader_closed=pipe_closed.clone();
     thread::spawn(move || {
         for line in BufReader::new(output).lines() {
             let result = line
                 .map_err(anyhow::Error::from)
                 .and_then(|line| serde_json::from_str(&line).map_err(Into::into));
-            if tx.send(result).is_err() {
+            let failed=result.is_err();
+            if failed {reader_closed.store(true,Ordering::Release);}
+            if tx.send(result).is_err() || failed {
                 break;
             }
         }
+        reader_closed.store(true,Ordering::Release);
     });
     Connection {
+        pipe_closed,
+        awaiting_late_reply:None,
+        voice: VoiceLeases::default(),
         provider: crate::audio_devices::Provider::platform_default(),
         pending_inventory: None,
         carry_revision: 0,
@@ -881,7 +914,6 @@ fn commands_before_open_adoption_replay_without_transport_failure() {
     assert!((probe.status.rate - 1.1).abs() < 0.0001);
 }
 
-#[cfg(feature = "ui-tests")]
 fn recovery_request(project: Project) -> AudioRecovery {
     let mix = crate::project_store::Mix {
         carry: project.carry.clone(),
@@ -2037,4 +2069,239 @@ fn loaded_delete_continues_after_unload_disconnect_and_reaps_connection() {
     }
     assert_eq!(backend.provider_retired.load(Ordering::Acquire),0);
     assert!(!dir.exists());
+}
+
+#[test]
+fn voice_project_cleanup_failure_retains_pid_and_both_generations() {
+    let Some(root)=isolated("voice_project_cleanup_failure_retains_pid_and_both_generations") else{return;};
+    let cx=gpui_kit::TestAppContext::build(gpui_kit::TestDispatcher::new(461),None);
+    let backend=Backend::new(cx.text_system().clone());backend.epoch.store(1,Ordering::Release);
+    let mut child=fixture_connection_mode(&backend,None,"voice");child.command("status").unwrap();
+    let pid=child.helper.id().unwrap();
+    let dir=root.join("song");fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("project.json"),br#"{"version":2,"name":"Song","settings":{"nativeEmptyTracks":true,"custom":[]}}"#).unwrap();
+    let project=read_project(&dir).unwrap();
+    backend.epoch.store(2,Ordering::Release);
+    let error=child.load_project(&project,2,None).unwrap_err();assert!(error.is::<ProjectLoadRefused>());
+    let mut connection=Some(child);retire_failed_connection(&mut connection,&error);
+    let error=connection.as_mut().expect("project failure retired voice").unload_project(2).unwrap_err();retire_failed_connection(&mut connection,&error);
+    let child=connection.as_mut().expect("project failure retired voice");
+    assert_eq!(child.helper.id().unwrap(),pid);assert_eq!(child.voice.capture_generation,17);assert_eq!(child.voice.monitor_generation,29);
+    assert!(matches!(transport_failure_event(2,&error,None),Event::TransportFailed(2,_)));
+    child.command("status").unwrap();retire_connection(&mut connection);
+}
+#[test]
+fn voice_failed_output_route_keeps_actor_helper_and_lease_generations() {
+    let Some(_root)=isolated("voice_failed_output_route_keeps_actor_helper_and_lease_generations") else{return;};
+    let cx=gpui_kit::TestAppContext::build(gpui_kit::TestDispatcher::new(462),None);
+    let backend=Backend::new(cx.text_system().clone());backend.epoch.store(1,Ordering::Release);
+    let mut child=fixture_connection_mode(&backend,None,"voice-route");child.command("status").unwrap();let pid=child.helper.id().unwrap();
+    let (ack,ready)=mpsc::sync_channel(1);backend.requests.send(Request::InstallTestConnection(child,ack)).unwrap();ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    backend.output("missing-output".into()).unwrap();
+    let deadline=Instant::now()+Duration::from_secs(5);let mut failed=false;
+    while !failed {failed=backend.drain().into_iter().any(|e|matches!(e,Event::TransportFailed(..)));assert!(Instant::now()<deadline);thread::sleep(Duration::from_millis(2));}
+    let (reply,received)=mpsc::sync_channel(1);backend.requests.send(Request::ProbeVoiceLeases(reply)).unwrap();
+    let probe=received.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();assert_eq!(probe,(pid,17,29,false));
+    // The real reader validates each fresh voice status. Their generations are
+    // additionally checked directly in the shared policy test below.
+    assert_eq!(backend.provider_retired.load(Ordering::Acquire),1);
+}
+#[test]
+fn voice_recovery_transfer_and_provider_change_refuse_until_all_leases_stop() {
+    let Some(_root)=isolated("voice_recovery_transfer_and_provider_change_refuse_until_all_leases_stop") else{return;};
+    let cx=gpui_kit::TestAppContext::build(gpui_kit::TestDispatcher::new(463),None);
+    let backend=Backend::new(cx.text_system().clone());backend.epoch.store(1,Ordering::Release);
+    let mut child=fixture_connection_mode(&backend,None,"voice-take");child.command("status").unwrap();let pid=child.helper.id().unwrap();
+    let mut connection=Some(child);
+    for reason in [ConnectionEnd::CommandFailure,ConnectionEnd::RecoveryTransfer,ConnectionEnd::ProviderChange] {
+        assert!(take_connection(&mut connection,reason).err().unwrap().is::<provider_control::VoiceActive>());
+        let retained=connection.as_ref().unwrap();assert_eq!(retained.helper.id().unwrap(),pid);
+        assert_eq!(retained.voice.capture_generation,17);assert_eq!(retained.voice.monitor_generation,29);assert_eq!(retained.voice.take_generation,Some(17));
+    }
+    let error=provider_control::require_voice_idle(true).unwrap_err();assert!(error.is::<provider_control::VoiceActive>());
+    provider_control::require_voice_idle(false).unwrap();
+    // App quit/forced replacement boundary finishes under the old song before
+    // the helper is released. Latest/UI cancellation cannot skip this receipt.
+    backend.epoch.store(2,Ordering::Release);
+    let child=take_connection(&mut connection,ConnectionEnd::Quit).unwrap().unwrap();
+    assert!(child.voice.take_generation.is_none());assert_eq!(child.voice.finished_take.as_ref().unwrap()["lastTake"]["path"],"/old-song/old-song.wav");
+    child.retire();assert_eq!(backend.provider_retired.load(Ordering::Acquire),0);
+}
+
+#[test]
+fn voice_actor_recovery_take_preserves_live_helper_and_both_generations() {
+    let Some(root)=isolated("voice_actor_recovery_take_preserves_live_helper_and_both_generations") else{return;};
+    let dir=root.join("song");fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("project.json"),br#"{"version":2,"name":"Song","settings":{"nativeEmptyTracks":true,"custom":[]}}"#).unwrap();
+    let mut request=recovery_request(read_project(&dir).unwrap());request.replace=true;
+    let cx=gpui_kit::TestAppContext::build(gpui_kit::TestDispatcher::new(464),None);
+    let backend=Backend::new(cx.text_system().clone());backend.epoch.store(1,Ordering::Release);
+    let mut child=fixture_connection_mode(&backend,None,"voice-take");child.command("status").unwrap();let pid=child.helper.id().unwrap();
+    let (ack,ready)=mpsc::sync_channel(1);backend.requests.send(Request::InstallTestConnection(child,ack)).unwrap();ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    backend.requests.send(Request::AdoptRecovery(1,15,request,String::new(),None,true,None)).unwrap();
+    let deadline=Instant::now()+Duration::from_secs(5);
+    loop {
+        if let Some(error)=backend.drain().into_iter().find_map(|e|match e {Event::OutputRecovered(1,15,_,Err(e))=>Some(e),_=>None}) {assert_eq!(error,provider_control::VoiceActive.to_string());assert!(!error.contains("voice-active"));break;}
+        assert!(Instant::now()<deadline);thread::sleep(Duration::from_millis(2));
+    }
+    let (reply,received)=mpsc::sync_channel(1);backend.requests.send(Request::ProbeVoiceLeases(reply)).unwrap();
+    assert_eq!(received.recv_timeout(Duration::from_secs(5)).unwrap(),Some((pid,17,29,true)));
+    backend.requests.send(Request::Provider(18,0,1,0,crate::audio_devices::Provider::platform_default())).unwrap();
+    let deadline=Instant::now()+Duration::from_secs(5);
+    loop {
+        if let Some(snapshot)=backend.drain().into_iter().find_map(|e|match e {Event::Provider(s) if s.request==18=>Some(s),_=>None}) {
+            assert_eq!(snapshot.error.as_deref(),Some(provider_control::VoiceActive.to_string().as_str()));
+            assert!(!snapshot.error.unwrap().contains("voice-active"));assert!(!snapshot.can_change);break;
+        }
+        assert!(Instant::now()<deadline);thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn voice_actor_failed_begin_and_cleanup_publish_route_failure() {
+    let Some(root)=isolated("voice_actor_failed_begin_and_cleanup_publish_route_failure") else{return;};
+    let dir=root.join("song");fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("project.json"),br#"{"version":2,"name":"Song","settings":{"nativeEmptyTracks":true,"custom":[]}}"#).unwrap();
+    let project=read_project(&dir).unwrap();
+    let cx=gpui_kit::TestAppContext::build(gpui_kit::TestDispatcher::new(465),None);
+    let backend=Backend::new(cx.text_system().clone());backend.epoch.store(1,Ordering::Release);
+    let mut child=fixture_connection_mode(&backend,None,"voice");child.command("status").unwrap();let pid=child.helper.id().unwrap();
+    let (ack,ready)=mpsc::sync_channel(1);backend.requests.send(Request::InstallTestConnection(child,ack)).unwrap();ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    backend.epoch.store(2,Ordering::Release);
+    backend.requests.transport.send(Request::AdoptOpen(jobs::Open{admission:None,epoch:2,path:project.dir.clone(),confirmed:None,project,met_commands:vec![],manifest:None,pending:None})).unwrap();
+    let deadline=Instant::now()+Duration::from_secs(5);
+    loop {
+        if backend.drain().into_iter().any(|e|matches!(e,Event::TransportFailed(2,_))) {break;}
+        assert!(Instant::now()<deadline);thread::sleep(Duration::from_millis(2));
+    }
+    let (reply,received)=mpsc::sync_channel(1);backend.requests.send(Request::ProbeVoiceLeases(reply)).unwrap();
+    assert_eq!(received.recv_timeout(Duration::from_secs(5)).unwrap(),Some((pid,17,29,false)));
+}
+
+
+// Run the actual actor sites whose operation-specific errors erase anyhow's
+// EOF/BrokenPipe type. Stale voice flags must not retain an exited endpoint.
+#[test]
+fn voice_actor_dead_helper_is_reaped_after_each_project_command() {
+    let Some(root)=isolated("voice_actor_dead_helper_is_reaped_after_each_project_command") else{return;};
+    let dir=root.join("song");fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("project.json"),br#"{"version":2,"name":"Song","settings":{"nativeEmptyTracks":true,"custom":[]}}"#).unwrap();
+    let project=read_project(&dir).unwrap();
+    for (index,operation) in ["rate","region","lanes","output","restore","recovery","broken-pipe"].into_iter().enumerate() {
+        let cx=gpui_kit::TestAppContext::build(gpui_kit::TestDispatcher::new(470+index as u64),None);
+        let backend=Backend::new(cx.text_system().clone());backend.epoch.store(1,Ordering::Release);
+        let mode=if operation=="broken-pipe" {"voice-broken-pipe".to_owned()}else{format!("voice-eof-{operation}")};
+        let log=root.join(format!("{operation}.log"));
+        let mut child=fixture_connection_mode(&backend,Some(&log),&mode);
+        child.command("status").unwrap();child.project_dir=Some(project.dir.clone());
+        if operation=="broken-pipe" {child.command("test-close-input").unwrap();}
+        let (ack,ready)=mpsc::sync_channel(1);backend.requests.send(Request::InstallTestConnection(child,ack)).unwrap();ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        let request=match operation {
+            "rate"|"broken-pipe"=>Request::Rate(1,1,1.1,0),
+            "region"=>Request::Region(1,1,crate::region_gesture::Target {selection:Some((1.,4.)),looping:false},600.),
+            "lanes"=>Request::AdoptLanes(jobs::Lanes {epoch:1,serial:1,candidate:project.clone(),additions:vec![],intent:Arc::new(AtomicU64::new(1)),previous:vec![],stamps:vec![],refused:None}),
+            "output"=>Request::Output(String::new()),
+            "restore"=>Request::RestoreSeek(1,7.),
+            "recovery"=>{let mut request=recovery_request(project.clone());request.replace=false;Request::AdoptRecovery(1,1,request,String::new(),None,true,None)},
+            _=>unreachable!(),
+        };
+        backend.requests.send(request).unwrap();actor_barrier(&backend);
+        let (tx,rx)=mpsc::sync_channel(1);backend.requests.send(Request::ProbeVoiceLeases(tx)).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(),None,"{operation} retained stale voice leases");
+        assert_eq!(backend.provider_retired.load(Ordering::Acquire),0,"{operation} retained the dead process");
+        println!("WP2 dead-helper {operation}: reaped, leases cleared");
+    }
+}
+
+#[test]
+fn voice_actor_timeout_quarantines_then_discards_the_late_reply() {
+    let Some(root)=isolated("voice_actor_timeout_quarantines_then_discards_the_late_reply") else{return;};
+    let cx=gpui_kit::TestAppContext::build(gpui_kit::TestDispatcher::new(478),None);
+    let backend=Backend::new(cx.text_system().clone());backend.epoch.store(1,Ordering::Release);
+    let log=root.join("timeout.log");
+    let mut child=fixture_connection_mode(&backend,Some(&log),"voice-timeout");child.command("status").unwrap();let pid=child.helper.id().unwrap();
+    let (ack,ready)=mpsc::sync_channel(1);backend.requests.send(Request::InstallTestConnection(child,ack)).unwrap();ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    backend.requests.send(Request::Region(1,1,crate::region_gesture::Target {selection:Some((1.,4.)),looping:false},600.)).unwrap();
+    let deadline=Instant::now()+Duration::from_secs(12);
+    loop {
+        if backend.drain().into_iter().any(|e|matches!(e,Event::TransportFailed(1,_))) {break;}
+        assert!(Instant::now()<deadline,"production 10-second timeout did not fire");thread::sleep(Duration::from_millis(2));
+    }
+    let (tx,rx)=mpsc::sync_channel(1);backend.requests.send(Request::ProbeVoiceLeases(tx)).unwrap();
+    assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(),Some((pid,17,29,false)));
+    let commands=fs::read_to_string(&log).unwrap();
+    assert_eq!(commands.lines().last(),Some("region 1 4 0"),"a new command was sent into the timed-out stream");
+    thread::sleep(Duration::from_millis(200));
+    assert!(!backend.drain().into_iter().any(|e|matches!(e,Event::TransportFailed(1,_))),"quarantine repeated TransportFailed");
+    fs::write(root.join("timeout.log.release"),b"release").unwrap();
+    let deadline=Instant::now()+Duration::from_secs(2);
+    loop {
+        if let Some((_,status))=backend.telemetry.lock().unwrap().as_ref() {
+            assert_ne!(status.position,99.,"late region reply became fresh status");
+            if status.position==2. {break;}
+        }
+        assert!(Instant::now()<deadline,"late reply was not drained before a fresh status");thread::sleep(Duration::from_millis(2));
+    }
+    assert!(!backend.drain().into_iter().any(|e|matches!(e,Event::HelperExited(..))));
+    let (tx,rx)=mpsc::sync_channel(1);backend.requests.send(Request::ProbeVoiceLeases(tx)).unwrap();
+    assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(),Some((pid,17,29,false)));
+    println!("WP2 timeout: retained pid {pid}, generations 17/29, late position 99 discarded, fresh position 2");
+}
+
+
+#[test]
+fn voice_completed_take_keeps_its_lease_until_finished() {
+    let mut leases=VoiceLeases::default();
+    let mut receipt=serde_json::json!({"voice":1,"captureArmed":false,"monitorActive":false,"takeActive":false,"takeCompleted":true,"captureGeneration":17,"monitorGeneration":0});
+    leases.update(&receipt).unwrap();assert!(leases.active());assert_eq!(leases.take_generation,Some(17));
+    receipt["takeCompleted"]=false.into();leases.update(&receipt).unwrap();assert!(!leases.active());
+}
+
+#[test]
+fn voice_actor_quarantine_expires_and_preserves_a_recoverable_take() {
+    quarantine_expiry_case("voice_actor_quarantine_expires_and_preserves_a_recoverable_take",false);
+}
+#[test]
+fn voice_actor_quarantine_finishes_a_take_if_the_helper_answers() {
+    quarantine_expiry_case("voice_actor_quarantine_finishes_a_take_if_the_helper_answers",true);
+}
+fn quarantine_expiry_case(name:&str,answers:bool) {
+    let Some(root)=isolated(name) else{return;};
+    let cx=gpui_kit::TestAppContext::build(gpui_kit::TestDispatcher::new(480),None);
+    let backend=Backend::new(cx.text_system().clone());backend.epoch.store(1,Ordering::Release);
+    let log=root.join("wedged.log");
+    let mut child=fixture_connection_mode(&backend,Some(&log),"voice-timeout-take");child.command("status").unwrap();let pid=child.helper.id().unwrap();
+    let (ack,ready)=mpsc::sync_channel(1);backend.requests.send(Request::InstallTestConnection(child,ack)).unwrap();ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    backend.requests.send(Request::Region(1,1,crate::region_gesture::Target {selection:Some((1.,4.)),looping:false},600.)).unwrap();
+    let deadline=Instant::now()+Duration::from_secs(15);let mut failures=0;let mut replacement=false;let mut release=None;
+    while !replacement {
+        for event in backend.drain() {match event {
+            Event::TransportFailed(1,_)=>{
+                failures+=1;
+                if answers&&release.is_none() {
+                    let path=root.join("wedged.log.release");release=Some(thread::spawn(move||{thread::sleep(Duration::from_millis(2200));fs::write(path,b"release").unwrap();}));
+                }
+            },Event::HelperExited(1,..)=>replacement=true,_=>{}
+        }}
+        assert!(Instant::now()<deadline,"quarantined take owner was never retired");thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(failures,1,"quarantine must notify only once");assert_eq!(backend.provider_retired.load(Ordering::Acquire),0);
+    if let Some(release)=release {release.join().unwrap();}
+    let wav=fs::read(root.join("wedged.log.wav")).unwrap();assert_eq!(wav.len(),44+2048);
+    assert_eq!(u32::from_le_bytes(wav[40..44].try_into().unwrap()),if answers{2048}else{0});
+    if answers {assert!(fs::read_to_string(log).unwrap().lines().any(|c|c=="take-finish 17"));}
+    let (tx,rx)=mpsc::sync_channel(1);backend.requests.send(Request::ProbeVoiceLeases(tx)).unwrap();assert!(rx.recv_timeout(Duration::from_secs(1)).unwrap().is_none());
+    // HelperExited requests the existing retained-project recovery path. The
+    // actor must admit its successor without one stale-lease failure first.
+    let successor=fixture_connection(&backend,None);let next=successor.helper.id().unwrap();assert_ne!(next,pid);
+    let (ack,ready)=mpsc::sync_channel(1);backend.requests.send(Request::InstallTestConnection(successor,ack)).unwrap();ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (tx,rx)=mpsc::sync_channel(1);backend.requests.send(Request::ProbeVoiceLeases(tx)).unwrap();assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(),Some((next,0,0,false)));
+}
+
+#[test]
+fn voice_park_refusal_maps_to_a_typed_friendly_error() {
+    let value=serde_json::json!({"protocol":1,"ok":false,"errorCode":"voice-active","error":"voice-active"});
+    for result in [Status::parse(&value),Status::parse_prepare(&value)] {
+        let error=result.unwrap_err();assert!(error.is::<provider_control::VoiceActive>());assert_ne!(error.to_string(),"voice-active");
+    }
 }

@@ -12,6 +12,15 @@ impl Drop for PendingWork {fn drop(&mut self){
 pub(super) fn ownership_request(request:&Request)->bool {
     matches!(request,Request::Open(..)|Request::Training(..)|Request::CancelTraining(..)|Request::Park(..)|Request::RecoverOutput(..)|Request::Rename(..)|Request::ImportLibrary(..)|Request::Delete(..))
 }
+#[derive(Debug)]
+pub(super) struct VoiceActive;
+impl std::fmt::Display for VoiceActive {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {f.write_str("Release the current audio session before changing its provider")}
+}
+impl std::error::Error for VoiceActive {}
+pub(super) fn require_voice_idle(active:bool)->Result<()> {
+    if active {return Err(VoiceActive.into());}Ok(())
+}
 pub(super) fn can_change(windows:bool,connection:bool,monitor:bool,training:bool,training_intent:u64,pending:u64,retired:bool,renderer:u64)->bool {
     windows&&!connection&&!monitor&&!training&&training_intent==0&&pending==0&&retired&&renderer&1==0
 }

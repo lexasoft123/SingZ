@@ -264,6 +264,8 @@ the audio process.
       singleton as its service, or main gains a way to hand the session a service instance. If
       it is the second, the change is made on main first (decision 2).
 
+The helper now passes its real provider id to `SharedAudioService`, which activates CoreAudio buffer holds and song-output tracking for every helper project on macOS and requires qualification in the real-hardware run.
+
 ### Helper lifecycle
 
 - **Start** (landed in WP1). `singz-gpui-audio [--provider <id>] --output <uid>` starts with no
@@ -550,7 +552,12 @@ the GPUI block of `CMakeLists.txt`, `scripts/build-gpui-native.py`, permission s
 for the audio helper, `experiments/gpui-player/tests/test_native_voice_helper.py` (new), and the
 retirement policy of the WP2 rule in `integration.rs` (`retire_failed_connection`),
 `integration_transport.rs` and `integration_provider.rs`; WP3's `integration.rs` pass-through
-comes after it. Evidence, on fake backends: exactly one capture open while monitor, take and
+comes after it. Failed output swaps restore the physical route and logical selection; a song
+unloaded part-way remains in route failure until reopened, as before WP2. A timed-out voice
+owner gets two seconds of quarantine after its command deadline, with one failure notice;
+expiry attempts a fenced take finish for up to 750 ms, otherwise kills the owner preserving
+the recoverable WAV, and requests the existing helper-exit recovery path.
+Evidence, on fake backends: exactly one capture open while monitor, take and
 analysis are all active; a take recorded with the monitor on is sample-identical to one with it
 off; `quit` during a take yields a finished WAV; a kill during a take yields a WAV that
 `TakeWriter::recover` repairs; arm alone opens no output stream; song-only output is equal within

@@ -329,12 +329,14 @@ class AssemblyTests(unittest.TestCase):
         # Ad-hoc: no hardened runtime, whose library validation would refuse the
         # app's own ad-hoc FFmpeg and engine dylibs (no Team ID).
         self.assertFalse(any('--options' in c for c in signs))
-        self.assertEqual([Path(c[-1]).name for c in signs if '--entitlements' in c], ['singz-gpui-input', self.output.name])
+        self.assertEqual([Path(c[-1]).name for c in signs if '--entitlements' in c], ['singz-gpui-audio', 'singz-gpui-input', self.output.name])
         self.commands.clear()
         package.sign_bundle(self.output, [{'path': p} for p in paths], 'A' * 40, run=lambda a: self.commands.append(a) or '')
         signed = [c for c in self.commands if '--sign' in c]
         self.assertTrue(signed and all('--options' in c and c[c.index('--options') + 1] == 'runtime'
                                        and '--timestamp' in c for c in signed))
+        self.assertEqual([Path(c[-1]).name for c in signed if '--entitlements' in c],
+                         ['singz-gpui-audio', 'singz-gpui-input', self.output.name])
         self.assertEqual(package.signing_configuration({}, run=lambda a: ''), ('-', None))
         env = {'SINGZ_SIGNING_KEYCHAIN_PATH': '/keychain', 'SINGZ_ASC_KEY_PATH': '/key.p8',
                'APP_STORE_CONNECT_API_KEY_ID': 'key-id', 'APP_STORE_CONNECT_API_ISSUER_ID': 'issuer'}
