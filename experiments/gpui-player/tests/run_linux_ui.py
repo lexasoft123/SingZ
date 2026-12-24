@@ -291,7 +291,7 @@ with tempfile.TemporaryDirectory(prefix='singz-linux-ui-runtime-') as runtime:
             with Image.open(png) as image:
                 width, height = image.size
                 image.verify()
-            expected_pixels = ((2480, 1640),) if args.case == 'key' else ((2560, 1600), (2120, 1280))
+            expected_pixels = ((2480, 1640),) if args.case in ('key', 'settings') else ((2560, 1600), (2120, 1280))
             assert (width, height) in expected_pixels, f'Unexpected viewport: {png}'
             captures.append({'file': str(png.relative_to(out)), 'sha256': sha(png),
                 'pixels': [width, height], 'logicalViewport': [width / 2, height / 2], 'deviceScale': 2})

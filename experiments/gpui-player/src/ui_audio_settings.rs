@@ -158,7 +158,20 @@ fn preferences_inventory() -> audio_devices::Inventory {
     // Channel 7 has a name too long for the channel selector.
     inventory.devices[0].input_labels = (1..=8).map(|n| if n == 7 { "Analogue 7 (Hi-Z)".to_owned() } else { format!("Input {n}") }).collect();
     inventory.devices.push(audio_devices::Device { uid: "singz:fake-stereo".into(), label: "Muted stereo fixture".into(), inputs: 2, outputs: 2, input_probe_busy: false, output_probe_busy: false, ..Default::default() });
+    inventory.devices.push(audio_devices::Device { uid: "singz:fake-rack".into(), label: "Muted rack fixture".into(), inputs: 32, outputs: 0, ..Default::default() });
     inventory
+}
+/// The last entry of a long menu must be visible wherever its field stands.
+fn preferences_menu_fits(view: &Entity<Player>, window: &mut Window, cx: &mut App, id: &'static str, last: usize, field_y: f32) -> anyhow::Result<()> {
+    let bounds=preferences_field(view,window,cx,id)?;
+    window.dispatch_event(PlatformInput::Scroll(ScrollEvent { position: point(px(800.),px(400.)), delta: ScrollDelta::Pixels(point(px(0.),px(field_y)-bounds.center().y)), ..Default::default() }),cx);
+    draw_preferences(window,cx);
+    let field=view.read(cx).settings.read(cx).field_bounds(id).ok_or_else(||anyhow::anyhow!("Missing low {id}"))?;
+    click(window,cx,f32::from(field.center().x),f32::from(field.center().y));draw_preferences(window,cx);
+    preferences_key(window,cx,"end");draw_preferences(window,cx);
+    let option=view.read(cx).settings.read(cx).option_bounds(id,last).ok_or_else(||anyhow::anyhow!("Missing {id} option {last}"))?;
+    anyhow::ensure!(option.top()>=px(0.)&&option.bottom()<=window.viewport_size().height,"{id} menu leaves the window: field {field:?}, last option {option:?}");
+    Ok(())
 }
 fn preferences_field(view: &Entity<Player>, window: &mut Window, cx: &mut App, id: &'static str) -> anyhow::Result<Bounds<Pixels>> {
     draw_preferences(window,cx);
@@ -234,6 +247,14 @@ fn run_preferences(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, 
                     anyhow::ensure!(view.read(cx).mic_prefs.channel==6,"Input channel choice did not apply");
                     preferences_capture(&view,window,cx,&out,&format!("preferences-long-channel-{}",width as u32))
                 })??;
+                choose!("settings-input",3);
+                for (place,y) in [("low",height-140.),("high",150.)] {
+                    handle.update(cx,|_,window,cx|->anyhow::Result<()>{
+                        preferences_menu_fits(&view,window,cx,"settings-channel",31,y)?;
+                        preferences_capture(&view,window,cx,&out,&format!("preferences-long-menu-{place}-{}",width as u32))?;
+                        preferences_key(window,cx,"escape");draw_preferences(window,cx);Ok(())
+                    })??;
+                }
                 choose!("settings-input",2);
                 handle.update(cx,|_,window,cx|->anyhow::Result<()>{
                     anyhow::ensure!(view.read(cx).mic_prefs.channel==0&&view.read(cx).mic_prefs.input=="singz:fake-stereo","Changing to stereo retained out-of-range channels");

@@ -52,7 +52,7 @@ pub struct SettingsScreen {
     typeahead_at: Option<Instant>,
     #[cfg(feature = "ui-tests")]
     inventory_revision: u64,
-    #[cfg(feature = "ui-tests")]
+    window_height: Pixels,
     field_bounds:
         std::rc::Rc<std::cell::RefCell<std::collections::HashMap<&'static str, Bounds<Pixels>>>>,
     #[cfg(feature = "ui-tests")]
@@ -168,7 +168,7 @@ impl SettingsScreen {
             menu_scroll: ScrollHandle::new(), typeahead: String::new(), typeahead_at: None,
             #[cfg(feature = "ui-tests")]
             inventory_revision: 0,
-            #[cfg(feature = "ui-tests")]
+            window_height: px(0.),
             field_bounds: Default::default(),
             #[cfg(feature = "ui-tests")]
             option_bounds: Default::default(),
@@ -1192,12 +1192,19 @@ impl SettingsScreen {
             selected.min(options.len().saturating_sub(1))
         };
         let expanded = self.open_field == Some(id);
-        let popup = if self.native && options.len() > 8 {
+        let popup = if self.native {
+            // The menu stays inside the window: it opens upwards when there is
+            // more room above, and scrolls when even that is not enough.
+            let (above, below) = self.field_bounds.borrow().get(id)
+                .map_or((px(280.), px(280.)), |b| (b.top() - px(10.), self.window_height - b.bottom() - px(10.)));
+            let wanted = px((options.len() as f32 * 27.5 + 10.).min(280.));
+            let upwards = below < wanted && above > below;
             scrolling_select_popup(format!("{id}-popup")).track_scroll(&self.menu_scroll)
+                .max_h((if upwards { above } else { below }).min(px(280.)).max(px(64.)))
+                .when(upwards, |popup| popup.top(Length::Auto).bottom_full().mt(px(0.)).mb(px(2.)))
         } else {
             select_popup().id(format!("{id}-popup"))
         };
-        #[cfg(feature = "ui-tests")]
         let bounds = self.field_bounds.clone();
         let label = options.get(selected).map(|(_, label)| label.clone()).unwrap_or_else(|| {
             if id=="settings-provider" {
@@ -1260,7 +1267,6 @@ impl SettingsScreen {
                     .with_priority(100),
                 )
             });
-        #[cfg(feature = "ui-tests")]
         let field = field.child(
             canvas(
                 move |b, _, _| {
@@ -1844,6 +1850,7 @@ mod output_options_tests {
 
 impl Render for SettingsScreen {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.window_height = window.viewport_size().height;
         self.focus_order.borrow_mut().clear();
         self.graph_bounds.set(None);
         self.graph_viewport_bounds.set(None);
