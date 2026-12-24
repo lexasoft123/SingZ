@@ -2300,9 +2300,12 @@ impl Connection {
     }
     fn finish_take_before_transition(&mut self)->Result<()> {
         if self.voice_recording() {
-            let take=self.with_voice(|service|service.stop(None))?;
-            self.voice_notice(crate::voice::Notice::Finished(take));
-            return Ok(());
+            // Draining may itself finalize an acknowledged take. Recheck the
+            // reservation before issuing another finish or reporting failure.
+            self.drain_late_reply()?;
+            if self.voice_recording() {
+                return self.finish_stored_voice_take();
+            }
         }
         self.finish_take_for(Duration::from_secs(10),false)
     }

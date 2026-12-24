@@ -2471,6 +2471,56 @@ fn voice_actor_real_helper_runtime() {
 
     play(&backend, eb);
     start(&backend);
+    let song_b = id(&b);
+    let take_dir = store.song_dir(&song_b, false).unwrap();
+    let sidecar = fs::read_dir(&take_dir).unwrap().map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|extension| extension == "json")).unwrap();
+    let take_id = sidecar.file_stem().unwrap().to_str().unwrap();
+    let provisional = fs::read(&sidecar).unwrap();
+    let saved_sidecar = sidecar.with_extension("saved");
+    fs::rename(&sidecar, &saved_sidecar).unwrap();
+    fs::create_dir(&sidecar).unwrap();
+    let switched = backend.open(a.clone()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (mut failed, mut released) = (false, false);
+    'switch: loop {
+        for value in backend.drain() {
+            match value {
+                Event::Voice(Notice::Failed(error)) => {
+                    assert_eq!(error, "Could not publish take");
+                    failed = true;
+                }
+                Event::Voice(Notice::Interrupted { song, take }) => {
+                    assert_eq!((song.as_str(), take.as_str()), (song_b.as_str(), take_id));
+                    released = true;
+                }
+                Event::Opened(epoch, ..) if epoch == switched => break 'switch,
+                Event::TransportFailed(epoch, error) | Event::Error(epoch, error, _) if epoch == switched => {
+                    let wav = voice::store::wav_info(&sidecar.with_extension("wav")).unwrap();
+                    assert!(wav.header_complete && wav.frames > 0);
+                    panic!("Song switch aborted after taking the finish receipt: {error}");
+                }
+                _ => {}
+            }
+        }
+        assert!(Instant::now() < deadline, "Publication failure blocked the song switch");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(failed && released, "Song switch concealed the failed take publication");
+    assert_eq!(leases(&backend), (pid, arm, monitor, false));
+    assert_eq!(fs::read(&saved_sidecar).unwrap(), provisional);
+    fs::remove_dir(&sidecar).unwrap();
+    fs::rename(saved_sidecar, &sidecar).unwrap();
+    let wav = voice::store::wav_info(&sidecar.with_extension("wav")).unwrap();
+    assert!(wav.header_complete && wav.frames > 0);
+    let recovered = store.list(&song_b).unwrap();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].status, "recovered");
+
+    let eb = backend.open(b.clone()).unwrap();
+    event(&backend, |value| matches!(value, Event::Opened(e, ..) if e == eb).then_some(()));
+    play(&backend, eb);
+    start(&backend);
     assert!(leases(&backend).3);
     assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
     let mut lost = false;

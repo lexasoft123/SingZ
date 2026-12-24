@@ -130,6 +130,27 @@ pub struct StopResult {
     pub take: Sidecar,
     pub note: Option<StopNote>,
 }
+
+#[derive(Debug)]
+pub(crate) struct TakePublicationError {
+    pub(crate) song: String,
+    pub(crate) take: String,
+    pub(crate) retry_pending: bool,
+    source: anyhow::Error,
+}
+
+impl std::fmt::Display for TakePublicationError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Could not publish take")
+    }
+}
+
+impl std::error::Error for TakePublicationError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
 struct Arm {
     generation: u64,
     uid: String,
@@ -147,11 +168,23 @@ struct Active {
     last_rate: f64,
     approximate: bool,
     finished: Option<Value>,
+    publication_attempted: bool,
     note: Option<StopNote>,
     fault: bool,
     first_host: u64,
     last_anchor_host: u64,
 }
+
+impl Active {
+    fn accept_finish_receipt(&mut self, receipt: Value) -> Result<()> {
+        if counter(&receipt, "generation")? != self.generation {
+            return Err(invalid("Stale take receipt"));
+        }
+        self.finished = Some(receipt);
+        Ok(())
+    }
+}
+
 pub struct Service<H> {
     client: Client<H>,
     store: Store,
@@ -173,6 +206,9 @@ impl<H> Service<H> {
     }
     pub fn recording(&self) -> bool {
         self.active.is_some()
+    }
+    pub(crate) fn has_finish_receipt(&self) -> bool {
+        self.active.as_ref().is_some_and(|active| active.finished.is_some())
     }
     pub fn capture_generation(&self) -> Option<u64> {
         self.arm.as_ref().map(|a| a.generation)
@@ -200,10 +236,7 @@ impl<H> Service<H> {
     /// when a timed-out finish is drained before another command can be sent.
     pub(crate) fn accept_finish_receipt(&mut self, receipt: Value) -> Result<()> {
         if let Some(active) = &mut self.active {
-            if counter(&receipt, "generation")? != active.generation {
-                return Err(invalid("Stale take receipt"));
-            }
-            active.finished = Some(receipt);
+            active.accept_finish_receipt(receipt)?;
         }
         Ok(())
     }
@@ -437,6 +470,7 @@ impl<H: Helper> Service<H> {
             last_rate: request.tempo,
             approximate: false,
             finished: None,
+            publication_attempted: false,
             note: None,
             fault: false,
             first_host: 0,
@@ -522,7 +556,7 @@ impl<H: Helper> Service<H> {
     /// Call at 250ms or faster while recording. Only fenced current transport
     /// facts may end a take; a history coverage miss by itself never does.
     pub fn poll(&mut self, transport: Option<&Transport>) -> Result<Option<StopResult>> {
-        if self.active.as_ref().is_some_and(|take| take.fault && take.first_host == 0) {
+        if self.has_finish_receipt() || self.active.as_ref().is_some_and(|take| take.fault && take.first_host == 0) {
             return self.stop(None).map(Some);
         }
         match self.sample(transport, false) {
@@ -792,16 +826,16 @@ impl<H: Helper> Service<H> {
                 .ok_or_else(|| invalid("No active take"));
         };
         active.note = active.note.or(note);
+        if active.finished.is_none() {
+            let finish = self.client.call(Command::TakeFinish(active.generation))
+                .and_then(|receipt| active.accept_finish_receipt(receipt));
+            if let Err(error) = finish {
+                self.active = Some(active);
+                return Err(error);
+            }
+        }
         let result = (|| -> Result<StopResult> {
-            if active.finished.is_none() {
-                active.finished = Some(self.client.call(Command::TakeFinish(active.generation))?);
-            }
             let receipt = active.finished.as_ref().unwrap();
-            if receipt.get("generation").is_some()
-                && counter(receipt, "generation")? != active.generation
-            {
-                return Err(invalid("Stale take receipt"));
-            }
             let wav = store::wav_info(
                 &active
                     .reservation
@@ -868,10 +902,22 @@ impl<H: Helper> Service<H> {
                 self.finalized = Some(result.clone());
                 Ok(result)
             }
-            Err(e) => {
-                self.active = Some(active);
-                Err(e)
-            } // Retain fence/receipt for a publication retry.
+            Err(source) => {
+                // The writer is closed. Give publication one retry without
+                // another helper command, then release the recovery files.
+                let retry_pending = !active.publication_attempted;
+                let error = TakePublicationError {
+                    song: active.sidecar.song_id().into(),
+                    take: active.sidecar.take_id().into(),
+                    retry_pending,
+                    source,
+                };
+                if retry_pending {
+                    active.publication_attempted = true;
+                    self.active = Some(active);
+                }
+                Err(error.into())
+            }
         }
     }
     pub fn cancel(&mut self) -> Result<()> {

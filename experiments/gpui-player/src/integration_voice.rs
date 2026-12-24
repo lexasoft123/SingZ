@@ -152,6 +152,13 @@ impl Connection {
         let result = run(&mut service);
         let detached = service.with_helper(());
         self.voice_service = Some(detached);
+        if let Some(error) = result.as_ref().err()
+            .and_then(|error| error.downcast_ref::<voice::TakePublicationError>())
+            .filter(|error| !error.retry_pending)
+        {
+            self.voice_notice(voice::Notice::Failed(error.to_string()));
+            self.voice_notice(voice::Notice::Interrupted { song: error.song.clone(), take: error.take.clone() });
+        }
         result
     }
 
@@ -193,8 +200,7 @@ impl Connection {
         self.voice.update(&value)?;
         if self.voice_recording() {
             self.voice_service.as_mut().unwrap().accept_finish_receipt(value)?;
-            let result = self.with_voice(|service| service.stop(None))?;
-            self.voice_notice(voice::Notice::Finished(result));
+            self.finish_stored_voice_take()?;
         } else {
             ensure!(value["ok"] == true, "Take could not be finished: {}", value["error"]);
             self.voice.finished_take = Some(value);
@@ -202,11 +208,38 @@ impl Connection {
         Ok(())
     }
 
+    pub(super) fn finish_stored_voice_take(&mut self) -> Result<()> {
+        match self.with_voice(|service| {
+            let first = service.stop(None);
+            if first.as_ref().is_err_and(|error| error.is::<voice::TakePublicationError>())
+                && service.has_finish_receipt()
+            {
+                return service.stop(None);
+            }
+            first
+        }) {
+            Ok(take) => self.voice_notice(voice::Notice::Finished(take)),
+            Err(error) if error.is::<voice::TakePublicationError>() => (),
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+
     pub(super) fn sample_voice(&mut self) -> Result<()> {
-        if !self.voice_recording() || self.ownership["transportTelemetryQuality"] != 2 { return Ok(()); }
-        let (_, transport) = transport(&self.ownership, self.load_id)?;
-        if let Some(take) = self.with_voice(|service| service.poll(Some(&transport)))? {
-            self.voice_notice(voice::Notice::Finished(take));
+        if !self.voice_recording() { return Ok(()); }
+        let transport = if self.voice_service.as_ref().is_some_and(Service::has_finish_receipt) {
+            // A closed writer needs only a store retry, even without telemetry.
+            None
+        } else if self.ownership["transportTelemetryQuality"] == 2 {
+            Some(transport(&self.ownership, self.load_id)?.1)
+        } else {
+            return Ok(());
+        };
+        match self.with_voice(|service| service.poll(transport.as_ref())) {
+            Ok(Some(take)) => self.voice_notice(voice::Notice::Finished(take)),
+            Ok(None) => (),
+            Err(error) if error.is::<voice::TakePublicationError>() => (),
+            Err(error) => return Err(error),
         }
         Ok(())
     }
