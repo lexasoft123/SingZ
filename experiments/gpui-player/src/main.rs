@@ -1307,6 +1307,15 @@ impl Player {
                 },
                 header::HeaderEvent::Language => this.open_language_menu(window,cx),
                 header::HeaderEvent::Downloads => {
+                    if !this.active_layers(cx).without(overlay_gate::Layer::Page).is_empty() { return; }
+                    match this.screen {
+                        Screen::Settings => this.toggle_desktop_settings(window, cx),
+                        Screen::Log => this.close_diagnostics(cx),
+                        // Opening Downloads leaves an in-progress install running,
+                        // just as switching to Songs or Training does.
+                        Screen::Models => this.screen = this.previous_screen,
+                        _ => {}
+                    }
                     let queue = this.downloads.read(cx).badge() != &downloads_view::Badge::Idle;
                     this.open_downloads(queue, window, cx);
                 }
@@ -5674,6 +5683,7 @@ impl Player {
             || self.project_delete.read(cx).is_open() || self.lyrics_editor_open
             || self.project_picker_open || self.drive_projects_open
             || self.library_import_open || self.stem_export_open
+            || self.downloads.read(cx).is_open()
             || self.engine_setup.read(cx).is_open() || self.whats_new.read(cx).is_open()
     }
     fn display_position(&self) -> f64 {
@@ -5838,6 +5848,7 @@ impl Render for Player {
                     || self.lyrics_editor_open
                     || self.engine_setup.read(cx).is_open()
                     || self.whats_new.read(cx).is_open()
+                    || self.downloads.read(cx).is_open()
                     || self.quick_start.read(cx).is_open(),
                 cx,
             )

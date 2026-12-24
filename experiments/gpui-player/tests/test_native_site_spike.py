@@ -50,9 +50,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("helper", type=Path)
     args = parser.parse_args()
-    subprocess.run(["codesign", "--verify", "--strict", str(args.helper)], check=True)
+    subprocess.run(["codesign", "--verify", "--strict", str(args.helper)], check=True, timeout=10)
     signature = subprocess.run(["codesign", "--display", "--verbose=4", str(args.helper)],
-                               check=True, capture_output=True, text=True).stderr
+                               check=True, capture_output=True, text=True, timeout=10).stderr
     assert "Signature=adhoc" in signature and "Runtime Version=" in signature, signature
     actual = Path.home() / "Library/WebKit"
     before = snapshot(actual)

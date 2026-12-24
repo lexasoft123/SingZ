@@ -247,6 +247,11 @@ with tempfile.TemporaryDirectory(prefix='singz-locale-ui-') as temporary:
                         assert row['actual'] >= row['needed'] - 0.5, f'Header pill narrower than its label at {narrow[0]}: {name} {row}'
                     if route == 'title':
                         assert data['titleEditor'] is not None and data['titleEditor'] >= 96, f'Title editor too small at {narrow[0]}: {name} {data["titleEditor"]}'
+                    if route == 'library' and language in ('fil', 'ms'):
+                        browse, downloads = data['libraryActions']
+                        assert browse and downloads, (name, browse, downloads)
+                        assert abs(browse[1] - downloads[1]) <= 0.5, (name, 'Library actions wrapped', browse, downloads)
+                        assert 0 <= browse[0] < browse[2] <= downloads[0] < downloads[2] <= narrow[0], (name, browse, downloads)
                     # Nothing is pushed out of the window or onto its neighbour.
                     placed = sorted(pills, key=lambda row: row['left'])
                     assert placed[-1]['right'] <= narrow[0] + 0.5, f'Header pill leaves the window at {narrow[0]}: {name} {placed[-1]}'

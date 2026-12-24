@@ -1648,10 +1648,16 @@ impl Render for DownloadsView {
         }
         self.bindings
             .retain(|id, focus| id == "downloads-close" || self.tab_order.contains(focus));
-        if crate::overlay_gate::may_focus(crate::overlay_gate::Layer::Downloads)
-            && (std::mem::take(&mut self.focus_requested) || !self.focus_inside(window, cx))
-        {
-            self.focus_default(window, cx);
+        let layer = crate::overlay_gate::Layer::Downloads;
+        if crate::overlay_gate::may_focus(layer) {
+            // A rebuild can discard the current control between keyboard events.
+            // The overlay walk disables default-focus recovery, including this
+            // path, while still allowing the dialog to take focus on initial open.
+            let restore = !crate::overlay_gate::default_focus_disabled(layer)
+                && !self.focus_inside(window, cx);
+            if std::mem::take(&mut self.focus_requested) || restore {
+                self.focus_default(window, cx);
+            }
         }
         let card = div()
             .id("downloads-dialog")

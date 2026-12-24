@@ -208,6 +208,10 @@ impl Header {
         button
     }
     pub fn language_focus(&self)->FocusHandle {self.controls["header-language"].clone()}
+    #[cfg(all(feature = "ui-tests", target_os = "macos"))]
+    pub fn downloads_focus_for_test(&self) -> FocusHandle {
+        self.controls["header-downloads"].clone()
+    }
     #[cfg(feature="ui-tests")]
     pub fn focused_control(&self, window:&Window)->Option<String> {
         self.controls.iter().find_map(|(id,focus)|focus.is_focused(window).then(||(*id).to_owned()))
@@ -322,7 +326,7 @@ impl Header {
         }
     }
 
-    fn downloads_button(&self, compact: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn downloads_button(&self, compact: bool, tight: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         use crate::downloads_view::Badge;
         let label = t(if self.downloads == Badge::Idle { "app.titlebar.getSongs" } else { "app.titlebar.downloads" });
         let title = self.downloads.text();
@@ -338,9 +342,16 @@ impl Header {
             .aria_label(if self.downloads == Badge::Idle { label.clone() } else { title.clone() })
             .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(title.clone()).build(window, cx))
             .relative().gap_1().overflow_hidden()
+            .when(tight, |button| button.px(px(5.)))
             .child(svg().path("header-downloads").size(px(12.)).text_color(rgb(TEXT)))
             .when(!compact, |button| button.child(label))
-            .when_some(detail, |button, detail| button.child(singz_uikit::badge(detail, true)))
+            .when_some(detail, |button, detail| {
+                if compact {
+                    button.child(div().absolute().top(px(3.)).right(px(3.)).size(px(5.)).rounded_full().bg(rgb(ACCENT)))
+                } else {
+                    button.child(singz_uikit::badge(detail, true))
+                }
+            })
             .when(self.downloads != Badge::Idle, |button| {
                 if let Badge::Active { percent, .. } = self.downloads {
                     button.child(div().absolute().bottom_0().left_0().h(px(2.)).w(relative(f32::from(percent) / 100.)).bg(rgb(ACCENT)))
@@ -397,8 +408,8 @@ impl Header {
                 // The pill's label is a tracked label (0.01 em after every character).
                 let text = f32::from(window.text_system().shape_line(label.clone(), px(12.), &[run], None).width)
                     + 0.12 * label.chars().count() as f32;
-                // Horizontal padding (12 px, 9 px when tight) and a 1 px border on each side.
-                let padding = if window.viewport_size().width <= px(1000.) { 9. } else { 12. };
+                // Include the configured padding and a 1 px border on each side.
+                let padding = Self::right_pill_padding(id, window.viewport_size().width <= px(1000.));
                 let needed = text + 2. * (padding + 1.);
                 let bounds = self.guides.get(guide(id));
                 let actual = bounds.map(|b| f32::from(b.size.width));
@@ -451,6 +462,14 @@ impl Header {
         })
     }
 
+    fn right_pill_padding(id: &str, tight: bool) -> f32 {
+        match (tight, id) {
+            (true, "header-help") => 9.,
+            (true, _) => 6.,
+            _ => 12.,
+        }
+    }
+
     fn right_button(
         &self,
         id: &'static str,
@@ -468,15 +487,10 @@ impl Header {
         // than none: the tracked label's measured width is quantized down to 1/64 px in
         // layout, which is smaller than the shaped width it compares against when it
         // paints, so a pill with room to spare painted "Saved ..." and "Regist...".
+        // Keep the text labels intact in the title bar at the 940 px minimum.
         #[allow(unused_mut)]
-        let mut pill = self.button(id, label.clone(), action, cx).text_center();
-        if tight {
-            // App.tsx tightens the header again at max-width 1000px (engine chip down to
-            // its dot). The 940 px minimum cannot hold Spanish's longest labels and the
-            // title editor's 96 px floor otherwise, so the pills give up 3 px of padding
-            // on each side there.
-            pill = pill.px(px(9.));
-        }
+        let mut pill = self.button(id, label.clone(), action, cx)
+            .text_center().px(px(Self::right_pill_padding(id, tight)));
         #[cfg(feature = "ui-tests")]
         self.pill_labels
             .borrow_mut()
@@ -576,7 +590,7 @@ impl Render for Header {
             .h_full()
             .flex()
             .items_center()
-            .gap(px(if compact { 8. } else { 14. }))
+            .gap(px(if tight { 4. } else if compact { 8. } else { 14. }))
             .font_family("SingZ Display 400")
             .font_weight(FontWeight::NORMAL)
             .text_color(rgb(TEXT))
@@ -659,7 +673,7 @@ impl Render for Header {
                         }),
                 )
             })
-            .child(self.downloads_button(compact, cx))
+            .child(self.downloads_button(compact, tight, cx))
             .when(self.loaded, |d| {
                 d.child(
                     div()
@@ -715,7 +729,7 @@ impl Render for Header {
                     .ml_auto()
                     .flex()
                     .items_center()
-                    .gap(px(if compact { 6. } else { 10. }))
+                    .gap(px(if tight { 3. } else if compact { 6. } else { 10. }))
                     .flex_shrink_0()
                     .when(compact, |right| right.min_w_0().flex_shrink_1())
                     .when(

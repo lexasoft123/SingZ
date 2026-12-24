@@ -1062,12 +1062,13 @@ impl Render for LibraryScreen {
                         .child(self.guides.track_box(browse, "browse", [1.; 4]))
                         .child({
                             let weak = cx.weak_entity();
-                            singz_uikit::settings_control_with_focus(
+                            let downloads = singz_uikit::settings_control_with_focus(
                                 ghost_pill("library-downloads", t("library.dropScreen.getSongs"))
-                                    .text_size(px(14.)).h(px(36.5)),
+                                    .text_size(px(14.)).line_height(px(16.5)).h(px(36.5)).flex_shrink_0(),
                                 self.downloads_focus.clone(), true,
                                 move |_, cx| { let _ = weak.update(cx, |_, cx| cx.emit(LibraryEvent::Downloads)); },
-                            )
+                            );
+                            self.guides.track_box(downloads, "downloads", [1.; 4])
                         })
                     )
                     .child(
