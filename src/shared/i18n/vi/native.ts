@@ -75,6 +75,8 @@ export const native: Translation<typeof en> = {
   "quickStart.step.lyrics.body": "Lời bài hát được đồng bộ sẽ sáng lên khi bài hát phát. Chọn một dòng để nhảy tới đó. Trên máy tính, bạn có thể tìm, chỉnh sửa và căn chỉnh lời bài hát.",
   "quickStart.step.practice.title": "Luyện một đoạn nhỏ",
   "quickStart.step.practice.body": "Chọn một vùng để lặp lại đoạn khó. Hãy làm chậm bài hát khi học, hoặc chuyển sang tông phù hợp với giọng bạn.",
+  "quickStart.step.record.title": "Thu âm giọng của bạn",
+  "quickStart.step.record.body": "Nhấn {record} và hát theo bài hát. Trong mục {voice}, mỗi lượt thu nằm trên một hàng riêng. Chọn một lượt thu để nghe và so sánh.",
   "quickStart.step.training.title": "Rèn luyện giọng hát",
   "quickStart.step.training.body": "Mở Luyện giọng để làm các bài tập có hướng dẫn. Chọn quãng giọng thoải mái và theo dõi màn hình cao độ. Chỉ cần quyền truy cập micro khi bạn luyện tập bằng micro.",
   "quickStart.step.sync.title": "Mang bài hát theo bạn",

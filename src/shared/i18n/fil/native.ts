@@ -75,6 +75,8 @@ export const native: Translation<typeof en> = {
   "quickStart.step.lyrics.body": "Naha-highlight ang naka-sync na lyrics habang tumutugtog ang kanta. Pumili ng linya para lumukso rito. Sa desktop, puwede mong hanapin, i-edit, at i-align ang lyrics ng mga kanta mo.",
   "quickStart.step.practice.title": "Magsanay sa maliit na bahagi",
   "quickStart.step.practice.body": "Pumili ng bahagi para i-loop ang mahirap na parte. Pabagalin ang kanta habang nag-aaral, o i-transpose ito sa key na komportable ka.",
+  "quickStart.step.record.title": "I-record ang boses mo",
+  "quickStart.step.record.body": "Pindutin ang {record} at sumabay sa kanta. Sa {voice}, may sariling hanay ang bawat take. Pumili ng take para mapakinggan at maikumpara.",
   "quickStart.step.training.title": "Paunlarin ang boses mo",
   "quickStart.step.training.body": "Buksan ang Pagsasanay para sa mga ginabayang ehersisyo. Pumili ng komportableng saklaw at sundan ang pitch display. Kailangan lang ng access sa mikropono kapag nagsasanay ka gamit ito.",
   "quickStart.step.sync.title": "Dalhin ang mga kanta mo",

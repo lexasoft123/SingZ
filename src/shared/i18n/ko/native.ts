@@ -75,6 +75,8 @@ export const native: Translation<typeof en> = {
   "quickStart.step.lyrics.body": "동기화된 가사가 곡이 재생되는 동안 강조 표시됩니다. 줄을 선택하면 그 위치로 이동합니다. 데스크톱에서는 곡의 가사를 찾고, 편집하고, 정렬할 수 있습니다.",
   "quickStart.step.practice.title": "짧은 구간 연습하기",
   "quickStart.step.practice.body": "어려운 부분을 반복하려면 구간을 선택하세요. 익히는 동안에는 곡 속도를 늦추거나 편한 키로 조옮김하세요.",
+  "quickStart.step.record.title": "내 목소리 녹음하기",
+  "quickStart.step.record.body": "‘{record}’을 눌러 노래를 따라 부르세요. ‘{voice}’에는 테이크가 한 줄씩 표시됩니다. 테이크를 선택해 들어 보고 비교하세요.",
   "quickStart.step.training.title": "목소리 키우기",
   "quickStart.step.training.body": "보컬 트레이닝을 열어 안내에 따라 연습하세요. 편한 음역을 고르고 음높이 표시를 따라 하면 됩니다. 마이크 접근 권한은 마이크로 연습할 때만 필요합니다.",
   "quickStart.step.sync.title": "내 곡을 어디서나",

@@ -313,6 +313,16 @@ impl Player {
         }
     }
 
+    pub(super) fn can_guide_voice_record(&self, cx: &App) -> bool {
+        self.backend.is_some()
+            && self.audio_available()
+            && !self.loading
+            && !self.source_blocks_except_rate()
+            && !self.voice_takes.capture_busy()
+            && !self.voice_takes.editing()
+            && self.settings.read(cx).input_availability() == Some(true)
+    }
+
     pub(super) fn voice_take_strip(&self, cx: &mut Context<Self>) -> Div {
         let takes = &self.voice_takes;
         let armed = takes.armed.is_some();
@@ -365,6 +375,9 @@ impl Player {
                         || takes.editing()
                         || !self.audio_available(),
                 )
+                .when(!recording, |button| {
+                    self.quick_start.read(cx).anchors.track(button, "record")
+                })
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_voice_record(cx))),
             )
             .child(

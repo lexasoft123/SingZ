@@ -2,7 +2,7 @@
 //! Clones share per-song serialization and the active/finalizing take fence.
 use super::{
     Result, invalid,
-    sidecar::{Effect, Sidecar, valid_id, validate_effects},
+    sidecar::{self, Effect, Sidecar, valid_id, validate_effects},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -200,7 +200,7 @@ impl Store {
             file.write_all(&bytes)?;
             file.sync_all()?;
             drop(file);
-            fs::rename(&temp, &dest)?;
+            sidecar::replace(&temp, &dest)?;
             #[cfg(unix)]
             File::open(&dir)?.sync_all()?;
             Ok(())
@@ -243,8 +243,8 @@ impl Store {
         let sidecar = self.read_locked(song, take)?.edit(edit)?;
         self.publish_locked(&sidecar)
     }
-    /// No listing rewrite can race start/finalize/cancel. Missing sidecars are
-    /// represented as recovered in memory; native WAV-header repair is separate.
+    /// Skip reserved takes through start, finalize and cancel. Compute recovered
+    /// summaries in memory so listing never publishes recovery metadata.
     pub fn list(&self, song: &str) -> Result<Vec<super::sidecar::Summary>> {
         let shared = self.song_lock(song)?;
         let state = lock(&shared)?;
@@ -526,8 +526,8 @@ fn not_found(e: &anyhow::Error) -> bool {
     e.downcast_ref::<std::io::Error>()
         .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
-/// Keeps the fence until a successful sidecar publish (or explicit cancellation).
-/// Dropping on failure leaves the provisional recovery sidecar and WAV intact.
+/// Keeps the fence until the owner releases the reservation after finalization
+/// or cancellation. A failed publication leaves the previous sidecar in place.
 pub struct Reservation {
     store: Store,
     song: String,
@@ -731,6 +731,159 @@ pub(super) mod tests {
         assert_eq!(fs::read(dir.join("orphan.wav")).unwrap(), bytes);
         fs::remove_dir_all(root).unwrap();
     }
+
+    #[test]
+    fn list_races_start_finalize_and_cancel_without_touching_reserved_takes() {
+        let root = scratch();
+        let writer = Store::new(&root).unwrap();
+        let reader = Store::new(&root).unwrap();
+        let wav = include_bytes!("../../tests/fixtures/voice-takes/orphan.wav");
+        let provisional =
+            Sidecar::recovered("song", "take", 48000, 0, 0, "2026-12-17T00:00:00Z").unwrap();
+        let finished = provisional
+            .edit(|v| v["status"] = "complete".into())
+            .unwrap();
+        let old = SystemTime::now() - STALE_SIDECAR_AGE - Duration::from_secs(60);
+
+        std::thread::scope(|scope| {
+            let (query, pending) = std::sync::mpsc::channel::<()>();
+            let (reply, listed) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                for () in pending {
+                    reply.send(reader.list("song").unwrap()).unwrap();
+                }
+            });
+            let list = || {
+                query.send(()).unwrap();
+                listed.recv_timeout(Duration::from_secs(5)).unwrap()
+            };
+
+            let reservation = writer.reserve("song", "take").unwrap();
+            let dir = reservation.dir().unwrap();
+            let side_path = dir.join("take.json");
+            let wav_path = dir.join("take.wav");
+            let age_sidecar = || {
+                OpenOptions::new()
+                    .write(true)
+                    .open(&side_path)
+                    .unwrap()
+                    .set_modified(old)
+                    .unwrap();
+            };
+
+            // Start has published its recovery record but hasn't opened the WAV.
+            reservation.publish(&provisional).unwrap();
+            age_sidecar();
+            assert!(list().is_empty());
+            assert_eq!(fs::read(&side_path).unwrap(), provisional.bytes().unwrap());
+
+            // Native finish wrote the WAV header while the sidecar is still provisional.
+            fs::write(&wav_path, wav).unwrap();
+            assert!(list().is_empty());
+            assert_eq!(fs::read(&side_path).unwrap(), provisional.bytes().unwrap());
+            reservation.publish(&finished).unwrap();
+            drop(reservation);
+            assert_eq!(list()[0].status, "complete");
+            assert_eq!(fs::read(&side_path).unwrap(), finished.bytes().unwrap());
+            writer.remove("song", "take").unwrap();
+
+            // Native cancel has removed the WAV, while the owner still holds the fence.
+            let reservation = writer.reserve("song", "take").unwrap();
+            reservation.publish(&provisional).unwrap();
+            fs::write(&wav_path, wav).unwrap();
+            assert!(list().is_empty());
+            fs::remove_file(&wav_path).unwrap();
+            age_sidecar();
+            assert!(list().is_empty());
+            assert_eq!(fs::read(&side_path).unwrap(), provisional.bytes().unwrap());
+            reservation.cancel_files().unwrap();
+            drop(reservation);
+            assert!(list().is_empty());
+            assert!(!side_path.exists());
+            assert!(!wav_path.exists());
+        });
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "subprocess for windows_sidecar_survives_200ms_sharing_violation"]
+    fn hold_sidecar_open_in_subprocess() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = PathBuf::from(std::env::var_os("SINGZ_WP8_LOCK_FIXTURE").unwrap());
+        // Share reads and writes, but deny deletion/replacement while open.
+        let file = OpenOptions::new()
+            .read(true)
+            .share_mode(0x0001 | 0x0002)
+            .open(dir.join("take.json"))
+            .unwrap();
+        fs::write(dir.join("holding"), []).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !dir.join("replace").exists() {
+            assert!(std::time::Instant::now() < deadline, "Publisher did not arrive");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        drop(file);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_sidecar_survives_200ms_sharing_violation() {
+        let root = scratch();
+        let store = Store::new(&root).unwrap();
+        let reservation = store.reserve("song", "take").unwrap();
+        let dir = reservation.dir().unwrap();
+        let wav = include_bytes!("../../tests/fixtures/voice-takes/orphan.wav");
+        let provisional =
+            Sidecar::recovered("song", "take", 48000, 0, 0, "2026-12-17T00:00:00Z").unwrap();
+        let finished = Sidecar::recovered(
+            "song", "take", 48000, 480, wav.len() as u64, "2026-12-17T00:00:00Z",
+        )
+        .unwrap()
+        .edit(|v| v["status"] = "complete".into())
+        .unwrap();
+        reservation.publish(&provisional).unwrap();
+        fs::write(dir.join("take.wav"), wav).unwrap();
+        let mut holder = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "voice::store::tests::hold_sidecar_open_in_subprocess",
+            ])
+            .env("SINGZ_WP8_LOCK_FIXTURE", &dir)
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !dir.join("holding").exists() {
+            if std::time::Instant::now() >= deadline {
+                let _ = holder.kill();
+                holder.wait().unwrap();
+                panic!("Sidecar holder did not start");
+            }
+            assert!(
+                holder.try_wait().unwrap().is_none(),
+                "Sidecar holder exited early"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let probe = dir.join("replace-probe");
+        fs::write(&probe, b"unpublished").unwrap();
+        let blocked = fs::rename(&probe, dir.join("take.json"));
+        fs::write(dir.join("replace"), []).unwrap();
+        let result = reservation.publish(&finished);
+        assert!(holder.wait().unwrap().success());
+        assert!(matches!(blocked.unwrap_err().raw_os_error(), Some(5 | 32 | 33)));
+        result.unwrap();
+        drop(reservation);
+        assert_eq!(store.read("song", "take").unwrap(), finished);
+        let listed = store.list("song").unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].status, "complete");
+        assert_eq!(fs::read(dir.join("take.wav")).unwrap(), wav);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn reserve_fences_list_edit_remove_and_preserves_effects_on_move() {
         let root = scratch();

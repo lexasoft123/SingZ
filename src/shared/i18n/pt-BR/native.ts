@@ -75,6 +75,8 @@ export const native: Translation<typeof en> = {
   "quickStart.step.lyrics.body": "A letra sincronizada é destacada enquanto a música toca. Escolha uma linha para ir até ela. No computador, você pode buscar, editar e sincronizar a letra.",
   "quickStart.step.practice.title": "Pratique um trecho",
   "quickStart.step.practice.body": "Selecione uma região para repetir um trecho difícil. Diminua a velocidade enquanto aprende ou mude para uma tonalidade confortável.",
+  "quickStart.step.record.title": "Grave sua voz",
+  "quickStart.step.record.body": "Pressione {record} e cante junto com a música. Em {voice}, cada take fica na sua própria linha. Selecione um take para ouvir e comparar.",
   "quickStart.step.training.title": "Desenvolva sua voz",
   "quickStart.step.training.body": "Abra Treino vocal para fazer exercícios guiados. Escolha uma extensão confortável e siga o indicador de afinação. O acesso ao microfone só é necessário ao praticar com ele.",
   "quickStart.step.sync.title": "Leve suas músicas com você",

@@ -431,6 +431,11 @@ impl SettingsScreen {
         self.route_busy = false;
         cx.notify();
     }
+    pub fn input_availability(&self) -> Option<bool> {
+        self.inventory.as_ref().map(|inventory| {
+            inventory.devices.iter().any(|device| device.inputs > 0)
+        })
+    }
     pub fn set_inventory(
         &mut self,
         result: Result<crate::audio_devices::Inventory, String>,

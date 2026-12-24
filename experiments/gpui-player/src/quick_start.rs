@@ -35,6 +35,19 @@ struct Step {
     body: String,
 }
 fn step(target: &'static str) -> Step {
+    if target == "record" {
+        return Step {
+            target,
+            title: text("step.record.title"),
+            body: crate::i18n::tv(
+                "quickStart.step.record.body",
+                &[
+                    ("record", crate::i18n::t("player.voice.record")),
+                    ("voice", crate::i18n::t("player.voice.takesLane")),
+                ],
+            ),
+        };
+    }
     let key = match target {
         "browse" => "step.library",
         "saved" => "saved",
@@ -113,6 +126,10 @@ impl QuickStart {
     }
     #[cfg(feature = "ui-tests")]
     pub fn heading_focused(&self, w: &Window) -> bool { self.heading.is_focused(w) }
+    #[cfg(feature = "ui-tests")]
+    pub fn copy_fits_for_test(&self) -> bool {
+        self.scroll.max_offset().y == px(0.)
+    }
     #[cfg(feature = "ui-tests")]
     pub fn close_for_test(&mut self, cx: &mut Context<Self>) { self.close(cx); }
     pub fn is_open(&self) -> bool {

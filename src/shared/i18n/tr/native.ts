@@ -75,6 +75,8 @@ export const native: Translation<typeof en> = {
   "quickStart.step.lyrics.body": "Eşitlenmiş sözler şarkı çalarken vurgulanır. Bir satıra gitmek için o satırı seçin. Masaüstünde şarkılarınızın sözlerini bulabilir, düzenleyebilir ve hizalayabilirsiniz.",
   "quickStart.step.practice.title": "Küçük bir bölümü çalış",
   "quickStart.step.practice.body": "Zor bir bölümü döngüye almak için bir alan seçin. Öğrenirken şarkıyı yavaşlatın veya rahat edeceğiniz bir tona aktarın.",
+  "quickStart.step.record.title": "Sesinizi kaydedin",
+  "quickStart.step.record.body": "{record} düğmesine basıp şarkıya eşlik edin. {voice} bölümünde her kayıt ayrı bir satırda yer alır. Dinlemek ve karşılaştırmak için bir kayıt seçin.",
   "quickStart.step.training.title": "Sesini geliştir",
   "quickStart.step.training.body": "Rehberli alıştırmalar için Ses eğitimi'ni açın. Rahat bir aralık seçin ve perde göstergesini izleyin. Mikrofon erişimi yalnızca mikrofonla çalışırken gerekir.",
   "quickStart.step.sync.title": "Şarkılarını yanında taşı",
