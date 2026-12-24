@@ -17,6 +17,18 @@ index 0000000..d6b155b
 +to RGBA byte order. The crate's Linux capture tests exercise odd pitches, the
 +two BGRA formats and error handling. The published direct Naga test dependency
 +already supports the shader tests.
+diff --git a/src/cosmic_text_system.rs b/src/cosmic_text_system.rs
+index cbd6475..9abb2c6 100644
+--- a/src/cosmic_text_system.rs
++++ b/src/cosmic_text_system.rs
+@@ -1283,6 +1283,7 @@ mod tests {
+                 is_emoji: true,
+                 subpixel_rendering: false,
+                 dilation: 0,
++                css_rasterization: false,
+             })
+         };
+         assert!(!bounds(1)?.is_zero());
 diff --git a/src/wgpu_context.rs b/src/wgpu_context.rs
 index a8642f8..1db4be2 100644
 --- a/src/wgpu_context.rs
