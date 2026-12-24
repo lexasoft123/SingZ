@@ -82,7 +82,7 @@ Frame rate is gated at the panel's current rate (60 Hz for now). The 120 Hz run 
 **deferred** until a 120 Hz panel exists; record it as deferred, not failed.
 
 **macOS** — the `ui-tests` build records every presented drawable through the
-present observer in vendored `gpui-pre-apple` (`MTLDrawable.addPresentedHandler`,
+present observer in vendored `gpui_platform_apple` (`MTLDrawable.addPresentedHandler`,
 see `experiments/gpui-player/vendor-patches` and `PRESENT_OBSERVER.md`). The common
 runner asks the native scenario for a `frames` start/stop around the play phase; as
 the runner is hidden, those runs report null with the hidden reason. Visible runs

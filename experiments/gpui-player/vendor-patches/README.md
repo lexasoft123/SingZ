@@ -12,21 +12,24 @@ crate (crates.io archive, SHA256 pinned in `vendor.lock`).
 
 This branch builds against Zed's standalone GPUI (`gpui` 0.3.0 and its `gpui_platform*` /
 `gpui_renderer_wgpu` crates) with Longbridge `gpui-kit` / `gpui-component` 1.0.0, pinned together,
-on Rust 1.100.0. `vendor.lock` lists the six crates the player patched before, at their official
-archives, each marked `"patch_pending": true` (no `patch`, no `patch_sha256`):
+on Rust 1.100.0. `vendor.lock` pins the six official archives. A pending
+entry has `"patch_pending": true` until its SingZ patch lands.
 
-| crate | version | old patch (gpui-pre 0.3.11 snapshot) |
-|---|---|---|
-| `gpui` | 0.3.0 | `gpui-pre.patch` |
-| `gpui_platform_apple` | 0.3.0 | `gpui-pre-apple.patch` |
-| `gpui_platform_linux` | 0.3.0 | `gpui-pre-linux.patch` |
-| `gpui_renderer_wgpu` | 0.3.0 | `gpui-pre-wgpu.patch` |
-| `gpui_platform_windows` | 0.3.0 | `gpui-pre-windows.patch` |
-| `gpui-component` | 1.0.0 | `gpui-component.patch` |
+| Crate | Version | Official patch | Historical patch |
+|---|---|---|---|
+| `gpui` | 0.3.0 | `gpui.patch` | `gpui-pre.patch` |
+| `gpui_platform_apple` | 0.3.0 | `gpui_platform_apple.patch` | `gpui-pre-apple.patch` |
+| `gpui_platform_linux` | 0.3.0 | Pending | `gpui-pre-linux.patch` |
+| `gpui_renderer_wgpu` | 0.3.0 | Pending | `gpui-pre-wgpu.patch` |
+| `gpui_platform_windows` | 0.3.0 | Pending | `gpui-pre-windows.patch` |
+| `gpui-component` | 1.0.0 | Pending | `gpui-component.patch` |
 
-The six old `*.patch` files stay byte-identical and unreferenced by the lock. They are the source
-for porting; most hunks do not apply to the new archives (37 of 114 reject), so do not try to
-`git apply` them. Port one crate at a time:
+The historical patches remain as source material for the port. The Component
+patch targets 0.9.0, rejects hunks on 1.0.0, and supplies the Linux-only
+`WindowFrameStyle` API used by the app. It stays pending until that behavior
+is ported and verified on Linux.
+
+Port one crate at a time.
 
 1. `scripts/gpui-vendor.py` extracts the pristine archive into `vendor/<crate>` and stamps it
    `pending` (a loud warning lists every pending crate).
@@ -40,6 +43,9 @@ A pending crate is unpatched upstream code, so it is refused where it could ship
 that), and `build.rs` panics for `release`/`qualify` profile builds while any vendored crate is
 pending. A tree left over from another lock (for example `vendor/gpui-pre` after switching from
 `codex/gpui-interface`) is pruned by the next plain run, or reported as an orphan by `--check`.
+The check also verifies each active patch file against its pinned SHA-256.
+Update [NOTICE](NOTICE) and the [dependency review receipt](DEPENDENCY-REVIEW.md#refreshing-the-package-inputs)
+when the patch set changes.
 
 ## UIKit local override (migration branch only)
 

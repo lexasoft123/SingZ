@@ -15,6 +15,7 @@ import stat
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parents[2] / 'scripts/package-gpui-macos.py'
 SPEC = importlib.util.spec_from_file_location('package_gpui_macos', SCRIPT)
@@ -81,6 +82,27 @@ class AssemblyTests(unittest.TestCase):
         for name in package.FONT_LICENSES:
             self.assertEqual((self.output / 'Contents/Resources/licenses' / name).read_bytes(),
                              (package.ROOT / 'experiments/gpui-player/assets' / name).read_bytes())
+
+    def test_gpui_notices_are_packaged_and_recorded(self):
+        manifest = json.loads(self.assemble().read_text())
+        indexed = {record['path']: record for record in manifest['files']}
+        for name in ('NOTICE', 'THIRD-PARTY-NOTICES.txt'):
+            relative = 'Contents/Resources/licenses/' + name
+            expected = (package.ROOT / 'experiments/gpui-player/vendor-patches' / name).read_bytes()
+            self.assertEqual((self.output / relative).read_bytes(), expected)
+            self.assertEqual(indexed[relative]['sha256'], hashlib.sha256(expected).hexdigest())
+
+    def test_missing_or_changed_gpui_notice_refuses_publication(self):
+        for contents in (None, b'changed notice'):
+            with self.subTest(contents=contents):
+                notice = self.base / 'NOTICE'
+                if contents is not None:
+                    notice.write_bytes(contents)
+                pins = {notice: hashlib.sha256(b'reviewed notice').hexdigest()}
+                with mock.patch.object(package.desktop, 'gpui_notice_inputs', return_value=pins):
+                    with self.assertRaisesRegex(package.PackageError, r'NOTICE'):
+                        self.assemble()
+                self.assert_clean()
 
     def test_plist_manifest_and_exact_payload_paths(self):
         manifest_path = self.assemble()

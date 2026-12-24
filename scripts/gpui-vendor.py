@@ -118,13 +118,24 @@ def extract(data: bytes, dest: Path, prefix: str):
         (dest / prefix / junk).unlink(missing_ok=True)
 
 
+def verified_patch(c) -> Path | None:
+    if is_pending(c):
+        return None
+    patch = PATCHES / c["patch"]
+    try:
+        digest = sha256(patch.read_bytes())
+    except FileNotFoundError:
+        sys.exit(f"Missing pinned GPUI patch: {patch.name}; restore it or run --update-patch {c['name']}")
+    if digest != c["patch_sha256"]:
+        sys.exit(f"{patch.name} does not match vendor.lock; run --update-patch {c['name']}")
+    return patch
+
+
 def materialize(c, lock, out: Path, cache, force: bool):
     check_entry(c)
     target = out / c["name"]
     pending = is_pending(c)
-    patch = None if pending else PATCHES / c["patch"]
-    if patch and sha256(patch.read_bytes()) != c["patch_sha256"]:
-        sys.exit(f"{patch.name} does not match vendor.lock; run --update-patch {c['name']}")
+    patch = verified_patch(c)
     state = stamp_state(c, target)
     if state == "fresh" and not force:
         print(f"{c['name']}: up to date" + (" (PATCH PENDING)" if pending else ""))
@@ -188,6 +199,7 @@ def check(lock, out: Path, allow_pending: bool = False) -> int:
         bad = 1
     for c in lock["crates"]:
         check_entry(c)
+        verified_patch(c)
         state = stamp_state(c, out / c["name"])
         if state != "fresh":
             hint = "run --update-patch" if state == "edited" else "run scripts/gpui-vendor.py"

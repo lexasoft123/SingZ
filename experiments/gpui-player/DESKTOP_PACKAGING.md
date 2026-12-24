@@ -2,7 +2,11 @@
 
 The native runtime uses Rust/GPUI and three standalone C++ tools. Packaging runs
 without Node or Electron, and copies an already-built runtime. Shared UI fonts
-are embedded by UIKit; both OFL notices travel with the package.
+are embedded by UIKit and both OFL notices travel with the package. The
+[GPUI dependency review](vendor-patches/DEPENDENCY-REVIEW.md) documents the
+upstream license and modification notices included under `licenses/` (macOS
+`Contents/Resources/licenses/`). Assembly checks the notices against the
+reviewed digests and rejects a receipt for different Cargo or vendor locks.
 
 The crate release profile uses `opt-level = 3`, thin LTO, 16 codegen units,
 line-table-only debug information, and symbol stripping: this favours runtime

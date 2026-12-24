@@ -83,6 +83,27 @@ class AssemblyTests(unittest.TestCase):
             self.assertEqual((self.output / 'licenses' / name).read_bytes(),
                              (package.ROOT / 'experiments/gpui-player/assets' / name).read_bytes())
 
+    def test_gpui_notices_are_packaged_and_recorded(self):
+        manifest = json.loads(self.assemble().read_text())
+        indexed = {record['path']: record for record in manifest['files']}
+        for name in ('NOTICE', 'THIRD-PARTY-NOTICES.txt'):
+            relative = 'licenses/' + name
+            expected = (package.ROOT / 'experiments/gpui-player/vendor-patches' / name).read_bytes()
+            self.assertEqual((self.output / relative).read_bytes(), expected)
+            self.assertEqual(indexed[relative]['sha256'], hashlib.sha256(expected).hexdigest())
+
+    def test_missing_or_changed_gpui_notice_refuses_publication(self):
+        for contents in (None, b'changed notice'):
+            with self.subTest(contents=contents):
+                notice = self.base / 'THIRD-PARTY-NOTICES.txt'
+                if contents is not None:
+                    notice.write_bytes(contents)
+                pins = {notice: hashlib.sha256(b'reviewed notice').hexdigest()}
+                with mock.patch.object(package, 'gpui_notice_inputs', return_value=pins):
+                    with self.assertRaisesRegex(package.PackageError, r'THIRD-PARTY-NOTICES\.txt'):
+                        self.assemble()
+                self.assertFalse(self.output.exists())
+
     def test_windows_packages_lyric_engines(self):
         self.executables('windows')
         engines = self.base / 'engines'
@@ -109,6 +130,9 @@ class AssemblyTests(unittest.TestCase):
             self.assertIn(str(Path('engines', 'llama-server.exe')) + '"', generated)
             self.assertIn('SetOutPath "$INSTDIR\\pitch"', generated)
             self.assertIn(str(Path('pitch', 'crepe-tiny.bin')) + '"', generated)
+            self.assertIn('SetOutPath "$INSTDIR\\licenses"', generated)
+            self.assertIn(str(Path('licenses', 'NOTICE')) + '"', generated)
+            self.assertIn(str(Path('licenses', 'THIRD-PARTY-NOTICES.txt')) + '"', generated)
             self.assertNotIn('$APPDATA', generated.upper())
             self.assertNotIn('RMDir /r', generated)
             # No payload path is ever deleted by absolute path: the safe walker
@@ -143,6 +167,10 @@ class AssemblyTests(unittest.TestCase):
         self.assertIn('MUI_LANGUAGE "Hindi"', source)
         self.assertNotIn('MUI_LANGDLL_DISPLAY', source)
         self.assertNotIn('MUI_LANGUAGE "Filipino"', source)
+        (self.output / 'licenses/NOTICE').unlink()
+        with self.assertRaisesRegex(package.PackageError, r'licenses[/\\]NOTICE'):
+            package.build_installer(self.output, self.base / 'incomplete.exe', runner=runner, env={})
+        self.assertEqual(len(commands), 1)
 
     def test_unsigned_warning_and_signed_hashes_with_no_secret_logged(self):
         self.executables('windows')

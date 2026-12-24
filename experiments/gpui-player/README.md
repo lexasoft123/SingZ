@@ -184,7 +184,7 @@ input lets the singer read elsewhere until the next line. Geometry/shaped text a
 images are cached. Rendering and
 Chromium rasterization differences remain under review; no screen is certified pixel-perfect.
 
-The macOS renderer has an opt-in [GPU grain extension](vendor/gpui-pre-apple/GRAIN_EXTENSION.md).
+The macOS renderer has an opt-in [GPU grain extension](vendor/gpui_platform_apple/GRAIN_EXTENSION.md).
 It composites the source SVG noise above the whole scene in one GPU pass, shared by live
 windows and hidden captures. Runtime shaders avoid requiring Xcode's separate Metal
 compiler toolchain. The hidden smoke suite validates its output against an independent

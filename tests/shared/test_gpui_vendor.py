@@ -88,6 +88,20 @@ class VendorScriptTest(unittest.TestCase):
         self.assertIn("does not match vendor.lock", r.stderr)
         self.assertFalse(self.lib().exists())
 
+    def test_check_refuses_an_unpinned_or_missing_patch_for_a_fresh_tree(self):
+        self.assertEqual(self.run_script().returncode, 0)
+        self.assertEqual(self.run_script('--check').returncode, 0)
+        patch = self.patches / 'fake.patch'
+        patch.write_bytes(PATCH.encode() + b'\n')
+        changed = self.run_script('--check')
+        self.assertEqual(changed.returncode, 1)
+        self.assertIn('fake.patch does not match vendor.lock', changed.stderr)
+        patch.unlink()
+        missing = self.run_script('--check')
+        self.assertEqual(missing.returncode, 1)
+        self.assertIn('Missing pinned GPUI patch: fake.patch', missing.stderr)
+        self.assertEqual(self.lib().read_text(), 'pub fn b() {}\n')
+
     def test_tampered_archive_is_refused(self):
         self.write_fixture(crate_archive(), PATCH)
         (self.registry / "fake" / "fake-1.0.0.crate").write_bytes(crate_archive([("fake-1.0.0/extra.rs", b"evil")]))

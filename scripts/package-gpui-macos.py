@@ -34,13 +34,21 @@ FONT_LICENSES = ('Bricolage-OFL.txt', 'MartianMono-OFL.txt')
 class PackageError(RuntimeError):
     pass
 
+
+# Both packagers use the same reviewed notice inventory and codec receipt rules.
+_desktop_spec = importlib.util.spec_from_file_location('_singz_desktop_packager', Path(__file__).with_name('package-gpui-desktop.py'))
+if _desktop_spec is None or _desktop_spec.loader is None:
+    raise PackageError('Cannot load shared native packaging checks')
+desktop = importlib.util.module_from_spec(_desktop_spec)
+_desktop_spec.loader.exec_module(desktop)
+
 UI_TESTS_MARKER = b'SINGZ_GPUI_UI_TESTS_BUILD_MARKER'
 
 def require_fresh_vendor() -> None:
-    """Refuse to package from a stale or hand-edited GPUI vendor tree (never downloads)."""
-    check = subprocess.run([sys.executable, str(ROOT / 'scripts/gpui-vendor.py'), '--check'], capture_output=True, text=True)
-    if check.returncode != 0:
-        raise PackageError('GPUI vendor tree is missing, stale or edited; run scripts/gpui-vendor.py (or --update-patch): ' + check.stdout.strip())
+    try:
+        desktop.require_fresh_vendor(ROOT)
+    except desktop.PackageError as error:
+        raise PackageError(str(error)) from error
 
 
 def validate_runtime_profile(runtime: Path, allow_debug: bool) -> None:
@@ -541,14 +549,6 @@ def rename_exclusive(source: Path, destination: Path) -> None:
 def copy_codec_runtime(runtime: Path, macos: Path, resources: Path) -> dict | None:
     if not os.path.lexists(runtime / 'ffmpeg'):
         return None
-    # Share the bounded receipt/ordinary-file/source-pin checks with the desktop
-    # packager. Importing this module only defines functions; it runs no tools.
-    script = Path(__file__).with_name('package-gpui-desktop.py')
-    spec = importlib.util.spec_from_file_location('_singz_codec_payload', script)
-    if spec is None or spec.loader is None:
-        raise PackageError('Cannot load native codec packaging validator')
-    desktop = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(desktop)
     try:
         selected, summary, expected = desktop.codec_payload(runtime, 'macos')
         pins = []
@@ -619,6 +619,10 @@ def assemble(runtime: Path, output: Path, *, version: str | None = None, engines
                 raise PackageError(f'Empty required font notice: {notice}')
     except PackageError as error:
         raise PackageError(f'Required embedded-font notices unavailable; provide --font-license-dir: {error}') from error
+    try:
+        gpui_notices = desktop.gpui_notice_inputs(ROOT)
+    except desktop.PackageError as error:
+        raise PackageError(str(error)) from error
     if engines is not None:
         engines = Path(engines).absolute()
         if not tree_files(engines):
@@ -646,6 +650,11 @@ def assemble(runtime: Path, output: Path, *, version: str | None = None, engines
         licenses.mkdir()
         for name in FONT_LICENSES:
             copy_payload_file(font_license_dir / name, licenses / name)
+        for source, expected in gpui_notices.items():
+            destination = licenses / source.name
+            copy_payload_file(source, destination)
+            if hashlib.sha256(destination.read_bytes()).hexdigest() != expected:
+                raise PackageError(f'GPUI notice does not match the reviewed bytes: {source}')
         for name in EXECUTABLES:
             copy_payload_file(runtime / name, macos / name)
         for directory in ('pitch', 'training-sounds'):

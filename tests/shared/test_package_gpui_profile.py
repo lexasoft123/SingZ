@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import re
+import shutil
 from unittest.mock import patch
 from pathlib import Path
 import tempfile
@@ -21,6 +22,33 @@ MACOS = load('gpui_profile_macos', 'scripts/package-gpui-macos.py')
 
 
 class ProfileTests(unittest.TestCase):
+    def test_notice_receipt_refuses_stale_locks_and_incomplete_inventory(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = ROOT / 'experiments/gpui-player'
+            player = root / 'experiments/gpui-player'
+            patches = player / 'vendor-patches'
+            patches.mkdir(parents=True)
+            receipt = patches / 'notice-receipt.json'
+            shutil.copyfile(source / 'vendor-patches/notice-receipt.json', receipt)
+            for lock in ('Cargo.lock', 'vendor-patches/vendor.lock'):
+                data = (source / lock).read_bytes()
+                (player / lock).write_bytes(data.replace(b'\n', b'\r\n'))
+            self.assertEqual({p.name for p in DESKTOP.gpui_notice_inputs(root)}, {'NOTICE', 'THIRD-PARTY-NOTICES.txt'})
+            for lock in ('Cargo.lock', 'vendor-patches/vendor.lock'):
+                with self.subTest(lock=lock):
+                    path = player / lock
+                    data = path.read_bytes()
+                    path.write_bytes(data + b'\n')
+                    with self.assertRaisesRegex(DESKTOP.PackageError, 'notice review is stale'):
+                        DESKTOP.gpui_notice_inputs(root)
+                    path.write_bytes(data)
+            pins = json.loads(receipt.read_text(encoding='utf-8'))
+            del pins['files']['NOTICE']
+            receipt.write_text(json.dumps(pins), encoding='utf-8')
+            with self.assertRaisesRegex(DESKTOP.PackageError, 'Invalid GPUI notice inventory'):
+                DESKTOP.gpui_notice_inputs(root)
+
     def test_debug_requires_explicit_allow_debug(self):
         for package in (DESKTOP, MACOS):
             with self.subTest(package=package.__name__):
