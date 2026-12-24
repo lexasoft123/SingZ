@@ -19,9 +19,14 @@ pub(super) struct Strip {
     inputs: Option<Vec<InputOption>>,
     default_input: Option<String>,
     inputs_rx: Option<voice::Responses>,
+    refresh: model::Refresh,
+    /// A delete was confirmed by the lane; the file job that follows announces it once it has listed.
+    pub(super) discard_announce: bool,
     pub(super) perm: Perm,
     perm_rx: Option<voice::Responses>,
     pub(super) picker_open: bool,
+    /// Where the input pill was last painted: a press on it is its own toggle, not an outside press.
+    pill_bounds: Rc<Cell<Bounds<Pixels>>>,
     picker_active: usize,
     picker_focus: FocusHandle,
     meter: Meter,
@@ -30,6 +35,8 @@ pub(super) struct Strip {
     level_focus: FocusHandle,
     pub(super) settings_open: bool,
     settings_focus: FocusHandle,
+    /// The dialog asked for focus; the player root serves it once, after its own focus handling.
+    settings_focus_wanted: bool,
     gear_focus: FocusHandle,
     offset_focus: FocusHandle,
     /// The dialog's own sliders: the strip's are drawn at the same time, behind the dialog.
@@ -52,9 +59,12 @@ impl Strip {
             inputs: None,
             default_input: None,
             inputs_rx: None,
+            refresh: model::Refresh::default(),
+            discard_announce: false,
             perm: Perm::Unknown,
             perm_rx: None,
             picker_open: false,
+            pill_bounds: Rc::new(Cell::new(Bounds::default())),
             picker_active: 0,
             picker_focus: cx.focus_handle().tab_stop(true),
             meter: Meter::default(),
@@ -63,6 +73,7 @@ impl Strip {
             level_focus: cx.focus_handle().tab_stop(true),
             settings_open: false,
             settings_focus: cx.focus_handle(),
+            settings_focus_wanted: false,
             gear_focus: cx.focus_handle().tab_stop(true),
             offset_focus: cx.focus_handle().tab_stop(true),
             dialog_monitor_focus: cx.focus_handle().tab_stop(true),
@@ -90,6 +101,7 @@ impl Strip {
         self.settings_open = false;
         self.effects_due = None;
         self.record_failed = false;
+        self.discard_announce = false;
     }
 
     fn inputs_missing(&self) -> bool {
@@ -123,6 +135,11 @@ impl Player {
         let mut changed = false;
         self.voice_takes.strip.monitor_on = monitor_on;
         self.note_monitor_input(monitor_on);
+        let busy = self.voice_takes.capture_busy();
+        let in_flight = self.voice_takes.strip.inputs_rx.is_some();
+        if self.voice_takes.strip.refresh.request(busy, in_flight) {
+            self.refresh_voice_inputs(false);
+        }
         if let Some(result) = self.voice_takes.strip.inputs_rx.as_ref().and_then(receive) {
             self.voice_takes.strip.inputs_rx = None;
             if let Ok(Response::Native(reply)) = result {
@@ -148,6 +165,17 @@ impl Player {
             }
             changed = true;
         }
+        // An input chosen (or a device that came or went) while armed: arm the one a take would use now,
+        // so the meter reads it.
+        let busy = self.voice_takes.capture_busy();
+        let in_flight = self.voice_takes.strip.inputs_rx.is_some();
+        if self.voice_takes.strip.refresh.rearm(busy, in_flight) && self.voice_takes.recording_at.is_none() {
+            let wanted = self.voice_input();
+            if self.voice_takes.armed.as_ref().is_some_and(|armed| *armed != wanted) {
+                self.arm_take(true, cx);
+                changed = true;
+            }
+        }
         changed |= self.poll_voice_meter();
         // While the strip holds the input, Settings' preview shows the strip's level instead of
         // opening the microphone a second time.
@@ -170,8 +198,10 @@ impl Player {
                 Ok(Response::Native(reply)) => reply["peakDb"].as_f64(),
                 _ => None,
             };
+            // Redraw only when something the meter shows changed, not 10 times a second on silence.
+            let before = model::meter_look(&strip.meter, live);
             strip.meter.feed(reading, dt);
-            changed = true;
+            changed = before != model::meter_look(&strip.meter, live);
         }
         if !live {
             let dark = Meter { clipped: strip.meter.clipped, ..Meter::default() };
@@ -241,17 +271,14 @@ impl Player {
     /// preference stays for when the device is back.
     pub(super) fn voice_input(&self) -> (String, u32) {
         let strip = &self.voice_takes.strip;
-        let saved = (self.mic_prefs.input.clone(), self.mic_prefs.channel as u32);
         let options = strip.inputs.as_deref().unwrap_or(&[]);
-        // The saved choice stands whenever it is valid (an empty uid is the system default).
-        let valid = options.is_empty()
-            || saved.0.is_empty()
-            || options.iter().any(|option| option.uid == saved.0 && option.channel as u32 == saved.1);
-        if valid {
-            return saved;
-        }
-        model::selected_input(options, &saved.0, self.mic_prefs.channel, strip.default_input.as_deref())
-            .map_or(saved, |option| (option.uid.clone(), option.channel as u32))
+        model::effective_input(options, &self.mic_prefs.input, self.mic_prefs.channel, strip.default_input.as_deref())
+    }
+
+    /// Devices or the saved input changed (the inventory, the preference, the picker): the strip's list
+    /// is stale, and an armed input is compared again once the fresh list is in.
+    pub(crate) fn voice_inputs_changed(&mut self) {
+        self.voice_takes.strip.refresh.changed();
     }
 
     /// Remember the input the monitor started with (called from the poll when the monitor turns on).
@@ -331,6 +358,7 @@ impl Player {
             self.take_button(id, label.clone(), label, false, false).on_click(cx.listener(move |this, _, _, cx| {
                 match action {
                     StatusAction::Retry => {
+                        a11y::announce(i18n::t("player.voice.announceRetried"));
                         this.voice_takes.error = None;
                         this.voice_takes.strip.record_failed = false;
                         this.refresh_voice_inputs(false);
@@ -408,9 +436,21 @@ impl Player {
                 cx.notify();
             })),
         );
+        let bounds = strip.pill_bounds.clone();
         div()
             .relative()
             .child(button)
+            .child(
+                canvas(
+                    move |b, _, _| {
+                        bounds.set(b);
+                        b
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
             .when(strip.picker_open, |d| d.child(deferred(self.input_popup(cx)).with_priority(120)))
     }
 
@@ -449,7 +489,12 @@ impl Player {
             .mb(px(4.))
             .w(px(280.))
             .track_focus(&strip.picker_focus)
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+            .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                // A press on the pill itself is its toggle (it closes the list); closing here too would
+                // let the click that follows reopen it.
+                if this.voice_takes.strip.pill_bounds.get().contains(&event.position) {
+                    return;
+                }
                 this.voice_takes.strip.picker_open = false;
                 cx.notify();
             }))
@@ -634,17 +679,43 @@ impl Player {
         self.voice_takes.strip.settings_open
     }
 
+    /// (the dialog holds focus, the gear holds focus), for the journey.
+    #[cfg(feature = "ui-tests")]
+    pub(crate) fn voice_focus(&self, w: &Window, cx: &App) -> (bool, bool) {
+        let strip = &self.voice_takes.strip;
+        (strip.settings_focus.contains_focused(w, cx), strip.gear_focus.is_focused(w))
+    }
+
     pub(crate) fn voice_settings_focus_inside(&self, window: &Window, cx: &App) -> bool {
         self.voice_takes.strip.settings_focus.contains_focused(window, cx)
     }
 
     pub(super) fn open_voice_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.voice_takes.strip.settings_open = true;
-        self.voice_takes.strip.settings_focus.focus(w, cx);
+        // The gear keeps focus while the dialog opens, so the root saves it as the control to return
+        // to; the dialog takes focus afterwards through `serve_voice_settings_focus`.
+        let strip = &mut self.voice_takes.strip;
+        strip.settings_open = true;
+        strip.settings_focus_wanted = true;
+        strip.gear_focus.focus(w, cx);
         cx.notify();
     }
 
-    pub(super) fn close_voice_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    /// Called by the player root after it has moved focus for an overlay: hands focus to the dialog once.
+    pub(crate) fn serve_voice_settings_focus(&mut self, topmost_is_dialog: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let strip = &mut self.voice_takes.strip;
+        if strip.settings_focus_wanted && topmost_is_dialog && strip.settings_open {
+            strip.settings_focus_wanted = false;
+            strip.settings_focus.focus(w, cx);
+        }
+    }
+
+    /// The overlay walk asks for the dialog's default focus when what held focus is gone.
+    pub(crate) fn request_voice_settings_focus(&mut self, cx: &mut Context<Self>) {
+        self.voice_takes.strip.settings_focus_wanted = true;
+        cx.notify();
+    }
+
+    pub(crate) fn close_voice_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         // A pending slider edit is applied now when it can be; otherwise it stays pending and
         // `pump_effects` applies it once the running job is done. It is never dropped.
         if !self.voice_takes.capture_busy() && !self.voice_takes.editing() {
@@ -653,6 +724,7 @@ impl Player {
             }
         }
         self.voice_takes.strip.settings_open = false;
+        self.voice_takes.strip.settings_focus_wanted = false;
         // Focus returns to the gear that opened the dialog.
         self.voice_takes.strip.gear_focus.focus(w, cx);
         cx.notify();

@@ -232,9 +232,45 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
                 result["takeLevel"] = level["level"].clone();
                 handle.update(cx, |_, w, cx| super::ui_custom_tracks::press(&view, w, cx, "take-settings"))??;
                 until_take(handle, &view, cx, "the settings dialog", |t| t["strip"]["settings"] == true).await?;
+                // The dialog keeps focus once it is open (the player root used to take it back): Escape then
+                // closes it and nothing behind it, and the gear gets focus again.
+                let focus_deadline = Instant::now() + Duration::from_secs(15);
+                loop {
+                    let (dialog, _) = handle.update(cx, |_, w, cx| { draw_settings(w, cx); view.read(cx).voice_focus(w, cx) })?;
+                    if dialog { break; }
+                    anyhow::ensure!(Instant::now() < focus_deadline, "The settings dialog never took focus");
+                    cx.background_executor().timer(Duration::from_millis(20)).await;
+                }
                 let _ = handle.update(cx, |_, w, cx| { draw_settings(w, cx); w.render_to_image().map(|i| i.save(out.join("strip-settings.png"))) });
+                let behind = |handle: AnyWindowHandle, cx: &mut AsyncApp| handle.update(cx, |_, _, cx| {
+                    let p = view.read(cx);
+                    json!({"karaoke": p.karaoke, "selection": format!("{:?}", p.region_target().selection), "screen": p.screen == Screen::Player})
+                });
+                let before_escape = behind(handle, cx)?;
+                handle.update(cx, |_, w, cx| { let stroke = Keystroke::parse("escape").unwrap(); w.dispatch_keystroke(stroke.clone(), cx); w.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke: stroke }), cx); })?;
+                until_take(handle, &view, cx, "Escape to close the settings dialog", |t| t["strip"]["settings"] == false).await?;
+                let gear_deadline = Instant::now() + Duration::from_secs(15);
+                loop {
+                    let (_, gear) = handle.update(cx, |_, w, cx| { draw_settings(w, cx); view.read(cx).voice_focus(w, cx) })?;
+                    if gear { break; }
+                    anyhow::ensure!(Instant::now() < gear_deadline, "The gear did not get focus back after Escape");
+                    cx.background_executor().timer(Duration::from_millis(20)).await;
+                }
+                let after_escape = behind(handle, cx)?;
+                anyhow::ensure!(before_escape == after_escape, "Escape changed what is behind the dialog: {before_escape} -> {after_escape}");
+                result["escape"] = json!({"before": before_escape, "after": after_escape});
+                // The same dialog, closed with Done: focus goes to the gear as well.
+                handle.update(cx, |_, w, cx| super::ui_custom_tracks::press(&view, w, cx, "take-settings"))??;
+                until_take(handle, &view, cx, "the settings dialog again", |t| t["strip"]["settings"] == true).await?;
                 handle.update(cx, |_, w, cx| super::ui_custom_tracks::press(&view, w, cx, "voice-settings-done"))??;
                 until_take(handle, &view, cx, "the settings dialog to close", |t| t["strip"]["settings"] == false).await?;
+                let done_deadline = Instant::now() + Duration::from_secs(15);
+                loop {
+                    let (_, gear) = handle.update(cx, |_, w, cx| { draw_settings(w, cx); view.read(cx).voice_focus(w, cx) })?;
+                    if gear { break; }
+                    anyhow::ensure!(Instant::now() < done_deadline, "The gear did not get focus back after Done");
+                    cx.background_executor().timer(Duration::from_millis(20)).await;
+                }
                 result["parity"] = take_status(handle, cx, &view)?;
                 // Speaker, in the strip.
                 handle.update(cx, |_, w, cx| super::ui_custom_tracks::press(&view, w, cx, "take-monitor"))??;

@@ -1220,6 +1220,7 @@ impl Player {
                     this.mic_prefs = prefs.clone();
                     this.mic_prefs_valid = true;
                     this.mic_pref_error = None;
+                    this.voice_inputs_changed();
                     this.settings.update(cx, |settings, cx| {
                         settings.set_input_prefs(prefs.clone(), cx)
                     });
@@ -2893,7 +2894,8 @@ impl Player {
                 Screen::Log => self.log_panel.update(cx, |d, cx| d.request_default_focus(cx)),
                 _ => return false,
             },
-            Layer::VoiceSettings | Layer::LoadingScrim | Layer::SourceScrim | Layer::LanguageMenu | Layer::Notice => return false,
+            Layer::VoiceSettings => self.request_voice_settings_focus(cx),
+            Layer::LoadingScrim | Layer::SourceScrim | Layer::LanguageMenu | Layer::Notice => return false,
         }
         true
     }
@@ -2995,6 +2997,7 @@ impl Player {
                         self.mic_prefs = prefs.clone();
                         self.mic_prefs_valid = true;
                         self.mic_pref_error = None;
+                        self.voice_inputs_changed();
                         self.settings
                             .update(cx, |settings, cx| settings.set_input_prefs(prefs, cx));
                     }
@@ -3017,6 +3020,7 @@ impl Player {
                     // The helper answered its device query: one input to the
                     // updater's first-launch health gate.
                     if result.is_ok() { updater_host::audio_ready(); }
+                    self.voice_inputs_changed();
                     self.settings.update(cx, |settings, cx| settings.set_inventory(result, cx))
                 }
                 integration::Event::KaraokePref(enabled) => {
@@ -5720,6 +5724,7 @@ impl Render for Player {
                 }
             }
         }
+        self.serve_voice_settings_focus(topmost == Some(overlay_gate::Layer::VoiceSettings), window, cx);
         // Restoring the control that was focused before a modal can land on a handle that is no longer
         // mounted (a card whose open failed), which leaves nothing focused: no shortcut and no Tab reaches
         // the page. Whenever no modal is open and nothing holds focus, the player root does.
@@ -6137,6 +6142,11 @@ impl Render for Player {
                 if this.backend.is_some()&&this.karaoke&&this.lyrics_sidebar.read(cx).input_focused(window,cx){return;}
                 if this.lyrics_editor_open&&this.lyrics_editor.read(cx).text_input_focused(window,cx){return;}
                 if this.drive_projects_open&&this.drive_projects.read(cx).text_input_focused(window,cx){return;}
+                if this.voice_settings_open() {
+                    // Focus can rest on the root for a frame; the dialog still owns every key.
+                    if event.keystroke.key=="escape" { this.close_voice_settings(window,cx); }
+                    cx.stop_propagation();return;
+                }
                 if this.lyrics_editor_open||this.project_picker_open||this.drive_projects_open||this.library_import_open||this.stem_export_open||this.engine_setup.read(cx).is_open()||this.whats_new.read(cx).is_open() {cx.stop_propagation();return;}
                 if this.carry_open {cx.stop_propagation();return;}
                 if this.metronome_open {

@@ -378,13 +378,14 @@ impl Player {
             .flex_wrap()
             .items_center()
             .gap(px(5.))
-            .child(
-                div()
+            .child({
+                let name = i18n::t("player.voice.name");
+                a11y::heading("voice-strip-name", name.clone(), 2)
                     .mr(px(4.))
                     .text_size(px(12.))
                     .text_color(rgb(TEXT))
-                    .child(i18n::t("player.voice.takesLane")),
-            )
+                    .child(name)
+            })
             .child(
                 self.take_button("take-arm", arm_label.clone(), arm_label, armed, blocked)
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -547,6 +548,8 @@ impl Player {
             .child(
                 div()
                     .id("take-clips")
+                    .role(gpui_kit::accesskit::Role::Group)
+                    .aria_label(i18n::t("player.voice.takesLane"))
                     .relative()
                     .ml(px(timeline_host::LANE_CONTROLS_WIDTH))
                     .flex()
@@ -1294,10 +1297,15 @@ impl Player {
         match (action, result) {
             (CaptureAction::Arm, Ok(Response::Armed(_))) => {
                 self.voice_takes.armed = self.voice_takes.requested_arm.take();
+                a11y::announce(i18n::t("player.voice.announceArmed"));
             }
-            (CaptureAction::Disarm, Ok(Response::Done)) => self.voice_takes.armed = None,
+            (CaptureAction::Disarm, Ok(Response::Done)) => {
+                self.voice_takes.armed = None;
+                a11y::announce(i18n::t("player.voice.announceDisarmed"));
+            }
             (CaptureAction::Start, Ok(Response::Done)) => {
                 self.voice_takes.recording_at = Some(self.playhead.position());
+                a11y::announce(i18n::t("player.voice.announceRecording"));
             }
             (CaptureAction::Stop, Ok(Response::Finished(result))) => {
                 self.finish_voice_take(result, cx)
@@ -1344,6 +1352,9 @@ impl Player {
         let job = self.voice_takes.job.take().unwrap();
         match result {
             Ok(Work::Listed(library, conformer)) => {
+                if std::mem::take(&mut self.voice_takes.strip.discard_announce) {
+                    a11y::announce(i18n::t("player.voice.announceDiscarded"));
+                }
                 if conformer.is_some() {
                     self.voice_takes.conformer = conformer;
                 }
@@ -1380,6 +1391,8 @@ impl Player {
                 );
             }
             Err(error) => {
+                // A delete whose file job failed was not discarded: nothing to announce later.
+                self.voice_takes.strip.discard_announce = false;
                 self.voice_takes.lane = LaneState::Error;
                 self.take_error(error.to_string(), "player.voice.laneFailed");
             }
@@ -1404,6 +1417,7 @@ impl Player {
                 self.voice_takes.mix = mix;
             }
             (LaneReply::Delete(id), Ok(Response::Lane(None, _))) => {
+                self.voice_takes.strip.discard_announce = true;
                 self.list_takes(Some((id, Edit::Delete)), cx)
             }
             (LaneReply::Mix(mix), Ok(Response::Done)) => self.voice_takes.mix = mix,

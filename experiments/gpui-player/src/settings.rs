@@ -113,6 +113,18 @@ const INPUTS: &[&str] = &[
     "MacBook Pro microphone",
     "Studio interface · 2 ch",
 ];
+/// What the preview says about a failed input: the typed text for the kinds Electron names, the generic
+/// text with the detail for the rest, never a bare backend message.
+fn mic_error_text(raw: &str) -> String {
+    if raw.trim().is_empty() {
+        return crate::i18n::t("settings.micPreview.failed");
+    }
+    match crate::voice_strip_model::mic_error_key(raw) {
+        Some(key) => crate::i18n::t(key),
+        None => format!("{} ({})", crate::i18n::t("settings.micPreview.unknown"), raw.trim()),
+    }
+}
+
 /// Player overlays preference errors on a snapshot (or builds an error View
 /// with the default revision 0), so equality is revision plus phase and error.
 fn microphone_unchanged(old: &crate::microphone::View, new: &crate::microphone::View) -> bool {
@@ -1432,7 +1444,7 @@ impl SettingsScreen {
                     if blocked {
                         crate::i18n::t("settings.micPreview.accessBlocked")
                     } else {
-                        self.microphone.error.clone().unwrap_or_else(|| {
+                        self.microphone.error.as_deref().map(mic_error_text).unwrap_or_else(|| {
                             if self.microphone.label.is_empty() {
                                 crate::i18n::t("settings.mic.previewOff")
                             } else {

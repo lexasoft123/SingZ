@@ -104,6 +104,13 @@ impl Meter {
     }
 }
 
+/// What the meter draws and says: lit segments, the held peak, the clip light and the tooltip. A new
+/// reading needs a redraw only when this changes.
+pub fn meter_look(meter: &Meter, live: bool) -> (usize, Option<usize>, bool, Text) {
+    let (on, peak) = meter.segments(live);
+    (on, peak, meter.clipped, meter_tip(meter, live))
+}
+
 /// A text as a catalog key and its arguments.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Text {
@@ -196,6 +203,67 @@ pub fn selected_input<'a>(
         .find(|option| option.channel == channel)
         .or_else(|| mine().next())
         .or_else(|| options.first())
+}
+
+/// The input a take arms and records: the saved choice when the list has it (an empty uid is the system
+/// default), else what the picker shows. A list that is still empty keeps the saved choice.
+pub fn effective_input(options: &[InputOption], uid: &str, channel: usize, default_uid: Option<&str>) -> (String, u32) {
+    let saved = (uid.to_owned(), channel as u32);
+    let valid = options.is_empty() || uid.is_empty() || options.iter().any(|option| option.uid == uid && option.channel == channel);
+    if valid {
+        return saved;
+    }
+    selected_input(options, uid, channel, default_uid).map_or(saved, |option| (option.uid.clone(), option.channel as u32))
+}
+
+/// Keeps the strip's view of the input list current. A change of devices or of the saved choice marks
+/// the list stale; the request waits until no capture is busy and none is in flight. After a fresh
+/// list lands the armed input is compared once with what the take would use now.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Refresh {
+    stale: bool,
+    rearm: bool,
+}
+
+impl Refresh {
+    pub fn changed(&mut self) {
+        self.stale = true;
+        self.rearm = true;
+    }
+    /// True when a new list should be requested now.
+    pub fn request(&mut self, capture_busy: bool, in_flight: bool) -> bool {
+        if self.stale && !capture_busy && !in_flight {
+            self.stale = false;
+            return true;
+        }
+        false
+    }
+    /// True once, when the list is fresh and nothing is busy: time to compare the armed input.
+    pub fn rearm(&mut self, capture_busy: bool, in_flight: bool) -> bool {
+        if self.rearm && !self.stale && !capture_busy && !in_flight {
+            self.rearm = false;
+            return true;
+        }
+        false
+    }
+}
+
+/// The Settings preview's typed microphone failure (mic-preview.ts `micPreviewErrorKind`) from what the
+/// native input said. `None` for an error no kind fits; the caller then shows the generic text and the detail.
+pub fn mic_error_key(raw: &str) -> Option<&'static str> {
+    let text = raw.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|word| text.contains(word));
+    if has(&["already active", "another microphone", "another native microphone", "another training microphone", "microphone owner"]) {
+        Some("settings.micPreview.owner")
+    } else if has(&["disconnect", "device-lost", "device lost", "unplugged", "was removed"]) {
+        Some("settings.mic.disconnected")
+    } else if has(&["busy", "in use", "exclusive", "notreadable"]) {
+        Some("settings.micPreview.busy")
+    } else if has(&["no-input", "unavailable", "not found", "no such", "notfound", "overconstrained"]) {
+        Some("settings.micPreview.unavailable")
+    } else {
+        None
+    }
 }
 
 /// The helper's `mic-permission` answer as the strip's permission state.
@@ -381,6 +449,75 @@ pub fn edit_effects(effects: &mut [Effect], edit: EffectEdit) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn mic_list(uids: &[&str]) -> Vec<InputOption> {
+        let devices: Vec<_> = uids
+            .iter()
+            .map(|uid| json!({"uid": uid, "label": uid, "channels": 1, "isDefault": false}))
+            .collect();
+        parse_inputs(&json!({ "devices": devices }))
+    }
+
+    #[test]
+    fn microphone_failures_get_their_typed_text() {
+        assert_eq!(mic_error_key("A microphone recording is already active"), Some("settings.micPreview.owner"));
+        assert_eq!(mic_error_key("The input was disconnected"), Some("settings.mic.disconnected"));
+        assert_eq!(mic_error_key("busy"), Some("settings.micPreview.busy"));
+        assert_eq!(mic_error_key("Selected native input or channel is unavailable"), Some("settings.micPreview.unavailable"));
+        assert_eq!(mic_error_key("something odd"), None);
+    }
+
+    #[test]
+    fn an_unchanged_silent_meter_needs_no_redraw() {
+        let mut meter = Meter::default();
+        let before = meter_look(&meter, true);
+        for _ in 0..5 {
+            meter.feed(None, 0.1);
+        }
+        assert_eq!(meter_look(&meter, true), before, "silence after silence draws the same");
+        meter.feed(Some(-20.), 0.1);
+        assert_ne!(meter_look(&meter, true), before, "a level lights segments");
+        let lit = meter_look(&meter, true);
+        meter.feed(Some(-20.01), 0.1);
+        assert_eq!(meter_look(&meter, true), lit, "a sub-pixel wobble in the same rounded level is not a redraw");
+        meter.feed(Some(0.), 0.1);
+        assert!(meter_look(&meter, true).2, "clipping lights the LED");
+    }
+
+    #[test]
+    fn a_saved_mic_that_appears_later_is_what_record_uses() {
+        // The song opened before the USB mic was plugged in: the saved choice is not in the list.
+        let before = mic_list(&["builtin"]);
+        assert_eq!(effective_input(&before, "usb", 0, None), ("builtin".to_owned(), 0));
+        // The inventory event marks the list stale; once idle it is asked again and the mic is there.
+        let mut refresh = Refresh::default();
+        refresh.changed();
+        assert!(refresh.request(false, false));
+        let after = mic_list(&["builtin", "usb"]);
+        assert_eq!(effective_input(&after, "usb", 0, None), ("usb".to_owned(), 0));
+        // An empty list (nothing answered yet) never rewrites the saved choice.
+        assert_eq!(effective_input(&[], "usb", 0, None), ("usb".to_owned(), 0));
+    }
+
+    #[test]
+    fn refresh_waits_for_an_idle_capture_and_rearms_once() {
+        let mut refresh = Refresh::default();
+        assert!(!refresh.request(false, false), "nothing changed, nothing to ask");
+        refresh.changed();
+        assert!(!refresh.request(true, false), "a busy capture keeps it pending");
+        assert!(!refresh.request(false, true), "a request already in flight is not doubled");
+        assert!(!refresh.rearm(false, false), "no re-arm while the list is stale");
+        assert!(refresh.request(false, false));
+        assert!(!refresh.request(false, false), "asked once");
+        assert!(!refresh.rearm(false, true), "the answer has not landed");
+        assert!(!refresh.rearm(true, false));
+        assert!(refresh.rearm(false, false));
+        assert!(!refresh.rearm(false, false), "re-arm once");
+        // A change while a request is in flight asks again after it lands.
+        refresh.changed();
+        assert!(!refresh.request(false, true));
+        assert!(refresh.request(false, false));
+    }
 
     #[test]
     fn take_gain_follows_the_electron_scale() {

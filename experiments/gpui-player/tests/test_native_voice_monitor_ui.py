@@ -242,6 +242,9 @@ with tempfile.TemporaryDirectory(prefix='singz-voice-monitor-') as folder:
         assert result['picker']['options'] == 8 and result['picker']['channel'] == 1, result['picker']
         assert result['takeLevel'] < 90 and result['parity']['level'] == result['takeLevel'], (result['takeLevel'], result['parity']['level'])
         assert result['parity']['strip']['picker'] is False and result['parity']['strip']['settings'] is False, result['parity']['strip']
+        # Escape closes the Voice track settings and nothing behind them (karaoke, the selection), and the gear
+        # has focus again; the Done button does the same (the journey itself waits for the focus).
+        assert result['escape']['before'] == result['escape']['after'] and result['escape']['after']['screen'] is True, result['escape']
         # While the monitor runs the one fader is the monitor level, and the meter is drawn.
         assert result['on']['strip']['meter'] and not result['on']['strip']['level'], result['on']['strip']
         for step in ('on', 'level', 'settings', 'back', 'switched'):
