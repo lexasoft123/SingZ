@@ -74,16 +74,26 @@ index 0000000..cfd9305
 +a seat. It captures before dispatching the first presentation.
 diff --git a/src/linux/offscreen_tests.rs b/src/linux/offscreen_tests.rs
 new file mode 100644
-index 0000000..2e3bdba
+index 0000000..cd17d14
 --- /dev/null
 +++ b/src/linux/offscreen_tests.rs
-@@ -0,0 +1,111 @@
+@@ -0,0 +1,121 @@
 +use gpui::{
 +    Bounds, EmptyView, Platform, PlatformWindow, Scene, WindowHandle, WindowId, WindowKind,
 +    WindowParams, WindowingModes, point, px, size,
 +};
 +
-+fn open_capture_window(platform: &dyn Platform) -> anyhow::Result<Box<dyn PlatformWindow>> {
++use super::LinuxPlatform;
++
++fn connect_platform(mode: WindowingModes) -> LinuxPlatform {
++    let platform = LinuxPlatform::new(mode);
++    // The platform is headless until run connects it to the native display.
++    // Connect without entering the event loop so Wayland cannot present a frame.
++    platform.connect_initially();
++    platform
++}
++
++fn open_capture_window(platform: &LinuxPlatform) -> anyhow::Result<Box<dyn PlatformWindow>> {
 +    platform.open_window(
 +        *WindowHandle::<EmptyView>::new(WindowId::from(1)),
 +        WindowParams {
@@ -121,10 +131,10 @@ index 0000000..2e3bdba
 +    #[test]
 +    #[ignore = "requires a private Xvfb display without a window manager"]
 +    fn x11_hidden_capture_keeps_window_unmapped_and_focus_untouched() -> anyhow::Result<()> {
-+        let platform = crate::linux_platform(WindowingModes::X11);
++        let platform = connect_platform(WindowingModes::X11);
 +        let (xcb, _) = x11rb::connect(None)?;
 +        let focus_before = xcb.get_input_focus()?.reply()?.focus;
-+        let mut window = open_capture_window(platform.as_ref())?;
++        let mut window = open_capture_window(&platform)?;
 +        let id = x11_id(window.as_ref())?;
 +
 +        window.map_window()?;
@@ -144,9 +154,9 @@ index 0000000..2e3bdba
 +    #[test]
 +    #[ignore = "requires a private Xvfb display without a compositor"]
 +    fn x11_opaque_client_chrome_and_transparent_fallback() -> anyhow::Result<()> {
-+        let platform = crate::linux_platform(WindowingModes::X11);
++        let platform = connect_platform(WindowingModes::X11);
 +        let (xcb, _) = x11rb::connect(None)?;
-+        let window = open_capture_window(platform.as_ref())?;
++        let window = open_capture_window(&platform)?;
 +        let id = x11_id(window.as_ref())?;
 +        let motif_hints = xcb.intern_atom(false, b"_MOTIF_WM_HINTS")?.reply()?.atom;
 +        let native_chrome = || -> anyhow::Result<u32> {
@@ -178,8 +188,8 @@ index 0000000..2e3bdba
 +#[test]
 +#[ignore = "requires a private native Wayland compositor with a seat"]
 +fn wayland_capture_before_first_presentation() -> anyhow::Result<()> {
-+    let platform = crate::linux_platform(WindowingModes::WAYLAND);
-+    let window = open_capture_window(platform.as_ref())?;
++    let platform = connect_platform(WindowingModes::WAYLAND);
++    let window = open_capture_window(&platform)?;
 +    assert!(matches!(
 +        window.window_handle()?.as_raw(),
 +        raw_window_handle::RawWindowHandle::Wayland(_)
@@ -189,6 +199,25 @@ index 0000000..2e3bdba
 +    assert!(!window.is_active());
 +    Ok(())
 +}
+diff --git a/src/linux/platform.rs b/src/linux/platform.rs
+index f5d8bcc..297a157 100644
+--- a/src/linux/platform.rs
++++ b/src/linux/platform.rs
+@@ -41,6 +41,14 @@ use gpui::{
+ #[cfg(any(feature = "wayland", feature = "x11"))]
+ use gpui::{Pixels, Point, px};
+ 
++#[cfg(all(
++    test,
++    feature = "test-support",
++    any(feature = "x11", feature = "wayland")
++))]
++#[path = "offscreen_tests.rs"]
++mod offscreen_tests;
++
+ #[cfg(any(feature = "wayland", feature = "x11"))]
+ pub(crate) const SCROLL_LINES: f32 = 3.0;
+ 
 diff --git a/src/linux/wayland/window.rs b/src/linux/wayland/window.rs
 index d3df641..ff2801d 100644
 --- a/src/linux/wayland/window.rs
@@ -284,20 +313,3 @@ index f86d609..7caf573 100644
          {
              log::info!(
                  "x11: no compositor present, falling back to server-side window decorations"
-diff --git a/src/linux.rs b/src/linux.rs
-index 7d434d8..ceb5cde 100644
---- a/src/linux.rs
-+++ b/src/linux.rs
-@@ -2,6 +2,12 @@ mod dispatcher;
- mod display_connection;
- mod headless;
- mod keyboard;
-+#[cfg(all(
-+    test,
-+    feature = "test-support",
-+    any(feature = "x11", feature = "wayland")
-+))]
-+mod offscreen_tests;
- mod platform;
- #[cfg(any(feature = "wayland", feature = "x11"))]
- mod power;

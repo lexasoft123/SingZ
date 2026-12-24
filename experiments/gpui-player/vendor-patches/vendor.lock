@@ -21,7 +21,7 @@
       "version": "0.3.0",
       "archive_sha256": "661f1ddbc3dd778f083f4bdffc931dfc13ad02c6d4c1b6b434c4b85dbcf12f51",
       "patch": "gpui_platform_linux.patch",
-      "patch_sha256": "861ca01a14366e8e156fa73a7454502bf00fdc683e097d9a77fd7d75ffb5b6c2"
+      "patch_sha256": "676ff58e07de5dcc84481900ed21e46a956a8f45cfb9c552ade91da3d752078d"
     },
     {
       "name": "gpui_renderer_wgpu",
