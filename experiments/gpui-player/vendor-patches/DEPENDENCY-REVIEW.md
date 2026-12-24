@@ -36,8 +36,8 @@ executable. “Pulled by” lists the immediate dependents in the full lock.
 - The product retains resvg/usvg 0.46 for its own rasterization path. Official
   GPUI also resolves the 0.49 SVG stack. The collection covers 0.49.
 - Cargo.lock pins the published SingZ UIKit revision
-  `c58887390d35a4c6cbdc6f2687b8ece542ca28ab`. The remaining release gate is
-  the pending Linux, wgpu and Windows patches.
+  `c58887390d35a4c6cbdc6f2687b8ece542ca28ab`. The Linux, wgpu and Windows
+  patches are ported, so no crate is pending.
 
 ## Risk categories
 
@@ -190,6 +190,8 @@ The parity merge adds the in-tree `downloads-core` crate, using dependencies
 already present in the lock, and resolves `singz-uikit` to its published MIT
 source. The registry package inventory and checksums are unchanged from the
 audit above. The Component patch now covers the input menu and Linux frame.
+The Linux, wgpu and Windows patches add no crate or version: the Linux crate's
+test support gains an optional edge to the `image` crate already in the lock.
 
 Re-audit the changed crates, update the affected upstream texts and package
 index, and update NOTICE for changes to the SingZ patch set. Record the SHA-256

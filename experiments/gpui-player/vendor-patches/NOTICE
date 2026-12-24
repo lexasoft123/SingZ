@@ -47,8 +47,28 @@ client frame's shadow and border sizes.
   Added: APP_FRAME.md.
   Modified: src/input/input.rs, src/lib.rs, src/sheet.rs, src/window_border.rs.
 
-The patches for gpui_platform_linux, gpui_platform_windows, and gpui_renderer_wgpu
-are still pending on these versions. The vendor lock
-selects the unmodified upstream archives for those crates during development.
+SingZ modifies gpui_platform_linux 0.3.0. The changes in
+gpui_platform_linux.patch add offscreen capture of X11 and Wayland windows for
+tests, keep a window that is created hidden unmapped, and support opaque client
+frames without a compositor.
+
+  Added: OFFSCREEN_CAPTURE.md, src/linux/offscreen_tests.rs.
+  Modified: Cargo.toml, Cargo.toml.orig, src/linux/platform.rs,
+  src/linux/wayland/window.rs, src/linux/x11/window.rs.
+
+SingZ modifies gpui_renderer_wgpu 0.3.0. The changes in
+gpui_renderer_wgpu.patch add the offscreen capture and texture readback that the
+Linux tests use.
+
+  Added: OFFSCREEN_CAPTURE.md.
+  Modified: src/cosmic_text_system.rs, src/wgpu_context.rs, src/wgpu_renderer.rs.
+
+SingZ modifies gpui_platform_windows 0.3.0. The changes in
+gpui_platform_windows.patch keep position, order and focus when a window is
+resized in code, and correct the client area and resize borders of windows with
+a transparent title bar.
+
+  Added: BACKGROUND_RESIZE.md.
+  Modified: src/events.rs, src/window.rs.
 
 SingZ distributes its changes to the above crates under Apache-2.0.
