@@ -33,7 +33,7 @@
       "version": "0.3.0",
       "archive_sha256": "95287a8a84146797f782a341fabb59650cb433cb24c5b02711406c3a5b30b700",
       "patch": "gpui_platform_windows.patch",
-      "patch_sha256": "095c598b767feb0c392c7d745f6ab44e657952ac4a496ec3b86dec9d934d8f34"
+      "patch_sha256": "63f895180e1ce21427c3fe65becd5195b86beaedf30846c5f800f7da4b249aa9"
     },
     {
       "name": "gpui-component",

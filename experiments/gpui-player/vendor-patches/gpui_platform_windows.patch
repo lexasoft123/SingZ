@@ -22,7 +22,7 @@ index 0000000..753a606
 +and button dispatch handle the controls inside the frame. Opaque titlebars
 +continue through the native non-client path.
 diff --git a/src/events.rs b/src/events.rs
-index b28715e..7949264 100644
+index b28715e..f9b0ba1 100644
 --- a/src/events.rs
 +++ b/src/events.rs
 @@ -788,14 +788,10 @@ impl WindowsWindowInner {
@@ -235,14 +235,24 @@ index b28715e..7949264 100644
  fn notify_frame_changed(handle: HWND) {
      unsafe {
          SetWindowPos(
-@@ -1855,3 +1904,70 @@ fn notify_frame_changed(handle: HWND) {
+@@ -1855,3 +1904,80 @@ fn notify_frame_changed(handle: HWND) {
          .log_err();
      }
  }
 +
 +#[cfg(test)]
 +mod tests {
-+    use super::*;
++    use super::{client_frame_hit_test, client_frame_rect, maximized_client_frame_window_rect};
++    use windows::Win32::{
++        Foundation::{POINT, RECT},
++        UI::{
++            HiDpi::GetSystemMetricsForDpi,
++            WindowsAndMessaging::{
++                HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
++                HTTOPRIGHT, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CYSIZEFRAME,
++            },
++        },
++    };
 +
 +    #[test]
 +    fn client_frame_rect_fills_window_or_maximized_work_area() {
