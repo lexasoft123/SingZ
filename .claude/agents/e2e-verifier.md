@@ -293,7 +293,7 @@ drive_retirement 300 s, lyrics_live 1200 s, lyrics_real 3900 s, Qwen drivers 900
 | `test_native_idle_redraw.py` | <app> <out> | --only-models | hidden | unmeasured |
 | `test_native_input.py` | sys.argv, see the driver and NATIVE_INTEGRATION.md "Verification" | - | hidden | unmeasured |
 | `test_native_library_import.py` | <app> <out> | - | hidden | unmeasured |
-| `test_native_locale_ui.py` | <app> <out> | - | hidden; 2x display (existing 2x assertions) | unmeasured |
+| `test_native_locale_ui.py` | <app> <out> | --voice-takes-helper <helper> | hidden; 2x display for the full locale menu, fake host for the take fit leg | 110 s for the take fit leg |
 | `test_native_long_library.py` | <app> <out> | --stages songs,cycles,library,exfat,smb --scratch --smb-root --minutes --burst-seconds --projects | hidden | 2400 s |
 | `test_native_lyric_pitch_paint.py` | <app> <out> | --negative-control | hidden | unmeasured |
 | `test_native_lyrics_align.py` | <app> <out> | - | hidden | unmeasured |
@@ -356,6 +356,7 @@ drive_retirement 300 s, lyrics_live 1200 s, lyrics_real 3900 s, Qwen drivers 900
 | `test_native_transport_timing_ui.py` | <app> <out> | - | hidden | unmeasured |
 | `test_native_updater.py` | sys.argv, see the driver and NATIVE_INTEGRATION.md "Verification" | --binary --audio-helper --runtime-dir --engines-dir --uikit-dir --keep --work-dir --only | visible muted window (desktop session) | unmeasured |
 | `test_native_voice_helper.py` | <helper> <out> | --baseline-helper, --master-only, --capture-contract-only, --file-contract-only | none (fake host) | 10 s per reply or file command, 750 ms for quit, 5 s per cleanup wait |
+| `test_native_voice_takes_ui.py` | <app> <helper> <out> | --negative placement\|bypass, --locales-only | hidden, muted, fake host | 100 s per launch, 5 s to reap a timed-out launch |
 | `test_native_whats_new.py` | <app> <out> | - | hidden | unmeasured |
 
 For ADR 0019 runtime wiring, also run the ignored Rust case

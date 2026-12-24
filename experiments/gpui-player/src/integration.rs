@@ -769,6 +769,7 @@ pub enum RefusedCommand { Seek { target:f64 }, Other }
 pub enum Severity { Fatal, Refused(RefusedCommand) }
 pub enum Event {
     Voice(crate::voice::Notice),
+    VoiceLane(u64, Status),
     Provider(ProviderSnapshot),
     Region(u64,u64,std::result::Result<Status,String>),
     Playback(u64,u64,Status),
@@ -949,12 +950,15 @@ impl Drop for Backend {
 }
 impl Backend {
     pub(crate) fn voice(&self, request: crate::voice::Request) -> Result<crate::voice::Responses> {
+        self.voice_in_epoch(self.current_epoch(), request)
+    }
+    pub(crate) fn voice_in_epoch(&self, epoch: u64, request: crate::voice::Request) -> Result<crate::voice::Responses> {
         let (reply, responses) = mpsc::sync_channel(1);
         let _gate = self.provider_gate.lock().unwrap_or_else(|e| e.into_inner());
         provider_control::owner_admission(&self.provider_reserved)?;
         self.provider_pending.fetch_add(1, Ordering::AcqRel);
         let lease = provider_control::PendingWork(self.provider_pending.clone(), self.requests.transport.clone());
-        self.requests.try_send(Request::Voice(self.current_epoch(), request, reply, lease))
+        self.requests.try_send(Request::Voice(epoch, request, reply, lease))
             .map_err(|_| anyhow::anyhow!("Native command queue is full"))?;
         Ok(responses)
     }
@@ -1711,11 +1715,16 @@ fn measure_new_track(path: &Path, cancel: &dyn Fn() -> bool, helper: &Path) -> R
     Ok(source)
 }
 fn hex_utf8(text:&str)->String{use std::fmt::Write;let mut hex=String::with_capacity(text.len()*2);for byte in text.bytes(){let _=write!(&mut hex,"{byte:02x}");}hex}
-fn lane_transaction(candidate:&Project)->Result<Vec<String>> {
-    let sources=native_lane_sources(candidate)?;let mut commands=vec![format!("lanes-begin {}",sources.len())];
+#[cfg(test)]
+fn lane_transaction(candidate: &Project) -> Result<Vec<String>> {
+    runtime_lane_transaction(&native_lane_sources(candidate)?)
+}
+fn runtime_lane_transaction(sources: &[(String, PathBuf)]) -> Result<Vec<String>> {
+    anyhow::ensure!(sources.len() <= crate::tracks::MAX_ACTIVE_LANES, "Too many native lanes");
+    let mut commands=vec![format!("lanes-begin {}",sources.len())];
     for(id,path)in sources{let path=path.to_str().context("Track path must be UTF-8")?;
         anyhow::ensure!(path.len()<=1800&&!path.chars().any(char::is_control)&&!id.chars().any(char::is_control),"Track source exceeds native command limits");
-        commands.push(format!("lanes-add {} {}",hex_utf8(&id),hex_utf8(path)));
+        commands.push(format!("lanes-add {} {}",hex_utf8(id),hex_utf8(path)));
     }Ok(commands)
 }
 fn lane_ids_from(value:&Value)->Result<Vec<String>>{
@@ -2053,6 +2062,7 @@ struct Connection {
     voice_events: Option<mpsc::Sender<Event>>,
     voice_capable: bool,
     voice_cleanup: Option<crate::voice::protocol::Command>,
+    take_lane: Option<take_lane::Installed>,
     provider:crate::audio_devices::Provider,
     pending_inventory: Option<PendingInventory>,
     carry_revision:u64,
@@ -2133,6 +2143,7 @@ impl Connection {
             voice_events:None,
             voice_capable:false,
             voice_cleanup:None,
+            take_lane:None,
             provider,
             pending_inventory:None,
             carry_revision:0,
@@ -2176,6 +2187,7 @@ impl Connection {
             Status::parse(&receipt)?;
         }
         self.project_dir=None;self.loaded_lanes.clear();self.loaded_stamps.clear();
+        self.take_lane = None;
         Ok(())
     }
     fn load_project(&mut self,project:&Project,epoch:u64,manifest:Option<jobs::Manifest>)->Result<Value> {
@@ -2212,6 +2224,7 @@ impl Connection {
         anyhow::ensure!(lane_ids_match(&expected,&status.lane_ids),"Native prepared lane IDs differ from the requested project");
         anyhow::ensure!(!status.training_only && status.empty_project==project.empty_tracks,"Native audio session role differs from its request");
         anyhow::ensure!(status.explicit_graph==project.graph.is_some() && (!status.explicit_graph || (status.graph_nodes>0&&status.graph_nodes<=128&&status.graph_connections<=256)),"Native graph admission differs from the saved project request");
+        self.take_lane = None;
         self.lane_revision=status.lane_revision;self.carry_revision=status.carry_revision;
         Ok(value)
     }
@@ -2354,7 +2367,13 @@ impl Connection {
         Ok(status)
     }
     fn replace_lanes(&mut self,candidate:&Project)->std::result::Result<(Status,Vec<Vec<f32>>,Option<f64>),LaneReplaceFailure> {
-        let commands=lane_transaction(candidate).map_err(|e|LaneReplaceFailure::Refused(e.to_string()))?;
+        let sources = native_lane_sources(candidate).map_err(|e| LaneReplaceFailure::Refused(e.to_string()))?;
+        let reply = self.replace_runtime_lanes(&sources, candidate.empty_tracks, || Ok(()))?;
+        self.take_lane = None;
+        Ok(reply)
+    }
+    fn replace_runtime_lanes(&mut self,sources:&[(String,PathBuf)],empty:bool, check: impl Fn() -> Result<()>)->std::result::Result<(Status,Vec<Vec<f32>>,Option<f64>),LaneReplaceFailure> {
+        let commands=runtime_lane_transaction(sources).map_err(|e|LaneReplaceFailure::Refused(e.to_string()))?;
         for command in commands {
             let packet=self.raw_command_for(&command,Duration::from_secs(10));
             match packet.map_err(|e|LaneReplaceFailure::Disconnected(format!("Native playback connection failed before applying tracks: {e:#}"))).and_then(lane_stage_reply) {
@@ -2363,11 +2382,15 @@ impl Connection {
                 Err(other)=>return Err(other),
             }
         }
+        if let Err(error) = check() {
+            self.command("lanes-cancel").map_err(|e| LaneReplaceFailure::Disconnected(e.to_string()))?;
+            return Err(LaneReplaceFailure::Refused(error.to_string()));
+        }
         if let Err(error)=self.write_command("lanes-apply"){
             return Err(LaneReplaceFailure::Committed(format!("Could not confirm track replacement: {error}. Playback was stopped; requested tracks were retained. Save and reopen.")));
         }
         match self.read(Duration::from_secs(55)) {
-            Ok(value)=>{let reply=replacement_reply(value,&candidate.lanes.iter().map(|(slot,_)|candidate.lane_id(*slot).unwrap().to_owned()).collect::<Vec<_>>())?;if reply.0.empty_project!=candidate.empty_tracks{return Err(LaneReplaceFailure::Committed("Native empty intent differs from requested tracks".into()));}admit_lane_revision(&mut self.lane_revision,&reply.0).map_err(|e|LaneReplaceFailure::Committed(e.to_string()))?;admit_carry_revision(&mut self.carry_revision,&reply.0).map_err(|e|LaneReplaceFailure::Committed(e.to_string()))?;Ok(reply)},
+            Ok(value)=>{let reply=replacement_reply(value,&sources.iter().map(|(id,_)|id.clone()).collect::<Vec<_>>())?;if reply.0.empty_project!=empty{return Err(LaneReplaceFailure::Committed("Native empty intent differs from requested tracks".into()));}admit_lane_revision(&mut self.lane_revision,&reply.0).map_err(|e|LaneReplaceFailure::Committed(e.to_string()))?;admit_carry_revision(&mut self.carry_revision,&reply.0).map_err(|e|LaneReplaceFailure::Committed(e.to_string()))?;Ok(reply)},
             Err(error)=>Err(LaneReplaceFailure::Committed(format!("Could not confirm track replacement: {error:#}. Playback was stopped; requested tracks were retained. Save and reopen."))),
         }
     }
@@ -2602,6 +2625,8 @@ mod jobs;
 mod transport_actor;
 #[path="integration_voice.rs"]
 mod voice_runtime;
+#[path="integration_take_lane.rs"]
+mod take_lane;
 
 // Unwinding an actor revokes admission and wakes its peer. The global C-22
 // hook owns the blocking internal-error notice; retain existing event text.

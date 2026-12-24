@@ -310,6 +310,34 @@ impl Store {
         Ok(result)
     }
 
+    /// Discover takes whose writer died before finalizing a WAV header.
+    /// Recovery itself stays on the native file-only job.
+    pub(crate) fn interrupted(&self, song: &str) -> Result<Vec<String>> {
+        let shared = self.song_lock(song)?;
+        let state = lock(&shared)?;
+        let dir = match self.song_dir(song, false) {
+            Ok(dir) => dir,
+            Err(error) if not_found(&error) => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
+        let mut interrupted = Vec::new();
+        for entry in fs::read_dir(dir)? {
+            let path = entry?.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("wav") {
+                continue;
+            }
+            let Some(id) = path.file_stem().and_then(|id| id.to_str()) else { continue; };
+            if !valid_id(id) || state.active.contains(id) {
+                continue;
+            }
+            if wav_info(&path).is_ok_and(|wav| wav.frames > 0 && !wav.header_complete) {
+                interrupted.push(id.into());
+            }
+        }
+        interrupted.sort();
+        Ok(interrupted)
+    }
+
     /// Only repair a raw take in the owned store after its reservation is gone.
     pub(crate) fn recover_header(
         &self,
@@ -595,6 +623,26 @@ pub(super) mod tests {
         fs::create_dir(&p).unwrap();
         p
     }
+    #[test]
+    fn interrupted_lists_only_repairable_unfinished_wavs_with_no_writer() {
+        let root = scratch();
+        let store = Store::new(&root).unwrap();
+        let mut unfinished = include_bytes!("../../tests/fixtures/voice-takes/orphan.wav").to_vec();
+        unfinished[4..8].fill(0);
+        unfinished[40..44].fill(0);
+        let reservation = store.reserve("song", "unfinished").unwrap();
+        let dir = reservation.dir().unwrap();
+        let path = dir.join("unfinished.wav");
+        fs::write(&path, &unfinished).unwrap();
+        fs::write(dir.join("empty.wav"), &unfinished[..44]).unwrap();
+        fs::write(dir.join("complete.wav"), include_bytes!("../../tests/fixtures/voice-takes/orphan.wav")).unwrap();
+        assert!(store.interrupted("song").unwrap().is_empty());
+        drop(reservation);
+        assert_eq!(store.interrupted("song").unwrap(), ["unfinished"]);
+        assert_eq!(fs::read(path).unwrap(), unfinished);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn wav_without_sidecar_lists_recovered_and_does_not_mutate_source() {
         let root = scratch();

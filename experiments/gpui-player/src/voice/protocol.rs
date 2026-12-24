@@ -45,6 +45,8 @@ pub enum Command {
     },
     BuffersApply,
     Buffers,
+    #[cfg(feature = "ui-tests")]
+    TestClick(u32),
 }
 fn generation(n: u64) -> Result<u64> {
     if n == 0 {
@@ -136,6 +138,8 @@ impl Command {
             Self::BuffersAdd { uid, frames } => format!("buffers-add {} {frames}", uid_token(uid)?),
             Self::BuffersApply => "buffers-apply".into(),
             Self::Buffers => "buffers".into(),
+            #[cfg(feature = "ui-tests")]
+            Self::TestClick(milliseconds) => format!("test-voice-click {milliseconds}"),
         })
     }
 }

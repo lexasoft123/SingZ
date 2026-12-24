@@ -242,6 +242,14 @@ pub(super) fn run(
                     let child = connection.as_mut().filter(|child| child.epoch == epoch).context("Voice song changed")?;
                     voice_session.request(child, &events, request)
                 })();
+                if let Err(error) = &result {
+                    if error.is::<take_lane::Fault>() && connection.is_some() {
+                        let event = transport_failure_event(epoch,error,last_native_position(&connection));
+                        retire_failed_connection(&mut connection,error);
+                        *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        publish_connection_failure(&mut connection,&events,event);
+                    }
+                }
                 if connection.as_ref().is_some_and(|child| child.pipe_closed.load(Ordering::Acquire)) {
                     let position = last_native_position(&connection);
                     discard_connection(&mut connection, ConnectionEnd::HelperExit);

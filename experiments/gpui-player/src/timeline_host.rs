@@ -2,6 +2,8 @@
 use super::*;
 use timeline_viewport::{Input, View};
 
+pub(super) const LANE_CONTROLS_WIDTH: f32 = 228.;
+
 impl Player {
     fn timeline_view(&self) -> View {
         View {

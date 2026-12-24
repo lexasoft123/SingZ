@@ -278,7 +278,10 @@ pub fn extract(root: &Path) -> Result<BTreeMap<String, BTreeMap<String, String>>
         let index = root.join(locale).join("index.ts");
         let text =
             fs::read_to_string(&index).map_err(|error| format!("{}: {error}", index.display()))?;
-        let parts = merge_order(&text).map_err(|error| format!("{}: {error}", index.display()))?;
+        let mut parts = merge_order(&text).map_err(|error| format!("{}: {error}", index.display()))?;
+        // Electron loads the voice namespace lazily. Native uses the same
+        // localized copy through its compiled catalog.
+        parts.push("voice".into());
         let mut dictionary = BTreeMap::new();
         for part in parts {
             let path = root.join(locale).join(format!("{part}.ts"));

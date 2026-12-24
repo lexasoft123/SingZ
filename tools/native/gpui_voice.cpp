@@ -79,6 +79,7 @@ void monitorResult(std::ostream& o,const VoiceMonitorResult& r) {
 // Its only callback work is filling stack storage and invoking the RT push.
 std::atomic<uint64_t> fakeOpens{0};
 std::atomic<bool> fakeConstant{false};
+std::atomic<uint64_t> fakeClickNs{0};
 class FakeVoiceInput final : public AudioInputBackend {
  public:
   ~FakeVoiceInput() override {stop();}
@@ -90,8 +91,16 @@ class FakeVoiceInput final : public AudioInputBackend {
     thread_=std::thread([this] {
       std::array<float,128> pcm{};uint64_t frame=0;const auto start=Clock::now();const auto ns=hostNow();
       while(running_.load(std::memory_order_acquire)) {
-        for(size_t i=0;i<pcm.size();++i)pcm[i]=fakeConstant.load(std::memory_order_relaxed)?.125F:static_cast<float>(std::sin((frame+i)*2*3.14159265358979323846*220/48000)*.125);
         const auto first=ns+frame*1000000000/48000;
+        const auto click=fakeClickNs.load(std::memory_order_relaxed);
+        for(size_t i=0;i<pcm.size();++i) {
+          if(click) {
+            const auto time=ns+(frame+i)*1000000000/48000;
+            pcm[i]=(time>=click && time-click<20834) ? .875F : 0.F;
+          } else {
+            pcm[i]=fakeConstant.load(std::memory_order_relaxed)?.125F:static_cast<float>(std::sin((frame+i)*2*3.14159265358979323846*220/48000)*.125);
+          }
+        }
         if(position_)position_(context_,pcm.data(),128,first,first,AudioInputTimestampQuality::Hardware,{double(frame),true});
         else push_(context_,pcm.data(),128,first,first,AudioInputTimestampQuality::Hardware);
         frame+=128;std::this_thread::sleep_until(start+std::chrono::nanoseconds(frame*1000000000/48000));
@@ -233,12 +242,34 @@ bool GpuiVoice::close() {
   s.armed=false;s.generation=0;s.capture.releasePrepared();return ok;
 }
 std::optional<std::string> GpuiVoice::command(const std::string& action,std::istream& in) {
-  const bool recognized=action=="mic-permission"||action=="inputs"||action.starts_with("capture-")||action.starts_with("take-")||action=="presentation"||action.starts_with("monitor-")||action=="buffers"||action.starts_with("buffers-")||action=="record"||action=="finish"||action=="test-voice-constant"||action=="test-monitor-loss";
+  const bool recognized=action=="mic-permission"||action=="inputs"||action.starts_with("capture-")||action.starts_with("take-")||action=="presentation"||action.starts_with("monitor-")||action=="buffers"||action.starts_with("buffers-")||action=="record"||action=="finish"||action=="test-voice-constant"||action=="test-monitor-loss"||action=="test-voice-click";
   if(!recognized)return std::nullopt;
   const auto invalid=[] {return failure("invalid-command","Invalid voice command");};
   std::ostringstream o;o<<std::setprecision(17);
   try {
     if(action=="test-voice-constant"&&options_.fake&&end(in)) {fakeConstant.store(true);return "\"ok\":true";}
+    if(action=="test-voice-click"&&options_.fake) {
+      uint64_t ms=0;
+      if(!(in>>ms)||!end(in)||ms>3600000)return invalid();
+      if(ms==0) {
+        fakeClickNs.store(0,std::memory_order_release);
+        return "\"ok\":true";
+      }
+      if(!state_||!state_->writer.active())return invalid();
+      // The fake microphone hears the fixture's impulse after the fake
+      // output/pipeline delay. It never uses the take's measured placement.
+      const auto now=hostNow();
+      const auto reference=now-30000000;
+      const auto point=session_.presentationQuery(reference);
+      if(!point.found||point.paused||point.nonAffine||point.rate<=0||point.sampleRate<=0)return invalid();
+      const double ahead=(static_cast<double>(ms)/1000.-point.songSeconds)/point.rate;
+      const auto input=state_->capture.openingResult();
+      if(ahead<.08||ahead>10||input.sampleRate<=0)return invalid();
+      const double delay=(point.outputLatencyFrames+point.graphLatencyFrames)/point.sampleRate+
+        input.inputLatencyFrames/input.sampleRate;
+      fakeClickNs.store(reference+static_cast<uint64_t>(std::llround((ahead+delay)*1e9)),std::memory_order_release);
+      return "\"ok\":true";
+    }
     if(action=="test-monitor-loss"&&options_.fake&&end(in)) {
       if(state_)state_->monitor.refuse("error");return "\"ok\":true";
     }
