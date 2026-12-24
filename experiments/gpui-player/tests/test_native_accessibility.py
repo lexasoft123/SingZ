@@ -412,6 +412,10 @@ def judge_state(entry, tree, tab, back, native):
         row = next((n for n in native if n['id'] == ident), None)
         if len(found) != 1 or not row or (row.get('value') or '').strip('​') != text:
             fails.append(f'{where}: no {role} live region carrying {text!r} (tree {len(found)}, native {row and row.get("value")!r})')
+    if state == 'dialog-stem-export':
+        status = [n['aria'] for n in nodes.values() if element_of(n.get('element_id')) == 'export-status']
+        if len(status) != 1 or (status[0].get('role'), status[0].get('live')) != ('Status', 'Polite'):
+            fails.append(f'{where}: expected one export-status node with Status role and Polite live setting, got {status}')
     # Rule 6: the ring is the checked-in list, and Shift+Tab walks it backwards.
     ring = [s.get('id') for s in tab['stops']]
     if [s.get('id') for s in back['stops']] != ring[::-1]:
