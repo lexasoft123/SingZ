@@ -951,6 +951,7 @@ mod tests {
         stale: bool,
         fault: u64,
         cursor: Option<(u64, u64)>,
+        omit_take_frame: bool,
         presentations: std::collections::HashMap<u64, Value>,
     }
     impl Helper for Fake {
@@ -965,7 +966,7 @@ mod tests {
                     let (host, frame) = self.cursor.unwrap_or((2_005_000_000, 240));
                     json!({"ownershipGeneration":self.generation,"sampleRate":48000,"lastSampleHostNs":"2000000000",
                     "inputLatencyFrames":480,"inputLatencySource":"reported","inputLatencyStable":true,"firstSampleCaptured":self.taking,
-                    "firstSampleHostNs":"2000000000","firstSampleQuality":"hardware","takeFrame":frame,"takeFrameHostNs":host.to_string()})
+                    "firstSampleHostNs":"2000000000","firstSampleQuality":"hardware","takeFrame":(!self.omit_take_frame).then_some(frame),"takeFrameHostNs":host.to_string()})
                 }
                 Command::Presentation(host) => {
                     self.presentations.get(host).cloned().unwrap_or_else(|| json!({"found":self.coverage.pop_front().unwrap_or(true),"generation":7,"sampleRate":48000,
@@ -1101,6 +1102,40 @@ mod tests {
         assert_eq!(take.anchors().unwrap().unwrap()[0].project_frame, 95_040);
         fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn first_sample_history_hole_stays_unplaced_without_complete_evidence() {
+        let early_edge = Some("1900000000");
+        let cases = [
+            ("missing live transport", None, false, early_edge, 1.985),
+            ("changed transport", Some(Transport { state: "pre-roll".into(), ..playing() }), false, early_edge, 1.985),
+            ("estimated file cursor", Some(playing()), true, early_edge, 1.985),
+            ("missing mapping edge", Some(playing()), false, None, 1.985),
+            ("mapping starts after first sample", Some(playing()), false, Some("1984000000"), 1.985),
+            ("negative extrapolated placement", Some(playing()), false, early_edge, 0.001),
+        ];
+        let mut rejected_guards = Vec::new();
+        for (case, transport, omit_take_frame, edge, song_seconds) in cases {
+            let (mut service, root) = service();
+            service.helper_mut().coverage = [true, true, false].into();
+            service.start(request(), "take", &mut |_| {}).unwrap();
+            assert!(service.active.as_ref().unwrap().anchors.is_empty());
+            service.helper_mut().omit_take_frame = omit_take_frame;
+            service.helper_mut().presentations.insert(1_985_000_000, json!({
+                "found":true, "generation":7, "sampleRate":48000, "songSeconds":song_seconds, "rate":1,
+                "faultSerial":0, "discontinuitySerial":0, "mappingStartHostNs":edge,
+                "mappingStartSongSeconds":1.9
+            }));
+            let result = service.sample(transport.as_ref(), false);
+            let anchors = &service.active.as_ref().unwrap().anchors;
+            if !matches!(result, Ok(None)) || !anchors.is_empty() {
+                rejected_guards.push(format!("{case}: {result:?}, anchors {anchors:?}"));
+            }
+            service.cancel().unwrap();
+            fs::remove_dir_all(root).unwrap();
+        }
+        assert!(rejected_guards.is_empty(), "History hole was not left unplaced: {rejected_guards:?}");
+    }
+
     #[test]
     fn transport_boundaries_finish_once_with_main_notes() {
         for (state, seek, loops, expected) in [

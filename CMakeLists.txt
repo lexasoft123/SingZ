@@ -673,7 +673,7 @@ if(SINGZ_CORE_TESTS)
 endif()
 
 # GPUI uses the same native playback session as desktop/mobile, out of process.
-add_library(singz_gpui_voice_files STATIC tools/native/gpui_voice_files.cpp)
+add_library(singz_gpui_voice_files STATIC EXCLUDE_FROM_ALL tools/native/gpui_voice_files.cpp)
 target_include_directories(singz_gpui_voice_files SYSTEM PRIVATE "${SINGZ_REPO_ROOT}/third_party/loopz/vendor")
 target_include_directories(singz_gpui_voice_files PRIVATE "${SINGZ_REPO_ROOT}/native/electron")
 target_link_libraries(singz_gpui_voice_files PRIVATE singz_gpui_voice singz_take_conform)

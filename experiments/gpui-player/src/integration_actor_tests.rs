@@ -2546,6 +2546,29 @@ fn voice_actor_real_helper_runtime() {
     assert!(after.header_complete && after.frames == before.frames);
     assert_eq!(store.list(&id(&b)).unwrap()[0].status, "recovered");
 
+    use voice::conform::{Cancellation, ConformAnchor, OneShot, Request as ConformRequest, Runner, Setting};
+    let conform_dir = root.join("conform-contract");
+    fs::create_dir(&conform_dir).unwrap();
+    let conformed = conform_dir.join("conformed.wav");
+    let request = ConformRequest {
+        anchors: vec![
+            ConformAnchor { take_frame: 0, project_frame: 0. },
+            ConformAnchor { take_frame: after.frames, project_frame: after.frames as f64 },
+        ],
+        settings: vec![Setting { take_frame: 0, transpose_semitones: 0. }],
+        effects: voice::sidecar::default_effects(),
+        output_rate: after.rate,
+        song_duration_project_frames: after.frames,
+        start_position_sec: 0.,
+        user_offset_sec: 0.,
+    };
+    OneShot { executable: voice_runtime::real_test_helper().unwrap() }
+        .run(&take_path, &conformed, &request, &Cancellation::default())
+        .expect("Real --conform rejected the Rust-serialized request");
+    let rendered = voice::store::wav_info(&conformed).unwrap();
+    assert!(rendered.header_complete);
+    assert_eq!((rendered.frames, rendered.rate), (after.frames, after.rate));
+
     backend.recover_output(eb, 1, recovery_request(read_project(&b).unwrap()), String::new()).unwrap();
     let next = event(&backend, |value| match value {
         Event::Voice(Notice::Rearmed(result)) => Some(result.unwrap()),
