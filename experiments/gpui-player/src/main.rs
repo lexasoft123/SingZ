@@ -1275,6 +1275,7 @@ impl Player {
                     };
                     this.settings.update(cx, |s, cx| s.voice_sent(tag, result, cx));
                 }
+                settings::SettingsEvent::VoiceChanged => cx.notify(),
                 settings::SettingsEvent::Output(uid) => this.select_output(uid.clone(), cx),
                 settings::SettingsEvent::Provider(provider) => this.select_audio_provider(*provider, cx),
                 settings::SettingsEvent::Close => this.screen = this.previous_screen,
@@ -1295,6 +1296,7 @@ impl Player {
             this.cancel_delete_inspection();
             if !matches!(event,header::HeaderEvent::Language){this.language_menu.update(cx,|s,cx|s.close(window,cx));}
             match event {
+                header::HeaderEvent::StopVoiceMonitor=>this.settings.update(cx,|s,cx|s.voice_stop(cx)),
                 header::HeaderEvent::StopMonitor=>{
                     this.monitor_flight.monitor_requested=false;this.mic_prefs.headphones=false;
                     this.settings.update(cx,|s,cx|s.set_input_prefs(this.mic_prefs.clone(),cx));
@@ -5959,7 +5961,12 @@ impl Render for Player {
             else if monitor_stopping {"Stopping monitor"}
             else if self.mic_view.phase==microphone::Phase::Monitoring {"Mic monitoring"}
             else {"Starting monitor"}.to_owned());
+        let voice_chip = {
+            let view = self.settings.read(cx).voice_view();
+            view.on.then(|| (i18n::t("player.voice.monitorChip"), view.badge.map(|badge| badge.0)))
+        };
         self.header.update(cx, |header, cx| {
+            header.set_voice_monitor(voice_chip,cx);
             header.set_monitor_state(monitor_label,monitor_stopping,monitor_attention,cx);
             header.set_import_available(!self.rate_busy()&&self.tracks_flight.tracks_pending.is_none()&&!self.tracks_audio_failed&&self.project.as_ref().is_some_and(|p|!self.source_working&&!p.dir.starts_with(&self.catalog_root)),cx);
             header.set_rename_enabled(

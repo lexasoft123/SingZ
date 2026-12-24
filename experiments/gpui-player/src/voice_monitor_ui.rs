@@ -358,9 +358,12 @@ impl Model {
         self.gain_db = db;
         self.sent_gain = false;
     }
-    /// The audio helper went away: monitoring is off and says why.
-    pub fn helper_lost(&mut self) {
+    /// The audio helper stopped answering: monitoring is shown off and says why. Returns the
+    /// generation to release with a best-effort `monitor-end`, so a helper that is only slow can
+    /// never keep the microphone audible while the app says it is off.
+    pub fn helper_lost(&mut self) -> Option<u64> {
         let was_on = self.on || self.starting();
+        let held = (was_on || self.generation != 0 && self.inflight.is_some_and(|(_, op)| op == Op::Begin)).then_some(self.generation);
         self.on = false;
         self.latency = None;
         self.warnings.clear();
@@ -376,6 +379,7 @@ impl Model {
         if was_on {
             self.announcement = Some(false);
         }
+        held
     }
     /// The status poll is due (about twice a second while monitoring).
     pub fn poll_due(&mut self) {
@@ -408,6 +412,8 @@ impl Model {
                 }
             };
             self.generation = generation;
+            // The level rides on the begin; a move after this point is a new `monitor-gain`.
+            self.sent_gain = true;
             (Op::Begin, Command::MonitorBegin { generation, uid: route.uid, channel: route.channel, gain_db: self.gain_db })
         } else if self.on && !self.sent_gain {
             self.sent_gain = true;
@@ -451,8 +457,9 @@ impl Model {
         }
     }
     fn adopt_status(&mut self, reply: &Value) {
-        if let Some(gain) = reply["gainDb"].as_f64().filter(|g| g.is_finite()) {
-            // The helper may start a risky route quieter than asked: show what is applied.
+        if let Some(gain) = reply["gainDb"].as_f64().filter(|g| g.is_finite()).filter(|_| self.sent_gain) {
+            // The helper may start a risky route quieter than asked: show what is applied, unless
+            // the slider has moved on since the request went out (that move is still to be sent).
             self.gain_db = clamp_gain(gain);
         }
         if let Some(latency) = Latency::parse(&reply["latency"]) {
@@ -492,7 +499,6 @@ impl Model {
                 self.retries = 0;
                 self.availability = Availability::Available;
                 self.adopt_status(&reply);
-                self.sent_gain = true;
                 self.hint = !self.hint_spent;
                 self.announcement = Some(true);
                 self.status = false;
@@ -577,7 +583,12 @@ impl Model {
             gain_label: t("player.voice.monitorLevel"),
             high_gain: (self.gain_db > GAIN_HIGH_DB).then(|| t("player.voice.monitorHighGain")),
             badge: self.on.then(|| self.latency.as_ref()).flatten().map(|l| (l.badge(), l.tip(input_name, output_name), l.delayed)),
-            warnings: if self.on { self.warnings.iter().map(|w| warning_text(w)).collect() } else { vec![] },
+            // The feedback risk reads first: the strip shows only the first line.
+            warnings: if self.on {
+                let mut ordered: Vec<&String> = self.warnings.iter().collect();
+                ordered.sort_by_key(|w| w.as_str() != "route-feedback-risk");
+                ordered.into_iter().map(|w| warning_text(w)).collect()
+            } else { vec![] },
             hint: (self.on && self.hint).then(|| t("player.voice.monitorHint")),
         }
     }
@@ -711,6 +722,8 @@ pub enum Tag {
     Monitor(u64),
     /// One step of the buffer sequence; `last` carries the receipt.
     Buffer { last: bool },
+    /// A best-effort `monitor-end` for a monitor the app gave up on; its reply is not read.
+    Release,
 }
 
 const STATUS_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
@@ -745,6 +758,8 @@ pub struct Hub {
     last_status: Option<std::time::Instant>,
     last_buffers: Option<std::time::Instant>,
     status_failures: u8,
+    /// Generations to release with a best-effort `monitor-end` after the monitor was given up.
+    release: Vec<u64>,
     visible: bool,
 }
 
@@ -771,6 +786,7 @@ impl Hub {
             last_status: None,
             last_buffers: None,
             status_failures: 0,
+            release: vec![],
             visible: false,
         }
     }
@@ -809,8 +825,8 @@ impl Hub {
             self.buffer_next = Some(saved);
         }
     }
-    /// Settings was shown or hidden. Showing asks the helper how the buffers stand; hiding
-    /// turns a running monitor off, because nothing else on screen says it is on.
+    /// Settings was shown or hidden. Showing asks the helper how the buffers stand. A running
+    /// monitor is unaffected: the strip and the title-bar chip show and stop it (ADR 0019, decision 7).
     pub fn set_visible(&mut self, visible: bool) -> bool {
         if self.visible == visible {
             return false;
@@ -821,8 +837,6 @@ impl Hub {
                 self.buffer_query = true;
             }
             self.monitor.reprobe();
-        } else if self.monitor.on() || self.monitor.starting() {
-            self.monitor.toggle();
         }
         true
     }
@@ -878,6 +892,7 @@ impl Hub {
         if let Some((serial, command)) = self.monitor.next() {
             out.push((Tag::Monitor(serial), command));
         }
+        out.extend(self.release.drain(..).map(|generation| (Tag::Release, Command::MonitorEnd(generation))));
         if self.buffer_outstanding == 0 {
             if self.buffer_retry_at.is_some_and(|at| now >= at) && self.buffer_next.is_none() {
                 self.buffer_retry_at = None;
@@ -932,15 +947,21 @@ impl Hub {
             Tag::Monitor(serial) => {
                 let was_status = matches!(self.monitor_op_is_status(serial), true);
                 if was_status {
-                    self.status_failures = if outcome.is_err() { self.status_failures.saturating_add(1) } else { 0 };
+                    // A busy actor or a song change under the poll says nothing about the helper.
+                    match &outcome {
+                        Err(error) if transient(error) => {}
+                        Err(_) => self.status_failures = self.status_failures.saturating_add(1),
+                        Ok(_) => self.status_failures = 0,
+                    }
                     if self.status_failures >= STATUS_FAILURES {
                         self.status_failures = 0;
-                        self.monitor.helper_lost();
+                        self.release.extend(self.monitor.helper_lost());
                         return;
                     }
                 }
                 self.monitor.complete(serial, outcome);
             }
+            Tag::Release => {}
             Tag::Buffer { last } => {
                 self.buffer_outstanding = self.buffer_outstanding.saturating_sub(1);
                 match &outcome {
@@ -1367,8 +1388,7 @@ mod tests {
         assert!(!note.text.contains("someone") && note.warn);
     }
 
-    #[test]
-    fn hiding_settings_turns_a_running_monitor_off_and_three_failed_polls_mean_the_helper_is_gone() {
+    fn hub_with_monitor_on() -> (Hub, std::time::Instant) {
         let mut hub = Hub::new(true, true, true, -6.);
         hub.monitor.set_route(route());
         hub.monitor.toggle();
@@ -1376,32 +1396,90 @@ mod tests {
         let (tag, _) = commands.into_iter().find(|(_, c)| matches!(c, Command::MonitorBegin { .. })).unwrap();
         let t0 = now();
         hub.sent(tag, Ok(reply(begin_ok(-6.))), t0);
-        // The first poll is due at once; each later one half a second after the last.
+        (hub, t0)
+    }
+
+    /// One status poll, answered with `outcome`; the poll is due at once, then every half second.
+    fn poll(hub: &mut Hub, at: std::time::Instant, outcome: Result<Value, String>) -> Vec<(Tag, Command)> {
+        let (commands, _) = hub.step(at);
+        let (tag, _) = commands.iter().find(|(_, c)| *c == Command::MonitorStatus).cloned().expect("a status poll is due");
+        hub.sent(tag, outcome.map(reply), at);
+        commands
+    }
+
+    #[test]
+    fn a_monitor_runs_on_when_settings_is_hidden() {
+        let (mut hub, t0) = hub_with_monitor_on();
+        hub.set_visible(true);
+        assert!(hub.set_visible(false));
+        poll(&mut hub, t0 + std::time::Duration::from_millis(600), Ok(json!({"ok": true, "running": true, "lost": false, "gainDb": -6.})));
+        let (commands, _) = hub.step(t0 + std::time::Duration::from_millis(700));
+        assert!(hub.monitor.on());
+        assert!(!commands.iter().any(|(_, c)| matches!(c, Command::MonitorEnd(_))), "{commands:?}");
+    }
+
+    #[test]
+    fn three_failed_polls_mean_the_helper_is_gone_and_release_the_monitor_best_effort() {
+        let (mut hub, t0) = hub_with_monitor_on();
+        let generation = hub.monitor.generation();
+        let mut released = vec![];
         for round in 0..3u64 {
-            let (commands, _) = hub.step(t0 + std::time::Duration::from_millis(600 * round));
-            let (tag, _) = commands.into_iter().find(|(_, c)| *c == Command::MonitorStatus).expect("a status poll is due");
-            assert!(hub.monitor.on() || round == 2);
-            hub.sent(tag, Err("Audio helper exited".into()), t0);
+            let at = t0 + std::time::Duration::from_millis(600 * (round + 1));
+            poll(&mut hub, at, Err("Audio helper exited".into()));
+            assert_eq!(hub.monitor.on(), round < 2, "round {round}");
+            let (commands, _) = hub.step(at);
+            released.extend(commands.into_iter().filter(|(t, _)| *t == Tag::Release));
         }
         assert!(!hub.monitor.on(), "three failed polls");
         assert_eq!(*hub.monitor.availability(), Availability::Unavailable(Reason::Error));
-        // And a visible page that goes away stops a healthy monitor.
-        let mut hub = Hub::new(true, true, true, -6.);
-        hub.set_visible(true);
-        hub.monitor.set_route(route());
-        hub.monitor.toggle();
-        let (commands, _) = hub.step(now());
-        let (tag, _) = commands.into_iter().find(|(_, c)| matches!(c, Command::MonitorBegin { .. })).unwrap();
-        hub.sent(tag, Ok(reply(begin_ok(-6.))), now());
-        let (poll, _) = hub.step(now());
-        assert!(hub.monitor.on());
-        // The stop waits for the poll in flight, then goes out.
-        assert!(hub.set_visible(false));
-        for (tag, _) in poll {
-            hub.sent(tag, Ok(reply(json!({"ok": true, "running": true, "lost": false, "gainDb": -6.}))), now());
+        assert_eq!(released.len(), 1, "one best-effort release");
+        assert_eq!(released[0].1, Command::MonitorEnd(generation));
+        // Its reply, good or bad, is not read and changes nothing.
+        hub.sent(Tag::Release, Err("Audio helper exited".into()), now());
+        assert!(!hub.monitor.on());
+    }
+
+    #[test]
+    fn busy_and_song_change_polls_never_count_as_a_lost_helper() {
+        let (mut hub, t0) = hub_with_monitor_on();
+        for round in 0..6u64 {
+            let error = if round % 2 == 0 { "Native audio is busy" } else { "Voice song changed" };
+            poll(&mut hub, t0 + std::time::Duration::from_millis(600 * (round + 1)), Err(error.into()));
         }
-        let (commands, _) = hub.step(now());
-        assert!(commands.iter().any(|(_, c)| matches!(c, Command::MonitorEnd(_))), "{commands:?}");
+        assert!(hub.monitor.on(), "transient refusals leave the monitor on");
+        // They do not reset the count either: two real failures around them still add up.
+        poll(&mut hub, t0 + std::time::Duration::from_millis(5000), Err("Audio helper exited".into()));
+        poll(&mut hub, t0 + std::time::Duration::from_millis(5600), Err("Native audio is busy".into()));
+        poll(&mut hub, t0 + std::time::Duration::from_millis(6200), Err("Audio helper exited".into()));
+        assert!(hub.monitor.on());
+        poll(&mut hub, t0 + std::time::Duration::from_millis(6800), Err("Audio helper exited".into()));
+        assert!(!hub.monitor.on());
+    }
+
+    #[test]
+    fn a_level_moved_during_the_begin_round_trip_is_kept_and_sent_after() {
+        let mut m = Model::new(true, -6.);
+        m.set_route(route());
+        m.toggle();
+        let (serial, command) = m.next().unwrap();
+        assert!(matches!(command, Command::MonitorBegin { gain_db, .. } if gain_db == -6.));
+        m.set_gain(-20.);
+        // The helper starts quieter than asked and says so; the singer's newer move still wins.
+        m.complete(serial, Ok(begin_ok(-12.)));
+        assert!(m.on());
+        assert_eq!(m.gain_db(), -20.);
+        let (serial, command) = m.next().unwrap();
+        assert_eq!(command, Command::MonitorGain(-20.));
+        m.complete(serial, Ok(json!({"ok": true, "gainDb": -20.})));
+        assert_eq!(m.gain_db(), -20.);
+        // With no move in between, what the helper applied is what shows.
+        let mut m = Model::new(true, -6.);
+        m.set_route(route());
+        m.toggle();
+        let (serial, _) = m.next().unwrap();
+        m.complete(serial, Ok(begin_ok(-12.)));
+        assert_eq!(m.gain_db(), -12.);
+        assert!(m.next().is_none());
     }
 
     #[test]
@@ -1472,5 +1550,19 @@ mod tests {
         hub.step(now());
         assert!(hub.step(now() + std::time::Duration::from_secs(5)).0.is_empty());
         assert!(hub.buffer_status().unwrap().failed);
+    }
+
+    #[test]
+    fn the_feedback_risk_reads_before_other_notes() {
+        let mut m = Model::new(true, -6.);
+        m.set_route(route());
+        m.toggle();
+        let (serial, _) = m.next().unwrap();
+        let mut reply = begin_ok(-6.);
+        reply["warnings"] = json!(["Virtual or unclassified route: latency is estimated", "route-feedback-risk", "something new"]);
+        m.complete(serial, Ok(reply));
+        let warnings = m.view(None, None).warnings;
+        assert_eq!(warnings[0], t("player.voice.monFeedbackRisk"));
+        assert_eq!(warnings.len(), 3);
     }
 }

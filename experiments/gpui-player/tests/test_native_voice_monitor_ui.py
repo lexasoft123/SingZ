@@ -9,13 +9,16 @@ written to a log and asserted on here.
             do not change; a level change is a `monitor-gain` on the same monitor generation;
             turning it off sends `monitor-end`. A size change is saved and sent; during a take
             it reports `take-recording` and applies once the take ends.
+  strip     Mac only. The player journey: Speaker and level in the voice strip, away to Settings and
+            back, another song, then stop from the title-bar chip. One monitor generation, one
+            `monitor-begin`, one `monitor-end` (sent by the chip), no `park`.
   platform  Every platform. The monitor and buffer controls are disabled with the typed text
             and the app sends the helper nothing. On Linux and Windows this is the real
             platform; on the Mac a test-only override forces the same branch.
   negative  Mac only. Today's park flow (the retired Settings "Start monitor") driven through
             the same proxy must FAIL the very assertions `run` passes. Its output is recorded.
 
-Usage: test_native_voice_monitor_ui.py <app> <out> [run|platform|negative|all]
+Usage: test_native_voice_monitor_ui.py <app> <out> [run|strip|platform|negative|all]
 """
 import hashlib
 import json
@@ -77,16 +80,16 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def fixture(root):
-    """The song library: created, then verified, before any launch."""
-    project = root / 'library' / 'Voice monitor fixture'
+def fixture(root, name='Voice monitor fixture'):
+    """A song in the library: created, then verified, before any launch."""
+    project = root / 'library' / name
     (project / 'stems').mkdir(parents=True)
     tone(project / 'stems/vocals.wav', 48000, 20)
-    (project / 'project.json').write_text(json.dumps({'version': 2, 'name': 'Voice monitor fixture',
+    (project / 'project.json').write_text(json.dumps({'version': 2, 'name': name,
         'settings': {'beat': {'beats': [i * .5 for i in range(40)], 'bpm': 120, 'beatsPerBar': 4, 'downbeat': 0,
             'downbeats': list(range(0, 40, 4)), 'autoDownbeats': list(range(0, 40, 4)), 'source': 'manual'},
             'melody': {'detVersion': 4, 'hopSec': .025, 'f0': ' '.join(['2400'] * 800)}}}))
-    assert json.loads((project / 'project.json').read_text())['name'] == 'Voice monitor fixture'
+    assert json.loads((project / 'project.json').read_text())['name'] == name
     assert (project / 'stems/vocals.wav').stat().st_size > 1_000_000, 'fixture stem is not a real recording'
     assert str(project).startswith(str(root)) and 'Documents/SingZ' not in str(project)
     return project
@@ -106,7 +109,7 @@ def launch(root, name, stage, proxy=True, extra=None, timeout=150, config=None):
     env.update(SINGZ_MUTE='1', SINGZ_NO_SYNC='1', SINGZ_GPUI_BACKGROUND='1', SINGZ_GPUI_TEST_NO_CAPTURE='1',
         SINGZ_GPUI_CONFIG_DIR=str(config), SINGZ_GPUI_PROJECTS_ROOT=str(root / 'library'),
         SINGZ_GPUI_TEST_PROJECT=str(project), SINGZ_GPUI_VOICE_MONITOR_TEST=str(folder),
-        SINGZ_GPUI_VOICE_STAGE=stage, SINGZ_GPUI_VOICE_LOG=str(log))
+        SINGZ_GPUI_VOICE_STAGE=stage, SINGZ_GPUI_VOICE_LOG=str(log), SINGZ_GPUI_VOICE_SECOND=str(second_project))
     if proxy:
         helper = app.with_name('singz-gpui-audio.exe' if os.name == 'nt' else 'singz-gpui-audio')
         assert helper.is_file(), helper
@@ -162,10 +165,11 @@ def evaluate(result, rows):
 
 if which in ('run', 'all') and not mac:
     print('SKIP run: the live monitor and buffer sizes need macOS CoreAudio; Linux and Windows run the platform stage')
-fixture_project = None
+fixture_project = second_project = None
 with tempfile.TemporaryDirectory(prefix='singz-voice-monitor-') as folder:
     root = Path(folder).resolve()
     fixture_project = fixture(root)
+    second_project = fixture(root, 'Voice monitor second')
 
     if which in ('run', 'all') and mac:
         result, rows, config = launch(root, 'run', 'run')
@@ -212,6 +216,36 @@ with tempfile.TemporaryDirectory(prefix='singz-voice-monitor-') as folder:
         # The helper's own echo of what it holds (no output stream is open yet, so no requested size to read).
         assert again['shown']['status']['preferences'] == {DUPLEX: 64}, again['shown']['status']
         print('PASS run: monitor on without park, playhead and generation unchanged, gain keeps the monitor generation, size applies after a take')
+
+    if which in ('strip', 'all') and mac:
+        result, rows, _ = launch(root, 'strip', 'strip', timeout=120)
+        sent = verbs(rows)
+        assert 'park' not in sent and 'unpark' not in sent, sent
+        assert sent.count('monitor-begin') == 1 and sent.count('monitor-end') == 1 and sent.count('monitor-gain') >= 1, sent
+        begin, end = sent.index('monitor-begin'), sent.index('monitor-end')
+        pids = {row['pid'] for row in rows if 'cmd' in row and row['cmd'].split()[0] in ('monitor-begin', 'monitor-gain', 'monitor-end')}
+        assert len(pids) == 1, f'monitoring changed helper process: {pids}'
+        loads = [v for v in sent[begin + 1:end] if v == 'project-begin']
+        assert loads, f'no song was loaded while the monitor ran: {sent[begin:end]}'
+        generation = result['on']['voice']['monitor']['generation']
+        assert generation != 0
+        # The strip and chip show what Settings shows, at every step.
+        assert result['start']['strip']['speaker'] and not result['start']['chip']['visible']
+        for step in ('on', 'level', 'settings', 'back', 'switched'):
+            row = result[step]
+            assert row['voice']['monitor']['on'] is True and row['voice']['monitor']['generation'] == generation, (step, row['voice']['monitor'])
+            assert row['chip']['visible'] is True and row['chip']['delay'], (step, row['chip'])
+            assert row['voice']['view']['on'] is True, step
+        for step in ('on', 'level', 'back', 'switched'):
+            assert result[step]['screen'] == 'player' and result[step]['strip']['fader'] and result[step]['strip']['badge'], (step, result[step]['strip'])
+        assert result['settings']['screen'] == 'settings'
+        assert result['level']['voice']['monitor']['gainDb'] != result['on']['voice']['monitor']['gainDb']
+        assert result['switched']['song'] == 'Voice monitor second' and result['on']['song'] == 'Voice monitor fixture'
+        assert result['on']['playback']['playing'] is True
+        stopped = result['stopped']
+        assert stopped['voice']['monitor']['on'] is False and stopped['chip']['visible'] is False, stopped['chip']
+        assert not stopped['strip']['fader'], 'the fader stays after the monitor stopped'
+        print('PASS strip: Speaker and level in the strip, kept across Settings and a song switch, stopped from the chip')
 
     if which in ('platform', 'all'):
         extra = {'SINGZ_GPUI_VOICE_PLATFORM': 'other'} if mac else {}

@@ -71,6 +71,8 @@ pub(super) struct Takes {
     selected: Option<String>,
     focused: bool,
     focus: FocusHandle,
+    /// The monitor level fader's focus.
+    monitor_focus: FocusHandle,
     mix: TakeMix,
     armed: Option<(String, u32)>,
     requested_arm: Option<(String, u32)>,
@@ -102,6 +104,7 @@ impl Takes {
             selected: None,
             focused: false,
             focus: cx.focus_handle(),
+            monitor_focus: cx.focus_handle().tab_stop(true),
             mix: TakeMix::default(),
             armed: None,
             requested_arm: None,
@@ -344,6 +347,7 @@ impl Player {
         } else {
             "player.voice.mute"
         });
+        let voice = self.settings.read(cx).voice_view();
         let mut header = div()
             .flex()
             .flex_wrap()
@@ -400,6 +404,7 @@ impl Player {
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_take_mix(true, cx))),
             );
+        header = self.monitor_controls(header, &voice, cx);
         if let Some(take) = takes.selected() {
             header = header.child(
                 self.take_button(
@@ -481,6 +486,14 @@ impl Player {
                     .text_color(rgb(DIM))
                     .child(i18n::t(key))
             }))
+            // The monitor's first warning, the feedback risk before any other (VoiceStrip.tsx laneBanner).
+            .children(voice.on.then(|| voice.warnings.first().cloned()).flatten().map(|text| {
+                a11y::text_region("take-monitor-warning", text.clone())
+                    .px(px(12.))
+                    .text_size(px(11.))
+                    .text_color(rgb(TAKE_COLORS[4]))
+                    .child(text)
+            }))
             .when_some(takes.recording_at, |d, start| {
                 d.child(
                     div()
@@ -545,6 +558,75 @@ impl Player {
                 gpui_kit::component::tooltip::Tooltip::new(hint.clone()).build(w, cx)
             }),
         )
+    }
+
+    /// The live monitor in the strip, as in VoiceStrip.tsx: the Speaker, the level fader and the delay
+    /// badge while it is on. State and commands belong to Settings' hub, so this, Settings and
+    /// the title-bar chip always show one monitor.
+    fn monitor_controls(&self, header: Div, view: &crate::voice_monitor_ui::View, cx: &mut Context<Self>) -> Div {
+        let tip = match (&view.reason_text, view.enabled) {
+            (Some(reason), _) if !view.on => reason.clone(),
+            _ if view.on && view.hint.is_some() => format!("{} · {}", view.label, view.hint.clone().unwrap_or_default()),
+            _ => view.label.clone(),
+        };
+        let name = match (&view.reason_text, view.on) {
+            (Some(reason), false) => format!("{}. {reason}", view.label),
+            _ => view.label.clone(),
+        };
+        let usable = view.enabled && !view.pending;
+        let icon = crate::voice_monitor_ui::speaker_icon(view.on, view.enabled);
+        let speaker = self.track_probe(
+            "take-monitor".into(),
+            a11y::button(
+                pill("take-monitor", "", view.on).min_h(px(24.)).h_auto().px(px(7.)).py(px(2.)).child(icon),
+                name,
+            )
+            .aria_toggled(if view.on { Toggled::True } else { Toggled::False })
+            .when(!usable, |d| d.opacity(0.45))
+            .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
+            .on_click(cx.listener(|this, _, _, cx| this.settings.update(cx, |s, cx| s.voice_toggle(cx)))),
+        );
+        let mut header = header.child(speaker);
+        if view.on {
+            let weak = cx.entity().downgrade();
+            let slider = singz_uikit::settings_range_slider_with_focus(
+                "take-monitor-gain",
+                view.gain_db as f32,
+                crate::voice_monitor_ui::GAIN_MIN_DB as f32,
+                crate::voice_monitor_ui::GAIN_MAX_DB as f32,
+                1.,
+                self.voice_takes.monitor_focus.clone(),
+                true,
+                move |value, _window, cx| {
+                    let _ = weak.update(cx, |player, cx| {
+                        player.settings.update(cx, |s, cx| s.voice_set_gain(f64::from(value.round()), cx));
+                    });
+                },
+            )
+            .aria_label(view.gain_label.clone())
+            .aria_value(view.gain_text.clone())
+            .w(px(110.));
+            header = header
+                .child(self.track_probe("take-monitor-gain".into(), div().id("take-monitor-gain-host").w(px(110.)).child(slider)))
+                .child(
+                    div().flex_none().min_w(px(40.)).font_family("SingZ Mono 400").text_size(px(11.)).text_color(rgb(DIM))
+                        .child(view.gain_text.clone()),
+                );
+            if let Some((text, badge_tip, delayed)) = view.badge.clone() {
+                let tooltip: SharedString = badge_tip.clone().into();
+                header = header.child(self.track_probe(
+                    "take-monitor-badge".into(),
+                    a11y::text_region("take-monitor-badge", format!("{text}. {badge_tip}"))
+                        .flex_none().px(px(7.)).py(px(2.)).rounded_full().border_1()
+                        .border_color(if delayed { rgb(0xef695a) } else { rgba(0xffffff33) })
+                        .font_family("SingZ Mono 400").text_size(px(11.))
+                        .text_color(if delayed { rgb(0xef695a) } else { rgb(DIM) })
+                        .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tooltip.clone()).build(w, cx))
+                        .child(text),
+                ));
+            }
+        }
+        header
     }
 
     fn take_clip(

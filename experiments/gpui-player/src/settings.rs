@@ -24,6 +24,8 @@ pub enum SettingsEvent {
     /// A live-monitor or buffer-size request for the audio helper; the host sends it and answers
     /// with `SettingsScreen::voice_sent`.
     Voice(crate::voice_monitor_ui::Tag, crate::voice::protocol::Command),
+    /// What the live monitor shows changed: the player strip and the title-bar chip redraw.
+    VoiceChanged,
 }
 impl EventEmitter<SettingsEvent> for SettingsScreen {}
 
@@ -380,7 +382,7 @@ impl SettingsScreen {
     fn voice_kick(&mut self, cx: &mut Context<Self>) {
         let (commands, changed) = self.voice.step(Instant::now());
         for (tag, command) in commands { cx.emit(SettingsEvent::Voice(tag, command)); }
-        if changed { cx.notify(); }
+        if changed { cx.notify(); cx.emit(SettingsEvent::VoiceChanged); }
         if self.voice.active() && !self.voice_pump {
             self.voice_pump = true;
             cx.spawn(async move |this, cx| {
@@ -389,7 +391,7 @@ impl SettingsScreen {
                     let Ok(more) = this.update(cx, |s, cx| {
                         let (commands, changed) = s.voice.step(Instant::now());
                         for (tag, command) in commands { cx.emit(SettingsEvent::Voice(tag, command)); }
-                        if changed { cx.notify(); }
+                        if changed { cx.notify(); cx.emit(SettingsEvent::VoiceChanged); }
                         s.voice_pump = s.voice.active();
                         s.voice_pump
                     }) else { break };
@@ -400,8 +402,37 @@ impl SettingsScreen {
     }
     /// The host's answer to a `SettingsEvent::Voice`: the receiver of the queued request, or why it was refused.
     pub fn voice_sent(&mut self, tag: crate::voice_monitor_ui::Tag, result: Result<crate::voice::Responses, String>, cx: &mut Context<Self>) {
-        if self.voice.sent(tag, result, Instant::now()) { cx.notify(); }
+        if self.voice.sent(tag, result, Instant::now()) { cx.notify(); cx.emit(SettingsEvent::VoiceChanged); }
         self.voice_kick(cx);
+    }
+    /// The live monitor as every surface draws it (Settings, player strip, title-bar chip).
+    pub fn voice_view(&self) -> crate::voice_monitor_ui::View {
+        let (input, output) = self.voice_names();
+        self.voice.monitor.view(input.as_deref(), output.as_deref())
+    }
+    fn voice_names(&self) -> (Option<String>, Option<String>) {
+        self.inventory.as_ref().map(|inv| {
+            let name = |uid: &str, input: bool| inv.devices.iter().find(|d| d.uid == uid && (if input { d.inputs > 0 } else { d.outputs > 0 })).map(|d| d.label.clone());
+            let input = if self.input_prefs.input.is_empty() { &inv.default_input } else { &self.input_prefs.input };
+            let output = if self.output_uid.is_empty() { &inv.default_output } else { &self.output_uid };
+            (name(input, true), name(output, false))
+        }).unwrap_or((None, None))
+    }
+    /// The Speaker, wherever it is drawn.
+    pub fn voice_toggle(&mut self, cx: &mut Context<Self>) {
+        if self.voice.monitor.toggle() { self.voice_kick(cx); }
+    }
+    /// The level fader, wherever it is drawn. The latest move is what the helper gets and what is saved.
+    pub fn voice_set_gain(&mut self, db: f64, cx: &mut Context<Self>) {
+        self.voice.monitor.set_gain(db);
+        self.voice_gain_changed(cx);
+        self.voice_kick(cx);
+        cx.notify();
+        cx.emit(SettingsEvent::VoiceChanged);
+    }
+    /// The chip's click: stop the monitor if it is running or starting.
+    pub fn voice_stop(&mut self, cx: &mut Context<Self>) {
+        if self.voice.monitor.on() || self.voice.monitor.starting() { self.voice_toggle(cx); }
     }
     /// The saved monitor level, written after the slider settles.
     fn voice_gain_saved(&self, cx: &mut Context<Self>) {
@@ -1019,7 +1050,7 @@ impl SettingsScreen {
                 self.headphones = !self.headphones;
                 if self.native { self.input_prefs.headphones = self.headphones; cx.emit(SettingsEvent::InputPrefs(self.input_prefs.clone())); }
             }
-            "settings-voice-monitor" => if self.voice.monitor.toggle() { self.voice_kick(cx); },
+            "settings-voice-monitor" => self.voice_toggle(cx),
             "settings-tab-audio" => {}
             "settings-update-check" => cx.emit(SettingsEvent::CheckUpdates),
             "settings-update-install" => cx.emit(SettingsEvent::InstallUpdate),
@@ -2179,13 +2210,7 @@ impl SettingsScreen {
     /// The Speaker, its level and its delay pill (Electron's `VoiceMonitorChip` and the monitor
     /// part of `VoiceStrip`), with typed reasons instead of raw helper text.
     fn voice_row(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let names = self.inventory.as_ref().map(|inv| {
-            let name = |uid: &str, input: bool| inv.devices.iter().find(|d| d.uid == uid && (if input { d.inputs > 0 } else { d.outputs > 0 })).map(|d| d.label.clone());
-            let input = if self.input_prefs.input.is_empty() { &inv.default_input } else { &self.input_prefs.input };
-            let output = if self.output_uid.is_empty() { &inv.default_output } else { &self.output_uid };
-            (name(input, true), name(output, false))
-        }).unwrap_or((None, None));
-        let view = self.voice.monitor.view(names.0.as_deref(), names.1.as_deref());
+        let view = self.voice_view();
         let on = view.on;
         let toggle = {
             let icon = crate::voice_monitor_ui::speaker_icon(on, view.enabled);
@@ -2204,12 +2229,7 @@ impl SettingsScreen {
             self.probe_control("settings-voice-gain", singz_uikit::settings_range_slider_with_focus(
                 "settings-voice-gain", view.gain_db as f32, crate::voice_monitor_ui::GAIN_MIN_DB as f32, crate::voice_monitor_ui::GAIN_MAX_DB as f32, 1., focus, gain_enabled,
                 move |value, _window, cx| {
-                    let _ = weak.update(cx, |this, cx| {
-                        this.voice.monitor.set_gain(f64::from(value.round()));
-                        this.voice_gain_changed(cx);
-                        this.voice_kick(cx);
-                        cx.notify();
-                    });
+                    let _ = weak.update(cx, |this, cx| this.voice_set_gain(f64::from(value.round()), cx));
                 },
             ).aria_label(view.gain_label.clone()).aria_value(view.gain_text.clone()).flex_1().min_w(px(100.)))
         };

@@ -449,7 +449,7 @@ fn save_buffer_size_at(dir: &Path, uids: &[String], frames: u32) -> Result<crate
             uids,
             frames,
         );
-        ensure!(map.len() <= 256, "Too many saved buffer sizes");
+        ensure!(map.len() <= crate::audio_buffer::MAX_SAVED, "Too many saved buffer sizes");
         let mut changed = false;
         let result = patch_at_checked(dir, json!({"bufferFrames": map}), |current| {
             changed = current.get("bufferFrames") != before.as_ref();
@@ -553,7 +553,7 @@ mod tests {
     #[test]
     fn a_full_map_refuses_one_more_device() {
         let dir = scratch("cap");
-        let full: serde_json::Map<String, Value> = (0..256).map(|n| (format!("u{n:03}"), json!(128))).collect();
+        let full: serde_json::Map<String, Value> = (0..crate::audio_buffer::MAX_SAVED).map(|n| (format!("u{n:03}"), json!(128))).collect();
         fs::write(dir.join("audio.json"), serde_json::to_vec(&json!({"bufferFrames": full})).unwrap()).unwrap();
         assert!(save_buffer_size_at(&dir, &["one-more".into()], 64).is_err());
         assert!(save_buffer_size_at(&dir, &["u007".into()], 64).is_ok(), "an existing device can still change");

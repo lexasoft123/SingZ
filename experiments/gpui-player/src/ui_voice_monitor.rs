@@ -10,6 +10,8 @@
 //!              sends `monitor-end`. A size change picks 256 frames and is saved; a size change
 //!              during a take reports `take-recording`, the file keeps the choice, and the size
 //!              applies once the take is cancelled.
+//!   strip    - the player journey: Speaker and level in the voice strip, away to Settings and back,
+//!              another song, then stop from the title-bar chip; one monitor generation throughout.
 //!   platform - the control is disabled with the typed text and nothing is sent (the Linux and
 //!              Windows run; on the Mac it forces the same branch with a test-only override).
 //! The inventory is the fixture's synthetic one (16 to 4096 frames) so the choices do not depend on the fake host's own range; nothing is audible.
@@ -103,6 +105,15 @@ async fn request(handle: AnyWindowHandle, view: &Entity<Player>, cx: &mut AsyncA
     }
 }
 
+/// Waits until the project named `name` is loaded and the app is idle.
+async fn load_wait(handle: AnyWindowHandle, view: &Entity<Player>, cx: &mut AsyncApp, name: &str) -> anyhow::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        cx.background_executor().timer(Duration::from_millis(20)).await;
+        if handle.update(cx, |_, _, cx| { let p = view.read(cx); !p.loading && p.mic_prefs_valid && p.project.as_ref().is_some_and(|project| project.name == name) })? { return Ok(()); }
+        anyhow::ensure!(Instant::now() < deadline, "Project {name} did not load");
+    }
+}
 pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut App) {
     cx.spawn(async move |cx| {
         let result: anyhow::Result<()> = async {
@@ -140,6 +151,88 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
                 result["shown"] = shown["buffer"].clone();
                 result["audioUnchanged"] = (std::fs::read(config.join("audio.json"))? == before).into();
                 let _ = handle.update(cx, |_, w, _| w.render_to_image().map(|i| i.save(out.join("relaunch.png"))));
+                std::fs::write(out.join("result.json"), serde_json::to_vec_pretty(&result)?)?;
+                return Ok(());
+            }
+            if stage == "strip" {
+                // The singer's journey: Speaker in the player strip, level, away to Settings and back,
+                // another song, then stop from the title-bar chip. One monitor generation throughout.
+                let path = PathBuf::from(std::env::var_os("SINGZ_GPUI_TEST_PROJECT").ok_or_else(|| anyhow::anyhow!("Missing project"))?);
+                let second = PathBuf::from(std::env::var_os("SINGZ_GPUI_VOICE_SECOND").ok_or_else(|| anyhow::anyhow!("Missing second project"))?);
+                handle.update(cx, |_, _, cx| view.update(cx, |p, cx| p.open_project(path.clone(), cx)))?;
+                load_wait(handle, &view, cx, "Voice monitor fixture").await?;
+                settle_whats_new(handle, &view, cx).await?;
+                handle.update(cx, |_, w, cx| {
+                    w.resize(size(px(1280.), px(800.)));
+                    view.update(cx, |p, cx| {
+                        p.settings.update(cx, |s, cx| {
+                            s.set_inventory(Ok(super::ui_monitor::fixture_inventory()), cx);
+                            cx.emit(settings::SettingsEvent::InputPrefs(microphone::Prefs { input: DUPLEX.into(), ..Default::default() }));
+                        });
+                    });
+                    draw_settings(w, cx);
+                })?;
+                handle.update(cx, |_, _, cx| view.update(cx, |p, cx| p.native_transport(transport::TransportEvent::Play, cx)))?;
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !handle.update(cx, |_, _, cx| view.read(cx).playing && view.read(cx).playhead.position() > 0.3)? {
+                    cx.background_executor().timer(Duration::from_millis(20)).await;
+                    anyhow::ensure!(Instant::now() < deadline, "Playback did not advance");
+                }
+                until(handle, &view, cx, 15, "the Speaker to be usable", |s| s["view"]["enabled"] == true).await?;
+                let observe = |handle: AnyWindowHandle, cx: &mut AsyncApp, view: &Entity<Player>| -> anyhow::Result<Value> {
+                    Ok(handle.update(cx, |_, w, cx| {
+                        // Probed bounds outlive their control: forget them, so only what this frame drew is reported.
+                        view.read(cx).track_bounds.borrow_mut().retain(|id, _| !id.starts_with("take-monitor"));
+                        draw_settings(w, cx);
+                        let p = view.read(cx);
+                        let bounds = p.track_bounds.borrow();
+                        json!({
+                            "voice": p.settings.read(cx).voice_snapshot(),
+                            "chip": p.header.read(cx).voice_monitor_chip(),
+                            "strip": {"speaker": bounds.contains_key("take-monitor"), "fader": bounds.contains_key("take-monitor-gain"), "badge": bounds.contains_key("take-monitor-badge")},
+                            "screen": if p.screen == Screen::Player { "player" } else if p.screen == Screen::Settings { "settings" } else { "other" },
+                            "song": p.project.as_ref().map(|project| project.name.clone()),
+                            "playback": playback(view, cx),
+                        })
+                    })?)
+                };
+                result["start"] = observe(handle, cx, &view)?;
+                // Speaker, in the strip.
+                handle.update(cx, |_, w, cx| super::ui_custom_tracks::press(&view, w, cx, "take-monitor"))??;
+                until(handle, &view, cx, 15, "monitor on from the strip", |s| s["monitor"]["on"] == true).await?;
+                cx.background_executor().timer(Duration::from_millis(700)).await;
+                result["on"] = observe(handle, cx, &view)?;
+                let _ = handle.update(cx, |_, w, _| w.render_to_image().map(|i| i.save(out.join("strip-on.png"))));
+                // Level, from the strip's fader.
+                let before = result["on"]["voice"]["monitor"]["gainDb"].as_f64().unwrap_or(0.);
+                handle.update(cx, |_, w, cx| -> anyhow::Result<()> {
+                    let b = *view.read(cx).track_bounds.borrow().get("take-monitor-gain").ok_or_else(|| anyhow::anyhow!("No strip fader"))?;
+                    click(w, cx, point(b.left() + b.size.width * 0.2, b.center().y));
+                    Ok(())
+                })??;
+                until(handle, &view, cx, 15, "level from the strip", |s| s["monitor"]["on"] == true && (s["monitor"]["gainDb"].as_f64().unwrap_or(0.) - before).abs() > 3.).await?;
+                cx.background_executor().timer(Duration::from_millis(300)).await;
+                result["level"] = observe(handle, cx, &view)?;
+                // Away to Settings and back: the monitor does not notice.
+                handle.update(cx, |_, w, cx| { view.update(cx, |p, cx| { p.screen = Screen::Settings; cx.notify(); }); draw_settings(w, cx); })?;
+                cx.background_executor().timer(Duration::from_millis(1200)).await;
+                result["settings"] = observe(handle, cx, &view)?;
+                handle.update(cx, |_, w, cx| { view.update(cx, |p, cx| { p.screen = Screen::Player; cx.notify(); }); draw_settings(w, cx); })?;
+                cx.background_executor().timer(Duration::from_millis(700)).await;
+                result["back"] = observe(handle, cx, &view)?;
+                // Another song.
+                handle.update(cx, |_, _, cx| view.update(cx, |p, cx| p.open_project(second.clone(), cx)))?;
+                load_wait(handle, &view, cx, "Voice monitor second").await?;
+                cx.background_executor().timer(Duration::from_millis(1200)).await;
+                result["switched"] = observe(handle, cx, &view)?;
+                let _ = handle.update(cx, |_, w, _| w.render_to_image().map(|i| i.save(out.join("strip-switched.png"))));
+                // Stop, from the chip.
+                handle.update(cx, |_, w, cx| super::ui_training_run::header_control(&view, w, cx, "voice-monitor"))??;
+                until(handle, &view, cx, 15, "monitor off from the chip", |s| s["monitor"]["on"] == false && s["monitor"]["stopping"] == false).await?;
+                cx.background_executor().timer(Duration::from_millis(300)).await;
+                result["stopped"] = observe(handle, cx, &view)?;
+                anyhow::ensure!(Instant::now() < total, "Total deadline exceeded");
+                result["done"] = true.into();
                 std::fs::write(out.join("result.json"), serde_json::to_vec_pretty(&result)?)?;
                 return Ok(());
             }

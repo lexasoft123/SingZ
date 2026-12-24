@@ -16,6 +16,8 @@ pub enum HeaderEvent {
     Catalog,
     Settings,
     StopMonitor,
+    /// The title-bar chip of the live voice monitor (ADR 0019): stops it.
+    StopVoiceMonitor,
     Training,
     Log,
     Update,
@@ -48,6 +50,8 @@ pub struct Header {
     output_label: String,
     controls: std::collections::BTreeMap<&'static str, FocusHandle>,
     monitor_label: Option<String>,
+    /// The live voice monitor's chip: accessible name and the delay it shows, while it is on.
+    voice_monitor: Option<(String, Option<String>)>,
     monitor_stopping: bool,
     monitor_attention: bool,
     monitor_status_focus: FocusHandle,
@@ -89,9 +93,10 @@ impl Header {
             guides: Default::default(),
             #[cfg(feature = "ui-tests")]
             pill_labels: Default::default(),
-            controls: ["header-language","header-help","header-settings","header-log","header-save","header-import","header-projects","header-catalog","header-songs","header-training","header-version","header-engine","header-rename","header-update","header-downloads"].into_iter().map(|id|(id,cx.focus_handle().tab_stop(true))).collect(),
+            controls: ["header-language","header-help","header-settings","header-log","header-save","header-import","header-projects","header-catalog","header-songs","header-training","header-version","header-engine","header-rename","header-update","header-downloads","header-voice-monitor"].into_iter().map(|id|(id,cx.focus_handle().tab_stop(true))).collect(),
             output_label: "System default output".into(),
             monitor_label: None,
+            voice_monitor: None,
             monitor_stopping: false,
             monitor_attention: false,
             monitor_status_focus: cx.focus_handle().tab_stop(true),
@@ -283,6 +288,17 @@ impl Header {
             self.monitor_attention = attention;
             cx.notify();
         }
+    }
+    /// The chip shows while the live voice monitor is on, on every screen.
+    pub fn set_voice_monitor(&mut self, chip: Option<(String, Option<String>)>, cx: &mut Context<Self>) {
+        if self.voice_monitor != chip {
+            self.voice_monitor = chip;
+            cx.notify();
+        }
+    }
+    #[cfg(feature = "ui-tests")]
+    pub fn voice_monitor_chip(&self) -> serde_json::Value {
+        serde_json::json!({"visible": self.voice_monitor.is_some(), "label": self.voice_monitor.as_ref().map(|c| &c.0), "delay": self.voice_monitor.as_ref().and_then(|c| c.1.as_ref())})
     }
     #[cfg(feature = "ui-tests")]
     pub fn monitor_state(&self) -> serde_json::Value {
@@ -753,6 +769,18 @@ impl Render for Header {
                             )
                         },
                     )
+                    .when_some(self.voice_monitor.clone(), |right, (label, delay)| {
+                        let icon = crate::voice_monitor_ui::speaker_icon(true, true);
+                        let pill = small_ghost_pill_enabled("header-voice-monitor", delay.clone().unwrap_or_default(), true)
+                            .line_height(px(14.)).flex_shrink_0().gap(px(5.)).px(px(10.)).child(icon)
+                            .a11y_button(match &delay { Some(delay) => format!("{label}. {delay}"), None => label.clone() });
+                        let tip: SharedString = label.into();
+                        right.child(self.guides.track(
+                            self.action_control("header-voice-monitor", pill, HeaderEvent::StopVoiceMonitor, cx)
+                                .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx)),
+                            "voice-monitor",
+                        ))
+                    })
                     .when(
                         !crate::integration::fixture_mode() && !self.review_fixture,
                         |right| {

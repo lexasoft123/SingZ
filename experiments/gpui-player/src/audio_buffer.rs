@@ -14,6 +14,9 @@ pub const SIZES: [u32; 9] = [16, 32, 64, 128, 256, 512, 1024, 2048, 4096];
 pub type Preferences = BTreeMap<String, u32>;
 /// The helper rejects a device token above this many bytes (`protocol::uid_token`).
 const WIRE_UID_LIMIT: usize = 1800;
+/// Saved devices kept, and replayed to the helper at once. The whole sequence is one burst on the
+/// integration queue (128 requests), so it must stay well below it; the saved file is held to the same bound.
+pub const MAX_SAVED: usize = 100;
 
 /// A device's supported buffer sizes (`bufferMin`, `bufferMax`, `bufferFundamental`).
 /// All zero means the host did not report a range.
@@ -171,7 +174,7 @@ impl Status {
 /// device token the wire cannot carry are left out, as the helper would refuse the sequence.
 pub fn commands(map: &Preferences) -> Vec<crate::voice::protocol::Command> {
     use crate::voice::protocol::Command;
-    let entries: Vec<_> = map.iter().filter(|(uid, _)| !uid.is_empty() && uid.len() <= WIRE_UID_LIMIT).collect();
+    let entries: Vec<_> = map.iter().filter(|(uid, _)| !uid.is_empty() && uid.len() <= WIRE_UID_LIMIT).take(MAX_SAVED).collect();
     let mut sequence = vec![Command::BuffersBegin(entries.len() as u32)];
     sequence.extend(entries.into_iter().map(|(uid, frames)| Command::BuffersAdd { uid: uid.clone(), frames: *frames }));
     sequence.push(Command::BuffersApply);
@@ -272,5 +275,11 @@ mod tests {
         let lines: Vec<_> = commands(&map).iter().map(|c| c.line().unwrap()).collect();
         assert_eq!(lines, ["buffers-begin 1", "buffers-add 61 64", "buffers-apply"]);
         assert_eq!(commands(&Preferences::new()), [Command::BuffersBegin(0), Command::BuffersApply]);
+        // A file with far more devices than anyone has never overflows the request queue.
+        let many: Preferences = (0..400).map(|n| (format!("d{n:03}"), 128)).collect();
+        let sequence = commands(&many);
+        assert_eq!(sequence.len(), MAX_SAVED + 2);
+        assert!(sequence.len() < 128);
+        assert_eq!(sequence[0], Command::BuffersBegin(MAX_SAVED as u32));
     }
 }
