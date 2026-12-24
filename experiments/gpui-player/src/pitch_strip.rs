@@ -639,7 +639,7 @@ pub(crate) fn trace_paints() -> u64 {
 }
 
 thread_local! {
-    static TRACE: RefCell<Option<(TraceKey, Option<Path<Pixels>>)>> = const { RefCell::new(None) };
+    static TRACE: RefCell<Option<(TraceKey, Option<Path>)>> = const { RefCell::new(None) };
     static LABELS: RefCell<HashMap<(u8, u64, u32, u32), LabelEntry>> = RefCell::new(HashMap::new());
 }
 
@@ -1052,8 +1052,8 @@ fn paint_native_notes(
                         *cache = Some((key, built));
                     }
                     if let Some((_, Some(path))) = cache.as_ref() {
-                        // GPUI clones and scales the path's vertices inside `paint_path`
-                        // (three allocations a frame); the probe reports those separately.
+                        // GPUI bins the path into tiles inside `paint_path` on every
+                        // paint (allocations a frame); the probe reports those separately.
                         TRACE_PAINTS.fetch_add(1, Ordering::Relaxed);
                         crate::alloc_probe::exempt(|| w.paint_path(path.clone(), rgba(0xffd6964d)));
                     }

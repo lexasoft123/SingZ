@@ -583,7 +583,11 @@ fn injected_main_panic_retires_registered_child_and_closes_pipe() {
 #[test]
 fn crash_notice_dispatch_has_no_periodic_timer() {
     let source = include_str!("main.rs");
-    let start = source.find("let crash_view = view.").expect("crash dispatch start");
-    let end = source[start..].find("ui_crash::run(").expect("crash driver boundary") + start;
+    // The crash service is application-level: its delivery routine through its event receiver.
+    let start = source.find("let deliver_crash = ").expect("crash dispatch start");
+    let end = source[start..].find("desktop_lifecycle::open_player_window(").expect("crash dispatch end") + start;
+    assert!(source[start..end].contains("crash_events.recv()"), "the crash receiver must be inside the checked region");
+    // One-shot crash state may only be consumed by the player of a registered window.
+    assert!(source[start..end].contains("is_current_live(cx, view)"), "the crash delivery must check the player's window is live");
     assert!(!source[start..end].contains(".timer("), "crash notice dispatch must not add a periodic timer");
 }

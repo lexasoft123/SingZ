@@ -1332,7 +1332,6 @@ impl Player {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
         let quit_subscription = cx.on_app_quit(|this, cx| {
-            updater_host::on_quit();
             this.retain_source_edits();
             this.shutdown_desktop(cx);
             if let Some((_, _, _, _, path)) = this.source_pending.take() { source_jobs::discard_working_copy(&path); }
@@ -6470,19 +6469,15 @@ fn main() {
         }
         let background = std::env::var_os("SINGZ_GPUI_BACKGROUND").is_some();
         desktop_lifecycle::install_actions(cx);
-        let (window_handle, view) = desktop_lifecycle::open_player_window(cx).expect("open player");
-        let _ = window_handle.update(cx, |_, window, _| window.on_next_frame(|_, _| { migrate::after_first_frame(); updater_host::after_first_frame(); }));
-        let update_view = view.clone();
-        cx.spawn(async move |cx| {
-            loop {
-                cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
-                cx.update(|cx| { update_view.update(cx, |player, cx| player.poll_updater(cx)); });
-            }
-        }).detach();
-        let crash_view = view.clone();
+        // The updater and crash services belong to the application, not to the first
+        // window: they follow whichever player is live, and Close then Reopen moves them.
+        desktop_lifecycle::on_quit_run(cx, updater_host::on_quit);
         let startup_pending = std::cell::Cell::new(!previous_crashes.is_empty());
         let deliver_crash = std::rc::Rc::new(move |view: &Entity<Player>, cx: &mut App| {
             if !startup_pending.get() && !diagnostics::background_panic_pending() { return; }
+            // One-shot state: only a player whose window is registered may consume it. A closed
+            // window's player can stay upgradeable while the open result still references it.
+            if !desktop_lifecycle::is_current_live(cx, view) { return; }
             let player = view.read(cx);
             if player.language_state.is_none() || player.notice.is_some() { return; }
             let sink = player.diagnostics.as_ref().map(|service| service.sink());
@@ -6499,14 +6494,26 @@ fn main() {
                 view.update(cx, |player, cx| { player.notice = Some(i18n::t("app.crash.internal")); cx.notify(); });
             }
         });
-        let on_player_change = deliver_crash.clone();
-        cx.observe(&view, move |view, cx| on_player_change(&view, cx)).detach();
-        deliver_crash(&view, cx);
+        let on_new_player = deliver_crash.clone();
+        desktop_lifecycle::on_view_installed::<Player>(cx, move |view, cx| {
+            // Polls only while this player lives, and clears the busy flag it set when it goes.
+            desktop_lifecycle::poll_while_alive(view, cx, std::time::Duration::from_secs(1), |player, cx| player.poll_updater(cx), || updater_host::set_busy(false));
+            let on_player_change = on_new_player.clone();
+            cx.observe(view, move |view, cx| on_player_change(&view, cx)).detach();
+            on_new_player(view, cx);
+        });
         cx.spawn(async move |cx| {
+            // A notice with no window waits: the pending flag survives until a player is installed.
             while crash_events.recv().await.is_ok() {
-                cx.update(|cx| deliver_crash(&crash_view, cx));
+                cx.update(|cx| if let Some(view) = desktop_lifecycle::current_view::<Player>(cx) { deliver_crash(&view, cx); });
             }
         }).detach();
+        // The window opens asynchronously: everything that needs the player runs once it exists.
+        desktop_lifecycle::open_player_window(cx, move |opened, cx| {
+        let (window_handle, view) = opened.expect("open player");
+        // Closed while the request was finishing: nothing window-bound may start, and the
+        // services were already bound to this player where its window was built.
+        if window_handle.update(cx, |_, _, _| ()).is_err() { return; }
         #[cfg(feature="ui-tests")]
         ui_crash::run(window_handle, view.clone(), cx);
 
@@ -6882,5 +6889,6 @@ fn main() {
         if !background {
             cx.activate(true);
         }
+        });
     });
 }
