@@ -57,7 +57,7 @@ export function SystemPage({ snapshot, playbackActive, songLoaded = playbackActi
   if (screen === 'recovery' && update?.rollback) {
     const { rollback } = update
     const canRetry = update.blocked?.reason === 'failed-version' && update.blocked.version === rollback.failedVersion
-    return <PageFrame title={tJourney('journey.update.recovery.title')} subtitle={tJourney('journey.system.subtitle')} onBack={onBack}>
+    return <PageFrame title={tJourney('journey.update.recovery.title')} subtitle={tJourney('journey.system.subtitle')} onBack={onBack} backDisabled={locked}>
       <ErrorNotice error={error} />
       <div className="journey-status-block" role="status" data-update-view="recovery">
         <strong>{tJourney('journey.update.recovery.failed', { version: rollback.failedVersion })}</strong>

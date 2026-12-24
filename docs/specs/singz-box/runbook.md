@@ -118,7 +118,6 @@ How the pieces fit, as the code does it today.
   choice of its own, which is the way out of a permanently broken file. A Later that was
   chosen and not confirmed shows "could not save your choice to wait", and Try again
   delivers it again.
-
 - **Health and choices never wait for the disk.** `ready`, the trial state, the heartbeat
   and delivering a Later go ahead while the file is slow, hung or unreadable. A failed save
   or removal is retried. Shutdown waits up to 4 s for a queued save and a Later in flight.

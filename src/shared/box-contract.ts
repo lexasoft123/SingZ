@@ -124,7 +124,6 @@ export type BoxUpdateAgentState = {
   committed: 'installing' | 'rollback' | null
   /** The last host answer was malformed: no update action is offered until a valid answer returns. */
   viewRetired: boolean
-  /** The host did not confirm a Later; the version stays inhibited locally and the screen offers a retry. */
   /** A Later the host did not confirm; `unreadable` when instead the saved choices could not be read and nobody chose Later just now. */
   postponeError: { version: string; unreadable?: true } | null
   /** Whether main would accept a manual Install now (readiness, protected playback), with the reason when it would not. */

@@ -320,6 +320,16 @@ describe('round 11 R1 Back and the "controls are locked" text follow main\'s loc
     expect(system(true)).toContain(tJourney('journey.system.committed'))
   })
 
+  it('the recovery view\'s Back follows the same lock', () => {
+    const recovery = (locked: boolean): string => renderToStaticMarkup(createElement(SystemPage, {
+      snapshot: fixture('level2-rollback-block.json'), locked, playbackActive: false, loading: false, error: null, busy: null,
+      onRefresh: vi.fn(), onCommand: vi.fn(), onConfirm: vi.fn(), onBack: vi.fn()
+    }))
+    expect(recovery(true)).toContain('data-update-view="recovery"')
+    expect(backDisabled(recovery(true))).toBe(true)
+    expect(backDisabled(recovery(false))).toBe(false)
+  })
+
   it('the hub hands both pages main\'s lock', () => {
     const hub = readFileSync(join(__dirname, '..', '..', 'src', 'renderer', 'src', 'box', 'journeys', 'JourneyHub.tsx'), 'utf8')
     expect(hub.match(/locked=\{committedByMain !== null\}/g)).toHaveLength(2)

@@ -77,6 +77,23 @@ describe('round 11 B2 a reloaded page takes no input until main has said whether
     expect(seen.inputLock).toBe('rollback')
   })
 
+  it.each<[string, Record<string, unknown>]>([
+    ['a sequence that is not a safe integer', { ...state(Infinity, 'installing') }],
+    ['a sequence that is not a number', { ...state(1, 'installing'), seq: null }],
+    ['no lock field', { ...state(50, null), committed: undefined }],
+    ['a lock value nobody defines', { ...state(50, null), committed: 'paused' }]
+  ])('a first read with %s is ignored, and the valid unlocked push after it opens input', async (_label, malformed) => {
+    await mountPage()
+    await act(async () => { answerRead(malformed as unknown as BoxUpdateAgentState) })
+    expect(seen.inputLock, 'it settles nothing').toBe('unknown')
+    expect(seen.committed, 'and shows nothing').toBeNull()
+    // A lower sequence than the malformed one carried: it moved no watermark either.
+    await act(async () => { push(state(1, null)) })
+    expect(seen.inputLock).toBeNull()
+    expect(keyOutcome()).toBe('continue')
+    expect(phoneLocked()).toBe(false)
+  })
+
   it('a known null unlocks', async () => {
     await mountPage()
     await act(async () => { answerRead(state(1, null)) })

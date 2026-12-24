@@ -173,6 +173,13 @@ export function sendTracked(
   if (!over) stops.add(stop)
 }
 
+/** A state this page can act on. Anything else is ignored, as if it had not arrived: it moves no sequence and settles nothing. */
+export function usableAgentState(next: BoxUpdateAgentState | null | undefined): next is BoxUpdateAgentState {
+  return !!next && typeof next.trial === 'boolean'
+    && (next.seq === undefined || (Number.isSafeInteger(next.seq) && next.seq >= 0))
+    && (next.committed === null || next.committed === 'installing' || next.committed === 'rollback')
+}
+
 /**
  * Mirrors main's update state. A push and a read race each other, so anything older than what is on screen is dropped; the
  * state is also read again now and then, so a push that never arrived does not leave the screen behind.
@@ -192,8 +199,8 @@ export function watchAgentState(
     settled?.()
   }
   const accept = (next: BoxUpdateAgentState | null | undefined): void => {
-    if (!live || !next || typeof next.trial !== 'boolean') return
-    if (typeof next.seq === 'number') {
+    if (!live || !usableAgentState(next)) return
+    if (next.seq !== undefined) {
       if (next.seq < seen) return
       seen = next.seq
     }

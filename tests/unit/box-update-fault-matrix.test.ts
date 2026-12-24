@@ -9,7 +9,7 @@ import { BoxUpdateAgent, DISPOSE_DRAIN_MS, type BoxUpdateAgentOptions, type Post
 import { requestPlatformCommand } from '../../src/renderer/src/box/journeys/platform-command'
 import { requestCodeText } from '../../src/renderer/src/box/journeys/update-text'
 import {
-  ALIVE_INVOKE_MS, createNoticeWitness, installFailureText, noteScreenInput, sendNoticeAction, sendTracked, startHeartbeat, startReadyReports, watchAgentState
+  ALIVE_INVOKE_MS, createNoticeWitness, installFailureText, noteScreenInput, sendNoticeAction, sendTracked, startHeartbeat, startReadyReports, usableAgentState, watchAgentState
 } from '../../src/renderer/src/box/update-client'
 import type { BoxAPI, BoxPlatformSnapshot, BoxResult, BoxUpdateAgentState, BoxUpdateInfo } from '../../src/shared/box-contract'
 
@@ -317,6 +317,34 @@ describe('F2 a postponement file that cannot be read is not an empty one', () =>
     expect(platform.commands('update-postpone'), 'nobody chose Later').toEqual([])
     await untilInstalled(updates)
     expect(platform.autos()).toEqual([A])
+  })
+
+  it('Try again while a chosen Later is still on its way to the host does not send it twice', async () => {
+    const dir = await newDir()
+    seed(dir, '{')
+    platform.value = staged()
+    const updates = await agent({ dir })
+    await start(updates)
+    platform.commandValue = postponed()
+    platform.commandDelay = 1000
+    const chosen = updates.noticeAction('later', A)
+    await settle(100)
+    expect(updates.state().postponeError, 'the unreadable notice is still up').toEqual({ version: A, unreadable: true })
+    const again = updates.noticeAction('retry-later', A)
+    await settle(3000)
+    await Promise.all([chosen, again])
+    expect(platform.commands('update-postpone')).toHaveLength(1)
+  })
+
+  it('every state main publishes is one the page takes, with a platform socket and without one', async () => {
+    platform.value = staged()
+    const updates = await agent({})
+    await start(updates)
+    platform.configured = () => false
+    const bare = await agent({})
+    await start(bare)
+    expect(pushed.length).toBeGreaterThan(0)
+    for (const state of [...pushed, updates.state(), bare.state()]) expect(usableAgentState(state), JSON.stringify(state)).toBe(true)
   })
 
   it('Try again on a corrupt file, twice, sends nothing and the notice stays', async () => {

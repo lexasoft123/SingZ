@@ -238,7 +238,7 @@ export class BoxUpdateAgent {
   private readonly postponeErrors = new Set<string>()
   private postponeTimer: ReturnType<typeof setTimeout> | undefined
   private postponeDelay = POSTPONE_RETRY_MS
-  private postponeLoaded: Promise<void> | null = null
+  private postponeLoaded: Promise<unknown> | null = null
   /** Only `known` says what is on disk. While it is not, nothing installs by itself and the file is not overwritten. */
   private loadState: 'loading' | 'known' | 'unreadable' = 'loading'
   private saveTimer: ReturnType<typeof setTimeout> | undefined
@@ -774,8 +774,8 @@ export class BoxUpdateAgent {
       // An unreadable file: nobody chose Later just now, so this only reads it again. A saved hold that the read brings in
       // applies and is delivered; without one nothing is put off; still unreadable and the notice stays (Later is offered there).
       if (shownError.unreadable) {
-        await this.loadPostpone()
-        if (!this.postpones.get(version)?.pending) return { ok: true, value: null }
+        // Only a hold this read brought in: one already in memory has its own delivery, possibly still on the way.
+        if (!(await this.loadPostpone()).includes(version)) return { ok: true, value: null }
         const delivered = await this.deliverPostpone(version)
         return delivered.ok ? { ok: true, value: null } : delivered
       }
@@ -826,21 +826,22 @@ export class BoxUpdateAgent {
    * no leftover of a save, makes the holds unknown, and nothing is recovered from a temporary file. Unknown ends only when
    * the owner presses Try again and the read succeeds, a different version is staged, or the host confirms a postponement.
    */
-  private async loadPostpone(): Promise<void> {
+  private async loadPostpone(): Promise<string[]> {
+    const broughtIn: string[] = []
     let saved: SavedHold[]
     try {
       saved = parseHolds(await this.storage.read(this.postponeFile()))
     } catch (error) {
       // Only "there is no file" means there is nothing to hold back.
-      if ((error as NodeJS.ErrnoException | null)?.code !== 'ENOENT') { this.unreadable(error); return }
+      if ((error as NodeJS.ErrnoException | null)?.code !== 'ENOENT') { this.unreadable(error); return broughtIn }
       saved = []
     }
     try {
-      if ((await this.storage.list(this.options.userDataDir)).some(isTemporary)) { this.unreadable(new Error('an interrupted save left a temporary file')); return }
+      if ((await this.storage.list(this.options.userDataDir)).some(isTemporary)) { this.unreadable(new Error('an interrupted save left a temporary file')); return broughtIn }
     } catch (error) {
-      if ((error as NodeJS.ErrnoException | null)?.code !== 'ENOENT') { this.unreadable(error); return }
+      if ((error as NodeJS.ErrnoException | null)?.code !== 'ENOENT') { this.unreadable(error); return broughtIn }
     }
-    if (this.loadState === 'known') return
+    if (this.loadState === 'known') return broughtIn
     for (const hold of saved) {
       if (this.postpones.has(hold.version) || this.ended.has(hold.version)) continue
       if (this.stagedSeen !== null && hold.version !== this.stagedSeen) continue
@@ -850,10 +851,11 @@ export class BoxUpdateAgent {
       const left = hold.pending ? POSTPONE_INHIBIT_MS : Math.min(remaining, POSTPONE_INHIBIT_MS)
       this.postpones.set(hold.version, { untilMono: this.mono() + left, untilEpoch: hold.until, pending: hold.pending })
       // A Later that never reached the host survived a restart: keep delivering it.
-      if (hold.pending) this.postponeErrors.add(hold.version)
+      if (hold.pending) { this.postponeErrors.add(hold.version); broughtIn.push(hold.version) }
     }
     this.becomeKnown()
     if (this.postponeErrors.size > 0) this.schedulePostponeRetry()
+    return broughtIn
   }
 
   private becomeKnown(): void {

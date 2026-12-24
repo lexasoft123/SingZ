@@ -432,8 +432,10 @@ describe('round 11 B1 a heartbeat started before the host accepted a command can
         let holdReport: ((value: unknown) => void) | undefined
         let armed = false
         let beat = false
+        // What the screen had been told when the host took the command: everything after it follows the acceptance.
+        let taken = 0
         r.host.answer = request => {
-          if (request.type === 'command') { phase = accepted[kind]; return accepted[kind]() }
+          if (request.type === 'command') { taken = r.states.length; phase = accepted[kind]; return accepted[kind]() }
           if (request.type === 'report') {
             if (!beat || (request.report as { event?: string }).event !== 'alive') return phase()
             beat = false
@@ -471,6 +473,9 @@ describe('round 11 B1 a heartbeat started before the host accepted a command can
         const locks: Array<string | null> = [null]
         for (const state of r.states) if (state.committed !== locks[locks.length - 1]) locks.push(state.committed)
         expect(locks.slice(1), 'every lock the screen was told, first publication included').toEqual([kind])
+        const after = r.states.slice(taken).map(state => state.committed)
+        expect(after.length, 'something was published after the host took the command').toBeGreaterThan(0)
+        expect(after, 'every publication from the acceptance on, unfiltered').toEqual(after.map(() => kind))
         expect(r.updates.state().committed).toBe(kind)
       })
     }
