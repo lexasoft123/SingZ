@@ -572,6 +572,36 @@ fn playhead_queued_seek_later_refused_by_the_helper_rejoins_the_native_clock_at_
     );
 }
 #[test]
+fn playhead_count_in_after_the_end_starts_over_instead_of_returning_to_the_end() {
+    for target in [0., 3.] {
+        let t = Instant::now();
+        let mut p = Playhead::new(12.);
+        let mut ended = clock_sample(t, 12.);
+        ended.playing = false; ended.completed = true; ended.duration = 12.;
+        p.admit(ended, t);
+        // Play moves a finished song first, then the count-in replaces the
+        // graph that would have confirmed the seek.
+        p.seek(target); p.seek_queued(t);
+        p.play_intent(t);
+        let mut runway = clock_sample(t + Duration::from_millis(20), 0.);
+        runway.duration = 12.; runway.graph_generation = 2;
+        runway.counting_in = true; runway.rendered_frame = -4800;
+        p.admit(runway, runway.sampled_at);
+        assert!(p.pending_seek().is_none());
+        for ms in [500, 1000, 1500, 3900] {
+            runway.sampled_at = t + Duration::from_millis(ms);
+            p.admit(runway, runway.sampled_at);
+            assert_eq!(p.shown(runway.sampled_at), target, "count-in at {ms} ms");
+        }
+        let mut landed = runway;
+        landed.sampled_at = t + Duration::from_millis(4500);
+        landed.counting_in = false; landed.rendered_frame = 24_000;
+        landed.position = target + 0.5;
+        p.admit(landed, landed.sampled_at);
+        assert_eq!(p.position(), target + 0.5);
+    }
+}
+#[test]
 fn playhead_seek_hold_expires_after_one_second_even_across_a_graph_receipt() {
     let t = Instant::now();
     let mut p = Playhead::new(10.);

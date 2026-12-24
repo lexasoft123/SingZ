@@ -29,6 +29,7 @@ pub(super) struct Strip {
     pub(super) picker_open: bool,
     /// Where the input pill was last painted: a press on it is its own toggle, not an outside press.
     pill_bounds: Rc<Cell<Bounds<Pixels>>>,
+    window_height: Rc<Cell<Pixels>>,
     picker_active: usize,
     picker_focus: FocusHandle,
     meter: Meter,
@@ -74,6 +75,7 @@ impl Strip {
             perm_rx: None,
             picker_open: false,
             pill_bounds: Rc::new(Cell::new(Bounds::default())),
+            window_height: Rc::new(Cell::new(px(0.))),
             picker_active: 0,
             picker_focus: cx.focus_handle().tab_stop(true),
             meter: Meter::default(),
@@ -139,6 +141,13 @@ impl Strip {
         };
         order[next].focus(w, cx);
     }
+}
+
+/// The input list opens upward unless only the space below is larger, and never
+/// gets taller than the space it has inside the window.
+fn list_space(above: Pixels, below: Pixels) -> (bool, Pixels) {
+    let upward = above >= px(280.) || above >= below;
+    (upward, (if upward { above } else { below }).min(px(280.)).max(px(64.)))
 }
 
 impl Player {
@@ -471,14 +480,15 @@ impl Player {
         let button = self.track_probe(
             "take-input".into(),
             a11y::button(
-                pill("take-input", label.clone(), strip.picker_open)
+                // A long device name ends in an ellipsis; centred text lost its start.
+                pill("take-input", "", strip.picker_open)
                     .min_h(px(24.))
                     .h_auto()
                     .px(px(7.))
                     .py(px(2.))
                     .max_w(px(230.))
                     .text_size(px(11.))
-                    .truncate(),
+                    .child(div().min_w_0().truncate().child(label.clone())),
                 name,
             )
             .aria_expanded(strip.picker_open)
@@ -503,13 +513,15 @@ impl Player {
             })),
         );
         let bounds = strip.pill_bounds.clone();
+        let window_height = strip.window_height.clone();
         div()
             .relative()
             .child(button)
             .child(
                 canvas(
-                    move |b, _, _| {
+                    move |b, window, _| {
                         bounds.set(b);
+                        window_height.set(window.viewport_size().height);
                         b
                     },
                     |_, _, _, _| {},
@@ -546,13 +558,16 @@ impl Player {
                 .on_click(cx.listener(move |this, _, _, cx| this.choose_voice_input(uid.clone(), channel, cx)));
             rows = rows.child(self.track_probe(format!("take-input-pick-{index}"), row));
         }
+        let pill = strip.pill_bounds.get();
+        let (upward, height) = list_space(pill.top() - px(12.), strip.window_height.get() - pill.bottom() - px(12.));
+        // The uikit popup is anchored below: free its top edge.
         singz_uikit::scrolling_select_popup("take-input-list")
             .absolute()
-            // The popup opens upward; the uikit popup is anchored below, so free its top edge.
             .top_auto()
-            .bottom_full()
+            .when(upward, |d| d.bottom_full().mt(px(0.)).mb(px(4.)))
+            .when(!upward, |d| d.top_full().mt(px(4.)))
+            .max_h(height)
             .left_0()
-            .mb(px(4.))
             .w(px(280.))
             .track_focus(&strip.picker_focus)
             .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
@@ -1063,5 +1078,18 @@ pub(super) struct StatusLine {
 impl StatusLine {
     fn warn(id: &'static str, text: String, action: Option<StatusAction>) -> Self {
         Self { id, tone: Tone::Warn, text, action }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{list_space, px};
+
+    #[test]
+    fn the_input_list_stays_inside_the_window() {
+        assert_eq!(list_space(px(560.), px(180.)), (true, px(280.)));
+        assert_eq!(list_space(px(200.), px(180.)), (true, px(200.)));
+        assert_eq!(list_space(px(150.), px(600.)), (false, px(280.)));
+        assert_eq!(list_space(px(150.), px(240.)), (false, px(240.)));
     }
 }

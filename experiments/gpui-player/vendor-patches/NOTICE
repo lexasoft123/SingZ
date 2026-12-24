@@ -67,10 +67,11 @@ Linux tests use.
 
 SingZ modifies gpui_platform_windows 0.3.0. The changes in
 gpui_platform_windows.patch keep position, order and focus when a window is
-resized in code, and correct the client area and resize borders of windows with
-a transparent title bar.
+resized in code, correct the client area and resize borders of windows with a
+transparent title bar, and give shortcuts the US key where the keyboard layout
+has no ASCII character for it.
 
   Added: BACKGROUND_RESIZE.md.
-  Modified: src/events.rs, src/window.rs.
+  Modified: src/events.rs, src/keyboard.rs, src/window.rs.
 
 SingZ distributes its changes to the above crates under Apache-2.0.

@@ -823,8 +823,8 @@ impl TrainingScreen {
         else if matches!(key,"up"|"down"|"left"|"right"|"home"|"end"){
             if self.open!=Some(id){self.open=Some(id);self.menu_index=Some(self.selector_selected(id));}
             if !options.is_empty(){let current=self.menu_index.unwrap_or(0).min(options.len()-1);self.menu_index=Some(match key{"home"=>0,"end"=>options.len()-1,"up"|"left"=>current.saturating_sub(1),_=>(current+1).min(options.len()-1)});}
-        }else if key.chars().count()==1&&!e.keystroke.modifiers.control&&!e.keystroke.modifiers.platform&&!e.keystroke.modifiers.alt{
-            let now=std::time::Instant::now();if self.typeahead_at.is_none_or(|at|now.duration_since(at)>std::time::Duration::from_millis(700)){self.typeahead.clear();}self.typeahead_at=Some(now);self.typeahead.push_str(&key.to_lowercase());self.open=Some(id);if let Some(index)=options.iter().position(|label|label.to_lowercase().starts_with(&self.typeahead)){self.menu_index=Some(index);}
+        }else if let Some(typed)=crate::settings::typed_letter(&e.keystroke){
+            let now=std::time::Instant::now();if self.typeahead_at.is_none_or(|at|now.duration_since(at)>std::time::Duration::from_millis(700)){self.typeahead.clear();}self.typeahead_at=Some(now);self.typeahead.push_str(&typed.to_lowercase());self.open=Some(id);if let Some(index)=options.iter().position(|label|label.to_lowercase().starts_with(&self.typeahead)){self.menu_index=Some(index);}
         }else{return;}
         if let Some(index)=self.menu_index{self.menu_scroll.scroll_to_item(index);}w.prevent_default();cx.stop_propagation();cx.notify();
     }

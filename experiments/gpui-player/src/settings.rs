@@ -1092,11 +1092,11 @@ impl SettingsScreen {
                 self.menu_index = Some(indices[next]);
                 self.menu_scroll.scroll_to_item(indices[next]);
             }
-        } else if key.chars().count() == 1 && !event.keystroke.modifiers.control && !event.keystroke.modifiers.platform && !event.keystroke.modifiers.alt {
+        } else if let Some(typed) = typed_letter(&event.keystroke) {
             if self.open_field != Some(id) { self.activate(id, window, cx); }
             let now = Instant::now();
             if self.typeahead_at.is_none_or(|at| now.duration_since(at) > Duration::from_millis(700)) { self.typeahead.clear(); }
-            self.typeahead.push_str(&key.to_lowercase()); self.typeahead_at = Some(now);
+            self.typeahead.push_str(&typed.to_lowercase()); self.typeahead_at = Some(now);
             if let Some(index) = indices.iter().find(|i| options[**i].1.to_lowercase().starts_with(&self.typeahead)) {
                 self.menu_index = Some(*index); self.menu_scroll.scroll_to_item(*index);
             }
@@ -1845,6 +1845,35 @@ mod output_options_tests {
         retain_saved_output(&mut connected, "headphones");
         assert_eq!(connected.len(), 2);
         assert_eq!(connected[1].1, "Headphones");
+    }
+}
+
+/// The letter a key types into a list's type-ahead. `key` names the key's place
+/// for shortcuts, so a Russian "б" arrives there as ","; `key_char` has the text.
+pub(crate) fn typed_letter(keystroke: &Keystroke) -> Option<&str> {
+    let modifiers = keystroke.modifiers;
+    if modifiers.control || modifiers.platform || modifiers.alt { return None; }
+    let single = |text: &str| text.chars().count() == 1 && !text.chars().any(char::is_control);
+    keystroke.key_char.as_deref().filter(|text| single(text))
+        .or_else(|| Some(keystroke.key.as_str()).filter(|key| single(key)))
+}
+
+#[cfg(test)]
+mod typed_letter_tests {
+    use super::{Keystroke, typed_letter};
+
+    #[test]
+    fn type_ahead_uses_the_typed_letter_not_the_key_place() {
+        let stroke = |key: &str, text: Option<&str>| Keystroke {
+            key: key.into(), key_char: text.map(Into::into), ..Default::default()
+        };
+        assert_eq!(typed_letter(&stroke(",", Some("б"))), Some("б"));
+        assert_eq!(typed_letter(&stroke("s", None)), Some("s"));
+        assert_eq!(typed_letter(&stroke("tab", Some("\t"))), None);
+        assert_eq!(typed_letter(&stroke("f1", None)), None);
+        let mut shortcut = stroke(",", Some("б"));
+        shortcut.modifiers.control = true;
+        assert_eq!(typed_letter(&shortcut), None);
     }
 }
 

@@ -316,6 +316,64 @@ index b28715e..f9b0ba1 100644
 +        }
 +    }
 +}
+diff --git a/src/keyboard.rs b/src/keyboard.rs
+index 1afc57e..9071065 100644
+--- a/src/keyboard.rs
++++ b/src/keyboard.rs
+@@ -150,13 +150,30 @@ pub(crate) fn get_keystroke_key(
+     scan_code: u32,
+     modifiers: &mut Modifiers,
+ ) -> Option<String> {
+-    if modifiers.shift && need_to_convert_to_shifted_key(vkey) {
+-        get_shifted_key(vkey, scan_code).inspect(|_| {
+-            modifiers.shift = false;
+-        })
++    let shifted = modifiers.shift && need_to_convert_to_shifted_key(vkey);
++    let mut key = if shifted {
++        get_shifted_key(vkey, scan_code)
+     } else {
+         get_key_from_vkey(vkey)
++    };
++    // SingZ: shortcuts follow the key's place when the layout gives it no ASCII
++    // character, as on macOS and Linux. The typed text stays in `key_char`.
++    if key.as_deref().is_some_and(|key| !key.is_ascii()) {
++        key = us_layout_key(vkey, shifted).or(key);
+     }
++    if shifted && key.is_some() {
++        modifiers.shift = false;
++    }
++    key
++}
++
++fn us_layout_key(vkey: VIRTUAL_KEY, shifted: bool) -> Option<String> {
++    if (0x41..=0x5a).contains(&vkey.0) {
++        return Some(char::from(vkey.0 as u8).to_ascii_lowercase().to_string());
++    }
++    ('!'..='~')
++        .map(String::from)
++        .find(|key| get_vkey_from_key_with_us_layout(key) == Some((vkey.0, shifted)))
+ }
+ 
+ fn get_key_from_vkey(vkey: VIRTUAL_KEY) -> Option<String> {
+@@ -316,9 +333,18 @@ const CANDIDATE_VKEYS: &[VIRTUAL_KEY] = &[
+ 
+ #[cfg(test)]
+ mod tests {
++    use super::{VK_3, VK_OEM_COMMA, VIRTUAL_KEY, us_layout_key};
+     use crate::WindowsKeyboardMapper;
+     use gpui::{Keystroke, Modifiers, PlatformKeyboardMapper};
+ 
++    #[test]
++    fn keys_without_ascii_text_keep_their_us_place() {
++        assert_eq!(us_layout_key(VK_OEM_COMMA, false).as_deref(), Some(","));
++        assert_eq!(us_layout_key(VK_OEM_COMMA, true).as_deref(), Some("<"));
++        assert_eq!(us_layout_key(VK_3, true).as_deref(), Some("#"));
++        assert_eq!(us_layout_key(VIRTUAL_KEY(0x52), false).as_deref(), Some("r"));
++    }
++
+     #[test]
+     fn test_keyboard_mapper() {
+         let mapper = WindowsKeyboardMapper::new();
 diff --git a/src/window.rs b/src/window.rs
 index 24677fa..fe537dd 100644
 --- a/src/window.rs

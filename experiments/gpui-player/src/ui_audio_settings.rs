@@ -38,6 +38,13 @@ fn click_settings(view: &Entity<Player>, window: &mut Window, cx: &mut App) -> a
     super::ui_training_run::click(window, cx, bounds.center());
     Ok(())
 }
+fn click_play(view: &Entity<Player>, window: &mut Window, cx: &mut App) -> anyhow::Result<()> {
+    super::ui_training_run::draw(window, cx);
+    let bounds = view.read(cx).transport.read(cx).bounds("transport-play")
+        .ok_or_else(|| anyhow::anyhow!("Play not measured"))?;
+    super::ui_training_run::click(window, cx, bounds.center());
+    Ok(())
+}
 /// Click a Settings control, or one row of its open list. Output row 0 is System default.
 fn click_field(view: &Entity<Player>, window: &mut Window, cx: &mut App, id: &'static str, row: Option<usize>) -> anyhow::Result<()> {
     super::ui_training_run::draw(window, cx);
@@ -73,7 +80,7 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
       if handle.update(cx,|_,_,cx|{let p=view.read(cx);p.project.is_some()&&plays_on_default_for_missing_device(p,cx)})?{break;}
       anyhow::ensure!(Instant::now()<deadline,"Saved output did not fall back on project open");
     }
-    handle.update(cx,|_,window,cx|->anyhow::Result<()>{let p=view.read(cx);anyhow::ensure!(p.notice.is_none()&&p.screen==Screen::Player&&p.settings.read(cx).output_uses_default_for_missing_device(),"The fallback blocked the player");click(window,cx,96.,718.);Ok(())})??;
+    handle.update(cx,|_,window,cx|->anyhow::Result<()>{let p=view.read(cx);anyhow::ensure!(p.notice.is_none()&&p.screen==Screen::Player&&p.settings.read(cx).output_uses_default_for_missing_device(),"The fallback blocked the player");click_play(&view,window,cx)})??;
     let deadline=Instant::now()+Duration::from_secs(5);
     loop{cx.background_executor().timer(Duration::from_millis(20)).await;
       if handle.update(cx,|_,_,cx|{let p=view.read(cx);p.playing&&plays_on_default_for_missing_device(p,cx)&&p.last_playback_status.as_ref().is_some_and(|status|status.position>0.1)})?{break;}
@@ -101,7 +108,7 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
    let target=handle.update(cx,|_,_,cx|->anyhow::Result<_>{let p=view.read(cx);anyhow::ensure!(p.notice.is_none(),"{:?}",p.notice);if p.project.is_none()||p.loading{return Ok(None);}let (inventory,_,_,error)=p.settings.read(cx).native_snapshot();anyhow::ensure!(error.is_none(),"{error:?}");Ok(inventory.and_then(|i|i.devices.into_iter().find(|d|d.outputs>0)))})??;
    if let Some(target)=target{break target;}anyhow::ensure!(Instant::now()<deadline,"Native inventory/project timeout");
   };
-  handle.update(cx,|_,window,cx|click(window,cx,96.,718.))?;
+  handle.update(cx,|_,window,cx|click_play(&view,window,cx))??;
   let deadline=Instant::now()+Duration::from_secs(5);
   loop{cx.background_executor().timer(Duration::from_millis(20)).await;if handle.update(cx,|_,_,cx|{let p=view.read(cx);p.playing&&p.playhead.position()>0.1})?{break;}anyhow::ensure!(Instant::now()<deadline,"Play failed");}
   // Deliberately hold the UI while the independent native process keeps running.
@@ -127,14 +134,14 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
   let channel_count=handle.update(cx,|_,window,cx|->anyhow::Result<usize>{let p=view.read(cx);let inventory=p.settings.read(cx).native_snapshot().0.unwrap();let uid=if p.mic_prefs.input.is_empty(){&inventory.default_input}else{&p.mic_prefs.input};let count=inventory.devices.iter().find(|d|&d.uid==uid).map_or(0,|d|d.inputs);if count>8{let bounds=p.settings.read(cx).field_bounds("settings-channel").ok_or_else(||anyhow::anyhow!("Channel selector bounds missing"))?;click(window,cx,f32::from(bounds.center().x),f32::from(bounds.center().y));}Ok(count)})??;
   if channel_count>8{
     cx.background_executor().timer(Duration::from_millis(30)).await;
-    let popup=handle.update(cx,|_,window,cx|->anyhow::Result<_>{let p=view.read(cx);anyhow::ensure!(p.settings.read(cx).smoke_snapshot().4==Some("settings-channel"),"Channel popup did not open");let bounds=p.settings.read(cx).field_bounds("settings-channel").unwrap();window.simulate_next_frame(cx);window.refresh();let _=window.draw(cx);let position=point(bounds.center().x,bounds.bottom()+px(60.));window.dispatch_event(PlatformInput::Scroll(ScrollEvent{position,delta:ScrollDelta::Pixels(point(px(0.),px(-2000.))),..Default::default()}),cx);Ok(bounds)})??;
+    handle.update(cx,|_,window,cx|->anyhow::Result<()>{let p=view.read(cx);anyhow::ensure!(p.settings.read(cx).smoke_snapshot().4==Some("settings-channel"),"Channel popup did not open");window.simulate_next_frame(cx);window.refresh();let _=window.draw(cx);let position=view.read(cx).settings.read(cx).option_bounds("settings-channel",view.read(cx).mic_prefs.channel as usize).ok_or_else(||anyhow::anyhow!("Missing selected channel option"))?.center();window.dispatch_event(PlatformInput::Scroll(ScrollEvent{position,delta:ScrollDelta::Pixels(point(px(0.),px(-2000.))),..Default::default()}),cx);Ok(())})??;
     cx.background_executor().timer(Duration::from_millis(30)).await;
-    handle.update(cx,|_,window,cx|->anyhow::Result<()>{anyhow::ensure!(view.read(cx).settings.read(cx).smoke_snapshot().3.abs()<1.,"Channel menu wheel scrolled the Settings page");let _=window.draw(cx);window.render_to_image()?.save(out.join("native-channel-menu-bottom.png"))?;click(window,cx,f32::from(popup.center().x),f32::from(popup.bottom())+2.+280.-18.);Ok(())})??;
+    handle.update(cx,|_,window,cx|->anyhow::Result<()>{anyhow::ensure!(view.read(cx).settings.read(cx).smoke_snapshot().3.abs()<1.,"Channel menu wheel scrolled the Settings page");let _=window.draw(cx);window.render_to_image()?.save(out.join("native-channel-menu-bottom.png"))?;let last=view.read(cx).settings.read(cx).option_bounds("settings-channel",channel_count-1).ok_or_else(||anyhow::anyhow!("Missing last channel option"))?;anyhow::ensure!(last.top()>=px(0.)&&last.bottom()<=window.viewport_size().height,"Last channel is outside the window: {last:?}");click(window,cx,f32::from(last.center().x),f32::from(last.center().y));Ok(())})??;
     let deadline=Instant::now()+Duration::from_secs(5);loop{cx.background_executor().timer(Duration::from_millis(20)).await;if handle.update(cx,|_,_,cx|view.read(cx).mic_prefs.channel==channel_count-1)?{break;}anyhow::ensure!(Instant::now()<deadline,"Last native input channel is unreachable");}
   }
   handle.update(cx,|_,window,cx|click_field(&view,window,cx,"settings-close",None))??;
   cx.background_executor().timer(Duration::from_millis(30)).await;
-  handle.update(cx,|_,window,cx|->anyhow::Result<()>{anyhow::ensure!(view.read(cx).screen==Screen::Player,"Close did not return to Player");click(window,cx,96.,718.);Ok(())})??;
+  handle.update(cx,|_,window,cx|->anyhow::Result<()>{anyhow::ensure!(view.read(cx).screen==Screen::Player,"Close did not return to Player");click_play(&view,window,cx)})??;
   let deadline=Instant::now()+Duration::from_secs(5);
   loop{cx.background_executor().timer(Duration::from_millis(20)).await;if handle.update(cx,|_,_,cx|{let p=view.read(cx);p.playing&&p.last_playback_status.as_ref().is_some_and(|s|s.playing&&s.position>position+0.05)})?{break;}anyhow::ensure!(Instant::now()<deadline,"Explicit Play after route did not reach native playback");}
   handle.update(cx,|_,_,cx|->anyhow::Result<()>{anyhow::ensure!(view.read(cx).playing,"Explicit Play after route did not resume");view.read(cx).backend.as_ref().unwrap().output("missing-native-device".into())?;Ok(())})??;

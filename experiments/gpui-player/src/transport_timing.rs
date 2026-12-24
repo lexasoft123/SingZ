@@ -418,9 +418,18 @@ impl Playhead {
             if identity_changed {
                 // A graph receipt is not a receipt for a seek queued behind a
                 // rate. Preserve both its counter and target across the reset.
-                let queued = self.pending_seek;
+                let mut queued = self.pending_seek;
                 let queued_at = self.pending_seek_at;
                 let seek_origin = self.seek_origin;
+                let runway = |s: &PlayheadSample| s.counting_in || s.rendered_frame < 0;
+                if runway(&sample) && !runway(&old) {
+                    // Play took the queued target as this count-in's landing.
+                    // Its new graph never confirms the seek, so waiting for
+                    // the receipt would bring the old position back.
+                    if let Some((_, target)) = queued.take() {
+                        self.position = target;
+                    }
+                }
                 let paused = self.paused;
                 let held = self.position;
                 let pause_floor = paused && (sample.playing || sample.loop_count == old.loop_count);

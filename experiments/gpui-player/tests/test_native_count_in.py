@@ -39,7 +39,7 @@ with tempfile.TemporaryDirectory(prefix='singz-count-in-native-') as temp:
             value = json.loads(line)
             receipts.append(value)
             assert value['protocol'] == 1 and value['ok'], value
-            assert value['outputUid'].startswith('singz:fake-'), value
+            assert value['outputUid'].startswith(('wasapi:' if os.name == 'nt' else '') + 'singz:fake-'), value
             heard = value['countInHeard']
             if heard is not None:
                 assert value['countingIn'] and value['playing'], value

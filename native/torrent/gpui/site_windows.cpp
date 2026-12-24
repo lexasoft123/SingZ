@@ -577,7 +577,16 @@ class Site {
         [this](auto *sender, auto *args) -> HRESULT {
       args->put_Handled(TRUE);
       const auto status = args->put_Cancel(TRUE);
-      if (sender == view_.Get() && pending_)
+      // This event can arrive after its request has already failed as an
+      // interrupted navigation. It must not fail the request that came next.
+      ComPtr<ICoreWebView2DownloadOperation> download;
+      CoString uri;
+      const bool own = !navigationUrl_.empty() && SUCCEEDED(args->get_DownloadOperation(&download)) &&
+                       SUCCEEDED(download->get_Uri(&uri.value)) && uri.utf8() == navigationUrl_;
+      // A frame of the displayed sign-in page has its own address, and nothing
+      // else would end the sign-in.
+      const bool signIn = pending_ && pending_->op == "connect" && loginDocument_;
+      if (sender == view_.Get() && pending_ && (own || signIn))
         fail(blocked);
       return status;
     });
