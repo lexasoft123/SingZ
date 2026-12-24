@@ -699,6 +699,14 @@ fn opened_inside(_: &File, _: &Path) -> Result<()> {
 }
 #[cfg(windows)]
 fn opened_inside(file: &File, root: &Path) -> Result<()> {
+    ensure!(
+        opened_windows_path(file)?.starts_with(root),
+        "Opened project member leaves source folder"
+    );
+    Ok(())
+}
+#[cfg(windows)]
+pub(crate) fn opened_windows_path(file: &File) -> Result<PathBuf> {
     use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -720,14 +728,9 @@ fn opened_inside(file: &File, root: &Path) -> Result<()> {
     };
     ensure!(
         count > 0 && (count as usize) < buffer.len(),
-        "Cannot establish migrated file location"
+        "Cannot establish opened file location"
     );
-    let path = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..count as usize]));
-    ensure!(
-        path.starts_with(root),
-        "Opened project member leaves source folder"
-    );
-    Ok(())
+    Ok(PathBuf::from(std::ffi::OsString::from_wide(&buffer[..count as usize])))
 }
 #[cfg(target_os = "macos")]
 pub(crate) fn publish_directory(from: &Path, to: &Path) -> Result<()> {

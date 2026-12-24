@@ -36,7 +36,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         try:
             self.wfile.write(body)
-        except (BrokenPipeError, ConnectionResetError):
+        except ConnectionError:
             pass
 
     def redirect(self):
@@ -111,7 +111,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         try:
             self.wfile.write(body)
-        except (BrokenPipeError, ConnectionResetError):
+        except ConnectionError:
             pass
 
 
@@ -144,12 +144,17 @@ class LocalSites:
 
 
 class Site:
-    def __init__(self, helper, home, sites):
+    def __init__(self, helper, home, sites, *, missing_runtime=False, visible_window=False):
         self.root = home / "downloads"
         self.root.mkdir(mode=0o700, exist_ok=True)
+        command = [str(helper), "--root", str(self.root), "--test-origin", sites.origin,
+                   "--test-challenge-origin", sites.challenge]
+        if missing_runtime:
+            command.append("--test-no-runtime")
+        if visible_window:
+            command.append("--test-show-window")
         self.child = subprocess.Popen(
-            [str(helper), "--root", str(self.root), "--test-origin", sites.origin,
-             "--test-challenge-origin", sites.challenge],
+            command,
             env={**os.environ, "CFFIXED_USER_HOME": str(home), "SINGZ_SITE_TEST_HOME": str(home)},
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         )
@@ -162,11 +167,14 @@ class Site:
         return self
 
     def __exit__(self, *_):
-        if self.child.poll() is None:
+        if not self.child.stdin.closed:
+            self.child.stdin.close()
+        try:
+            self.child.wait(timeout=5)
+        except subprocess.TimeoutExpired:
             self.child.kill()
-        self.child.wait(timeout=10)
+            self.child.wait(timeout=10)
         self.reader.join(timeout=5)
-        self.child.stdin.close()
         self.child.stdout.close()
 
     def read_replies(self):
@@ -186,7 +194,7 @@ class Site:
 
     def receive(self):
         line = self.frames.get(timeout=10)
-        assert line is not None, f"helper exited with status {self.child.poll()}"
+        assert line is not None, f"helper exited with status {self.child.wait(timeout=2)}"
         assert len(line) <= 24 * MIB + 1 and line.endswith(b"\n")
         reply = json.loads(line)
         assert reply["v"] == 1
@@ -216,6 +224,10 @@ class Site:
 
 @contextmanager
 def temporary_profile():
+    if os.name == "nt":
+        with tempfile.TemporaryDirectory(prefix="singz-site-dl11-") as directory:
+            yield Path(directory).resolve()
+        return
     actual = Path.home() / "Library/WebKit"
     before = snapshot(actual)
     try:
@@ -227,9 +239,9 @@ def temporary_profile():
         assert snapshot(actual) == before, "Real Library/WebKit paths or mtimes changed"
 
 
-def verify(helper):
+def verify(helper, *, protocol_only=False, visible_window=False):
     with temporary_profile() as home, LocalSites() as sites:
-        with Site(helper, home, sites) as site:
+        with Site(helper, home, sites, visible_window=visible_window) as site:
             site.error("hello-required", "account")
             site.wire(b'{"id":21,"v":2,"op":"hello"}')
             assert site.receive()["error"]["code"] == "version-mismatch"
@@ -245,6 +257,9 @@ def verify(helper):
             site.error("invalid-request", "search", query="x", offset=10001)
             site.error("invalid-request", "search", query="🎶", offset=0)
             site.error("invalid-request", "account", title="sentinel")
+            if protocol_only:
+                site.shutdown()
+                return hello["sourceStamp"]
             assert site.ok("account") == {"connected": False}
             site.error("login-required", "search", query="Песня + song", offset=50)
             assert site.ok("connect") == {"connected": True}
@@ -296,8 +311,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--helper", type=Path, required=True)
     parser.add_argument("--release-helper", type=Path, required=True)
+    parser.add_argument("--protocol-only", action="store_true", help="Run without initializing the browser")
+    parser.add_argument("--visible-window", action="store_true", help="Show the Windows fixture sign-in window")
     args = parser.parse_args()
-    test_stamp = verify(args.helper.resolve())
+    if args.visible_window and (os.name != "nt" or args.protocol_only):
+        parser.error("--visible-window requires the full Windows fixture")
+    test_stamp = verify(args.helper.resolve(), protocol_only=args.protocol_only, visible_window=args.visible_window)
+    if os.name == "nt":
+        with temporary_profile() as home, LocalSites() as sites, Site(
+            args.helper.resolve(), home, sites, missing_runtime=True,
+        ) as site:
+            site.ok("hello")
+            site.error("webview2-missing", "account")
+            site.shutdown()
     with temporary_profile() as home:
         root = home / "must-not-exist"
         rejection = subprocess.run(
@@ -315,7 +341,10 @@ def main():
         hello, stopped = [json.loads(line) for line in release.stdout.splitlines()]
         assert hello["ok"] and hello["data"]["sourceStamp"] != test_stamp
         assert stopped["ok"]
-    print("PASS protocol, fixed origin, challenge, sign-in, CP1251, metadata, abort, persistent session and logout")
+    if args.protocol_only:
+        print("PASS protocol framing, input validation, shutdown and release argument rejection")
+    else:
+        print("PASS protocol, fixed origin, challenge, sign-in, CP1251, metadata, abort, persistent session and logout")
 
 
 if __name__ == "__main__":

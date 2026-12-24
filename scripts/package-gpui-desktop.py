@@ -407,15 +407,16 @@ def codec_payload(runtime: Path, platform: str) -> tuple[list[tuple[Path, Path, 
 
 def readme(platform: str, architecture: str) -> str:
     system = ('Windows on the recorded architecture, a working graphics driver and system audio devices. '
-              'Adjacent selected DLLs are included; other OS/runtime DLL prerequisites must already be installed.'
+              'Adjacent selected DLLs are included; other OS/runtime DLL prerequisites must already be installed. '
+              'Song search uses Microsoft Edge WebView2 Runtime when the download helpers are included.'
               if platform == 'windows' else
               'Linux on the recorded architecture, a working graphical desktop/graphics driver and audio stack. '
               'System shared libraries (including this build\'s graphics/audio/ONNX dependencies) must already be installed. '
               'Only explicitly staged FFmpeg shared libraries in ffmpeg/ are bundled; other system libraries are not discovered or bundled. ')
     return f'''SingZ native desktop portable preview — {platform} / {architecture}
 
-Launch {'singz-gpui-player.exe' if platform == 'windows' else './singz-gpui-player'} from this directory. Keep all four executables,
-pitch/, training-sounds/ and licenses/ together when moving the folder.
+Launch {'singz-gpui-player.exe' if platform == 'windows' else './singz-gpui-player'} from this directory.
+Keep the entire folder together when moving it.
 No Node/Electron runtime is used. This package does not install services, configure
 the operating system, or change audio devices. Normal application preferences and
 projects use the application's user configuration/data locations, not this folder.
@@ -553,7 +554,10 @@ def assemble(platform: str, runtime: Path, output: Path, *, uikit_dir: Path | No
     runtime, output = Path(runtime).absolute(), Path(output).absolute()
     ordinary(runtime, True)
     suffix = '.exe' if platform == 'windows' else ''
-    if DOWNLOADS['present'](runtime, suffix):
+    song_downloads = DOWNLOADS['present'](runtime, suffix)
+    if song_downloads:
+        if platform != 'windows':
+            raise PackageError(f'Song downloads are not supported in {platform} packages; use a runtime without downloads helpers or torrent notices')
         for helper in DOWNLOADS['HELPERS']:
             path = runtime / (helper + suffix)
             if not ordinary(path).st_size:
@@ -564,10 +568,9 @@ def assemble(platform: str, runtime: Path, output: Path, *, uikit_dir: Path | No
                 raise PackageError(str(error)) from error
         notice_dir = runtime / DOWNLOADS['NOTICE_DIR']
         ordinary(notice_dir, True)
-        for name in DOWNLOADS['NOTICES']:
+        for name in DOWNLOADS['WINDOWS_NOTICES']:
             if not ordinary(notice_dir / name).st_size:
                 raise PackageError(f'Empty downloads notice: {notice_dir / name}')
-        raise PackageError(f'Song downloads are not yet supported in {platform} packages; use a runtime without downloads helpers or torrent notices')
     ordinary(output.parent, True)
     output = output.parent.resolve() / output.name
     if os.path.lexists(output):
@@ -595,6 +598,12 @@ def assemble(platform: str, runtime: Path, output: Path, *, uikit_dir: Path | No
     for name in FONT_LICENSES:
         selected.append((notices / name, Path('licenses') / name, 'embedded-font-notice', False))
     if platform == 'windows':
+        if song_downloads:
+            for helper in DOWNLOADS['HELPERS']:
+                selected.append((runtime / (helper + suffix), Path(helper + suffix), 'native-executable', True))
+            for name in DOWNLOADS['WINDOWS_NOTICES']:
+                relative = DOWNLOADS['NOTICE_DIR'] / name
+                selected.append((runtime / relative, relative, 'download-helper-notice', False))
         for path in sorted(runtime.iterdir()):
             if path.suffix.lower() == '.dll':
                 stem = path.name.split('.', 1)[0].upper()
@@ -655,7 +664,7 @@ def assemble(platform: str, runtime: Path, output: Path, *, uikit_dir: Path | No
         manifest = {'schema': 1, 'signing': ('authenticode' if config else 'unsigned') if platform == 'windows' else 'not-applicable', 'nativeBuildInfo': build_info, 'driveConfigRequired': require_drive_config, 'platform': platform, 'architecture': architecture,
                     'runtimeSelection': str(runtime.resolve()), 'uikitSelection': str((uikit or notices).resolve()),
                     'binaries': binaries, 'sources': sources, 'files': files, 'codecRuntime': codec_runtime,
-                    'optionalFeatures': {'songDownloads': False},
+                    'optionalFeatures': {'songDownloads': song_downloads},
                     'inventoryExcludes': ['manifest.json'],
                     'windowsAclPolicy': 'destination-parent-DACL-snapshot-before-publication' if os.name == 'nt' else 'not-applicable-on-assembly-host',
                     'archiveAclPolicy': 'machine-specific Windows ACLs are not exported by ZIP distribution',

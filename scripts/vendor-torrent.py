@@ -29,10 +29,22 @@ def source(name):
  if hashlib.sha256(archive.read_bytes()).hexdigest()!=digest:raise RuntimeError('Checksum mismatch: '+name)
  destination=base/(name+'-'+digest[:12])
  if not destination.exists():
+  # Boost documentation exceeds MAX_PATH even in a short checkout. Use an
+  # extended local path for extraction without changing machine policy.
   temporary=base/(name+'.extract')
+  windows_local=sys.platform=='win32' and not str(temporary).startswith('\\')
+  if windows_local:
+   temporary=Path('\\\\?\\'+str(temporary))
   if temporary.exists():shutil.rmtree(temporary)
   temporary.mkdir()
-  with tarfile.open(archive) as tar:tar.extractall(temporary,filter='data')
+  def member_filter(member,directory):
+   member=tarfile.data_filter(member,directory)
+   # tarfile restores directory attributes after extraction and uses the
+   # member's name verbatim on that pass. Extended Windows paths require '\'.
+   if windows_local and member is not None:
+    member=member.replace(name=member.name.replace('/','\\'),deep=False)
+   return member
+  with tarfile.open(archive) as tar:tar.extractall(temporary,filter=member_filter)
   children=list(temporary.iterdir())
   if len(children)!=1:raise RuntimeError('Unexpected source archive layout')
   children[0].rename(destination);temporary.rmdir()

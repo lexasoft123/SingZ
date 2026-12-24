@@ -412,6 +412,12 @@ jobs:
           node scripts/with-native-build-lock.mjs --owner native-release-windows-helpers -- \
             python3 scripts/build-gpui-native.py --codec-pack "$GITHUB_WORKSPACE/vendor/ffmpeg-codec/win32-x64" --jobs 2 --output-dir experiments/gpui-player/target/release \
             >"$RUNNER_TEMP/native-build/cargo-helpers.log" 2>&1
+      - name: Build Windows song download helpers
+        shell: pwsh
+        run: |
+          python scripts/vendor-torrent.py win32-x64 --windows-static-crt --jobs 4
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/build-gpui-torrent.py --jobs 4 --output-dir experiments/gpui-player/target/release
       # Static CRT (/MT) and no OpenMP, so the engines import only system DLLs; the
       # script fails the build if one imports anything else (vcruntime140, vcomp140).
       - name: Build native engines

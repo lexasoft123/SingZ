@@ -151,6 +151,7 @@ export const native: Translation<typeof en> = {
   "downloads.error.searchStalled": "RuTracker не открыл следующую страницу. Попробуйте позже.",
   "downloads.error.restarted": "Модуль загрузки перезапустился. Возобновите очередь, когда будете готовы.",
   "downloads.error.helperTimeout": "Модуль загрузки не ответил вовремя. Попробуйте ещё раз.",
+  "downloads.error.webview2Missing": "Установите среду выполнения Microsoft Edge WebView2 для поиска песен.",
   "downloads.error.unknown": "Не удалось подготовить загрузку.",
   "downloads.error.handover": "Не удалось скопировать существующие загрузки. Перезапустите SingZ и попробуйте снова.",
   "downloads.error.unsupported": "Загрузка песен на этой платформе не поддерживается.",

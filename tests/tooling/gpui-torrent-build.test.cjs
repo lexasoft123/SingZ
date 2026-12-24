@@ -14,7 +14,7 @@ function invoke(args) {
   return result.stdout.trim()
 }
 
-test('GPUI Windows plan selects the separate static CRT SDK and a pure native helper', () => {
+test('GPUI Windows plan builds both native helpers with the static CRT', () => {
   const plan = JSON.parse(invoke([producer, '--target', 'win32-x64', '--print-plan']))
   assert.equal(plan.binary, 'singz-gpui-torrent.exe')
   assert.equal(plan.tests, false)
@@ -23,10 +23,13 @@ test('GPUI Windows plan selects the separate static CRT SDK and a pure native he
     '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded', '-DCMAKE_POLICY_DEFAULT_CMP0091=NEW',
     '-DOPENSSL_MSVC_STATIC_RT=ON', '-DOPENSSL_USE_STATIC_LIBS=ON',
     '-DSINGZ_TORRENT_GPUI_HELPER=ON', '-DSINGZ_TORRENT_TESTS=OFF', '-DSINGZ_TORRENT_NODE_INCLUDE=',
+    '-DSINGZ_TORRENT_GPUI_SITE=ON', '-DSINGZ_SITE_TEST_HOOKS=OFF',
   ]) {
     assert.ok(plan.configure.includes(setting), setting)
   }
-  assert.deepEqual(plan.build.slice(-4), ['--parallel', '4', '--target', 'singz-gpui-torrent'])
+  assert.deepEqual(plan.build.slice(-5), ['--parallel', '4', '--target', 'singz-gpui-torrent', 'singz-gpui-site'])
+  assert.ok(plan.notices.includes('webview2-license.txt'))
+  assert.ok(plan.notices.includes('webview2-notice.txt'))
 })
 
 test('the Windows vendor configures libtorrent and the core for the same CRT', () => {

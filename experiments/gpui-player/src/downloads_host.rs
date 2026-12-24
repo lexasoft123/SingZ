@@ -49,20 +49,23 @@ fn error(key: &'static str) -> Issue {
     }
 }
 
+const SUPPORTED: bool = cfg!(any(target_os = "macos", windows));
+
 fn helper_paths(executable: &Path) -> Option<(PathBuf, PathBuf)> {
-    let engine = executable.with_file_name("singz-gpui-torrent");
-    let site = executable.with_file_name("singz-gpui-site");
+    let suffix = std::env::consts::EXE_SUFFIX;
+    let engine = executable.with_file_name(format!("singz-gpui-torrent{suffix}"));
+    let site = executable.with_file_name(format!("singz-gpui-site{suffix}"));
     (engine.is_file() && site.is_file()).then_some((engine, site))
 }
 
 pub(crate) fn available() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE.get_or_init(|| cfg!(target_os = "macos")
+    *AVAILABLE.get_or_init(|| SUPPORTED
         && std::env::current_exe().ok().and_then(|path| helper_paths(&path)).is_some())
 }
 
 fn helpers(config: &Path) -> Result<TorrentFlow<Helpers>, Issue> {
-    if !cfg!(target_os = "macos") {
+    if !SUPPORTED {
         return Err(error("unsupported"));
     }
     let executable = std::env::current_exe().map_err(|_| error("engineMissing"))?;

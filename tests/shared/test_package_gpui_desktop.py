@@ -83,37 +83,36 @@ class AssemblyTests(unittest.TestCase):
         self.assertFalse(any('torrent' in entry['path'] or 'singz-gpui-site' in entry['path']
                              for entry in manifest['files']))
 
-    def test_downloads_inputs_are_refused_with_specific_errors(self):
-        platforms = ('windows',) if os.name == 'nt' else ('linux', 'windows')
-        for platform in platforms:
-            with self.subTest(platform=platform):
-                self.executables(platform)
-                suffix = '.exe' if platform == 'windows' else ''
-                engine = self.runtime / ('singz-gpui-torrent' + suffix)
-                site = self.runtime / ('singz-gpui-site' + suffix)
-                image = pe() if platform == 'windows' else elf()
-                engine.write_bytes(image)
-                with self.assertRaisesRegex(package.PackageError, 'Missing required payload.*singz-gpui-site'):
-                    self.assemble(platform)
-                site.write_bytes(image)
-                notices = self.runtime / 'torrent-notices'
-                notices.mkdir()
-                for name in ('libtorrent.txt', 'boost.txt', 'openssl.txt'):
-                    (notices / name).write_text(name)
-                with self.assertRaisesRegex(package.PackageError, 'Missing required payload.*mozilla-ca.txt'):
-                    self.assemble(platform)
-                (notices / 'mozilla-ca.txt').write_text('Mozilla CA')
-                for helper, marker in ((engine, b'test-connect'), (site, b'--test-origin')):
-                    helper.write_bytes(image + marker)
-                    with self.assertRaisesRegex(package.PackageError, 'test-hooks downloads helper.*' + helper.name):
-                        self.assemble(platform)
-                    helper.write_bytes(image)
-                with self.assertRaisesRegex(package.PackageError, 'Song downloads are not yet supported'):
-                    self.assemble(platform)
+    def test_linux_refuses_any_downloads_input(self):
+        if os.name == 'nt':
+            self.skipTest('Linux packages are assembled on POSIX hosts')
+        self.executables('linux')
+        for name in ('singz-gpui-torrent', 'singz-gpui-site', 'torrent-notices'):
+            with self.subTest(name=name):
+                path = self.runtime / name
+                path.mkdir() if name == 'torrent-notices' else path.write_bytes(elf())
+                with self.assertRaisesRegex(package.PackageError, 'Song downloads are not supported in linux'):
+                    self.assemble('linux')
                 self.assert_clean()
-                engine.unlink()
-                site.unlink()
-                shutil.rmtree(notices)
+                path.rmdir() if name == 'torrent-notices' else path.unlink()
+
+    def test_windows_refuses_test_hooks_download_helpers(self):
+        self.executables('windows')
+        notices = self.runtime / 'torrent-notices'
+        notices.mkdir()
+        for name in package.DOWNLOADS['WINDOWS_NOTICES']:
+            (notices / name).write_text(name)
+        helpers = {self.runtime / 'singz-gpui-torrent.exe': b'test-connect',
+                   self.runtime / 'singz-gpui-site.exe': b'--test-origin'}
+        for helper in helpers:
+            helper.write_bytes(pe())
+        for helper, marker in helpers.items():
+            for literal in (marker, marker.decode().encode('utf-16-le')):
+                helper.write_bytes(pe() + literal)
+                with self.assertRaisesRegex(package.PackageError, 'test-hooks downloads helper.*' + helper.name):
+                    self.assemble('windows')
+                self.assert_clean()
+            helper.write_bytes(pe())
 
     def test_default_font_notices_are_packaged_from_repo(self):
         package.assemble(self.platform, self.runtime, self.output)
@@ -130,6 +129,31 @@ class AssemblyTests(unittest.TestCase):
         self.assemble('windows', engines=engines)
         for name in ('llama-server.exe', 'crispasr.exe'):
             self.assertTrue((self.output / 'engines' / name).is_file())
+
+    def test_windows_download_helpers_require_the_complete_payload_and_notices(self):
+        self.executables('windows')
+        helpers = ('singz-gpui-torrent.exe', 'singz-gpui-site.exe')
+        notices = self.runtime / 'torrent-notices'
+        notices.mkdir()
+        names = ('libtorrent.txt', 'boost.txt', 'openssl.txt', 'mozilla-ca.txt',
+                 'webview2-license.txt', 'webview2-notice.txt')
+        for name in names:
+            (notices / name).write_bytes(name.encode())
+        (self.runtime / helpers[0]).write_bytes(pe())
+        with self.assertRaisesRegex(package.PackageError, 'singz-gpui-site.exe'):
+            self.assemble('windows')
+        self.assert_clean()
+        (self.runtime / helpers[1]).write_bytes(pe())
+        (notices / names[-1]).unlink()
+        with self.assertRaisesRegex(package.PackageError, 'webview2-notice.txt'):
+            self.assemble('windows')
+        self.assert_clean()
+        (notices / names[-1]).write_bytes(names[-1].encode())
+        manifest = json.loads(self.assemble('windows').read_text())
+        self.assertTrue(set(helpers) <= {item['path'] for item in manifest['binaries']})
+        self.assertEqual(manifest['optionalFeatures'], {'songDownloads': True})
+        for name in names:
+            self.assertEqual((self.output / 'torrent-notices' / name).read_bytes(), name.encode())
 
     def test_installer_inputs_and_uninstall_are_payload_scoped(self):
         self.executables('windows')

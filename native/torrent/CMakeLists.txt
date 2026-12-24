@@ -33,6 +33,11 @@ if(SINGZ_TORRENT_GPUI_HELPER)
  install(TARGETS singz-gpui-torrent RUNTIME DESTINATION bin COMPONENT gpui-torrent)
 endif()
 
+option(SINGZ_TORRENT_GPUI_SITE "Build the standalone GPUI site helper on Windows" OFF)
+if(WIN32 AND SINGZ_TORRENT_GPUI_SITE)
+ add_subdirectory(gpui/site)
+endif()
+
 if(SINGZ_TORRENT_TESTS)
  target_compile_definitions(singz_torrent PUBLIC SINGZ_TORRENT_TESTS=1)
  enable_testing()
