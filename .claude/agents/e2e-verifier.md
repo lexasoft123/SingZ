@@ -327,7 +327,7 @@ drive_retirement 300 s, lyrics_live 1200 s, lyrics_real 3900 s, Qwen drivers 900
 | `test_native_settings.py` | sys.argv, see the driver and NATIVE_INTEGRATION.md "Verification" | - | hidden | unmeasured |
 | `test_native_settings_relaunch_ui.py` | <app> <out> | - | hidden | unmeasured |
 | `test_native_shell_parity.py` | <app> <out> | - | hidden | 45 s app wait, plus up to 5 s for cleanup |
-| `test_native_site_helper.py` | --helper <test site helper> --release-helper <release site helper> | - | hidden, loopback only | 10 s per protocol reply and helper exit |
+| `test_native_site_helper.py` | --helper <test site helper> --release-helper <release site helper> | --case for one browser-check regression | hidden, loopback only | 23 s for a check that needs the user, 10 s for ordinary replies and helper exit |
 | `test_native_site_spike.py` | <signed spike helper> | - | visible, requires keyboard focus, loopback only | 25 s per launch, 10 s per signature check |
 | `test_native_source.py` | <app> <out> | --real --phase-parity --fresh-models | hidden | unmeasured |
 | `test_native_space_focus_ui.py` | <app> <out> | --sample | hidden | unmeasured |

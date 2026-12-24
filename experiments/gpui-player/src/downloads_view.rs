@@ -705,6 +705,9 @@ fn fill(key: &str, fields: &[(&str, String)]) -> String {
     tv(&format!("downloads.{key}"), fields)
 }
 fn error_text(issue: &Issue) -> String {
+    if issue.key == "checkNotFinished" {
+        return copy("account.checkNotFinished");
+    }
     fill(
         &format!("error.{}", issue.key),
         &[("error", issue.detail.clone())],
@@ -1579,22 +1582,39 @@ impl Render for DownloadsView {
         if let Some(issue) = &self.state.error {
             let text = error_text(issue);
             let sign_in = issue.key == "sessionExpired";
+            let open_check = matches!(issue.key, "challenge" | "checkNotFinished");
             body = body
                 .child(a11y::live_region(
                     "downloads-error-status",
                     Some(text.clone().into()),
                     true,
                 ))
-                .child(ui::card().child(text).when(sign_in, |row| {
-                    row.child(div().child(self.flow_button(
-                        "downloads-expired-sign-in",
-                        "account.signInAgain",
-                        Action::Connect,
-                        true,
-                        true,
-                        cx,
-                    )))
-                }));
+                .child(
+                    ui::card()
+                        .child(text)
+                        .when(sign_in, |row| {
+                            row.child(div().child(self.flow_button(
+                                "downloads-expired-sign-in",
+                                "account.signInAgain",
+                                Action::Connect,
+                                true,
+                                true,
+                                cx,
+                            )))
+                        })
+                        .when(open_check, |row| {
+                            row.child(div().child(self.flow_button(
+                                "downloads-open-check",
+                                "account.openCheck",
+                                Action::OpenCheck {
+                                    title: copy("account.checkTitle"),
+                                },
+                                true,
+                                true,
+                                cx,
+                            )))
+                        }),
+                );
         }
         if self.state.restarted {
             body = body.child(label("downloads-restart-notice", copy("error.restarted")));

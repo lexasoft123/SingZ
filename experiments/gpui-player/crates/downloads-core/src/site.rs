@@ -23,6 +23,9 @@ const REQUEST_LIMIT: usize = 64 * 1024;
 const REPLY_LIMIT: usize = 1024 * 1024;
 const METADATA_FRAME_LIMIT: usize = 24 * REPLY_LIMIT;
 const DEADLINE: Duration = Duration::from_secs(45);
+// Browser startup, a held-page probe, two body attempts, a stamp and one gate load.
+const SITE_REQUEST_DEADLINE: Duration = Duration::from_secs(335);
+const CONNECT_DEADLINE: Duration = Duration::from_secs(31 * 60);
 const STARTUP_DEADLINE: Duration = Duration::from_secs(15);
 const ABORT_DEADLINE: Duration = Duration::from_secs(5);
 const IDLE: Duration = Duration::from_secs(60);
@@ -82,11 +85,22 @@ impl SearchPage {
 }
 
 #[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum ConnectPurpose {
+    SignIn,
+    Check,
+}
+
+#[derive(Clone, Copy, Serialize)]
 #[serde(tag = "op", rename_all = "kebab-case")]
 enum Op<'a> {
     Hello,
     Account,
-    Connect,
+    Connect {
+        purpose: ConnectPurpose,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        title: Option<&'a str>,
+    },
     Logout,
     Search { query: &'a str, offset: u32 },
     Metadata { release: &'a str },
@@ -343,7 +357,20 @@ impl SiteClient {
             .map(|result| result.connected)
     }
     pub fn connect(&mut self, cancel: &Cancellation) -> Result<bool> {
-        self.call::<Account>(Op::Connect, Some(cancel))
+        self.connect_with(ConnectPurpose::SignIn, None, cancel)
+    }
+
+    pub fn open_check(&mut self, title: &str, cancel: &Cancellation) -> Result<bool> {
+        self.connect_with(ConnectPurpose::Check, Some(title), cancel)
+    }
+
+    fn connect_with(
+        &mut self,
+        purpose: ConnectPurpose,
+        title: Option<&str>,
+        cancel: &Cancellation,
+    ) -> Result<bool> {
+        self.call::<Account>(Op::Connect { purpose, title }, Some(cancel))
             .map(|result| result.connected)
     }
     pub fn logout(&mut self) -> Result<()> {
@@ -401,12 +428,16 @@ impl SiteClient {
                 self.register.as_mut(),
             )?);
         }
-        let timeout = (!matches!(op, Op::Connect)).then_some(DEADLINE);
+        let timeout = match op {
+            Op::Connect { .. } => CONNECT_DEADLINE,
+            Op::Search { .. } | Op::Metadata { .. } => SITE_REQUEST_DEADLINE,
+            _ => DEADLINE,
+        };
         let result = self
             .session
             .as_mut()
             .expect("site session")
-            .call(op, timeout, cancel);
+            .call(op, Some(timeout), cancel);
         self.idle_since = Instant::now();
         if matches!(
             &result,

@@ -1,5 +1,5 @@
 #include "site_windows_policy.h"
-#include "site_scripts.h"
+#include "site_wait.h"
 
 #include <WebView2EnvironmentOptions.h>
 #include <wrl.h>
@@ -30,13 +30,10 @@ using Microsoft::WRL::Make;
 constexpr UINT inputMessage = WM_APP + 1;
 constexpr UINT completionMessage = WM_APP + 2;
 constexpr UINT_PTR requestTimer = 1;
-constexpr UINT_PTR loadTimer = 2;
+constexpr UINT_PTR siteTimer = 2;
 constexpr UINT_PTR shutdownTimer = 3;
 
-struct Failure {
-  const char *code;
-  const char *message;
-};
+using Failure = SiteFailure;
 
 constexpr Failure unavailable{"unavailable", "Could not start the site browser"};
 constexpr Failure noRuntime{"webview2-missing", "Install Microsoft Edge WebView2 Runtime to use song downloads"};
@@ -44,8 +41,6 @@ constexpr Failure cancelled{"cancelled", "The site request was cancelled"};
 constexpr Failure blocked{"blocked-response", "The site response was blocked"};
 constexpr Failure blockedOrigin{"blocked-origin", "The site redirected to a blocked destination"};
 constexpr Failure loadFailed{"load-failed", "Could not load the site"};
-constexpr Failure scriptFailed{"script-failed", "Could not read the site page"};
-constexpr Failure loginRequired{"login-required", "Sign in to the site again"};
 constexpr Failure metadataFailed{"metadata-failed", "The site did not return valid torrent metadata"};
 constexpr Failure logoutFailed{"logout-failed", "Could not clear the site session"};
 
@@ -89,6 +84,16 @@ json::value parse(std::string_view input) {
   auto value = json::parse(input, error);
   return error ? json::value{} : std::move(value);
 }
+
+const json::object *object(const json::value *value) {
+  return value ? value->if_object() : nullptr;
+}
+
+bool isTrue(const json::value *value) {
+  return value && value->is_bool() && value->as_bool();
+}
+
+double now() { return static_cast<double>(GetTickCount64()) / 1000.0; }
 
 struct CoString {
   LPWSTR value = nullptr;
@@ -184,6 +189,8 @@ struct Pending {
   std::string op;
   std::string url;
   std::string release;
+  SiteMode mode = SiteMode::Request;
+  std::wstring title;
 };
 
 struct Completion {
@@ -245,8 +252,10 @@ class Site {
           site->complete();
           return 0;
         case WM_CLOSE:
-          if (site->pending_ && site->pending_->op == "connect")
-            site->finish({{"connected", false}});
+          if (site->pending_ && site->pending_->op == "connect" && !site->completion_) {
+            site->wait_.closeSheet();
+            site->drive();
+          }
           return 0;
         case WM_SIZE:
           site->resize();
@@ -290,16 +299,16 @@ class Site {
     pending_.reset();
     if (completed.error) {
       const std::string_view code = completed.error->code;
-      if (code == cancelled.code || code == "timeout" || code == "load-timeout")
+      if (code == cancelled.code || code == "timeout" || code == unreachable.code ||
+          code == challengeNeeded.code || code == checkNotFinished.code)
         stopLoad();
     }
     KillTimer(window_, requestTimer);
-    KillTimer(window_, loadTimer);
-    loadDeadline_ = 0;
-    navigation_ = 0;
+    KillTimer(window_, siteTimer);
+    wait_.reset();
     navigationUrl_.clear();
-    metadataContext_ = 0;
-    loginDocument_ = false;
+    expectedURL_.clear();
+    bodyContext_ = 0;
     ShowWindow(window_, SW_HIDE);
     if (controller_)
       controller_->put_IsVisible(FALSE);
@@ -314,6 +323,9 @@ class Site {
   void closeView() {
     fetchEvents_.Reset();
     topFrame_.clear();
+    context_ = 0;
+    navigation_ = 0;
+    documentCommitted_ = false;
     view_.Reset();
     auto closed = std::move(controller_);
     if (closed)
@@ -337,10 +349,9 @@ class Site {
     }
     if (!pending_ || completion_)
       return;
-    const auto now = GetTickCount64();
-    if (timer == loadTimer && loadDeadline_ && now >= loadDeadline_)
-      return fail({"load-timeout", "The site took too long to load"});
-    if (timer == requestTimer && requestDeadline_ && now >= requestDeadline_)
+    if (timer == siteTimer)
+      return drive();
+    if (timer == requestTimer && requestDeadline_ && GetTickCount64() >= requestDeadline_)
       fail({"timeout", "The site did not answer in time"});
   }
 
@@ -379,13 +390,21 @@ class Site {
     if (!operation || !operation->is_string())
       return reply(id, {}, Failure{"invalid-request", "Expected an operation name"});
     auto op = string(operation);
+#ifdef SINGZ_SITE_TEST_HOOKS
+    if (op == "test-close-check" && fixture_ && greeted_ && request->size() == 3 &&
+        pending_ && pending_->mode == SiteMode::Check && !requestDeadline_) {
+      PostMessageW(window_, WM_CLOSE, 0, 0);
+      return reply(id);
+    }
+#endif
     constexpr std::string_view commands[]{"hello", "account", "connect", "logout", "search", "metadata", "abort", "shutdown"};
     if (std::find(std::begin(commands), std::end(commands), op) == std::end(commands))
       return reply(id, {}, Failure{"unknown-operation", "Unknown site operation"});
     for (const auto &field : *request) {
       auto name = field.key();
       if (name == "v" || name == "id" || name == "op" ||
-          (op == "search" && (name == "query" || name == "offset")) || (op == "metadata" && name == "release"))
+          (op == "search" && (name == "query" || name == "offset")) ||
+          (op == "metadata" && name == "release") || (op == "connect" && (name == "purpose" || name == "title")))
         continue;
       return reply(id, {}, Failure{"invalid-request", "Unexpected request field"});
     }
@@ -416,7 +435,7 @@ class Site {
     if (pending_)
       return reply(id, {}, Failure{"busy", "Another site request is in progress"});
 
-    Pending task{id, std::string(op), {}, {}};
+    Pending task{id, std::string(op), {}, {}, SiteMode::Request, {}};
     if (op == "search") {
       const auto rawQuery = string(request->if_contains("query"));
       uint64_t offset = 0;
@@ -431,18 +450,26 @@ class Site {
       if (!releaseAllowed(release))
         return reply(id, {}, Failure{"invalid-request", "Invalid release identifier"});
       task.release = release;
-      task.url = origin_ + "/forum/index.php";
     } else if (op == "connect") {
-      task.url = origin_ + "/forum/login.php";
-    } else if (op == "logout") {
-      task.url = "about:blank";
+      const auto purpose = request->if_contains("purpose");
+      const auto title = request->if_contains("title");
+      const auto text = string(title);
+      auto wide = toWide(text);
+      if ((purpose && string(purpose) != "signIn" && string(purpose) != "check") ||
+          (title && (!title->is_string() || wide.size() > 80 ||
+                     std::any_of(wide.begin(), wide.end(), [](wchar_t ch) {
+                       return ch < 0x20 || (ch >= 0x7f && ch <= 0x9f);
+                     }))))
+        return reply(id, {}, Failure{"invalid-request", "Invalid connection purpose or title"});
+      task.mode = string(purpose) == "check" ? SiteMode::Check : SiteMode::SignIn;
+      task.title = wide.empty() ? (task.mode == SiteMode::Check ? L"RuTracker check" : L"Sign in to RuTracker")
+                                : std::move(wide);
     }
     pending_ = std::move(task);
     const auto generation = ++generation_;
-    // Even connect has a bound for browser startup and its first page load.
-    // Once there is a page, the user can take as long as needed to sign in.
-    requestDeadline_ = GetTickCount64() + 45000;
-    if (!SetTimer(window_, requestTimer, 45000, nullptr))
+    // Bound browser setup separately from the page driver's deadlines.
+    requestDeadline_ = GetTickCount64() + browserStartupMs;
+    if (!SetTimer(window_, requestTimer, browserStartupMs, nullptr))
       return fail(unavailable);
     startBrowser(generation);
   }
@@ -585,7 +612,7 @@ class Site {
                        SUCCEEDED(download->get_Uri(&uri.value)) && uri.utf8() == navigationUrl_;
       // A frame of the displayed sign-in page has its own address, and nothing
       // else would end the sign-in.
-      const bool signIn = pending_ && pending_->op == "connect" && loginDocument_;
+      const bool signIn = pending_ && pending_->op == "connect" && documentCommitted_;
       if (sender == view_.Get() && pending_ && (own || signIn))
         fail(blocked);
       return status;
@@ -613,10 +640,20 @@ class Site {
         fail(loadFailed);
         return S_OK;
       }
-      if (pending_->op == "account" ||
-          (pending_->op != "connect" && (navigation_ ? navigation_ != id : address != pending_->url)))
+      if (!expectedURL_.empty()) {
+        if (address != expectedURL_)
+          return args->put_Cancel(TRUE);
+        expectedURL_.clear();
+      } else if (pending_->mode == SiteMode::Request && !wait_.loadingGate() && !logout) {
         return args->put_Cancel(TRUE);
-      navigation_ = id;
+      }
+      if (navigation_ != id) {
+        navigation_ = id;
+        documentCommitted_ = false;
+        context_ = 0;
+        bodyContext_ = 0;
+        wait_.started();
+      }
       navigationUrl_ = address;
       return S_OK;
     });
@@ -670,10 +707,17 @@ class Site {
     });
     auto content = Callback<ICoreWebView2ContentLoadingEventHandler>(
         [this](auto *sender, auto *args) -> HRESULT {
-      BOOL errorPage = TRUE;
-      if (sender == view_.Get() && pending_ && !completion_ && pending_->op == "connect" &&
-          SUCCEEDED(args->get_IsErrorPage(&errorPage)) && !errorPage)
-        loginDocument_ = true;
+      UINT64 navigation = 0;
+      if (sender == view_.Get() && pending_ && !completion_ &&
+          SUCCEEDED(args->get_NavigationId(&navigation)) && navigation != 0 && navigation == navigation_) {
+        // A 403 can be the site's actual challenge document. Evaluation
+        // separately requires the site's origin in the browser and the world.
+        BOOL errorPage = TRUE;
+        const bool pageAvailable = SUCCEEDED(args->get_IsErrorPage(&errorPage)) && !errorPage;
+        documentCommitted_ = true;
+        wait_.committed(now(), pageAvailable);
+        drive();
+      }
       return S_OK;
     });
     auto terminated = Callback<ICoreWebView2ProcessFailedEventHandler>(
@@ -710,9 +754,9 @@ class Site {
     if (!view_)
       return;
     view_->Stop();
-    if (metadataContext_) {
+    if (bodyContext_) {
       const auto cancel = toWide(json::serialize(json::object{
-          {"contextId", metadataContext_}, {"expression", "globalThis.singzMetadataAbort?.abort()"},
+          {"contextId", bodyContext_}, {"expression", "globalThis.singzSiteAbort?.abort()"},
       }));
       view_->CallDevToolsProtocolMethod(L"Runtime.evaluate", cancel.c_str(), nullptr);
     }
@@ -814,22 +858,32 @@ class Site {
 
   void beginOperation(uint64_t generation) {
     if (pending_->op == "account")
-      account(generation);
-    else
-      navigate();
-  }
-
-  void navigate() {
-    if (pending_->op == "connect" && visibleWindow_) {
+      return account(generation);
+    if (pending_->op == "logout")
+      return navigate("about:blank");
+    requestDeadline_ = 0;
+    KillTimer(window_, requestTimer);
+    if (!SetTimer(window_, siteTimer, 100, nullptr))
+      return fail(unavailable);
+    if (pending_->mode != SiteMode::Request && visibleWindow_) {
+      SetWindowTextW(window_, pending_->title.c_str());
       ShowWindow(window_, SW_SHOW);
       SetForegroundWindow(window_);
       controller_->put_IsVisible(TRUE);
       controller_->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
     }
-    loadDeadline_ = GetTickCount64() + 40000;
-    if (!SetTimer(window_, loadTimer, 40000, nullptr) ||
-        FAILED(view_->Navigate(toWide(pending_->url).c_str())))
-      fail(loadFailed);
+    wait_.begin(pending_->mode, now());
+    drive();
+  }
+
+  void navigate(std::string url) {
+    expectedURL_ = std::move(url);
+    if (FAILED(view_->Navigate(toWide(expectedURL_).c_str()))) {
+      if (pending_->op == "logout")
+        return fail(logoutFailed);
+      wait_.failed();
+      drive();
+    }
   }
 
   void pageLoaded(uint64_t generation, ICoreWebView2NavigationCompletedEventArgs *args) {
@@ -837,144 +891,196 @@ class Site {
     BOOL success = FALSE;
     if (FAILED(args->get_NavigationId(&navigation)) || navigation == 0 || navigation != navigation_)
       return;
-    if (FAILED(args->get_IsSuccess(&success)) || !success) {
-      COREWEBVIEW2_WEB_ERROR_STATUS error{};
-      const bool interrupted = SUCCEEDED(args->get_WebErrorStatus(&error)) &&
-                               error == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED;
-      // The challenge may replace a document before its completion callback.
-      // Once sign-in has displayed a document, leave the window available for
-      // a replacement navigation or manual retry after an interrupted load.
-      if (pending_->op == "connect" && (loginDocument_ || interrupted))
-        return;
-      // Chromium can report the navigation as cancelled before firing
-      // DownloadStarting for an attachment. The view is always denied.
-      if (interrupted)
-        return fail(blocked);
-      ComPtr<ICoreWebView2NavigationCompletedEventArgs2> response;
-      int status = 0;
-      if (SUCCEEDED(args->QueryInterface(IID_PPV_ARGS(&response))) &&
-          SUCCEEDED(response->get_HttpStatusCode(&status)) && status >= 200 && status < 300)
-        return fail(blocked);
-      return fail(loadFailed);
-    }
-    loadDeadline_ = 0;
-    KillTimer(window_, loadTimer);
-    if (pending_->op == "connect") {
-      requestDeadline_ = 0;
-      KillTimer(window_, requestTimer);
-    }
-    CoString source;
-    if (FAILED(view_->get_Source(&source.value)))
-      return fail(blocked);
-    const auto address = source.utf8();
     if (pending_->op == "logout") {
-      if (address != "about:blank")
+      CoString source;
+      if (FAILED(args->get_IsSuccess(&success)) || !success ||
+          FAILED(view_->get_Source(&source.value)) || source.utf8() != "about:blank")
         return fail(logoutFailed);
       return logout(generation);
     }
-    if (!sameOrigin(address))
-      return fail(blockedOrigin);
 
-    devTools(generation, navigation, L"Page.getFrameTree", {}, scriptFailed,
-             [this, generation, navigation](const json::object &tree) {
-      const auto *frame = mainFrame(tree);
-      if (!frame)
-        return fail(blocked);
-      if (!sameOrigin(string(frame->if_contains("url"))))
-        return fail(blockedOrigin);
-      const auto id = string(frame->if_contains("id"));
-      if (id.empty())
-        return fail(scriptFailed);
-      topFrame_ = id;
-      devTools(generation, navigation, L"Page.createIsolatedWorld", {{"frameId", id}, {"worldName", "singz-site"}},
-               scriptFailed, [this, generation, navigation](const json::object &world) {
-        uint64_t context = 0;
-        if (!unsignedNumber(world.if_contains("executionContextId"), context))
-          return fail(scriptFailed);
-        readPage(generation, navigation, context);
-      });
-    });
+    if (SUCCEEDED(args->get_IsSuccess(&success)) && success)
+      return;
+    ComPtr<ICoreWebView2NavigationCompletedEventArgs2> response;
+    int status = 0;
+    if (SUCCEEDED(args->QueryInterface(IID_PPV_ARGS(&response))))
+      response->get_HttpStatusCode(&status);
+    if (pending_->mode != SiteMode::Request) {
+      // Keep reading a committed HTTP error page, which may be the challenge.
+      // The driver otherwise distinguishes first-page failure from a failed
+      // navigation after the sheet has already shown a page.
+      if (documentCommitted_ && status >= 400)
+        return;
+      wait_.failed();
+      return drive();
+    }
+    COREWEBVIEW2_WEB_ERROR_STATUS error{};
+    if (SUCCEEDED(args->get_WebErrorStatus(&error)) &&
+        error == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED) {
+      if (documentCommitted_)
+        return;
+      return fail(blocked);
+    }
+    if (documentCommitted_ && status)
+      return;
+    if (status >= 200 && status < 300)
+      return fail(blocked);
+    if (documentCommitted_)
+      return fail(unreachable);
+    wait_.failed();
+    drive();
   }
 
   using DevToolsResult = std::function<void(const json::object &)>;
 
   void devTools(uint64_t generation, uint64_t navigation, LPCWSTR method, json::object arguments,
-                Failure error, DevToolsResult completed) {
-    auto handler = Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
-        [this, generation, navigation, error, completed = std::move(completed)](
-             HRESULT result, LPCWSTR value) -> HRESULT {
+                std::optional<Failure> error, DevToolsResult completed) {
+    auto deliver = [this, generation, navigation, error, completed = std::move(completed)](
+                       HRESULT status, LPCWSTR value) {
       if (!current(generation) || (navigation && navigation != navigation_))
-        return S_OK;
-      if (FAILED(result) || !value || wcsnlen(value, metadataFrameLimit + 1) > metadataFrameLimit) {
-        fail(error);
-        return S_OK;
+        return;
+      if (SUCCEEDED(status) && value && wcsnlen(value, metadataFrameLimit + 1) <= metadataFrameLimit) {
+        const auto decoded = parse(toUtf8(value));
+        if (const auto *result = decoded.if_object(); result && !result->contains("exceptionDetails"))
+          return completed(*result);
       }
-      const auto decoded = parse(toUtf8(value));
-      const auto *object = decoded.if_object();
-      if (!object || object->contains("exceptionDetails"))
-        fail(error);
+      if (error)
+        fail(*error);
       else
-        completed(*object);
+        completed({});
+    };
+    auto handler = Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
+        [deliver](HRESULT result, LPCWSTR value) -> HRESULT {
+      deliver(result, value);
       return S_OK;
     });
     auto parameters = toWide(json::serialize(arguments));
-    if (FAILED(view_->CallDevToolsProtocolMethod(method, parameters.c_str(), handler.Get())))
-      fail(error);
+    const auto status = view_->CallDevToolsProtocolMethod(method, parameters.c_str(), handler.Get());
+    if (FAILED(status))
+      deliver(status, nullptr);
   }
 
-  using ScriptResult = std::function<void(const json::value *)>;
-
-  void evaluate(uint64_t generation, uint64_t navigation, uint64_t context, std::string script,
-                Failure error, ScriptResult completed) {
-    // Check the live location again within the isolated context. A new
-    // navigation can supersede the frame between the CDP calls.
-    auto expression = "(async()=>{if(location.origin!==" + json::serialize(json::value(origin_)) +
-                      ")throw new Error();return (" + script + ");})()";
-    devTools(generation, navigation, L"Runtime.evaluate",
-             {{"contextId", context}, {"expression", expression}, {"awaitPromise", true}, {"returnByValue", true}},
-             error, [completed = std::move(completed)](const json::object &decoded) {
-      auto *result = decoded.if_contains("result");
-      completed(result && result->is_object() ? result->as_object().if_contains("value") : nullptr);
-    });
-  }
-
-  void readPage(uint64_t generation, uint64_t navigation, uint64_t context) {
-    if (pending_->op == "search") {
-      return evaluate(generation, navigation, context, sz_search_script, scriptFailed,
-                      [this](const json::value *value) { searchResult(value); });
+  void drive() {
+    if (!pending_ || completion_)
+      return;
+    const auto step = wait_.poll(now());
+    switch (step.kind) {
+      case SiteStep::None: return;
+      case SiteStep::Finish: return siteResult(step);
+      case SiteStep::NavigateGate:
+      case SiteStep::NavigateLogin: return navigate(origin_ + step.text);
+      default: return evaluate(step);
     }
-    evaluate(generation, navigation, context, sz_account_script, scriptFailed,
-             [this, generation, navigation, context](const json::value *value) {
-      const bool connected = value && value->is_bool() && value->as_bool();
-      if (pending_->op == "connect") {
-        if (connected)
-          finish({{"connected", true}});
+  }
+
+  void evaluated(const Step &step, Evaluation result = {}) {
+    wait_.evaluated(step.token, std::move(result), now());
+    drive();
+  }
+
+  void evaluate(const Step &step) {
+    CoString source;
+    if (!documentCommitted_ || FAILED(view_->get_Source(&source.value)) || !sameOrigin(source.utf8()))
+      return evaluated(step);
+    const auto generation = generation_, navigation = navigation_;
+    if (context_)
+      return runScript(generation, navigation, step);
+    devTools(generation, navigation, L"Page.getFrameTree", {}, {}, [this, generation, navigation, step](const json::object &tree) {
+      if (!wait_.accepts(step.token))
         return;
-      }
-      if (!connected)
-        return fail(loginRequired);
-      auto script = "(async(topic,origin)=>{" + std::string(sz_metadata_script) + "})(" +
-                    json::serialize(json::value(pending_->release)) + "," +
-                    json::serialize(json::value(origin_)) + ")";
-      metadataContext_ = context;
-      evaluate(generation, navigation, context, std::move(script), metadataFailed,
-               [this](const json::value *data) { metadataResult(data); });
+      const auto *frame = mainFrame(tree);
+      if (!frame || !sameOrigin(string(frame->if_contains("url"))))
+        return evaluated(step);
+      const auto id = string(frame->if_contains("id"));
+      if (id.empty())
+        return evaluated(step);
+      topFrame_ = id;
+      devTools(generation, navigation, L"Page.createIsolatedWorld", {{"frameId", id}, {"worldName", "singz-site"}},
+               {}, [this, generation, navigation, step](const json::object &world) {
+        if (!wait_.accepts(step.token))
+          return;
+        if (!unsignedNumber(world.if_contains("executionContextId"), context_))
+          return evaluated(step);
+        runScript(generation, navigation, step);
+      });
     });
   }
 
-  void searchResult(const json::value *value) {
-    const auto text = string(value);
-    const auto parsed = text.size() <= replyLimit ? parse(text) : json::value{};
+  void runScript(uint64_t generation, uint64_t navigation, const Step &step) {
+    if (!wait_.accepts(step.token))
+      return;
+    const bool metadata = pending_->op == "metadata";
+    const bool body = step.kind == SiteStep::Body;
+    std::string script = evaluationScript(step.kind, metadata);
+    if (!body && step.kind != SiteStep::Stamp)
+      script = "return (" + script + ");";
+    std::string expression = "(async()=>{const origin=" + json::serialize(json::value(origin_)) +
+                             ";if(location.origin!==origin)throw new Error();";
+    if (body) {
+      const auto &argument = metadata ? pending_->release : pending_->url;
+      expression += metadata ? "const topics=" : "const urls=";
+      expression += json::serialize(json::array{argument}) + ";";
+      bodyContext_ = context_;
+    }
+    expression += script + "})()";
+    devTools(generation, navigation, L"Runtime.evaluate",
+             {{"contextId", context_}, {"expression", expression}, {"awaitPromise", true}, {"returnByValue", true}},
+             {}, [this, step, body, metadata](const json::object &decoded) {
+      if (!wait_.accepts(step.token))
+        return;
+      const auto *result = object(decoded.if_contains("result"));
+      const auto value = string(result ? result->if_contains("value") : nullptr);
+      if (value.size() > (body && metadata ? metadataFrameLimit : replyLimit))
+        return fail({"frame-too-large", "The site helper reply exceeds its size limit"});
+      Evaluation answer;
+      if (step.kind == SiteStep::ReadCheck || step.kind == SiteStep::Sheet || step.kind == SiteStep::Gate) {
+        const auto parsed = parse(value);
+        if (const auto *page = parsed.if_object()) {
+          const auto state = string(page->if_contains("state"));
+          const auto *marks = object(page->if_contains("marks"));
+          answer.page = {state == "signed-in", state == "challenge",
+                         marks && isTrue(marks->if_contains("stale")),
+                         marks && isTrue(marks->if_contains("loading")), isTrue(page->if_contains("passed"))};
+          const auto *data = object(page->if_contains("data"));
+          const auto gateState = string(data ? data->if_contains("state") : nullptr);
+          answer.gateUsable = isTrue(page->if_contains("ok")) &&
+                              (gateState == "signed-in" || gateState == "unknown");
+        }
+      }
+      answer.text = value;
+      evaluated(step, std::move(answer));
+    });
+  }
+
+  void siteResult(const Step &step) {
+    switch (step.answer) {
+      case SiteAnswer::Challenge: return fail(challengeNeeded);
+      case SiteAnswer::Unreachable: return fail(unreachable);
+      case SiteAnswer::CheckNotFinished: return fail(checkNotFinished);
+      case SiteAnswer::Connected:
+      case SiteAnswer::SignedOut: return finish({{"connected", step.answer == SiteAnswer::Connected}});
+      case SiteAnswer::Script: break;
+    }
+    const bool metadata = pending_->op == "metadata";
+    const auto parsed = parse(step.text);
     const auto *result = parsed.if_object();
     if (!result)
-      return fail(scriptFailed);
-    auto *ok = result->if_contains("ok");
-    auto *data = result->if_contains("data");
-    if (ok && ok->is_bool() && ok->as_bool() && data && data->is_object())
-      return finish(data->as_object());
-    if (string(result->if_contains("error")).rfind("Your RuTracker session has expired", 0) == 0)
-      return fail(loginRequired);
-    fail({"search-failed", "The site returned an unfamiliar search page"});
+      return fail(scriptFailure({}, metadata));
+    const auto *data = object(result->if_contains("data"));
+    const auto *results = data ? data->if_contains("results") : nullptr;
+    const auto *items = results ? results->if_array() : nullptr;
+    const auto *item = items && items->size() == 1 ? items->front().if_object() : nullptr;
+    if (isTrue(result->if_contains("ok")) && item) {
+      if (metadata && item->contains("b64"))
+        return metadataResult(item->if_contains("b64"));
+      const auto *search = object(item->if_contains("data"));
+      if (!metadata && isTrue(item->if_contains("ok")) && search)
+        return finish(*search);
+    }
+    const auto *error = result->if_contains("error");
+    if (!error && item)
+      error = item->if_contains("error");
+    fail(scriptFailure(string(error), metadata));
   }
 
   void metadataResult(const json::value *value) {
@@ -1058,15 +1164,18 @@ class Site {
   HWND window_ = nullptr;
   bool greeted_ = false;
   bool stopped_ = false;
-  bool loginDocument_ = false;
+  bool documentCommitted_ = false;
   uint64_t generation_ = 0;
   UINT64 navigation_ = 0;
-  uint64_t metadataContext_ = 0;
+  uint64_t context_ = 0;
+  uint64_t bodyContext_ = 0;
   std::string navigationUrl_;
+  std::string expectedURL_;
   std::string topFrame_;
   UINT32 browser_ = 0;
   ULONGLONG requestDeadline_ = 0;
-  ULONGLONG loadDeadline_ = 0;
+  // Idle resource blocking can leave the hidden challenge unable to resume.
+  SiteWait wait_{gatePath, CheckStartup::LoadGate};
   std::optional<Pending> pending_;
   std::optional<Completion> completion_;
   std::shared_ptr<Inbox> inbox_ = std::make_shared<Inbox>();

@@ -61,7 +61,9 @@ struct Fake {
     files: Vec<TorrentFile>,
     inspections: Vec<String>,
     starts: usize,
-    fail_files: bool,
+    file_error: Option<&'static str>,
+    check_result: Option<Result<bool>>,
+    check_titles: Vec<String>,
 }
 impl Transport for Fake {
     fn account(&mut self) -> Result<bool> {
@@ -70,6 +72,10 @@ impl Transport for Fake {
     fn connect(&mut self, _: &Cancellation) -> Result<bool> {
         self.connected = true;
         Ok(true)
+    }
+    fn open_check(&mut self, title: &str, _: &Cancellation) -> Result<bool> {
+        self.check_titles.push(title.into());
+        self.check_result.take().unwrap_or(Ok(self.connected))
     }
     fn logout(&mut self) -> Result<()> {
         self.connected = false;
@@ -81,8 +87,8 @@ impl Transport for Fake {
     }
     fn files(&mut self, release: &str, _: &Cancellation) -> Result<Inspection> {
         self.inspections.push(release.to_owned());
-        if self.fail_files {
-            return Err(rejected("load-failed"));
+        if let Some(code) = self.file_error {
+            return Err(rejected(code));
         }
         Ok(Inspection {
             name: "Release".into(),
@@ -231,6 +237,52 @@ fn shared_account_transitions() {
 }
 
 #[test]
+fn open_check_updates_the_account_without_repeating_the_stopped_request() {
+    for (result, connected, error) in [
+        (Ok(true), true, None),
+        (Ok(false), false, Some("sessionExpired")),
+        (Err(rejected("check-not-finished")), true, Some("checkNotFinished")),
+    ] {
+        let mut flow = TorrentFlow::new(Fake {
+            connected: true,
+            pages: [SearchPage {
+                releases: vec![release(7)],
+                next_offset: 50,
+                has_more: false,
+            }]
+            .into(),
+            file_error: Some("challenge"),
+            check_result: Some(result),
+            ..Fake::default()
+        });
+        let cancel = Cancellation::default();
+        flow.dispatch(Action::Initialize { downloads: false }, &cancel, |_| {});
+        flow.dispatch(
+            Action::SongSearch { artist: "Artist".into(), title: "Song".into() },
+            &cancel,
+            |_| {},
+        );
+        assert_eq!(
+            flow.state.error.as_ref().map(|issue| issue.key),
+            Some("challenge")
+        );
+        let progress = flow.state.songs.clone();
+        assert_eq!(flow.transport.search.len(), 1);
+        assert_eq!(flow.transport.inspections, ["7"]);
+
+        flow.dispatch(Action::OpenCheck { title: "Fixture check".into() }, &cancel, |_| {});
+        assert_eq!(flow.transport.check_titles, ["Fixture check"]);
+        assert_eq!(flow.state.connected, connected);
+        assert_eq!(flow.state.error.as_ref().map(|issue| issue.key), error);
+        assert_eq!(flow.state.page, Page::Search);
+        assert_eq!(flow.state.songs, progress);
+        assert_eq!(flow.transport.search.len(), 1);
+        assert_eq!(flow.transport.inspections, ["7"]);
+        assert_eq!(flow.transport.starts, 0);
+    }
+}
+
+#[test]
 fn stopped_or_failed_inspection_stays_at_the_cursor() {
     let mut transport = Fake {
         pages: [SearchPage {
@@ -239,7 +291,7 @@ fn stopped_or_failed_inspection_stays_at_the_cursor() {
             has_more: false,
         }]
         .into(),
-        fail_files: true,
+        file_error: Some("load-failed"),
         ..Fake::default()
     };
     let mut finder = SongFinder::new("Artist", "Song", Format::All).unwrap();
@@ -247,7 +299,7 @@ fn stopped_or_failed_inspection_stays_at_the_cursor() {
     assert!(finder.next(&mut transport, &cancel, |_| {}).is_err());
     assert_eq!(finder.progress.checked, 0);
     assert_eq!(transport.inspections, ["1"]);
-    transport.fail_files = false;
+    transport.file_error = None;
     finder
         .next(&mut transport, &cancel, |progress| {
             if progress.stage == SongStage::Files {

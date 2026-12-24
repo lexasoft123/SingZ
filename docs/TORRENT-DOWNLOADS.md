@@ -119,11 +119,12 @@ World (8,957,887 bytes). The implementation contains no artist/topic special cas
 
 ## Native GPUI desktop
 
-The macOS GPUI app uses `singz-gpui-site` for sign-in, search and metadata and
-`singz-gpui-torrent` for the queue. The site helper uses a named WebKit data
-store, which requires macOS 14 or later. SingZ keeps the store identifier in
-its downloads root. WebKit keeps the session data and removes the store on
-sign-out. The app log omits search text and release titles.
+The GPUI app uses `singz-gpui-site` for sign-in, search and metadata and
+`singz-gpui-torrent` for the queue. On macOS, the site helper uses a named
+WebKit data store, which requires macOS 14 or later. SingZ keeps the store
+identifier in its downloads root. WebKit keeps the session data and removes the
+store on sign-out. Windows uses a WebView2 profile. The app log omits search
+text and release titles.
 
 The title bar and library both open the downloads dialog. A retained queue is
 checked after the first frame and restored paused after a restart. A late queue
@@ -141,7 +142,7 @@ copy. Windows WebView2 and GPUI release packaging are covered separately in
 
 The native-mac downloads driver uses synthetic WebKit pages and a loopback-only
 seeder with real WAV files. It drives the hidden GPUI window and checks sign-in,
-search, file selection, pause, cancel, restart recovery, and Ready-to-player
+search, the **Open the check** button, file selection, pause, cancel, restart recovery, and Ready-to-player
 handoff. Its arguments and deadline are listed in the
 [native-mac verifier lane](../.claude/agents/e2e-verifier.md#platform-native-mac-gpui-native-app-local-mac).
 The account-owner live check remains a separate release step.
@@ -215,16 +216,20 @@ recovery navigation, `verify` and the check sheet use the **gate**, bare
 `/forum/tracker.php` (`RUTRACKER_GATE_URL`), never `index.php`:
 
 - Requests run as in-page fetches on the page the hidden site browser holds;
-  it navigates only when it holds no usable page, or once after a fetch was
-  challenged. Navigations are judged as soon as the page commits, with a 75 s
-  budget and 15 s of grace for a check that solves itself.
+  it navigates when it holds no usable page or once after a challenged fetch.
+  GPUI also uses that recovery when a held-page fetch reports an unreachable
+  site, since a refused login redirect can look like a network failure.
+  Navigations are judged as soon as the page commits, with a 75 s budget and
+  15 s of grace for a check that solves itself.
 - A navigation that ends signed out answers the expired failure at once
   (`RUTRACKER_GATE_SCRIPT`); no body runs.
 - A check that needs the person shows **Open the check**. The check sheet keeps
   the challenge page or loads the gate, and closes only on a page from a gated
   path (`passed` in `RUTRACKER_PAGE_SCRIPT`). Done on a page that proves
   nothing reports the check as not finished, and the stopped search is not
-  repeated.
+  repeated. In GPUI, the button appears on the challenge error and stays
+  available if the check window closes unfinished. The Windows GPUI helper
+  opens a fresh gate page because it blocks network requests while idle.
 - The sign-in sheet starts at `login.php`, itself gated, so signing in also
   passes the check. On the iOS simulator, WKWebView does not pass the check by
   itself; it ends at an interactive "Verify you are human".
@@ -238,8 +243,10 @@ The decision logic lives in pure drivers tested against path-gated fake sites
 with a virtual clock: `mobile/ios/SingzTorrent/SiteWait.h`
 (`mobile/scripts/test-torrent-site-wait.sh`, with `--controls` for the
 negative controls), `mobile/android/.../TorrentSiteWait.kt`
-(`TorrentSiteWaitTest`) and `src/main/torrent-site-wait.ts`
-(`tests/unit/torrent-site-wait.test.ts`). Each includes the `index-loop`
+(`TorrentSiteWaitTest`), `src/main/torrent-site-wait.ts`
+(`tests/unit/torrent-site-wait.test.ts`), and the shared WebKit and WebView2
+driver `native/torrent/gpui/site_wait.h` (`gpui_site_wait` in CTest).
+Each includes the `index-loop`
 control: the same driver pointed at `index.php` never reaches results.
 
 ## Lifecycle and storage

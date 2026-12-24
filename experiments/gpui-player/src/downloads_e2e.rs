@@ -242,6 +242,14 @@ pub(crate) fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, c
                 shot!("song-result");
                 press!("downloads-mode-release");
                 watch!(5, "release mode", _p, d => !d.busy() && d.state.kind == SearchKind::Releases);
+                enter!(Field::Query, "Browser check");
+                watch!(30, "browser check needed", _p, d => !d.busy() && d.state.connected &&
+                    d.state.error.as_ref().is_some_and(|issue| issue.key == "challenge"));
+                shot!("challenge");
+                press!("downloads-open-check");
+                watch!(5, "check opened", _p, d => d.busy() && d.state.error.is_none());
+                fs::write(out.join("solve-check"), b"complete synthetic check")?;
+                watch!(20, "check finished", _p, d => !d.busy() && d.state.connected && d.state.error.is_none());
                 enter!(Field::Query, "Expired");
                 watch!(45, "expired session notice", _p, d => !d.busy() && d.state.error.as_ref().is_some_and(|issue| issue.key == "sessionExpired"));
                 shot!("expired");

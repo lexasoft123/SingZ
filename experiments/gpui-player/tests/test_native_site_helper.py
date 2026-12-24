@@ -7,6 +7,7 @@ from contextlib import contextmanager
 import http.server
 import json
 import os
+import socket
 from pathlib import Path
 from queue import Queue
 import subprocess
@@ -18,18 +19,30 @@ from urllib.parse import parse_qs, urlsplit
 from test_native_site_spike import snapshot
 
 MIB = 1024 * 1024
+GATE = "/forum/tracker.php"
+GATED = {GATE, "/forum/login.php", "/forum/viewtopic.php", "/forum/dl.php"}
+SONG = {"query": "Песня + song", "offset": 50}
+SIGN_IN_FORM = """<form id=login-form-quick><input name=login_username id=top-login-uname>
+                  <input name=login_password id=top-login-pwd></form>"""
 
 
 class Fixture(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
-    def page(self, body, cookie=False):
+    def page(self, body, cookie=False, *, challenged=False, clearance=None, attachment=False):
         body = f"<!doctype html><meta charset=windows-1251><body>{body}</body>".encode("cp1251")
-        self.send_response(200)
+        self.send_response(403 if challenged else 200)
+        if challenged:
+            self.send_header("cf-mitigated", "challenge")
         if cookie:
             self.send_header("Set-Cookie", "bb_session=fixture; Path=/forum; Max-Age=300; HttpOnly")
+        if clearance is not None:
+            self.send_header("Set-Cookie", f"cf_clearance=fixture-{clearance}; Path=/forum; Max-Age=300; HttpOnly")
+        if attachment:
+            self.send_header("Content-Disposition", "attachment; filename=fixture.html")
         challenge = self.server.fixture.challenge
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Security-Policy", f"default-src 'none'; connect-src 'self' {challenge}; "
                          f"script-src 'unsafe-inline'; frame-src {challenge}")
         self.send_header("Content-Type", "text/html; charset=windows-1251")
@@ -40,24 +53,76 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         except ConnectionError:
             pass
 
-    def redirect(self):
+    def redirect(self, target=None):
         self.send_response(302)
-        self.send_header("Location", self.server.fixture.challenge + "/escape")
+        self.send_header("Location", target or self.server.fixture.challenge + "/escape")
         self.end_headers()
 
     def do_GET(self):
         fixture = self.server.fixture
         url = urlsplit(self.path)
         query = parse_qs(url.query, encoding="cp1251")
-        connected = "bb_session=fixture" in self.headers.get("Cookie", "")
+        cookies = set(self.headers.get("Cookie", "").split("; "))
+        connected = "bb_session=fixture" in cookies and not fixture.expired
         logged_in = "<span id=logged-in-username></span>" if connected else ""
+        fixture.record(self.path)
         if url.path == "/challenge":
             fixture.challenge_loaded.set()
             return self.page(f"<script>parent.postMessage('passed','{fixture.origin}')</script>")
-        if url.path == "/escape":
+        if url.path in ("/escape", "/forum/fixture-popup"):
             fixture.escaped.set()
             return self.page("This request should have been blocked")
+        if url.path == "/forum/fixture-popup-result":
+            return self.page("Recorded")
+        if url.path == "/forum/fixture-check-stopped":
+            fixture.check_stopped.set()
+            return self.page("Stopped")
+        if url.path == "/forum/fixture-check-ready":
+            if "fail" in query:
+                return self.send_error(503)
+            return self.page("ready", clearance=fixture.clearance) if fixture.solve.is_set() else self.send_error(404)
+        if url.path == "/forum/fixture-auto-clear":
+            return self.page("ready", clearance=fixture.clearance)
+        if self.path == GATE:
+            if fixture.gate_mode == "redirect":
+                return self.redirect()
+            if fixture.gate_mode == "attachment":
+                return self.page(SIGN_IN_FORM, attachment=True)
+            if fixture.gate_mode == "popup":
+                return self.page("""<script>
+                  const opened=Boolean(window.open('/forum/fixture-popup','_blank'));
+                  fetch('/forum/fixture-popup-result?opened='+opened).then(()=>{
+                    document.body.insertAdjacentHTML('beforeend','<span id=logged-in-username></span>');
+                  });
+                  </script>""")
+        if url.path in GATED and (
+            f"cf_clearance=fixture-{fixture.clearance}" not in cookies or
+            (url.path == "/forum/dl.php" and query.get("t") == ["1010"])
+        ):
+            target = json.dumps(url.path + ("?" + url.query if url.query else ""))
+            if fixture.mode == "auto":
+                script = f"""setTimeout(async()=>{{
+                  await fetch('/forum/fixture-auto-clear');
+                  location.replace({target});
+                }},700);"""
+            else:
+                probe = "/forum/fixture-check-ready"
+                if fixture.mode == "fragile" and self.path == GATE and fixture.count(GATE) == 1:
+                    probe += "?fail=1"
+                script = f"""const poll=setInterval(async()=>{{
+                  const response=await fetch({json.dumps(probe)});
+                  if(response.status===503){{
+                    clearInterval(poll);
+                    await fetch('/forum/fixture-check-stopped');
+                  }}else if(response.ok){{
+                    clearInterval(poll);
+                    location.replace({target});
+                  }}
+                }},200);"""
+            return self.page(f"<div id=challenge-stage></div><script>{script}</script>", challenged=True)
         if url.path == "/forum/login.php":
+            if fixture.expired:
+                return self.page(SIGN_IN_FORM)
             return self.page(f"""<script>addEventListener('message',e=>{{
               if(e.origin==='{fixture.challenge}'&&e.data==='passed'){{
                 location.assign('/forum/login-pause');
@@ -73,23 +138,23 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             return self.page("<span id=logged-in-username></span>", cookie=True)
         if url.path == "/forum/index.php":
             return self.page(logged_in)
-        if url.path == "/forum/tracker.php":
+        if url.path == GATE:
             if query.get("nm") == ["redirect"]:
                 return self.redirect()
+            if fixture.expired and url.query:
+                return self.redirect("/forum/login.php")
             if not connected or query.get("nm") == ["expired"]:
-                return self.page("""<form id=login-form-quick><input name=login_username id=top-login-uname>
-                  <input name=login_password id=top-login-pwd></form>""")
+                return self.page(SIGN_IN_FORM)
+            if not url.query:
+                return self.page(logged_in)
             if query.get("nm") == ["unknown"]:
                 return self.page(logged_in + "Unexpected layout")
-            if query.get("nm") == ["popup"]:
-                return self.page(logged_in + f"<table id=tor-tbl></table><script>"
-                                 f"window.open('{fixture.challenge}/escape')</script>")
-            if query.get("nm") == ["download"]:
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html")
-                self.send_header("Content-Disposition", "attachment; filename=fixture.html")
-                self.end_headers()
+            if query.get("nm") == ["unreachable"]:
+                self.connection.shutdown(socket.SHUT_RDWR)
+                self.close_connection = True
                 return
+            if query.get("nm") == ["download"]:
+                return self.page(logged_in, attachment=True)
             if query != {"nm": ["Песня + song"], "o": ["10"], "s": ["2"], "start": ["50"]}:
                 return self.send_error(400)
             return self.page(logged_in + """<table id=tor-tbl><tbody>
@@ -98,7 +163,11 @@ class Fixture(http.server.BaseHTTPRequestHandler):
               <tr><td><a class=tLink href='/forum/viewtopic.php?t=77'>Русская песня</a>
                 <a class=tr-dl></a></td><td class=seedmed><b>9</b></td><td class=tor-size data-ts_text=120></td></tr>
               </tbody></table><a href='/forum/tracker.php?start=100'>More</a>""")
-        if url.path != "/forum/dl.php" or not connected:
+        if url.path != "/forum/dl.php":
+            return self.send_error(404)
+        if fixture.expired:
+            return self.redirect("/forum/login.php")
+        if not connected:
             return self.send_error(404)
         topic = query.get("t")
         if topic == ["1002"]:
@@ -106,6 +175,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             fixture.resume_response.wait(timeout=10)
         if topic == ["1003"]:
             return self.redirect()
+        if topic == ["1005"]:
+            return self.page(logged_in + "Unexpected file page")
         body = b"d1:ae" if topic != ["1004"] else b"d" + bytes(16 * MIB)
         self.send_response(200)
         self.send_header("Content-Type", "application/x-bittorrent")
@@ -125,6 +196,43 @@ class LocalSites:
         self.escaped = threading.Event()
         self.downloading = threading.Event()
         self.resume_response = threading.Event()
+        self.solve = threading.Event()
+        self.check_stopped = threading.Event()
+        self.mode = "auto"
+        self.gate_mode = None
+        self.clearance = 0
+        self.expired = False
+        self.lock = threading.Condition()
+        self.hits = []
+
+    def record(self, path):
+        with self.lock:
+            self.hits.append(path)
+            self.lock.notify_all()
+
+    def count(self, path):
+        with self.lock:
+            return self.hits.count(path)
+
+    def searches(self):
+        with self.lock:
+            return sum(path.startswith(f"{GATE}?nm=") for path in self.hits)
+
+    def wait_for_gate(self, count):
+        with self.lock:
+            return self.lock.wait_for(lambda: self.hits.count(GATE) >= count, timeout=5)
+
+    def paths(self):
+        with self.lock:
+            return list(self.hits)
+
+    def reset_hits(self):
+        with self.lock:
+            self.hits.clear()
+
+    def revoke(self, mode="auto"):
+        self.mode = mode
+        self.clearance += 1
 
     def __enter__(self):
         self.servers = [http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fixture) for _ in range(2)]
@@ -196,17 +304,17 @@ class Site:
         self.child.stdin.write(line + b"\n")
         self.child.stdin.flush()
 
-    def receive(self):
-        line = self.frames.get(timeout=10)
+    def receive(self, timeout=10):
+        line = self.frames.get(timeout=timeout)
         assert line is not None, f"helper exited with status {self.child.wait(timeout=2)}"
         assert len(line) <= 24 * MIB + 1 and line.endswith(b"\n")
         reply = json.loads(line)
         assert reply["v"] == 1
         return reply
 
-    def request(self, op, **fields):
+    def request(self, op, *, timeout=10, **fields):
         identifier = self.send(op, **fields)
-        reply = self.receive()
+        reply = self.receive(timeout)
         assert reply["id"] == identifier, reply
         return reply
 
@@ -267,6 +375,8 @@ def verify(helper, *, protocol_only=False, visible_window=False):
             assert site.ok("account") == {"connected": False}
             site.error("login-required", "search", query="Песня + song", offset=50)
             assert site.ok("connect") == {"connected": True}
+            site.error("invalid-request", "connect", purpose="verify")
+            site.error("invalid-request", "connect", purpose="check", title="a\nb")
             assert sites.challenge_loaded.is_set()
             assert sites.interstitial_started.is_set() and sites.interstitial_replaced.is_set()
             assert site.ok("account") == {"connected": True}
@@ -276,14 +386,12 @@ def verify(helper, *, protocol_only=False, visible_window=False):
             assert result["nextOffset"] == 100 and result["hasMore"] is True
             site.error("login-required", "search", query="expired", offset=0)
             site.error("search-failed", "search", query="unknown", offset=0)
-            assert site.ok("search", query="popup", offset=0)["releases"] == []
-            assert not sites.escaped.is_set(), "the site opened a popup"
             site.error("blocked-response", "search", query="download", offset=0)
-            site.error("blocked-origin", "search", query="redirect", offset=0)
+            site.error("load-failed", "search", query="redirect", offset=0)
             assert not sites.escaped.is_set(), "the site followed a cross-origin redirect"
             result = site.ok("metadata", release="1001")
             assert base64.b64decode(result["metadata"]) == b"d1:ae"
-            site.error("metadata-failed", "metadata", release="1003")
+            site.error("load-failed", "metadata", release="1003")
             assert not sites.escaped.is_set(), "the metadata fetch followed a redirect"
             site.error("metadata-failed", "metadata", release="1004")
             pending = site.send("metadata", release="1002")
@@ -311,16 +419,129 @@ def verify(helper, *, protocol_only=False, visible_window=False):
     return hello["sourceStamp"]
 
 
+CASES = ("lost-file", "auto-check", "check-finished", "check-unfinished",
+         "signed-out", "unfamiliar", "unfamiliar-file", "unreachable", "one-retry",
+         "expired-search-redirect", "expired-file-redirect", "held-outage", "held-foreign-redirect",
+         "gate-redirect", "gate-attachment", "gate-popup")
+WINDOWS_CASES = ("check-reload",)
+
+
+def verify_check_case(helper, case, *, visible_window=False):
+    with temporary_profile() as home, LocalSites() as sites:
+        if case in ("unfamiliar", "unreachable"):
+            with Site(helper, home, sites, visible_window=visible_window) as signed_in:
+                signed_in.ok("hello")
+                assert signed_in.ok("connect") == {"connected": True}
+                signed_in.shutdown()
+            sites.reset_hits()
+        with Site(helper, home, sites, visible_window=visible_window) as site:
+            site.ok("hello")
+            if case.startswith("gate-"):
+                sites.gate_mode = case.removeprefix("gate-")
+                if case == "gate-popup":
+                    assert site.ok("connect", purpose="check") == {"connected": True}
+                    blocked = sites.count("/forum/fixture-popup-result?opened=false")
+                    opened = sites.count("/forum/fixture-popup-result?opened=true")
+                    assert blocked + opened == 1, sites.hits
+                    if os.name == "posix":
+                        assert blocked == 1, sites.hits
+                else:
+                    code = "blocked-origin" if case == "gate-redirect" else "blocked-response"
+                    site.error(code, "search", **SONG)
+                assert sites.count(GATE) == 1 and not sites.escaped.wait(timeout=0.25), sites.hits
+            elif case == "signed-out":
+                site.error("login-required", "search", **SONG)
+                assert sites.count(GATE) == 2 and sites.searches() == 0, sites.hits
+            elif case == "unfamiliar":
+                site.error("search-failed", "search", query="unknown", offset=0)
+                assert sites.count(GATE) == 1 and sites.searches() == 1, sites.hits
+            elif case == "unreachable":
+                site.error("load-failed", "search", query="unreachable", offset=0)
+                assert sites.count(GATE) == 1 and sites.searches() >= 1, sites.hits
+            else:
+                assert site.ok("connect") == {"connected": True}
+                site.ok("search", **SONG)
+                sites.reset_hits()
+                if case == "lost-file":
+                    sites.revoke()
+                    assert base64.b64decode(site.ok("metadata", release="1001")["metadata"]) == b"d1:ae"
+                    assert sites.count("/forum/dl.php?t=1001") == 2 and sites.count(GATE) == 2, sites.hits
+                elif case == "auto-check":
+                    sites.revoke()
+                    assert site.ok("search", **SONG)["releases"], sites.hits
+                    assert sites.searches() == 2 and sites.count(GATE) == 2, sites.hits
+                elif case == "one-retry":
+                    site.error("challenge", "metadata", release="1010")
+                    assert sites.count("/forum/dl.php?t=1010") == 2 and sites.count(GATE) == 1, sites.hits
+                elif case == "unfamiliar-file":
+                    site.error("unfamiliar-page", "metadata", release="1005")
+                    assert sites.count("/forum/dl.php?t=1005") == 1 and sites.count(GATE) == 0, sites.hits
+                elif case in ("expired-search-redirect", "expired-file-redirect"):
+                    sites.expired = True
+                    if case == "expired-search-redirect":
+                        site.error("login-required", "search", **SONG)
+                        assert sites.searches() == 1, sites.hits
+                    else:
+                        site.error("login-required", "metadata", release="1001")
+                        assert sites.count("/forum/dl.php?t=1001") == 1, sites.hits
+                    assert sites.count(GATE) == 1 and sites.count("/forum/login.php") == 0, sites.hits
+                elif case in ("held-outage", "held-foreign-redirect"):
+                    query = "unreachable" if case == "held-outage" else "redirect"
+                    site.error("load-failed", "search", query=query, offset=0)
+                    hits = sites.paths()
+                    assert sites.count(GATE) == 1, hits
+                    recovery = hits.index(GATE)
+                    search = f"{GATE}?nm={query}&"
+                    assert any(path.startswith(search) for path in hits[:recovery]), hits
+                    assert any(path.startswith(search) for path in hits[recovery + 1:]), hits
+                    assert not sites.escaped.is_set(), hits
+                else:
+                    sites.revoke("fragile" if case == "check-reload" else "manual")
+                    site.error("challenge", "search", timeout=23, **SONG)
+                    assert sites.searches() == 1 and sites.count(GATE) == 1, sites.hits
+                    if case == "check-reload":
+                        assert sites.check_stopped.is_set(), "the held challenge never abandoned its failed request"
+                    check = site.send("connect", purpose="check", title="Fixture browser check")
+                    site.error("busy", "account")
+                    fresh = os.name == "nt" or case == "check-reload"
+                    gate_count = 2 if fresh else 1
+                    if fresh:
+                        assert sites.wait_for_gate(gate_count), "check kept the page that could not resume"
+                    if case in ("check-finished", "check-reload"):
+                        sites.solve.set()
+                        reply = site.receive()
+                        assert reply == {"v": 1, "id": check, "ok": True, "data": {"connected": True}}, reply
+                        assert sites.count(GATE) == gate_count + 1 and sites.searches() == 1, sites.hits
+                        assert site.ok("search", **SONG)["releases"]
+                        assert sites.count(GATE) == gate_count + 1 and sites.searches() == 2, sites.hits
+                    else:
+                        close = site.send("test-close-check")
+                        replies = {item["id"]: item for item in (site.receive(), site.receive())}
+                        assert replies[check]["error"]["code"] == "check-not-finished", replies
+                        assert replies[close]["ok"], replies
+                        assert sites.searches() == 1 and sites.count(GATE) == gate_count, sites.hits
+            assert sites.count("/forum/index.php") == 0, sites.hits
+            site.shutdown()
+    print(f"PASS {case}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--helper", type=Path, required=True)
     parser.add_argument("--release-helper", type=Path, required=True)
     parser.add_argument("--protocol-only", action="store_true", help="Run without initializing the browser")
     parser.add_argument("--visible-window", action="store_true", help="Show the Windows fixture sign-in window")
+    parser.add_argument("--case", choices=CASES + WINDOWS_CASES,
+                        help="Run one browser-check regression for baseline comparison")
     args = parser.parse_args()
     if args.visible_window and (os.name != "nt" or args.protocol_only):
         parser.error("--visible-window requires the full Windows fixture")
+    if args.case:
+        return verify_check_case(args.helper.resolve(), args.case, visible_window=args.visible_window)
     test_stamp = verify(args.helper.resolve(), protocol_only=args.protocol_only, visible_window=args.visible_window)
+    if not args.protocol_only:
+        for case in CASES + (WINDOWS_CASES if os.name == "nt" else ()):
+            verify_check_case(args.helper.resolve(), case, visible_window=args.visible_window)
     if os.name == "nt":
         with temporary_profile() as home, LocalSites() as sites, Site(
             args.helper.resolve(), home, sites, missing_runtime=True,

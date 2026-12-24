@@ -114,6 +114,8 @@ impl Issue {
             Error::Helper { code, message } => match code.as_str() {
                 "engine" => Self::engine_message(&message),
                 "session-expired" | "login-required" => issue("sessionExpired"),
+                "challenge" => issue("challenge"),
+                "check-not-finished" => issue("checkNotFinished"),
                 "unfamiliar-page" | "search-failed" => issue("unfamiliarPage"),
                 "load-failed" | "load-timeout" | "timeout" => issue("unreachable"),
                 "blocked-origin" => issue("redirected"),
@@ -176,6 +178,7 @@ pub enum Action {
     Poll,
     Account,
     Connect,
+    OpenCheck { title: String },
     Logout,
     Browse,
     Downloads,
@@ -199,6 +202,7 @@ pub enum Action {
 pub trait Transport {
     fn account(&mut self) -> Result<bool>;
     fn connect(&mut self, cancel: &Cancellation) -> Result<bool>;
+    fn open_check(&mut self, title: &str, cancel: &Cancellation) -> Result<bool>;
     fn logout(&mut self) -> Result<()>;
     fn search(&mut self, query: &str, offset: u32, cancel: &Cancellation) -> Result<SearchPage>;
     fn files(&mut self, release: &str, cancel: &Cancellation) -> Result<Inspection>;
@@ -224,6 +228,9 @@ impl Transport for Helpers {
     }
     fn connect(&mut self, cancel: &Cancellation) -> Result<bool> {
         self.site.connect(cancel)
+    }
+    fn open_check(&mut self, title: &str, cancel: &Cancellation) -> Result<bool> {
+        self.site.open_check(title, cancel)
     }
     fn logout(&mut self) -> Result<()> {
         self.site.logout()
@@ -340,6 +347,12 @@ impl<T: Transport> TorrentFlow<T> {
                     self.state.page = Page::Downloads;
                 } else {
                     self.browse();
+                }
+            }
+            Action::OpenCheck { title } => {
+                self.state.connected = self.transport.open_check(&title, cancel)?;
+                if !self.state.connected {
+                    self.state.error = Some(issue("sessionExpired"));
                 }
             }
             Action::Logout => {

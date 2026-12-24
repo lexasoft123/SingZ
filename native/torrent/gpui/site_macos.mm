@@ -2,7 +2,7 @@
 #import <WebKit/WebKit.h>
 
 #include "site_policy.h"
-#include "site_scripts.h"
+#include "site_wait.h"
 
 #include <cerrno>
 #include <charconv>
@@ -21,6 +21,23 @@ using singz::site::requestLimit;
 using singz::site::replyLimit;
 using singz::site::metadataLimit;
 using singz::site::metadataFrameLimit;
+using namespace singz::site;
+
+NSDictionary *objectFromJSON(id value, size_t limit) {
+  if (![value isKindOfClass:NSString.class] || [value length] > limit)
+    return nil;
+  NSData *bytes = [value dataUsingEncoding:NSUTF8StringEncoding];
+  if (!bytes || bytes.length > limit)
+    return nil;
+  id parsed = [NSJSONSerialization JSONObjectWithData:bytes options:0 error:nil];
+  return [parsed isKindOfClass:NSDictionary.class] ? parsed : nil;
+}
+
+NSDictionary *asObject(id value) {
+  return [value isKindOfClass:NSDictionary.class] ? value : nil;
+}
+
+double now() { return NSProcessInfo.processInfo.systemUptime; }
 NSString *const sourceStamp = @SINGZ_SITE_SOURCE_STAMP;
 
 bool unsignedNumber(id value, uint64_t &result) {
@@ -146,7 +163,10 @@ bool temporaryLibrary(NSURL *root) {
 @property NSWindow *window;
 @property NSNumber *pending;
 @property NSString *operation;
-@property NSString *topic;
+@property NSDictionary *arguments;
+@property SiteMode mode;
+@property NSString *sheetTitle;
+@property BOOL waiting;
 @property NSUInteger generation;
 @property BOOL greeted;
 @property BOOL finished;
@@ -158,14 +178,19 @@ bool temporaryLibrary(NSURL *root) {
 - (void)stop;
 @end
 
-@implementation SZSite
+@implementation SZSite {
+  SiteWait _wait;
+}
 - (void)closeLogin {
   NSWindow *window = self.window;
   self.window = nil;
   window.delegate = nil;
+  window.contentView = nil;
   [window close];
-  self.visible.navigationDelegate = nil;
-  [self.visible stopLoading];
+  if (self.visible != self.hidden) {
+    self.visible.navigationDelegate = nil;
+    [self.visible stopLoading];
+  }
   self.visible = nil;
 }
 
@@ -185,7 +210,9 @@ bool temporaryLibrary(NSURL *root) {
   self.pending = nil;
   self.operation = nil;
   self.loading = nil;
-  self.topic = nil;
+  self.arguments = nil;
+  self.waiting = NO;
+  _wait.reset();
   ++self.generation;
   if (login)
     [self closeLogin];
@@ -231,50 +258,170 @@ bool temporaryLibrary(NSURL *root) {
   return view;
 }
 
-- (void)openURL:(NSURL *)url generation:(NSUInteger)generation {
-  if (generation != self.generation || !self.pending)
-    return;
-  BOOL login = [self.operation isEqualToString:@"connect"];
-  if (login) {
-    self.visible = [self createView];
-    self.window = [[NSWindow alloc] initWithContentRect:self.visible.frame
-                  styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable
-                  backing:NSBackingStoreBuffered defer:NO];
-    self.window.releasedWhenClosed = NO;
-    self.window.contentView = self.visible;
-    self.window.title = @"Sign in to RuTracker";
-    self.window.delegate = self;
-    [self.window center];
+- (void)showSheet {
+  self.visible = self.mode == SiteMode::Check ? self.hidden : [self createView];
+  self.window = [[NSWindow alloc] initWithContentRect:self.visible.frame
+                styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable
+                backing:NSBackingStoreBuffered defer:NO];
+  self.window.releasedWhenClosed = NO;
+  self.window.contentView = self.visible;
+  self.window.title = self.sheetTitle;
+  self.window.delegate = self;
+  [self.window center];
 #ifdef SINGZ_SITE_TEST_HOOKS
-    if (!self.testBackground) {
+  if (self.testBackground)
+    return;
 #endif
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    [NSApp activateIgnoringOtherApps:YES];
+  [NSApp activateIgnoringOtherApps:YES];
 #pragma clang diagnostic pop
-    [self.window makeKeyAndOrderFront:nil];
-    [self.window makeFirstResponder:self.visible];
-#ifdef SINGZ_SITE_TEST_HOOKS
-    }
-#endif
-  } else if (!self.hidden) {
-    self.hidden = [self createView];
-  }
-  WKWebView *view = login ? self.visible : self.hidden;
-  self.loading = [view loadRequest:[NSURLRequest requestWithURL:url
-                                                 cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
-                                             timeoutInterval:40]];
-  WKNavigation *navigation = self.loading;
-  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 40 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-    if (navigation && self.loading == navigation && generation == self.generation)
-      [self fail:@"load-timeout" message:@"The site took too long to load"];
-  });
+  [self.window makeKeyAndOrderFront:nil];
+  [self.window makeFirstResponder:self.visible];
 }
 
-- (void)load:(NSURL *)url {
+- (void)finishSiteFailure:(SiteFailure)failure {
+  [self finish:nil code:@(failure.code) message:@(failure.message)];
+}
+
+- (void)siteResult:(const Step &)step {
+  switch (step.answer) {
+    case SiteAnswer::Challenge:
+      [self.hidden stopLoading];
+      return [self finishSiteFailure:challengeNeeded];
+    case SiteAnswer::Unreachable:
+      [self.visible ?: self.hidden stopLoading];
+      return [self finishSiteFailure:unreachable];
+    case SiteAnswer::CheckNotFinished:
+      [self.hidden stopLoading];
+      return [self finishSiteFailure:checkNotFinished];
+    case SiteAnswer::Connected:
+    case SiteAnswer::SignedOut:
+      return [self finish:@{@"connected": @(step.answer == SiteAnswer::Connected)} code:nil message:nil];
+    case SiteAnswer::Script:
+      break;
+  }
+  BOOL metadata = [self.operation isEqualToString:@"metadata"];
+  NSDictionary *result = objectFromJSON(@(step.text.c_str()), metadata ? metadataFrameLimit : replyLimit);
+  NSDictionary *data = asObject(result[@"data"]);
+  NSArray *items = [data[@"results"] isKindOfClass:NSArray.class] ? data[@"results"] : nil;
+  NSDictionary *item = items.count == 1 ? asObject(items.firstObject) : nil;
+  if ([result[@"ok"] isEqual:@YES]) {
+    if (!metadata && [item[@"ok"] isEqual:@YES] && asObject(item[@"data"]))
+      return [self finish:item[@"data"] code:nil message:nil];
+    NSString *encoded = item[@"b64"];
+    if (metadata && [encoded isKindOfClass:NSString.class] && encoded.length <= (metadataLimit + 2) / 3 * 4) {
+      NSData *bytes = [[NSData alloc] initWithBase64EncodedString:encoded options:0];
+      if (bytes.length && bytes.length <= metadataLimit &&
+          *static_cast<const unsigned char *>(bytes.bytes) == 'd')
+        return [self finish:@{@"metadata": encoded} code:nil message:nil];
+    }
+  }
+  id error = result[@"error"] ?: item[@"error"];
+  [self finishSiteFailure:scriptFailure([error isKindOfClass:NSString.class] ? utf8(error) : std::string_view{},
+                                        metadata)];
+}
+
+- (void)drive {
+  if (!self.waiting)
+    return;
+  const auto step = _wait.poll(now());
+  WKWebView *view = self.visible ?: self.hidden;
+  switch (step.kind) {
+    case SiteStep::None: return;
+    case SiteStep::Finish: return [self siteResult:step];
+    case SiteStep::NavigateGate:
+    case SiteStep::NavigateLogin: {
+      NSURL *url = [NSURL URLWithString:[self.origin.absoluteString stringByAppendingString:@(step.text.c_str())]];
+      self.loading = [view loadRequest:[NSURLRequest requestWithURL:url
+                                                       cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                   timeoutInterval:gateBudget]];
+      if (!self.loading) {
+        _wait.failed();
+        [self drive];
+      }
+      return;
+    }
+    default:
+      break;
+  }
+
+  if (!exactOrigin(view.URL, self.origin)) {
+    _wait.evaluated(step.token, {}, now());
+    return [self drive];
+  }
+  BOOL metadata = [self.operation isEqualToString:@"metadata"];
+  const BOOL body = step.kind == SiteStep::Body;
+  NSString *script = @(evaluationScript(step.kind, metadata));
+  if (!body && step.kind != SiteStep::Stamp)
+    script = [NSString stringWithFormat:@"return (%@);", script];
+  NSMutableDictionary *arguments = [@{@"origin": self.origin.absoluteString} mutableCopy];
+  if (body)
+    [arguments addEntriesFromDictionary:self.arguments];
+  // Guard every evaluation in the isolated document itself as well, since the
+  // document could have changed since we looked at the view's URL.
+  script = [@"if(location.origin!==origin)throw new Error();\n" stringByAppendingString:script];
+  const NSUInteger generation = self.generation;
+  const auto kind = step.kind;
+  const auto token = step.token;
+  [view callAsyncJavaScript:script arguments:arguments inFrame:nil inContentWorld:self.world
+         completionHandler:^(id value, NSError *error) {
+    if (generation != self.generation || !_wait.accepts(token))
+      return;
+    Evaluation answer;
+    if (!error && [value isKindOfClass:NSString.class]) {
+      const auto limit = body && metadata ? metadataFrameLimit : replyLimit;
+      if ([value length] > limit || [value lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > limit) {
+        [self finishSiteFailure:{"frame-too-large", "The site helper reply exceeds its size limit"}];
+        return;
+      }
+      if (kind == SiteStep::ReadCheck || kind == SiteStep::Sheet) {
+        NSDictionary *page = objectFromJSON(value, limit);
+        NSDictionary *marks = asObject(page[@"marks"]);
+        answer.page = {[page[@"state"] isEqual:@"signed-in"], [page[@"state"] isEqual:@"challenge"],
+                       [marks[@"stale"] isEqual:@YES], [marks[@"loading"] isEqual:@YES],
+                       [page[@"passed"] isEqual:@YES]};
+      } else {
+        answer.text = utf8(value);
+        if (kind == SiteStep::Gate) {
+          NSDictionary *result = objectFromJSON(value, limit);
+          id state = asObject(result[@"data"])[@"state"];
+          answer.gateUsable = [result[@"ok"] isEqual:@YES] &&
+                              ([state isEqual:@"signed-in"] || [state isEqual:@"unknown"]);
+        }
+      }
+    }
+    _wait.evaluated(token, std::move(answer), now());
+    [self drive];
+  }];
+}
+
+- (void)tick:(NSUInteger)generation {
+  if (generation != self.generation || !self.waiting)
+    return;
+  [self drive];
+  if (generation == self.generation)
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 10), dispatch_get_main_queue(), ^{
+      [self tick:generation];
+    });
+}
+
+- (void)openBrowser:(NSUInteger)generation {
+  if (generation != self.generation || !self.pending)
+    return;
+  if (!self.hidden && self.mode != SiteMode::SignIn)
+    self.hidden = [self createView];
+  if (self.mode != SiteMode::Request)
+    [self showSheet];
+  self.waiting = YES;
+  _wait.begin(self.mode, now());
+  [self tick:generation];
+}
+
+- (void)prepareBrowser {
   NSUInteger generation = self.generation;
   if (self.rules)
-    return [self openURL:url generation:generation];
+    return [self openBrowser:generation];
   NSMutableArray *rules = [NSMutableArray arrayWithObject:
       @{@"trigger": @{@"url-filter": @".*"}, @"action": @{@"type": @"block"}}];
   NSArray *top = originPatterns(self.origin);
@@ -295,7 +442,7 @@ bool temporaryLibrary(NSURL *root) {
     if (!list || error)
       return [self fail:@"unavailable" message:@"Could not prepare the site navigation policy"];
     self.rules = list;
-    [self openURL:url generation:generation];
+    [self openBrowser:generation];
   }];
 }
 
@@ -333,10 +480,18 @@ bool temporaryLibrary(NSURL *root) {
   if (![op isKindOfClass:NSString.class])
     return emitReply(identifier, nil, @"invalid-request", @"Expected an operation name");
   NSArray *commands = @[@"hello", @"account", @"connect", @"logout", @"search", @"metadata", @"abort", @"shutdown"];
+#ifdef SINGZ_SITE_TEST_HOOKS
+  if ([op isEqualToString:@"test-close-check"] && self.greeted && fieldsAllowed(request, @[]) &&
+      self.mode == SiteMode::Check && self.window) {
+    [self.window close];
+    return emitReply(identifier, @{}, nil, nil);
+  }
+#endif
   if (![commands containsObject:op])
     return emitReply(identifier, nil, @"unknown-operation", @"Unknown site operation");
   NSArray *extra = [op isEqualToString:@"search"] ? @[@"query", @"offset"] :
-                   [op isEqualToString:@"metadata"] ? @[@"release"] : @[];
+                   [op isEqualToString:@"metadata"] ? @[@"release"] :
+                   [op isEqualToString:@"connect"] ? @[@"purpose", @"title"] : @[];
   if (!fieldsAllowed(request, extra))
     return emitReply(identifier, nil, @"invalid-request", @"Unexpected request field");
   if ([op isEqualToString:@"hello"]) {
@@ -356,7 +511,7 @@ bool temporaryLibrary(NSURL *root) {
   if ([op isEqualToString:@"abort"]) {
     BOOL aborted = [@[@"search", @"metadata"] containsObject:self.operation ?: @""];
     if (aborted) {
-      [self.hidden evaluateJavaScript:@"globalThis.singzMetadataAbort?.abort()"
+      [self.hidden evaluateJavaScript:@"globalThis.singzSiteAbort?.abort()"
                               inFrame:nil inContentWorld:self.world completionHandler:nil];
       [self fail:@"cancelled" message:@"The site request was cancelled"];
     }
@@ -364,52 +519,58 @@ bool temporaryLibrary(NSURL *root) {
   }
   if (self.pending)
     return emitReply(identifier, nil, @"busy", @"Another site request is in progress");
-  NSURL *url = nil;
+  self.mode = SiteMode::Request;
   if ([op isEqualToString:@"search"]) {
     uint64_t offset = 0;
     if (![request[@"query"] isKindOfClass:NSString.class] ||
         !unsignedNumber(request[@"offset"], offset) || offset > 10000)
       return emitReply(identifier, nil, @"invalid-request", @"Use a valid Latin or Cyrillic search and result offset");
-    NSString *query = singz::site::encodedQuery(request[@"query"]);
+    NSString *query = encodedQuery(request[@"query"]);
     if (!query)
       return emitReply(identifier, nil, @"invalid-search-chars", @"Use a valid Latin or Cyrillic search");
-    url = [NSURL URLWithString:[NSString stringWithFormat:@"%@/forum/tracker.php?nm=%@&o=10&s=2&start=%llu",
-                                self.origin.absoluteString, query, static_cast<unsigned long long>(offset)]];
+    NSString *url = [NSString stringWithFormat:@"%@/forum/tracker.php?nm=%@&o=10&s=2&start=%llu",
+                     self.origin.absoluteString, query, static_cast<unsigned long long>(offset)];
+    self.arguments = @{@"urls": @[url]};
   } else if ([op isEqualToString:@"metadata"]) {
     if (!releaseAllowed(request[@"release"]))
       return emitReply(identifier, nil, @"invalid-request", @"Invalid release identifier");
-    self.topic = request[@"release"];
-    url = [self.origin URLByAppendingPathComponent:@"forum/index.php"];
+    self.arguments = @{@"topics": @[request[@"release"]]};
   } else if ([op isEqualToString:@"connect"]) {
-    url = [self.origin URLByAppendingPathComponent:@"forum/login.php"];
+    id purpose = request[@"purpose"], title = request[@"title"];
+    if ((purpose && ![purpose isEqual:@"signIn"] && ![purpose isEqual:@"check"]) ||
+        (title && (![title isKindOfClass:NSString.class] || [title length] > 80 ||
+                   [title rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound)))
+      return emitReply(identifier, nil, @"invalid-request", @"Invalid connection purpose or title");
+    self.mode = [purpose isEqual:@"check"] ? SiteMode::Check : SiteMode::SignIn;
+    self.sheetTitle = [title length] ? title :
+        self.mode == SiteMode::Check ? @"RuTracker check" : @"Sign in to RuTracker";
   }
   self.pending = identifier;
   self.operation = op;
-  NSUInteger generation = ++self.generation;
-  if (![op isEqualToString:@"connect"]) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 45 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-      if (generation == self.generation)
-        [self fail:@"timeout" message:@"The site did not answer in time"];
-    });
-  }
+  const NSUInteger generation = ++self.generation;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, browserStartupMs * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+    if (generation == self.generation && !self.waiting)
+      [self fail:@"timeout" message:@"The site did not answer in time"];
+  });
   if ([op isEqualToString:@"account"]) {
     [[self profileStore].httpCookieStore getAllCookies:^(NSArray<NSHTTPCookie *> *cookies) {
       if (generation == self.generation)
-        [self finish:@{@"connected": @(singz::site::hasSession(cookies, self.origin))} code:nil message:nil];
+        [self finish:@{@"connected": @(hasSession(cookies, self.origin))} code:nil message:nil];
     }];
   } else if ([op isEqualToString:@"logout"]) {
     [self logout];
-  } else if (url) {
-    [self load:url];
   } else {
-    [self fail:@"invalid-request" message:@"Could not construct a site request"];
+    [self prepareBrowser];
   }
 }
 
 - (void)windowWillClose:(NSNotification *)notification {
   if (notification.object == self.window) {
+    NSWindow *window = self.window;
+    window.contentView = nil;
     self.window = nil;
-    [self finish:@{@"connected": @NO} code:nil message:nil];
+    _wait.closeSheet();
+    [self drive];
   }
 }
 
@@ -445,17 +606,31 @@ bool temporaryLibrary(NSURL *root) {
   }
 }
 
+- (void)webView:(WKWebView *)view didStartProvisionalNavigation:(WKNavigation *)navigation {
+  if (!self.waiting || view != (self.visible ?: self.hidden))
+    return;
+  self.loading = navigation;
+  _wait.started();
+}
+
+- (void)webView:(WKWebView *)view didCommitNavigation:(WKNavigation *)navigation {
+  if (!self.waiting || view != (self.visible ?: self.hidden) || navigation != self.loading)
+    return;
+  if (!exactOrigin(view.URL, self.origin))
+    return [self fail:@"blocked-origin" message:@"The final site origin was blocked"];
+  _wait.committed(now());
+  [self drive];
+}
+
 - (void)webView:(WKWebView *)view didFailProvisionalNavigation:(WKNavigation *)navigation
       withError:(NSError *)error {
-  // An interstitial can replace a pending login navigation before WebKit
-  // delivers the replacement's start callback. The user can still continue
-  // signing in or close the window when the old request reports cancellation.
-  BOOL cancelled = ([error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled) ||
-                   ([error.domain isEqualToString:@"WebKitErrorDomain"] && error.code == 102);
-  if (view == self.visible && cancelled)
-    return;
-  if (self.pending && (view == self.visible || navigation == self.loading))
-    [self fail:@"load-failed" message:@"Could not load the site"];
+  const BOOL cancelled = ([error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled) ||
+                         ([error.domain isEqualToString:@"WebKitErrorDomain"] && error.code == 102);
+  if ((!cancelled || view == self.visible) && self.waiting &&
+      view == (self.visible ?: self.hidden) && navigation == self.loading) {
+    _wait.failed();
+    [self drive];
+  }
 }
 
 - (void)webView:(WKWebView *)view didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error {
@@ -463,68 +638,10 @@ bool temporaryLibrary(NSURL *root) {
 }
 
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)view {
-  if (self.pending && (view == self.visible || view == self.hidden))
+  if (self.pending && view == (self.visible ?: self.hidden))
     [self fail:@"unavailable" message:@"The site webview stopped"];
-}
-
-- (void)webView:(WKWebView *)view didFinishNavigation:(WKNavigation *)navigation {
-  if (!self.pending || (view != self.visible && navigation != self.loading))
-    return;
-  self.loading = nil;
-  if (!singz::site::exactOrigin(view.URL, self.origin))
-    return [self fail:@"blocked-origin" message:@"The final site origin was blocked"];
-  NSUInteger generation = self.generation;
-  BOOL search = [self.operation isEqualToString:@"search"];
-  [view evaluateJavaScript:search ? @(sz_search_script) : @(sz_account_script)
-                    inFrame:nil inContentWorld:self.world completionHandler:^(id value, NSError *error) {
-    if (generation != self.generation)
-      return;
-    if (error)
-      return [self fail:@"script-failed" message:@"Could not read the site page"];
-    if (search)
-      return [self handleSearch:value];
-    BOOL connected = [value isKindOfClass:NSNumber.class] && [value boolValue];
-    if (view == self.visible) {
-      if (connected)
-        [self finish:@{@"connected": @YES} code:nil message:nil];
-    } else if (connected) {
-      [self fetchMetadata:view generation:generation];
-    } else {
-      [self fail:@"login-required" message:@"Sign in to the site again"];
-    }
-  }];
-}
-
-- (void)handleSearch:(id)value {
-  NSData *bytes = [value isKindOfClass:NSString.class] && [value length] <= replyLimit
-      ? [value dataUsingEncoding:NSUTF8StringEncoding] : nil;
-  id parsed = bytes.length <= replyLimit && bytes
-      ? [NSJSONSerialization JSONObjectWithData:bytes options:0 error:nil] : nil;
-  if (![parsed isKindOfClass:NSDictionary.class])
-    return [self fail:@"script-failed" message:@"The search returned an invalid result"];
-  NSDictionary *result = parsed;
-  if ([result[@"ok"] isEqual:@YES] && [result[@"data"] isKindOfClass:NSDictionary.class])
-    return [self finish:result[@"data"] code:nil message:nil];
-  NSString *error = result[@"error"];
-  if ([error isKindOfClass:NSString.class] && [error hasPrefix:@"Your RuTracker session has expired"])
-    return [self fail:@"login-required" message:@"Sign in to the site again"];
-  [self fail:@"search-failed" message:@"The site returned an unfamiliar search page"];
-}
-
-- (void)fetchMetadata:(WKWebView *)view generation:(NSUInteger)generation {
-  [view callAsyncJavaScript:@(sz_metadata_script)
-                  arguments:@{@"topic": self.topic, @"origin": self.origin.absoluteString}
-                    inFrame:nil inContentWorld:self.world completionHandler:^(id value, NSError *error) {
-    if (generation != self.generation)
-      return;
-    if (error || ![value isKindOfClass:NSString.class] || [value length] > (metadataLimit + 2) / 3 * 4)
-      return [self fail:@"metadata-failed" message:@"The site did not return valid torrent metadata"];
-    NSData *decoded = [[NSData alloc] initWithBase64EncodedString:value options:0];
-    if (!decoded.length || decoded.length > metadataLimit ||
-        *static_cast<const unsigned char *>(decoded.bytes) != 'd')
-      return [self fail:@"metadata-failed" message:@"The site did not return valid torrent metadata"];
-    [self finish:@{@"metadata": value} code:nil message:nil];
-  }];
+  else if (view == self.hidden)
+    [self discardHidden];
 }
 
 - (WKWebView *)webView:(WKWebView *)view createWebViewWithConfiguration:(WKWebViewConfiguration *)config

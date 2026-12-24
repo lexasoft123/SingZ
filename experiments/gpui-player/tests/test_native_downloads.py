@@ -24,7 +24,9 @@ import wave
 @dataclasses.dataclass
 class Fixture:
     metadata: bytes
+    solve_check: Path
     challenge: str = ""
+    clearance: int = 0
     touched: dict = dataclasses.field(default_factory=dict)
     lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
 
@@ -37,24 +39,52 @@ class Site(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
-    def send(self, body, *, media="text/html; charset=utf-8", cookie=False):
+    def send(self, body, *, media="text/html; charset=utf-8", cookie=False, challenged=False, clearance=None):
         body = body.encode() if isinstance(body, str) else body
-        self.send_response(200)
+        self.send_response(403 if challenged else 200)
+        if challenged:
+            self.send_header("cf-mitigated", "challenge")
         self.send_header("Content-Type", media)
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
         if cookie:
             self.send_header("Set-Cookie", "bb_session=local-fixture; Path=/; Max-Age=3600; HttpOnly")
+        if clearance is not None:
+            self.send_header("Set-Cookie", f"cf_clearance=fixture-{clearance}; Path=/forum; HttpOnly")
         self.end_headers()
-        self.wfile.write(body)
+        with contextlib.suppress(ConnectionError):
+            self.wfile.write(body)
 
     def do_GET(self):
         url = urllib.parse.urlsplit(self.path)
         path = url.path
         fixture = self.server.fixture
         fixture.hit(path)
-        logged_in = 'bb_session=local-fixture' in (self.headers.get('Cookie') or '')
+        cookies = set(self.headers.get('Cookie', '').split('; '))
+        logged_in = 'bb_session=local-fixture' in cookies
         account = '<span id="logged-in-username">Local fixture</span>'
+        query = urllib.parse.parse_qs(url.query).get('nm', [''])[0]
+        if path == '/forum/tracker.php' and query:
+            fixture.hit(f'search:{query}')
+            if query == 'Browser check':
+                fixture.clearance = 1
+        if path in ('/forum/login.php', '/forum/tracker.php', '/forum/viewtopic.php', '/forum/dl.php'):
+            if f'cf_clearance=fixture-{fixture.clearance}' not in cookies:
+                target = json.dumps(self.path)
+                return self.send(f"""<!doctype html><div id=challenge-stage></div><script>
+                  const timer=setInterval(async()=>{{
+                    if((await fetch('/forum/fixture-clearance')).ok){{
+                      clearInterval(timer);
+                      location.replace({target});
+                    }}
+                  }},200);
+                  </script>""", challenged=True)
         match path:
+            case '/forum/fixture-clearance':
+                if fixture.clearance and not fixture.solve_check.exists():
+                    self.send_error(404)
+                else:
+                    self.send('ready', clearance=fixture.clearance)
             case '/forum/login.php':
                 challenge = fixture.challenge
                 self.send(f"""<!doctype html><script>
@@ -70,10 +100,10 @@ class Site(http.server.BaseHTTPRequestHandler):
             case '/forum/index.php':
                 self.send(account if logged_in else '<h1>Sign in</h1>')
             case '/forum/tracker.php':
-                query = urllib.parse.parse_qs(url.query).get('nm', [''])[0]
-                fixture.hit(f'search:{query}')
                 if not logged_in or query == 'Expired':
                     self.send('<h1>Sign in</h1><form id="login-form-quick"><input name="login_username"></form>')
+                elif not query:
+                    self.send(account)
                 elif query == 'Nothing':
                     self.send(f'{account}<p>Ничего не найдено</p>')
                 else:
@@ -249,7 +279,7 @@ def main():
         shutil.copy2(args.engine.resolve(), binaries / 'singz-gpui-torrent')
         shutil.copy2(args.site.resolve(), binaries / 'singz-gpui-site')
         with seed(args.fixture.resolve(), scratch / 'torrent', profile) as (port, metadata, wave_file):
-            fixture = Fixture(metadata)
+            fixture = Fixture(metadata, args.out / 'start' / 'solve-check')
             with listener(fixture) as challenge, listener(fixture) as origin:
                 fixture.challenge = challenge
                 env = {**os.environ, 'SINGZ_GPUI_BACKGROUND': '1', 'SINGZ_NO_SYNC': '1', 'SINGZ_MUTE': '1',
@@ -278,6 +308,8 @@ def main():
                 assert not (config / 'torrent-downloads/imports/77001-1/second.wav').exists(), 'Cancelled song became Ready'
                 assert fixture.touched.get('/challenge', 0) >= 2, 'The fixture challenge frame was skipped'
                 assert fixture.touched.get('search:Expired', 0) == 1, 'The sign-in-required page was skipped'
+                assert fixture.touched.get('search:Browser check', 0) == 1, 'The stopped request was repeated'
+                assert fixture.touched.get('/forum/index.php', 0) == 0, 'The site helper used an ungated page'
                 peak = max((item['children'].get('singz-gpui-torrent', 0) for item in samples), default=0)
                 assert 0 < peak < 150 * 1024 * 1024, f'Torrent engine maximum RSS {peak} is outside the budget'
                 (args.out / 'summary.json').write_text(json.dumps({
