@@ -79,7 +79,7 @@ impl MetPopover {
                 s.commit(w, cx);
                 cx.emit(Event::FocusPlayer);
             }
-            InputEvent::Blur => s.commit(w, cx),
+            InputEvent::Blur if !crate::text_context_menu::owns_edit_focus(s.input.read(cx), w, cx) => s.commit(w, cx),
             _ => {}
         });
         Self {
@@ -501,7 +501,9 @@ impl Render for MetPopover {
             .font_family(DISPLAY_400)
             .text_color(rgb(TEXT))
             .on_mouse_down_out(cx.listener(|s, e: &MouseDownEvent, w, cx| {
-                if !s.trigger.is_some_and(|b| b.contains(&e.position)) {
+                if !s.trigger.is_some_and(|b| b.contains(&e.position))
+                    && !crate::text_context_menu::owns_edit_focus(s.input.read(cx), w, cx)
+                {
                     s.commit(w, cx);
                     cx.emit(Event::Close);
                 }

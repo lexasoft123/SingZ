@@ -119,8 +119,8 @@ fn draw_preferences(window: &mut Window, cx: &mut App) {
     for _ in 0..3 { window.simulate_next_frame(cx); window.refresh(); let _ = window.draw(cx); }
 }
 fn preferences_inventory() -> audio_devices::Inventory {
-    let mut inventory = super::ui_monitor::fixture_inventory();
-    inventory.devices.push(audio_devices::Device { uid: "singz:fake-stereo".into(), label: "Muted stereo fixture".into(), inputs: 2, outputs: 2, input_probe_busy: false, output_probe_busy: false });
+    let mut inventory = super::ui_voice_monitor::fixture_inventory();
+    inventory.devices.push(audio_devices::Device { uid: "singz:fake-stereo".into(), label: "Muted stereo fixture".into(), inputs: 2, outputs: 2, input_probe_busy: false, output_probe_busy: false, ..Default::default() });
     inventory
 }
 fn preferences_field(view: &Entity<Player>, window: &mut Window, cx: &mut App, id: &'static str) -> anyhow::Result<Bounds<Pixels>> {
@@ -143,8 +143,8 @@ fn preferences_choose(view: &Entity<Player>, window: &mut Window, cx: &mut App, 
 fn preferences_capture(view: &Entity<Player>, window: &mut Window, cx: &mut App, out: &std::path::Path, name: &str) -> anyhow::Result<()> {
     draw_preferences(window,cx);anyhow::ensure!(!window.is_visible()&&!window.is_window_active(),"Settings test presented or activated a window");
     let p=view.read(cx);let (prefs,error)=p.settings.read(cx).input_preferences_snapshot();
-    anyhow::ensure!(!p.monitor_flight.monitor_requested&&!p.mic_requested&&!p.mic_permission_requested,"Settings regression requested hardware");
-    let state=serde_json::json!({"viewport":[f32::from(window.viewport_size().width),f32::from(window.viewport_size().height)],"preferences":prefs.patch(),"error":error,"labels":{"input":p.settings.read(cx).field_label("settings-channel"),"left":p.settings.read(cx).field_label("settings-output-left"),"right":p.settings.read(cx).field_label("settings-output-right")},"hidden":true,"active":false,"inventory":"synthetic; real Settings controls and persistence","liveFps":"unmeasured: hidden window"});
+    anyhow::ensure!(!p.settings.read(cx).monitor_active_or_pending()&&!p.mic_requested&&!p.mic_permission_requested,"Settings regression requested hardware");
+    let state=serde_json::json!({"viewport":[f32::from(window.viewport_size().width),f32::from(window.viewport_size().height)],"preferences":prefs.patch(),"error":error,"labels":{"input":p.settings.read(cx).field_label("settings-channel")},"hidden":true,"active":false,"inventory":"synthetic; real Settings controls and persistence","liveFps":"unmeasured: hidden window"});
     window.render_to_image()?.save(out.join(format!("{name}.png")))?;
     std::fs::write(out.join(format!("{name}.state.json")),serde_json::to_vec_pretty(&state)?)?;Ok(())
 }
@@ -158,7 +158,7 @@ fn preferences_tab_to(view:&Entity<Player>,window:&mut Window,cx:&mut App,id:&st
 }
 fn preferences_keyboard_state(view:&Entity<Player>,window:&mut Window,cx:&mut App,step:&str)->anyhow::Result<serde_json::Value> {
     draw_preferences(window,cx);let p=view.read(cx);let settings=p.settings.read(cx);let state=settings.keyboard_snapshot(window,cx);
-    anyhow::ensure!(!p.playing&&!p.monitor_flight.monitor_requested&&!p.mic_requested&&!p.mic_permission_requested&&p.transport_flight.native_play.is_none(),"Settings keys escaped to song or hardware at {step}");
+    anyhow::ensure!(!p.playing&&!p.settings.read(cx).monitor_active_or_pending()&&!p.mic_requested&&!p.mic_permission_requested&&p.transport_flight.native_play.is_none(),"Settings keys escaped to song or hardware at {step}");
     anyhow::ensure!(!window.is_visible()&&!window.is_window_active(),"Settings keyboard test activated its window");
     if p.screen==Screen::Settings {
         anyhow::ensure!(state["focusInside"]==true,"Tab focus escaped Settings at {step}: {state}");
@@ -172,7 +172,7 @@ fn preferences_keyboard_state(view:&Entity<Player>,window:&mut Window,cx:&mut Ap
             }
         } else if !matches!(step,"fixture-disabled-focus-recovery"|"fixture-unmounted-focus-recovery")||!state["focusedControl"].is_null() {anyhow::bail!("Focused Settings control has no measured bounds at {step}: {state}");}
     }
-    Ok(serde_json::json!({"step":step,"fixtureOnlyTransition":matches!(step,"fixture-disabled-focus-recovery"|"fixture-unmounted-focus-recovery"),"keyboard":state,"preferences":p.mic_prefs.patch(),"playing":p.playing,"position":p.playhead.position(),"monitorRequested":p.monitor_flight.monitor_requested,"micRequested":p.mic_requested}))
+    Ok(serde_json::json!({"step":step,"fixtureOnlyTransition":matches!(step,"fixture-disabled-focus-recovery"|"fixture-unmounted-focus-recovery"),"keyboard":state,"preferences":p.mic_prefs.patch(),"playing":p.playing,"position":p.playhead.position(),"monitorRequested":p.settings.read(cx).monitor_active_or_pending(),"micRequested":p.mic_requested}))
 }
 fn run_preferences(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut App) {
     cx.spawn(async move|cx|{
@@ -185,43 +185,32 @@ fn run_preferences(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, 
             for (width,height) in [(1280.,800.),(1060.,640.)] {
                 handle.update(cx,|_,window,cx|{window.resize(size(px(width),px(height)));view.update(cx,|p,cx|{
                     p.screen=Screen::Settings;p.notice=None;
-                    p.settings.update(cx,|s,cx|{s.on_open(cx);s.set_inventory(Ok(preferences_inventory()),cx);cx.emit(settings::SettingsEvent::InputPrefs(microphone::Prefs{input:"singz:fake-duplex".into(),monitor_output:"singz:fake-duplex".into(),..Default::default()}));});
+                    p.settings.update(cx,|s,cx|{s.on_open(cx);s.set_inventory(Ok(preferences_inventory()),cx);cx.emit(settings::SettingsEvent::InputPrefs(microphone::Prefs{input:"singz:fake-duplex".into(),..Default::default()}));});
                 });})?;
                 cx.background_executor().timer(Duration::from_millis(60)).await;
                 macro_rules! choose { ($id:expr,$index:expr)=>{{
                     handle.update(cx,|_,window,cx|preferences_choose(&view,window,cx,$id,$index))??;
                     cx.background_executor().timer(Duration::from_millis(30)).await;
                 }}; }
-                let sequence=handle.update(cx,|_,_,cx|view.read(cx).mic_pref_seq)?;
-                choose!("settings-output-left",1);
-                handle.update(cx,|_,window,cx|->anyhow::Result<()>{
-                    let p=view.read(cx);let (prefs,_)=p.settings.read(cx).input_preferences_snapshot();
-                    anyhow::ensure!(prefs.outputs==[0,1]&&p.mic_pref_seq==sequence&&p.settings.read(cx).smoke_snapshot().4==Some("settings-output-left"),"Duplicate channel click changed preferences or closed menu");
-                    window.dispatch_event(PlatformInput::KeyDown(KeyDownEvent{keystroke:Keystroke::parse("escape").unwrap(),is_held:false,prefer_character_input:false}),cx);draw_preferences(window,cx);Ok(())
+                choose!("settings-channel",6);
+                handle.update(cx,|_,_,cx|->anyhow::Result<()>{
+                    anyhow::ensure!(view.read(cx).mic_prefs.channel==6,"Input channel choice did not apply");
+                    Ok(())
                 })??;
-                cx.background_executor().timer(Duration::from_millis(30)).await;
-                handle.update(cx,|_,_,cx|->anyhow::Result<()>{anyhow::ensure!(view.read(cx).settings.read(cx).smoke_snapshot().4.is_none(),"Escape did not dismiss duplicate channel popup");Ok(())})??;
-                choose!("settings-output-left",6);
-                choose!("settings-output-right",7);
-                choose!("settings-monitor-output",1);
-                handle.update(cx,|_,_,cx|->anyhow::Result<()>{anyhow::ensure!(view.read(cx).mic_prefs.outputs==[6,7],"Reselecting same device reset valid custom channels");Ok(())})??;
-                choose!("settings-monitor-output",2);
+                choose!("settings-input",2);
                 handle.update(cx,|_,window,cx|->anyhow::Result<()>{
-                    anyhow::ensure!(view.read(cx).mic_prefs.outputs==[0,1]&&view.read(cx).mic_prefs.monitor_output=="singz:fake-stereo","Changing to stereo retained out-of-range channels");
+                    anyhow::ensure!(view.read(cx).mic_prefs.channel==0&&view.read(cx).mic_prefs.input=="singz:fake-stereo","Changing to stereo retained out-of-range channels");
                     preferences_capture(&view,window,cx,&out,&format!("preferences-device-reset-{}",width as u32))?;Ok(())
                 })??;
                 let deadline=Instant::now()+Duration::from_secs(5);
-                loop {cx.background_executor().timer(Duration::from_millis(20)).await;let saved=std::fs::read(config.join("audio.json")).ok().and_then(|bytes|serde_json::from_slice::<serde_json::Value>(&bytes).ok());if saved.as_ref().is_some_and(|raw|raw["monitorOutputUid"]=="singz:fake-stereo"&&raw["monitorOutputChannels"]==serde_json::json!([0,1])){break;}anyhow::ensure!(Instant::now()<deadline,"Control change was not persisted");}
+                loop {cx.background_executor().timer(Duration::from_millis(20)).await;let saved=std::fs::read(config.join("audio.json")).ok().and_then(|bytes|serde_json::from_slice::<serde_json::Value>(&bytes).ok());if saved.as_ref().is_some_and(|raw|raw["inputUid"]=="singz:fake-stereo"&&raw["inputChannel"]==0){break;}anyhow::ensure!(Instant::now()<deadline,"Control change was not persisted");}
                 handle.update(cx,|_,window,cx|->anyhow::Result<()>{
-                    let settings=view.read(cx).settings.clone();let mut stale=view.read(cx).mic_prefs.clone();stale.input="singz:fake-stereo".into();stale.outputs=[6,7];stale.channel=0;stale.headphones=true;
+                    let settings=view.read(cx).settings.clone();
+                    let mut stale=view.read(cx).mic_prefs.clone();
+                    stale.channel=9;
                     settings.update(cx,|s,cx|{s.set_input_prefs(stale,cx);s.input_pref_error("Preferences could not be saved: isolated regression fixture".into(),cx);});
                     draw_preferences(window,cx);
-                    if cfg!(target_os="macos") {anyhow::ensure!(settings.read(cx).monitor_route().err().is_some_and(|e|e.contains("available playback channels")),"Unavailable saved channels allowed monitoring or failed for the wrong reason");}
-                    for id in ["settings-output-left","settings-output-right"] {anyhow::ensure!(settings.read(cx).field_label(id).as_deref()==Some("Saved channel · unavailable"),"{id} disguised unavailable saved channel");}
-                    let (mut stale,_)=settings.read(cx).input_preferences_snapshot();stale.channel=9;
-                    settings.update(cx,|s,cx|{s.set_input_prefs(stale,cx);s.input_pref_error("Preferences could not be saved: isolated regression fixture".into(),cx);});draw_preferences(window,cx);
                     anyhow::ensure!(settings.read(cx).field_label("settings-channel").as_deref()==Some("Saved channel · unavailable"),"Unavailable input channel label was clamped");
-                    if cfg!(target_os="macos") {anyhow::ensure!(settings.read(cx).monitor_route().err().is_some_and(|e|e.contains("microphone channel is unavailable")),"Unavailable input channel was not refused");}
                     let _=preferences_field(&view,window,cx,"settings-input-pref-error")?;
                     anyhow::ensure!(settings.read(cx).input_preferences_snapshot().1.is_some(),"Preference failure missing from state");
                     preferences_capture(&view,window,cx,&out,&format!("preferences-unavailable-error-{}",width as u32))?;
@@ -257,7 +246,7 @@ fn run_preferences(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, 
                         let revision=handle.update(cx,|_,window,cx|->anyhow::Result<u64>{draw_preferences(window,cx);let p=view.read(cx);let revision=p.settings.read(cx).inventory_revision();let bounds=p.header.read(cx).guides.get("settings").ok_or_else(||anyhow::anyhow!("Header Settings not measured"))?;click(window,cx,f32::from(bounds.center().x),f32::from(bounds.center().y));Ok(revision)})??;
                         let deadline=Instant::now()+Duration::from_secs(10);
                         loop {cx.background_executor().timer(Duration::from_millis(20)).await;if handle.update(cx,|_,_,cx|{let p=view.read(cx);p.screen==Screen::Settings&&p.settings.read(cx).inventory_revision()>revision})?{break;}anyhow::ensure!(Instant::now()<deadline,"Settings open inventory did not settle");}
-                        handle.update(cx,|_,_,cx|{let settings=view.read(cx).settings.clone();settings.update(cx,|s,cx|{s.set_inventory(Ok(preferences_inventory()),cx);cx.emit(settings::SettingsEvent::InputPrefs(microphone::Prefs{input:"singz:fake-duplex".into(),monitor_output:"singz:fake-duplex".into(),..Default::default()}));});})?;
+                        handle.update(cx,|_,_,cx|{let settings=view.read(cx).settings.clone();settings.update(cx,|s,cx|{s.set_inventory(Ok(preferences_inventory()),cx);cx.emit(settings::SettingsEvent::InputPrefs(microphone::Prefs{input:"singz:fake-duplex".into(),..Default::default()}));});})?;
                         cx.background_executor().timer(Duration::from_millis(30)).await;
                     }};}
                     open_settings!();
@@ -282,41 +271,27 @@ fn run_preferences(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, 
                     key!("tab");handle.update(cx,|_,window,cx|->anyhow::Result<()>{anyhow::ensure!(view.read(cx).settings.read(cx).focused_control(window,cx)==Some("settings-quick-start"),"Tab could not recover after channel picker unmounted");Ok(())})??;
                     key!("escape");handle.update(cx,|_,_,cx|->anyhow::Result<()>{anyhow::ensure!(view.read(cx).screen==Screen::Player,"Escape unavailable after unmounted-focus recovery");Ok(())})??;
                     open_settings!();
-                    tab!("settings-monitor-output");
+                    tab!("settings-input");
                     let (unexpected_browse,metadata)=handle.update(cx,|_,_,cx|->anyhow::Result<_>{let p=view.read(cx);anyhow::ensure!(!p.saving,"Initial project Save is still pending");Ok((p.release_unexpected_browse,std::fs::read(project.join("project.json"))?))})??;
                     for command in if cfg!(target_os="macos") {["cmd-o","cmd-f","cmd-s"]}else{["ctrl-o","ctrl-f","ctrl-s"]} {
                         key!(command);
                         handle.update(cx,|_,_,cx|->anyhow::Result<()>{let p=view.read(cx);anyhow::ensure!(p.screen==Screen::Settings&&p.release_unexpected_browse==unexpected_browse&&!p.saving&&!p.playing&&(p.playhead.position()-position).abs()<0.001,"Settings leaked {command} into app/song action");anyhow::ensure!(std::fs::read(project.join("project.json"))?==metadata,"Settings {command} changed project metadata");Ok(())})??;
                     }
                     key!("tab");
-                    handle.update(cx,|_,window,cx|->anyhow::Result<()>{anyhow::ensure!(view.read(cx).settings.read(cx).focused_control(window,cx)==Some("settings-output-left"),"Tab did not follow monitor output");Ok(())})??;
-                    key!("shift-tab");handle.update(cx,|_,window,cx|->anyhow::Result<()>{anyhow::ensure!(view.read(cx).settings.read(cx).focused_control(window,cx)==Some("settings-monitor-output"),"ShiftTab did not reverse focus");Ok(())})??;
+                    handle.update(cx,|_,window,cx|->anyhow::Result<()>{anyhow::ensure!(view.read(cx).settings.read(cx).focused_control(window,cx)==Some("settings-channel"),"Tab did not follow input");Ok(())})??;
+                    key!("shift-tab");handle.update(cx,|_,window,cx|->anyhow::Result<()>{anyhow::ensure!(view.read(cx).settings.read(cx).focused_control(window,cx)==Some("settings-input"),"ShiftTab did not reverse focus");Ok(())})??;
                     // Typeahead changes highlight only; Escape retains the route.
                     key!("space");key!("m");
                     handle.update(cx,|_,window,cx|->anyhow::Result<()>{let s=view.read(cx).settings.read(cx).keyboard_snapshot(window,cx);anyhow::ensure!(s["menuIndex"]==2,"Typeahead did not highlight stereo fixture: {s}");Ok(())})??;
-                    key!("escape");handle.update(cx,|_,_,cx|->anyhow::Result<()>{anyhow::ensure!(view.read(cx).screen==Screen::Settings&&view.read(cx).mic_prefs.monitor_output=="singz:fake-duplex","Escape committed or closed Settings");Ok(())})??;
+                    key!("escape");handle.update(cx,|_,_,cx|->anyhow::Result<()>{anyhow::ensure!(view.read(cx).screen==Screen::Settings&&view.read(cx).mic_prefs.input=="singz:fake-duplex","Escape committed or closed Settings");Ok(())})??;
                     tab!("settings-channel");key!("enter");key!("end");key!("space");
                     handle.update(cx,|_,_,cx|->anyhow::Result<()>{anyhow::ensure!(view.read(cx).mic_prefs.channel==7,"End/Space did not select last input channel");Ok(())})??;
                     key!("space");key!("home");key!("enter");
                     handle.update(cx,|_,_,cx|->anyhow::Result<()>{anyhow::ensure!(view.read(cx).mic_prefs.channel==0,"Home/Enter did not select first input channel");Ok(())})??;
-                    tab!("settings-output-left");key!("enter");key!("down");
-                    handle.update(cx,|_,window,cx|->anyhow::Result<()>{let s=view.read(cx).settings.read(cx).keyboard_snapshot(window,cx);anyhow::ensure!(s["menuIndex"]==2,"Arrow navigation did not skip duplicate right channel: {s}");Ok(())})??;
-                    key!("up");handle.update(cx,|_,window,cx|->anyhow::Result<()>{anyhow::ensure!(view.read(cx).settings.read(cx).keyboard_snapshot(window,cx)["menuIndex"]==0,"Up did not skip duplicate channel in reverse");Ok(())})??;key!("down");
-                    key!("enter");handle.update(cx,|_,_,cx|->anyhow::Result<()>{anyhow::ensure!(view.read(cx).mic_prefs.outputs==[2,1],"Select commit lost highlighted channel");Ok(())})??;
-                    key!("enter");key!("home");key!("enter");
-                    tab!("settings-monitor-gain");key!("end");
-                    handle.update(cx,|_,window,cx|{for _ in 0..4 {preferences_key(window,cx,"left");}})?;
-                    cx.background_executor().timer(Duration::from_millis(30)).await;
-                    handle.update(cx,|_,_,cx|->anyhow::Result<()>{anyhow::ensure!(view.read(cx).mic_prefs.gain==-4.,"Gain key burst lost increments: {}",view.read(cx).mic_prefs.gain);Ok(())})??;
-                    key!("home");handle.update(cx,|_,_,cx|->anyhow::Result<()>{anyhow::ensure!(view.read(cx).mic_prefs.gain==-60.,"Gain Home failed");Ok(())})??;
-                    key!("end");handle.update(cx,|_,_,cx|->anyhow::Result<()>{anyhow::ensure!(view.read(cx).mic_prefs.gain==0.,"Gain End failed");Ok(())})??;
-                    tab!("settings-headphones");key!("space");
-                    handle.update(cx,|_,_,cx|->anyhow::Result<()>{anyhow::ensure!(view.read(cx).mic_prefs.headphones,"Space did not check headphones");Ok(())})??;
-                    key!("enter");handle.update(cx,|_,_,cx|->anyhow::Result<()>{anyhow::ensure!(!view.read(cx).mic_prefs.headphones,"Enter did not uncheck headphones");Ok(())})??;
-                    handle.update(cx,|_,window,cx|->anyhow::Result<()>{let state=view.read(cx).settings.read(cx).keyboard_snapshot(window,cx);anyhow::ensure!(!state["focusOrder"].as_array().unwrap().iter().any(|id|id=="settings-monitor-start"),"Disabled monitor Start remained in Tab order");preferences_capture(&view,window,cx,&out,&format!("keyboard-focused-{}",width as u32))})??;
+                    handle.update(cx,|_,window,cx|->anyhow::Result<()>{let state=view.read(cx).settings.read(cx).keyboard_snapshot(window,cx);anyhow::ensure!(!state["focusOrder"].as_array().unwrap().iter().any(|id|id=="settings-voice-monitor"),"Disabled Speaker remained in Tab order");preferences_capture(&view,window,cx,&out,&format!("keyboard-focused-{}",width as u32))})??;
                     // Persist actual keyboard changes before exercising modal actions.
                     let deadline=Instant::now()+Duration::from_secs(5);
-                    loop {cx.background_executor().timer(Duration::from_millis(20)).await;let saved=std::fs::read(config.join("audio.json")).ok().and_then(|b|serde_json::from_slice::<serde_json::Value>(&b).ok());if saved.as_ref().is_some_and(|v|v["inputChannel"]==0&&v["monitorOutputChannels"]==serde_json::json!([0,1])&&v["monitorGainDb"].as_f64()==Some(0.)){break;}anyhow::ensure!(Instant::now()<deadline,"Keyboard preferences were not persisted");}
+                    loop {cx.background_executor().timer(Duration::from_millis(20)).await;let saved=std::fs::read(config.join("audio.json")).ok().and_then(|b|serde_json::from_slice::<serde_json::Value>(&b).ok());if saved.as_ref().is_some_and(|v|v["inputChannel"]==0){break;}anyhow::ensure!(Instant::now()<deadline,"Keyboard preferences were not persisted");}
                     tab!("settings-close");key!("space");
                     handle.update(cx,|_,_,cx|->anyhow::Result<()>{let p=view.read(cx);anyhow::ensure!(p.screen==Screen::Player&&!p.playing&&(p.playhead.position()-position).abs()<0.001,"Close keys leaked into song or did not return to Player");Ok(())})??;
                     open_settings!();tab!("settings-quick-start");key!("enter");
@@ -325,10 +300,10 @@ fn run_preferences(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, 
                     handle.update(cx,|_,_,cx|->anyhow::Result<()>{anyhow::ensure!(!view.read(cx).quick_start.read(cx).is_open()&&view.read(cx).screen==Screen::Player,"Quick start Escape did not return to Player");Ok(())})??;
                     std::fs::write(out.join(format!("keyboard-{}.steps.json",width as u32)),serde_json::to_vec_pretty(&steps)?)?;
                 }
-                std::fs::write(out.join("keyboard-result.json"),serde_json::to_vec_pretty(&serde_json::json!({"tabAndShiftTab":true,"selectCommitAndCancel":true,"disabledDuplicateSkipped":true,"typeahead":true,"gainBurstAndLimits":true,"checkbox":true,"close":true,"quickStart":true,"songKeysContained":true,"appCommandsContained":true,"disabledFocusRecovery":true,"unmountedFocusRecovery":true,"focusedControlsVisible":true,"sizes":[[1280,800],[1060,640]],"hardwareActivated":false}))?)?;
+                std::fs::write(out.join("keyboard-result.json"),serde_json::to_vec_pretty(&serde_json::json!({"tabAndShiftTab":true,"selectCommitAndCancel":true,"typeahead":true,"close":true,"quickStart":true,"songKeysContained":true,"appCommandsContained":true,"disabledFocusRecovery":true,"unmountedFocusRecovery":true,"focusedControlsVisible":true,"sizes":[[1280,800],[1060,640]],"hardwareActivated":false}))?)?;
             }
-            std::fs::write(out.join("result.json"),serde_json::to_vec_pretty(&serde_json::json!({"duplicateRejectedByPointer":true,"escapeDismissesPopup":true,"sameDevicePreservesChannels":true,"changedDeviceResetsChannels":true,"persistedReadback":true,"unavailableSavedChannelsRefused":true,"preferenceFailureVisibleAndClearable":true,"sizes":[[1280,800],[1060,640]],"hardwareCapture":false,"hidden":true,"visualParity":"not measured"}))?)?;Ok(())
+            std::fs::write(out.join("result.json"),serde_json::to_vec_pretty(&serde_json::json!({"changedDeviceResetsChannels":true,"persistedReadback":true,"unavailableSavedChannelsRefused":true,"preferenceFailureVisibleAndClearable":true,"sizes":[[1280,800],[1060,640]],"hardwareCapture":false,"hidden":true,"visualParity":"not measured"}))?)?;Ok(())
         }.await;
-        match result {Ok(())=>{eprintln!("SETTINGS_PREFERENCES passed");let _=cx.update(|cx|cx.quit());},Err(error)=>{let _=handle.update(cx,|_,window,cx|{draw_preferences(window,cx);if let Ok(image)=window.render_to_image(){let _=image.save(out.join("preferences-failure.png"));}let p=view.read(cx);let settings=p.settings.read(cx);let (inventory,uid,busy,route_error)=settings.native_snapshot();let (prefs,pref_error)=settings.input_preferences_snapshot();let state=serde_json::json!({"error":format!("{error:#}"),"viewport":[f32::from(window.viewport_size().width),f32::from(window.viewport_size().height)],"inventoryRevision":settings.inventory_revision(),"inventory":inventory.map(|i|serde_json::json!({"defaultInput":i.default_input,"defaultOutput":i.default_output,"devices":i.devices.iter().map(|d|serde_json::json!({"uid":d.uid,"label":d.label,"inputs":d.inputs,"outputs":d.outputs})).collect::<Vec<_>>()})),"preferences":prefs.patch(),"hostPreferences":p.mic_prefs.patch(),"preferenceError":pref_error,"outputUid":uid,"routeBusy":busy,"routeError":route_error,"openField":settings.smoke_snapshot().4,"labels":{"input":settings.field_label("settings-channel"),"left":settings.field_label("settings-output-left"),"right":settings.field_label("settings-output-right")}});if let Ok(bytes)=serde_json::to_vec_pretty(&state){let _=std::fs::write(out.join("preferences-failure.state.json"),bytes);}});eprintln!("SETTINGS_PREFERENCES failed: {error:#}");let _=view.update(cx,|p,_|{p.microphone.take();p.backend.take();});std::process::exit(1);}}
+        match result {Ok(())=>{eprintln!("SETTINGS_PREFERENCES passed");let _=cx.update(|cx|cx.quit());},Err(error)=>{let _=handle.update(cx,|_,window,cx|{draw_preferences(window,cx);if let Ok(image)=window.render_to_image(){let _=image.save(out.join("preferences-failure.png"));}let p=view.read(cx);let settings=p.settings.read(cx);let (inventory,uid,busy,route_error)=settings.native_snapshot();let (prefs,pref_error)=settings.input_preferences_snapshot();let state=serde_json::json!({"error":format!("{error:#}"),"viewport":[f32::from(window.viewport_size().width),f32::from(window.viewport_size().height)],"inventoryRevision":settings.inventory_revision(),"inventory":inventory.map(|i|serde_json::json!({"defaultInput":i.default_input,"defaultOutput":i.default_output,"devices":i.devices.iter().map(|d|serde_json::json!({"uid":d.uid,"label":d.label,"inputs":d.inputs,"outputs":d.outputs})).collect::<Vec<_>>()})),"preferences":prefs.patch(),"hostPreferences":p.mic_prefs.patch(),"preferenceError":pref_error,"outputUid":uid,"routeBusy":busy,"routeError":route_error,"openField":settings.smoke_snapshot().4,"labels":{"input":settings.field_label("settings-channel")}});if let Ok(bytes)=serde_json::to_vec_pretty(&state){let _=std::fs::write(out.join("preferences-failure.state.json"),bytes);}});eprintln!("SETTINGS_PREFERENCES failed: {error:#}");let _=view.update(cx,|p,_|{p.microphone.take();p.backend.take();});std::process::exit(1);}}
     }).detach();
 }

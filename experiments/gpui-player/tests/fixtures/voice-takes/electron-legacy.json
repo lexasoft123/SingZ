@@ -1,0 +1,37 @@
+{
+  "version": 1,
+  "takeId": "electron-legacy",
+  "songId": "song-fixture",
+  "songTitle": "夜に駆ける 🎵",
+  "songArtist": "Певица",
+  "createdAt": "2026-12-17T00:00:00.000Z",
+  "startPositionSec": 12,
+  "durationSec": 1,
+  "sampleRate": 48000,
+  "channels": 1,
+  "inputLatencyFrames": 128,
+  "outputLatencyFrames": 256,
+  "graphLatencyFrames": 64,
+  "latencySource": "reported",
+  "input": {
+    "deviceName": "Микрофон 日本語",
+    "channelIndex": 0
+  },
+  "settings": [
+    {
+      "atSec": 0,
+      "tempo": 1,
+      "transposeSemitones": -2
+    }
+  ],
+  "matchPercent": 97.5,
+  "monitoring": true,
+  "status": "complete",
+  "name": "Вокал 🎤",
+  "audio": {
+    "fileName": "electron-legacy.wav",
+    "format": "wav-pcm16",
+    "byteSize": 96044,
+    "checksum": null
+  }
+}

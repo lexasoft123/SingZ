@@ -60,6 +60,11 @@ pub(super) fn capture(
     } else {
         Owner::Song
     };
+    if owner == Owner::Song && p.take_keyboard(event, w, cx) {
+        w.prevent_default();
+        cx.stop_propagation();
+        return;
+    }
     let Some(action) = shortcut(&event.keystroke.key, owner) else {
         return;
     };

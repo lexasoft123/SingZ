@@ -25,9 +25,9 @@ fn settings_focus(view:&Entity<Player>,window:&mut Window,cx:&mut App,id:&str)->
     }
     anyhow::bail!("Playback graph actual Tab did not reach Settings {id}: {}",view.read(cx).settings.read(cx).keyboard_snapshot(window,cx))
 }
-fn quiet(p:&Player,window:&Window)->anyhow::Result<()> {
+fn quiet(p:&Player,window:&Window,cx:&App)->anyhow::Result<()> {
     anyhow::ensure!(!window.is_visible()&&!window.is_window_active(),"Playback graph test activated its window");
-    anyhow::ensure!(!p.monitor_flight.monitor_requested&&!p.mic_requested&&!p.mic_permission_requested,"Playback graph test requested microphone or monitoring");
+    anyhow::ensure!(!p.settings.read(cx).monitor_active_or_pending()&&!p.mic_requested&&!p.mic_permission_requested,"Playback graph test requested microphone or monitoring");
     anyhow::ensure!(p.notice.is_none(),"Playback graph notice: {:?}",p.notice);
     Ok(())
 }
@@ -38,7 +38,7 @@ fn native_graph(p:&Player)->anyhow::Result<serde_json::Value> {
 }
 fn capture(view:&Entity<Player>,window:&mut Window,cx:&mut App,out:&Path,name:&str,playback:bool)->anyhow::Result<serde_json::Value> {
     ui_training_run::draw(window,cx);
-    let p=view.read(cx);quiet(p,window)?;
+    let p=view.read(cx);quiet(p,window,cx)?;
     anyhow::ensure!(p.screen==Screen::Settings,"Graph capture left Settings");
     let graph=p.settings.read(cx).graph_ui_state();
     let native=if playback {Some(native_graph(p)?)} else {None};
@@ -52,7 +52,11 @@ fn capture(view:&Entity<Player>,window:&mut Window,cx:&mut App,out:&Path,name:&s
         anyhow::ensure!(graph["renderedNodes"].as_array().is_some_and(|n|n.len()==status.graph_nodes as usize)
             &&graph["renderedConnections"].as_array().is_some_and(|n|n.len()==status.graph_connections as usize),
             "Settings omitted supplied native modules or connections: {graph}");
-    } else {anyhow::ensure!(graph["mode"]=="monitor","Unloaded native playback did not show monitor graph: {graph}");}
+    } else {
+        anyhow::ensure!(graph["mode"]=="monitor" && graph["available"]==false && graph["graph"].is_null()
+            && p.settings.read(cx).field_bounds("settings-voice-monitor").is_some(),
+            "Unloaded Settings lost monitoring controls or showed a playback graph: {graph}");
+    }
     let viewport=window.viewport_size();let image=window.render_to_image()?;
     image.save(out.join(format!("{name}.png")))?;
     let status=p.last_playback_status.as_ref();
@@ -60,7 +64,7 @@ fn capture(view:&Entity<Player>,window:&mut Window,cx:&mut App,out:&Path,name:&s
         "hidden":true,"active":false,"playing":p.playing,"epoch":p.native_epoch,"graph":graph,"nativeGraph":native,
         "nativeGeneration":status.map(|s|s.graph_generation.to_string()),"explicitGraph":status.map(|s|s.explicit_graph),
         "rate":status.map(|s|s.rate),"transpose":status.map(|s|s.transpose),"state":status.map(|s|s.state),"transportState":status.map(|s|s.transport_state),
-        "monitorRequested":p.monitor_flight.monitor_requested,"micRequested":p.mic_requested,"liveFps":"unmeasured","productionParity":"unqualified"});
+        "monitorRequested":p.settings.read(cx).monitor_active_or_pending(),"micRequested":p.mic_requested,"liveFps":"unmeasured","productionParity":"unqualified"});
     std::fs::write(out.join(format!("{name}.state.json")),serde_json::to_vec_pretty(&state)?)?;
     Ok(state)
 }
@@ -95,6 +99,44 @@ fn read_final_connection(view:&Entity<Player>,window:&mut Window,cx:&mut App)->a
     anyhow::bail!("Graph-focused PageDown could not expose final connection: {}",view.read(cx).settings.read(cx).graph_ui_state())
 }
 
+fn check_graph_wheel(view: &Entity<Player>, window: &mut Window, cx: &mut App) -> anyhow::Result<()> {
+    let read = |cx: &App| view.read(cx).settings.read(cx).graph_ui_state();
+    let wheel = |window: &mut Window, cx: &mut App, delta: f32| -> anyhow::Result<()> {
+        let state = read(cx);
+        let number = |key: &str, index: usize| {
+            state[key][index].as_f64().map(|value| value as f32)
+                .ok_or_else(|| anyhow::anyhow!("Missing measured {key}"))
+        };
+        let x = number("fullViewportBounds", 0)? + number("fullViewportBounds", 2)? / 2.;
+        let graph_top = number("fullViewportBounds", 1)?;
+        let modal_top = number("settingsModalViewportBounds", 1)?;
+        let top = graph_top.max(modal_top);
+        let bottom = (graph_top + number("fullViewportBounds", 3)?)
+            .min(modal_top + number("settingsModalViewportBounds", 3)?);
+        anyhow::ensure!(bottom > top + 8., "Graph wheel target is outside Settings: {state}");
+        window.dispatch_event(PlatformInput::Scroll(ScrollEvent {
+            position: point(px(x), px((top + bottom) / 2.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(delta))),
+            ..Default::default()
+        }), cx);
+        ui_training_run::draw(window, cx);
+        Ok(())
+    };
+    let before = read(cx);
+    let start = before["verticalScrollOffset"][1].as_f64().unwrap();
+    let delta = if start < -64. { 48. } else { -48. };
+    wheel(window, cx, delta)?;
+    let moved = read(cx);
+    let offset = moved["verticalScrollOffset"][1].as_f64().unwrap();
+    anyhow::ensure!((offset - start).abs() > 10. && moved["graphScrollOffset"] == before["graphScrollOffset"],
+        "Vertical wheel over the graph did not scroll the Settings modal");
+    wheel(window, cx, (start - offset) as f32)?;
+    let restored = read(cx);
+    anyhow::ensure!((restored["verticalScrollOffset"][1].as_f64().unwrap() - start).abs() < 1.,
+        "Reverse wheel did not restore the Settings offset");
+    Ok(())
+}
+
 pub fn run(handle:AnyWindowHandle,view:Entity<Player>,out:PathBuf,cx:&mut App) {
     cx.spawn(async move|cx| {
         let result:anyhow::Result<()>=async {
@@ -106,7 +148,7 @@ pub fn run(handle:AnyWindowHandle,view:Entity<Player>,out:PathBuf,cx:&mut App) {
             macro_rules! wait {($label:expr,$predicate:expr)=>{{
                 let deadline=Instant::now()+Duration::from_secs(25);
                 loop {cx.background_executor().timer(Duration::from_millis(25)).await;
-                    if handle.update(cx,|_,window,cx|->anyhow::Result<bool>{let p=view.read(cx);quiet(p,window)?;Ok(($predicate)(p,cx))})?? {break;}
+                    if handle.update(cx,|_,window,cx|->anyhow::Result<bool>{let p=view.read(cx);quiet(p,window,cx)?;Ok(($predicate)(p,cx))})?? {break;}
                     anyhow::ensure!(Instant::now()<deadline,"Playback graph timed out: {}",$label);
                 }
             }};}
@@ -119,7 +161,7 @@ pub fn run(handle:AnyWindowHandle,view:Entity<Player>,out:PathBuf,cx:&mut App) {
                 }
             }};}
             // Start without an audio project. The ordinary Settings path must
-            // retain the monitor diagram without claiming a playback snapshot.
+            // retain the common monitor controls without claiming a playback snapshot.
             for (width,height) in [(1280.,800.),(1060.,640.)] {
                 resize!(width,height);
                 if handle.update(cx,|_,_,cx|view.read(cx).screen!=Screen::Settings)? {
@@ -139,7 +181,9 @@ pub fn run(handle:AnyWindowHandle,view:Entity<Player>,out:PathBuf,cx:&mut App) {
                     resize!(width,height);
                     handle.update(cx,|_,window,cx|header(&view,window,cx,"header-settings"))??;
                     wait!("playback Settings",|p:&Player,cx:&App|p.screen==Screen::Settings&&p.settings.read(cx).graph_ui_state()["available"]==true);
-                    handle.update(cx,|_,window,cx|{settings_focus(&view,window,cx,"settings-playback-graph")?;key(window,cx,"home");capture(&view,window,cx,&out,&format!("graph-{kind}-paused-{}",width as u32),true)})??;
+                    handle.update(cx,|_,window,cx|{settings_focus(&view,window,cx,"settings-playback-graph")?;key(window,cx,"home");ui_training_run::draw(window,cx);
+                        if kind=="custom" && index==1 { check_graph_wheel(&view,window,cx)?; }
+                        capture(&view,window,cx,&out,&format!("graph-{kind}-paused-{}",width as u32),true)})??;
                     handle.update(cx,|_,_,cx|view.update(cx,|p,cx|p.native_transport(transport::TransportEvent::Play,cx)))?;
                     wait!("native playback",|p:&Player,_:&App|p.playing&&p.last_playback_status.as_ref().is_some_and(|s|s.playing&&s.position>0.05));
                     let previous=handle.update(cx,|_,window,cx|->anyhow::Result<u64>{capture(&view,window,cx,&out,&format!("graph-{kind}-running-{}",width as u32),true)?;Ok(view.read(cx).last_playback_status.as_ref().unwrap().graph_generation)})??;

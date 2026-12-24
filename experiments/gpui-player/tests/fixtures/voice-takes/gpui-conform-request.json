@@ -1,0 +1,32 @@
+{
+  "anchors": [
+    {
+      "takeFrame": 0,
+      "projectFrame": 576000
+    },
+    {
+      "takeFrame": 48000,
+      "projectFrame": 624000
+    }
+  ],
+  "settings": [
+    {
+      "takeFrame": 0,
+      "transposeSemitones": -2
+    }
+  ],
+  "effects": [
+    {
+      "id": "pitch-follow",
+      "enabled": false,
+      "params": {
+        "manualOffsetSemitones": 2,
+        "preserveFormants": true
+      }
+    }
+  ],
+  "outputRate": 48000,
+  "songDurationProjectFrames": 960000,
+  "startPositionSec": 12,
+  "userOffsetSec": 0
+}

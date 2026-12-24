@@ -33,6 +33,10 @@ pub struct Preferences {
     pub chord_degrees: Vec<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scale_presentation: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub melody_length: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub melody_level: Option<domain::MelodyLevel>,
 }
 impl Default for Preferences {
     fn default() -> Self {
@@ -52,6 +56,8 @@ impl Default for Preferences {
             interval_sizes: (2..=8).collect(),
             chord_degrees: (1..=7).collect(),
             scale_presentation: None,
+            melody_length: None,
+            melody_level: None,
         }
     }
 }
@@ -77,7 +83,10 @@ impl Preferences {
             ) && self
                 .scale_presentation
                 .as_ref()
-                .is_none_or(|s| matches!(s.as_str(), "guided" | "phrase")),
+                .is_none_or(|s| matches!(s.as_str(), "guided" | "phrase"))
+                && self
+                    .melody_length
+                    .is_none_or(|length| domain::MELODY_LENGTHS.contains(&length)),
             "Invalid training presentation"
         );
         for (values, lo, hi) in [(&self.interval_sizes, 2, 8), (&self.chord_degrees, 1, 7)] {
@@ -178,6 +187,7 @@ pub fn name(kind: domain::Kind) -> &'static str {
         domain::Kind::Chord => "chord-tone",
         domain::Kind::Arpeggio => "arpeggio",
         domain::Kind::Scale => "scale",
+        domain::Kind::Melody => "melody",
         domain::Kind::Mixed => "mixed",
     }
 }
@@ -305,6 +315,9 @@ impl Completion {
                 .add(landed);
             let mut degrees: BTreeMap<u8, Vec<Option<bool>>> = BTreeMap::new();
             for (index, target) in prompt.targets.iter().enumerate() {
+                if target.alteration.is_some() {
+                    continue;
+                }
                 let value = if let session::Response::Vocal(targets) = &result.response {
                     targets
                         .iter()
@@ -403,6 +416,7 @@ impl Completion {
                     "chord-tone",
                     "arpeggio",
                     "scale",
+                    "melody",
                 ],
             ),
             (&a.by_scale_degree, vec!["1", "2", "3", "4", "5", "6", "7"]),
@@ -475,7 +489,8 @@ impl Completion {
             + count("chord-tone")
             + count("interval") * 2
             + count("arpeggio") * 3
-            + count("scale") * 8;
+            + count("scale") * 8
+            + count("melody") * 7;
         ensure!(
             a.centered_cents_count <= limit
                 && a.centered_cents_sum.is_finite()
@@ -516,9 +531,11 @@ impl Completion {
             + count("chord-tone")
             + count("arpeggio") * 3
             + count("interval")
-            + count("scale") * 7;
+            + count("scale") * 7
+            + count("melody");
         ensure!(
-            (minimum..=minimum + count("interval")).contains(&a.scale_degree_occurrences),
+            (minimum..=minimum + count("interval") + count("melody") * 6)
+                .contains(&a.scale_degree_occurrences),
             "Invalid degree occurrence count"
         );
         Ok(())

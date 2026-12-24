@@ -12,6 +12,7 @@ from pathlib import Path
 import platform
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -20,7 +21,18 @@ import wave
 parser = argparse.ArgumentParser()
 parser.add_argument('app', type=Path)
 parser.add_argument('out', type=Path)
+parser.add_argument('--voice-takes-helper', type=Path, help='Run the 15-locale Voice takes fit leg with a fake host.')
+parser.add_argument('--record-tour', action='store_true', help='Run the 15-locale Record tour fit leg with a fake host.')
 args = parser.parse_args()
+if args.record_tour:
+    subprocess.run([sys.executable, str(Path(__file__).with_name('test_native_quick_start.py')),
+                    str(args.app), str(args.out), '--record-locales'], check=True, timeout=120)
+    raise SystemExit(0)
+if args.voice_takes_helper:
+    subprocess.run([sys.executable, str(Path(__file__).with_name('test_native_voice_takes_ui.py')),
+                    str(args.app), str(args.voice_takes_helper), str(args.out), '--locales-only'],
+                   check=True, timeout=110)
+    raise SystemExit(0)
 app, out = args.app.resolve(), args.out.resolve()
 out.mkdir(parents=True, exist_ok=True)
 sha = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
@@ -164,14 +176,24 @@ with tempfile.TemporaryDirectory(prefix='singz-locale-ui-') as temporary:
             'melody': {'detVersion': 4, 'hopSec': .01, 'f0': ' '.join(['2400']*12000)},
             'metronome': {'click': False, 'countInBars': 0, 'volume': .3, 'accent': True, 'grid': False}}}
     (project/'project.json').write_text(json.dumps(original))
+    for index in range(6):
+        card = project.parent / f'Search fixture {index}'
+        card.mkdir()
+        (card/'project.json').write_text(json.dumps({'version': 2, 'settings': {'nativeEmptyTracks': True, 'custom': []}}))
     (project/'foreign.txt').write_text('Locale selection must never rewrite project files.')
     initial = inventory(project)
+    assert set(initial) == {'project.json', 'foreign.txt', 'stems/vocals.wav', 'stems/bass.wav'}
+    assert len(list(project.parent.iterdir())) == 7
+    for stem in ('vocals', 'bass'):
+        with wave.open(str(project/'stems'/f'{stem}.wav'), 'rb') as fixture:
+            assert fixture.getframerate() == 16000 and fixture.getnframes() == 120 * 16000
     preferences = root/'prefs'
     preferences.mkdir()
+    (root/'home').mkdir()
     (preferences/'language.json').write_text(json.dumps({'version': 1, 'language': 'en', 'foreign': {'preserve': 23}}))
     environment = {key: value for key, value in os.environ.items()
         if not key.startswith('SINGZ_GPUI_') and key not in ('SINGZ_LANG', 'SINGZ_PACK_DIR', 'SINGZ_MODELS_DIR', 'SINGZ_DEMUCS')}
-    environment.update(SINGZ_MUTE='1', SINGZ_NO_SYNC='1', SINGZ_NO_SYSTEM_ENGINES='1',
+    environment.update(HOME=str(root/'home'), SINGZ_MUTE='1', SINGZ_NO_SYNC='1', SINGZ_NO_SYSTEM_ENGINES='1',
         SINGZ_GPUI_BACKGROUND='1', SINGZ_GPUI_TEST_NO_CAPTURE='1',
         SINGZ_GPUI_CONFIG_DIR=str(preferences), SINGZ_GPUI_PROJECTS_ROOT=str(root/'library'),
         SINGZ_GPUI_TEST_PROJECT=str(project), SINGZ_PACK_DIR=str(root/'missing-pack'), SINGZ_MODELS_DIR=str(root/'missing-models'),
@@ -243,6 +265,34 @@ with tempfile.TemporaryDirectory(prefix='singz-locale-ui-') as temporary:
                         assert row['actual'] >= row['needed'] - 0.5, f'Header pill narrower than its label at {narrow[0]}: {name} {row}'
                     if route == 'title':
                         assert data['titleEditor'] is not None and data['titleEditor'] >= 96, f'Title editor too small at {narrow[0]}: {name} {data["titleEditor"]}'
+                    if route == 'settings':
+                        # The monitor and buffer lines, in their longest states, fit the page in every locale.
+                        for state in ('on', 'reason'):
+                            fit = json.loads((out/stage/f'{prefix}-voice-{state}-{language}.json').read_text())
+                            left, top, right, bottom = fit['viewport']
+                            rows = {row['id']: row for row in fit['rows']}
+                            expected = {'on': {'settings-voice-monitor', 'settings-voice-gain', 'settings-voice-latency', 'settings-voice-warning-0', 'settings-voice-warning-1',
+                                               'settings-voice-warning-2', 'settings-voice-high-gain', 'settings-voice-hint', 'settings-buffer-pending', 'settings-buffer-output', 'settings-buffer-failed'},
+                                        'reason': {'settings-voice-monitor', 'settings-voice-gain', 'settings-voice-reason', 'settings-buffer-unsupported'}}[state]
+                            assert expected <= set(rows) and 'settings-buffer-size' in rows and 'settings-buffer-hint' in rows, (name, state, 'a line was not drawn', sorted(expected - set(rows)))
+                            if state == 'reason':
+                                assert not {'settings-voice-latency', 'settings-voice-hint', 'settings-voice-high-gain'} & set(rows), (name, 'stale line from the previous state')
+                            for row in rows.values():
+                                assert row['left'] >= left - 0.5 and row['right'] <= right + 0.5, f'Voice line leaves the page at {narrow[0]}: {name} {state} {row} {fit["viewport"]}'
+                                assert row['width'] > 0 and row['height'] > 0, (name, state, row)
+                                if row['id'].startswith(('settings-voice-warning', 'settings-voice-reason', 'settings-voice-high-gain', 'settings-voice-hint', 'settings-buffer-')) and row['id'] != 'settings-buffer-size':
+                                    assert row['height'] <= 16 * 7, f'Voice line wraps past seven lines at {narrow[0]}: {name} {state} {row}'
+                            label, slider, value = rows['settings-voice-gain-label'], rows['settings-voice-gain'], rows['settings-voice-gain-value']
+                            assert label['right'] <= slider['left'] + 0.5 and slider['right'] <= value['left'] + 0.5, f'Level row overlaps at {narrow[0]}: {name} {label} {slider} {value}'
+                            assert slider['width'] >= 100 - 0.5, f'Level slider squeezed to {slider["width"]} at {narrow[0]}: {name}'
+                            if state == 'on':
+                                pill, badge = rows['settings-voice-monitor'], rows['settings-voice-latency']
+                                assert badge['left'] >= pill['right'] - 0.5 or badge['top'] >= pill['bottom'] - 0.5, f'Delay pill overlaps the Speaker at {narrow[0]}: {name} {pill} {badge}'
+                    if route == 'library' and language in ('fil', 'ms'):
+                        browse, downloads = data['libraryActions']
+                        assert browse and downloads, (name, browse, downloads)
+                        assert abs(browse[1] - downloads[1]) <= 0.5, (name, 'Library actions wrapped', browse, downloads)
+                        assert 0 <= browse[0] < browse[2] <= downloads[0] < downloads[2] <= narrow[0], (name, browse, downloads)
                     # Nothing is pushed out of the window or onto its neighbour.
                     placed = sorted(pills, key=lambda row: row['left'])
                     assert placed[-1]['right'] <= narrow[0] + 0.5, f'Header pill leaves the window at {narrow[0]}: {name} {placed[-1]}'

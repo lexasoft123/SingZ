@@ -5,7 +5,7 @@
 //! changes on a timer or per frame, and an announcement never schedules a frame:
 //! a live region only carries text that the state change already draws.
 use crate::{Player, Screen};
-use gpui_kit::accesskit::{Live, Role};
+use gpui_kit::accesskit::{Live, Node, Role};
 use gpui_kit::*;
 use std::cell::RefCell;
 
@@ -92,14 +92,37 @@ impl DialogSurface for Stateful<Div> {
 /// `assertive` interrupts speech (notices, errors); otherwise the text waits its
 /// turn (toasts, job and sync state). The node is one pixel and invisible: it is
 /// in the accessibility tree only, so no pixel on screen changes.
-pub fn live_region(id: &'static str, text: Option<SharedString>, assertive: bool) -> Stateful<Div> {
-    let live = if assertive { Live::Assertive } else { Live::Polite };
-    let region = div().id(id).absolute().size(px(1.)).role(if assertive { Role::Alert } else { Role::Status })
-        .accessibility_id(id)
-        .a11y_synthetic_children(move |b| b.parent_node().set_live(live));
-    match text {
-        Some(text) => region.aria_label(text.clone()).aria_value(text),
-        None => region,
+pub fn live_region(id: &'static str, text: Option<SharedString>, assertive: bool) -> LiveRegion {
+    LiveRegion { id, text, assertive }
+}
+
+pub struct LiveRegion {
+    id: &'static str,
+    text: Option<SharedString>,
+    assertive: bool,
+}
+
+impl LiveRegion {
+    fn role(&self) -> Role {
+        if self.assertive { Role::Alert } else { Role::Status }
+    }
+
+    fn write_node(&self, node: &mut Node) {
+        node.set_live(if self.assertive { Live::Assertive } else { Live::Polite });
+        if let Some(text) = self.text.as_deref() {
+            node.set_label(text);
+            node.set_value(text);
+        }
+    }
+}
+
+impl IntoElement for LiveRegion {
+    type Element = Stateful<Div>;
+
+    fn into_element(self) -> Self::Element {
+        div().id(self.id).absolute().size(px(1.)).role(self.role())
+            .accessibility_id(self.id)
+            .a11y_synthetic_children(move |builder| self.write_node(builder.parent_node()))
     }
 }
 
@@ -212,7 +235,8 @@ fn latest_status() -> Option<SharedString> {
 
 impl Player {
     /// The text and live regions that exist only for assistive technology: the
-    /// screen's heading, the notice (assertive), the toast and status (polite).
+    /// screen's heading, the notice, the toast and status. Errors interrupt
+    /// speech. Informational messages wait their turn.
     pub(crate) fn a11y_semantics(&self, cx: &App) -> impl IntoElement {
         use crate::i18n::t;
         let heading = match self.screen {
@@ -229,7 +253,12 @@ impl Player {
             .absolute()
             .size(px(1.))
             .child(self::heading("route-heading", heading, 1))
-            .child(live_region("live-notice", self.notice.as_ref().map(|n| n.clone().into()), true))
+            .child(live_region(
+                "live-notice",
+                self.notice.as_ref().map(|notice| notice.to_string().into()),
+                self.notice.as_ref().is_some_and(crate::Notice::is_error),
+            ))
+            .children(self.playback_failure_reason().map(|reason| live_region("live-playback-failure", Some(reason.into()), true)))
             .child(live_region("live-toast", toast.text.map(|text| announcement_text(&text, toast.sequence)), false))
             .child(live_region("live-status", latest_status(), false))
     }
@@ -259,5 +288,52 @@ mod tests {
     fn repeated_announcements_differ_on_alternate_sequences() {
         assert_ne!(announcement_text("Import finished", 1), announcement_text("Import finished", 2));
         assert_eq!(announcement_text("Import finished", 2), announcement_text("Import finished", 4));
+    }
+
+    #[test]
+    fn export_status_is_polite_and_updates_once_per_track_and_result() {
+        use crate::{i18n::t, stem_export_dialog::Dialog};
+        use gpui_kit::{
+            TestAppContext,
+            accesskit::{Live, Node, Role},
+        };
+        use std::{cell::RefCell, rc::Rc};
+
+        let mut cx = TestAppContext::single();
+        cx.skip_drawing();
+        let (dialog, cx) = cx.add_window_view(Dialog::new);
+        let updates = Rc::new(RefCell::new(Vec::new()));
+        let recorded = updates.clone();
+        let export_node = |dialog: &Dialog| {
+            let region = dialog.live_status();
+            let mut node = Node::new(region.role());
+            region.write_node(&mut node);
+            assert_eq!(node.role(), Role::Status);
+            assert_eq!(node.live(), Some(Live::Polite));
+            assert_eq!(node.label(), node.value());
+            node
+        };
+        let _subscription = cx.update(|_, cx| {
+            assert!(export_node(dialog.read(cx)).value().is_none());
+            cx.observe(&dialog, move |dialog, cx| {
+                let node = export_node(dialog.read(cx));
+                if let Some(value) = node.value() {
+                    recorded.borrow_mut().push(value.to_owned());
+                }
+            })
+        });
+
+        let track_one = format!("{} 1/2: Vocals", t("player.stack.exportProgress"));
+        let track_two = format!("{} 2/2: Vocals", t("player.stack.exportProgress"));
+        let done = t("player.stack.exportDone");
+        let error = format!("{}: Disk full", t("player.stack.exportError"));
+        let cleared = String::new();
+        for status in [
+            &track_one, &track_one, &track_two, &track_two, &done, &done, &cleared, &error, &error,
+        ] {
+            cx.update(|_, cx| dialog.update(cx, |dialog, cx| dialog.set_status(status.clone(), cx)));
+        }
+
+        assert_eq!(*updates.borrow(), [track_one, track_two, done, error]);
     }
 }

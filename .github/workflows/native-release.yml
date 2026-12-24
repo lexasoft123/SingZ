@@ -175,6 +175,20 @@ jobs:
           set -euo pipefail
           bash scripts/vendor-llama.sh darwin-${{ matrix.arch }}
           bash scripts/vendor-crispasr.sh darwin-${{ matrix.arch }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Build native song-download helpers
+        shell: bash
+        run: |
+          set -euo pipefail
+          runtime=experiments/gpui-player/target/release
+          python3 scripts/vendor-torrent.py darwin-${{ matrix.arch }} --jobs 2
+          python3 scripts/build-gpui-torrent.py --target darwin-${{ matrix.arch }} --jobs 2 --output-dir "$runtime"
+          cmake -S native/torrent/gpui/site -B build/native/gpui-site-release \
+            -DCMAKE_BUILD_TYPE=Release -DSINGZ_SITE_TEST_HOOKS=OFF
+          cmake --build build/native/gpui-site-release --parallel 2 --target singz-gpui-site
+          install -m 755 build/native/gpui-site-release/singz-gpui-site "$runtime/singz-gpui-site"
       - name: Prepare Apple signing secrets
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_DEVELOPER_ID_CERTIFICATE_BASE64 }}
@@ -218,7 +232,7 @@ jobs:
           python3 scripts/package-gpui-macos.py \
             --runtime-dir experiments/gpui-player/target/release \
             --output "dist/SingZ-native-${VERSION}-${target}.app" \
-            --version "$package_version" --engines-dir vendor/native-engines \
+            --version "$package_version" --engines-dir vendor/native-engines --require-developer-id \
             --font-license-dir experiments/gpui-player/assets \
             ${drive_args[@]+"${drive_args[@]}"} \
             --build-info-file "$RUNNER_TEMP/native-build-info.json"

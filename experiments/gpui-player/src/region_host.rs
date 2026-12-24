@@ -11,7 +11,6 @@ pub(super) struct State {
     requested: Option<Target>,
     pending: Option<(u64, u64, Target)>,
     serial: u64,
-    deferred: bool,
     save_requested: bool,
     pub play_requested: bool,
 }
@@ -52,12 +51,6 @@ impl Player {
             self.request_region(Target{selection:Some(selection),..self.region_target()},cx);
         }
     }
-    pub(super) fn cancel_deferred_region(&mut self) {
-        if self.region.deferred {
-            self.region.requested=None;self.region.deferred=false;
-            self.region.save_requested=false;self.region.play_requested=false;
-        }
-    }
     pub(super) fn end_region(&mut self, cx:&mut Context<Self>) {
         let Some(gesture)=self.region.gesture.take() else{return;};
         if gesture.epoch!=self.native_epoch || self.loading || self.source_blocks_player() || self.screen!=Screen::Player {return;}
@@ -72,17 +65,11 @@ impl Player {
         if self.loading || self.source_blocks_player() || !self.audio_available() || self.project.is_none() {return;}
         if target==self.region_target() {return;}
         self.region.requested=Some(target);
-        if self.region.pending.is_none() && !self.region.deferred {self.dispatch_region(cx);}
+        if self.region.pending.is_none() {self.dispatch_region(cx);}
         cx.notify();
     }
     pub(super) fn dispatch_region(&mut self, cx:&mut Context<Self>) {
         let Some(target)=self.region.requested else{return;};
-        if self.defer_monitor(DeferredAudio::Region(self.native_epoch),cx) {
-            self.region.deferred=true;
-            if self.notice.is_some() {self.cancel_deferred_region();}
-            return;
-        }
-        self.region.deferred=false;
         self.region.serial+=1;
         let serial=self.region.serial;
         match self.backend.as_ref().context("Native project is unavailable")
@@ -90,7 +77,7 @@ impl Player {
             Ok(())=>self.region.pending=Some((self.native_epoch,serial,target)),
             Err(error)=>{
                 self.region.requested=None;self.region.save_requested=false;self.region.play_requested=false;
-                self.notice=Some(format!("Could not apply playback region: {error:#}"));
+                self.notice=Some(Notice::error(format!("Could not apply playback region: {error:#}")));
             }
         }
         cx.notify();
@@ -108,7 +95,7 @@ impl Player {
                 // A newer pointer target supersedes an older clean refusal.
                 if self.region.requested==Some(target) {
                     self.region.requested=None;self.region.save_requested=false;
-                    self.notice=Some(format!("Could not apply playback region: {error}"));
+                    self.notice=Some(Notice::error(format!("Could not apply playback region: {error}")));
                 }
             }
         }

@@ -9,14 +9,14 @@ impl Player {
             if let Err(error)=backend.karaoke_pref(self.karaoke_pref_seq,enabled) {
                 // Like desktop localStorage, a failed durable write must not
                 // undo the user's choice in this running application.
-                self.notice=Some(format!("Karaoke mode changed, but its preference could not be saved: {error:#}"));
+                self.notice=Some(Notice::error(format!("Karaoke mode changed, but its preference could not be saved: {error:#}")));
             }
         }
         cx.notify();
     }
     pub(super) fn restore_karaoke(&mut self, mute_guide: bool, cx: &mut Context<Self>) {
         self.karaoke=false;
-        if self.karaoke_preferred && self.audio_available() && (!mute_guide || self.mute_native_karaoke_guide(cx)) {
+        if self.karaoke_preferred && self.audio_available() && (!mute_guide || self.mute_native_karaoke_guide()) {
             self.karaoke=true;
         }
         self.transport.update(cx,|transport,cx|transport.set_karaoke(self.karaoke,cx));

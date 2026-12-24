@@ -423,7 +423,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     phases = [{"name": name, "durationS": durations[name], "deadlineS": deadlines[name]} for name in PHASES]
     started = time.monotonic()
     allowed_gpui = {"SINGZ_GPUI_CONFIG_DIR", "SINGZ_GPUI_PROJECTS_ROOT", "SINGZ_GPUI_TEST_PROJECT",
-                    "SINGZ_GPUI_PERF_SECOND_PROJECT", "SINGZ_GPUI_AUDIO_HELPER", "SINGZ_GPUI_ANALYZER", "SINGZ_GPUI_INPUT_HELPER"}
+                    "SINGZ_GPUI_PERF_SECOND_PROJECT", "SINGZ_GPUI_AUDIO_HELPER", "SINGZ_GPUI_ANALYZER"}
     env = {key: value for key, value in os.environ.items() if not key.startswith("SINGZ_GPUI_") or key in allowed_gpui}
     env.update({"SINGZ_MUTE": "1", "SINGZ_NO_SYNC": "1", "SINGZ_E2E_HIDDEN": "1", "SINGZ_GPUI_BACKGROUND": "1", "SINGZ_GPUI_TEST_NO_CAPTURE": "1",
            "SINGZ_PERF_BURST_SECONDS": str(args.burst), "SINGZ_PERF_CYCLES": str(args.cycles), "SINGZ_PERF_CYCLE_DELAY": str(args.cycle_duration), "SINGZ_PERF_STEP_TIMEOUT": str(args.deadline)}

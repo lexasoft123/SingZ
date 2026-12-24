@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
+import runpy
 import stat
 import subprocess
 import struct
@@ -15,10 +16,11 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-EXECUTABLES = ('singz-gpui-player', 'singz-gpui-audio', 'singz-gpui-input', 'singz-analyze')
+EXECUTABLES = ('singz-gpui-player', 'singz-gpui-audio', 'singz-analyze')
 SAMPLES = tuple(f'{sound}-C{octave}.mp3' for sound in ('piano', 'electric', 'guitar') for octave in range(2, 7)) + ('LICENSE.md', 'loudness-calibration.json')
 FONT_LICENSES = ('Bricolage-OFL.txt', 'MartianMono-OFL.txt')
 GPUI_NOTICES = ('NOTICE', 'THIRD-PARTY-NOTICES.txt')
+DOWNLOADS = runpy.run_path(str(ROOT / 'scripts/gpui-downloads-payload.py'))
 
 
 class PackageError(RuntimeError):
@@ -441,7 +443,7 @@ def readme(platform: str, architecture: str) -> str:
               'Only explicitly staged FFmpeg shared libraries in ffmpeg/ are bundled; other system libraries are not discovered or bundled. ')
     return f'''SingZ native desktop portable preview — {platform} / {architecture}
 
-Launch {'singz-gpui-player.exe' if platform == 'windows' else './singz-gpui-player'} from this directory. Keep all four executables,
+Launch {'singz-gpui-player.exe' if platform == 'windows' else './singz-gpui-player'} from this directory. Keep the executables,
 pitch/, training-sounds/ and licenses/ together when moving the folder.
 No Node/Electron runtime is used. This package does not install services, configure
 the operating system, or change audio devices. Normal application preferences and
@@ -587,6 +589,22 @@ def assemble(platform: str, runtime: Path, output: Path, *, uikit_dir: Path | No
         raise PackageError('Linux packaging requires a POSIX host to preserve executable permission bits')
     runtime, output = Path(runtime).absolute(), Path(output).absolute()
     ordinary(runtime, True)
+    suffix = '.exe' if platform == 'windows' else ''
+    if DOWNLOADS['present'](runtime, suffix):
+        for helper in DOWNLOADS['HELPERS']:
+            path = runtime / (helper + suffix)
+            if not ordinary(path).st_size:
+                raise PackageError(f'Empty downloads helper: {path}')
+            try:
+                DOWNLOADS['reject_test_hooks'](path, helper)
+            except ValueError as error:
+                raise PackageError(str(error)) from error
+        notice_dir = runtime / DOWNLOADS['NOTICE_DIR']
+        ordinary(notice_dir, True)
+        for name in DOWNLOADS['NOTICES']:
+            if not ordinary(notice_dir / name).st_size:
+                raise PackageError(f'Empty downloads notice: {notice_dir / name}')
+        raise PackageError(f'Song downloads are not yet supported in {platform} packages; use a runtime without downloads helpers or torrent notices')
     ordinary(output.parent, True)
     output = output.parent.resolve() / output.name
     if os.path.lexists(output):
@@ -602,7 +620,6 @@ def assemble(platform: str, runtime: Path, output: Path, *, uikit_dir: Path | No
         notices = gpui / 'assets/fonts'
     ordinary(notices, True)
     selected = []
-    suffix = '.exe' if platform == 'windows' else ''
     for executable in EXECUTABLES:
         name = executable + suffix
         if executable == 'singz-gpui-player':
@@ -680,6 +697,7 @@ def assemble(platform: str, runtime: Path, output: Path, *, uikit_dir: Path | No
         manifest = {'schema': 1, 'signing': ('authenticode' if config else 'unsigned') if platform == 'windows' else 'not-applicable', 'nativeBuildInfo': build_info, 'driveConfigRequired': require_drive_config, 'platform': platform, 'architecture': architecture,
                     'runtimeSelection': str(runtime.resolve()), 'uikitSelection': str((uikit or notices).resolve()),
                     'binaries': binaries, 'sources': sources, 'files': files, 'codecRuntime': codec_runtime,
+                    'optionalFeatures': {'songDownloads': False},
                     'inventoryExcludes': ['manifest.json'],
                     'windowsAclPolicy': 'destination-parent-DACL-snapshot-before-publication' if os.name == 'nt' else 'not-applicable-on-assembly-host',
                     'archiveAclPolicy': 'machine-specific Windows ACLs are not exported by ZIP distribution',

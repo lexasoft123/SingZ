@@ -47,13 +47,12 @@ class Session:
     def __init__(self, lanes=None, output=None, *, stream_lanes=True):
         environment = dict(os.environ)
         environment.pop('SINGZ_MUTE', None)
-        arguments = ['--empty-project'] if lanes is None else [
-            value for identifier, path in lanes for value in (identifier, str(path))]
+        arguments = []
         if not stream_lanes:
             arguments.insert(0, '--no-stream-lanes')
         if output is not None:
             assert lanes is None, 'Output preference regression uses the explicit empty startup mode'
-            arguments = ['--empty-project', '--output', output]
+            arguments += ['--output', output]
         self.child = subprocess.Popen([str(helper), '--test-fake-host', *arguments],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, env=environment)
@@ -66,10 +65,15 @@ class Session:
             self.lines.put(None)
 
         threading.Thread(target=reader, daemon=True).start()
-        self.initial = self.read()
+        startup = self.read(no_project=True)
+        assert startup['ok'] and startup['graphGeneration'] == 0 and startup['laneIds'] == [], startup
+        self.command(f'project-begin 1 1 0 {len(lanes or [])}', no_project=True)
+        for identifier, path in lanes or []:
+            self.command('project-lane ' + identifier.encode().hex() + ' ' + str(path).encode().hex(), no_project=True)
+        self.initial = self.command('project-apply')
         assert self.initial['ok'], self.initial
 
-    def read(self):
+    def read(self, *, no_project=False):
         try:
             line = self.lines.get(timeout=55)
         except queue.Empty:
@@ -78,15 +82,15 @@ class Session:
         status = json.loads(line)
         receipts.append({'pid': self.child.pid, 'status': status})
         record()
-        assert status['protocol'] == 1 and not status['trainingOnly'], status
+        assert status['protocol'] == 1 and status['trainingOnly'] == no_project, status
         assert status['laneSetRevision'] >= max(1, self.revision), status
         self.revision = status['laneSetRevision']
         return status
 
-    def command(self, command, ok=True):
+    def command(self, command, ok=True, *, no_project=False):
         self.child.stdin.write(command + '\n')
         self.child.stdin.flush()
-        status = self.read()
+        status = self.read(no_project=no_project)
         assert status['ok'] == ok, (command, status)
         return status
 
@@ -296,14 +300,14 @@ with tempfile.TemporaryDirectory(prefix='singz-native-empty-') as directory:
         no_source_handles(session, (first,))
     finally:
         session.close()
-    # A normal argv graph can also retire straight from Prepared with no
+    # A project transaction can also retire straight from Prepared with no
     # output ever opened; the cleanup proof cannot depend on having played.
     session = Session([('custom-only', first)])
     try:
         assert session.initial['baseCallbacks'] == 0, session.initial
         removed = session.replace([])
         empty(removed, never_claimed=False)
-        assert removed['baseCallbacks'] == 0 and removed['laneSetRevision'] == 2, removed
+        assert removed['baseCallbacks'] == 0 and removed['laneSetRevision'] == session.initial['laneSetRevision'] + 1, removed
         no_source_handles(session, (first,))
     finally:
         session.close()

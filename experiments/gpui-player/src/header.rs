@@ -6,7 +6,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use singz_uikit::tokens::{ACCENT, DIM, FAINT, TEXT};
 use singz_uikit::{
-    glow, persistent_monitor_control, persistent_monitor_status, segmented_nav, segmented_tab,
+    glow, persistent_monitor_status, segmented_nav, segmented_tab,
     settings_control_with_focus, small_ghost_pill_enabled, status_chip, text_link,
 };
 
@@ -15,7 +15,6 @@ pub enum HeaderEvent {
     Songs,
     Catalog,
     Settings,
-    StopMonitor,
     Training,
     Log,
     Update,
@@ -26,6 +25,7 @@ pub enum HeaderEvent {
     Save,
     Projects,
     AddToLibrary,
+    Downloads,
     Rename(String),
     TitleClosed,
 }
@@ -46,11 +46,7 @@ pub struct Header {
     pill_labels: std::cell::RefCell<Vec<(&'static str, SharedString, bool)>>,
     output_label: String,
     controls: std::collections::BTreeMap<&'static str, FocusHandle>,
-    monitor_label: Option<String>,
-    monitor_stopping: bool,
-    monitor_attention: bool,
     monitor_status_focus: FocusHandle,
-    monitor_stop_focus: FocusHandle,
     save_status: u8,
     save_enabled: bool,
     native_audio_ready: bool,
@@ -60,6 +56,7 @@ pub struct Header {
     title: SharedString,
     review_fixture: bool,
     import_available: bool,
+    downloads: crate::downloads_view::Badge,
     engine_ready: bool,
     editing: bool,
     rename_enabled: bool,
@@ -74,22 +71,22 @@ impl EventEmitter<HeaderEvent> for Header {}
 impl Header {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx));
-        let subscription = cx.subscribe_in(&input, window, |this, _, event, _, cx| {
-            if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                this.commit_title(cx);
+        let subscription = cx.subscribe_in(&input, window, |this, input, event, window, cx| {
+            match event {
+                InputEvent::PressEnter { .. } => this.commit_title(cx),
+                InputEvent::Blur if !crate::text_context_menu::owns_edit_focus(input.read(cx), window, cx) => {
+                    this.commit_title(cx);
+                }
+                _ => {}
             }
         });
         Self {
             guides: Default::default(),
             #[cfg(feature = "ui-tests")]
             pill_labels: Default::default(),
-            controls: ["header-language","header-help","header-settings","header-log","header-save","header-import","header-projects","header-catalog","header-songs","header-training","header-version","header-engine","header-rename","header-update"].into_iter().map(|id|(id,cx.focus_handle().tab_stop(true))).collect(),
+            controls: ["header-language","header-help","header-settings","header-log","header-save","header-import","header-projects","header-catalog","header-songs","header-training","header-version","header-engine","header-rename","header-update","header-downloads"].into_iter().map(|id|(id,cx.focus_handle().tab_stop(true))).collect(),
             output_label: "System default output".into(),
-            monitor_label: None,
-            monitor_stopping: false,
-            monitor_attention: false,
             monitor_status_focus: cx.focus_handle().tab_stop(true),
-            monitor_stop_focus: cx.focus_handle().tab_stop(true),
             native_audio_ready: false,
             save_status: 0,
             save_enabled: true,
@@ -99,6 +96,7 @@ impl Header {
             title: "".into(),
             review_fixture: false,
             import_available: false,
+            downloads: Default::default(),
             engine_ready: false,
             editing: false,
             rename_enabled: true,
@@ -201,11 +199,14 @@ impl Header {
         button
     }
     pub fn language_focus(&self)->FocusHandle {self.controls["header-language"].clone()}
+    #[cfg(all(feature = "ui-tests", target_os = "macos"))]
+    pub fn downloads_focus_for_test(&self) -> FocusHandle {
+        self.controls["header-downloads"].clone()
+    }
     #[cfg(feature="ui-tests")]
     pub fn focused_control(&self, window:&Window)->Option<String> {
         self.controls.iter().find_map(|(id,focus)|focus.is_focused(window).then(||(*id).to_owned()))
             .or_else(||self.monitor_status_focus.is_focused(window).then(||"header-monitor-status".into()))
-            .or_else(||self.monitor_stop_focus.is_focused(window).then(||"header-monitor-stop".into()))
     }
     pub fn set_update(&mut self, update: Option<UpdateChip>, cx: &mut Context<Self>) {
         if self.update != update {
@@ -256,45 +257,6 @@ impl Header {
             cx.notify();
         }
     }
-    pub fn set_monitor_state(
-        &mut self,
-        label: Option<String>,
-        stopping: bool,
-        attention: bool,
-        cx: &mut Context<Self>,
-    ) {
-        if self.monitor_label != label
-            || self.monitor_stopping != stopping
-            || self.monitor_attention != attention
-        {
-            self.monitor_label = label;
-            self.monitor_stopping = stopping;
-            self.monitor_attention = attention;
-            cx.notify();
-        }
-    }
-    #[cfg(feature = "ui-tests")]
-    pub fn monitor_state(&self) -> serde_json::Value {
-        serde_json::json!({"visible":crate::integration::fixture_mode()||self.review_fixture||self.monitor_label.is_some(),
-            "label":self.monitor_label,"stopping":self.monitor_stopping,"attention":self.monitor_attention})
-    }
-    fn monitor_control(&self, label: &str, cx: &mut Context<Self>) -> Stateful<Div> {
-        let control = persistent_monitor_control(
-            "header-monitor",
-            label.to_owned(),
-            self.monitor_attention,
-            !self.monitor_stopping,
-        );
-        let status = self.action_control("header-monitor-status",control.status.a11y_button(label.to_owned()),HeaderEvent::Settings,cx);
-        let stop = self.action_control("header-monitor-stop",control.stop.a11y_button(t("a11y.monitor.stop")),HeaderEvent::StopMonitor,cx)
-            .when(true, |d| self.guides.track_box(d,"monitor-stop",[1.,0.,0.,0.]));
-        control
-            .shell
-            .tab_group()
-            .tab_stop(false)
-            .child(status)
-            .child(stop)
-    }
     pub fn set_native_status(&mut self, ready: bool, cx: &mut Context<Self>) {
         if self.native_audio_ready != ready {
             self.native_audio_ready = ready;
@@ -306,6 +268,46 @@ impl Header {
             self.import_available = available;
             cx.notify();
         }
+    }
+
+    pub fn set_downloads(&mut self, badge: crate::downloads_view::Badge, cx: &mut Context<Self>) {
+        if self.downloads != badge {
+            self.downloads = badge;
+            cx.notify();
+        }
+    }
+
+    fn downloads_button(&self, compact: bool, tight: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        use crate::downloads_view::Badge;
+        let label = t(if self.downloads == Badge::Idle { "app.titlebar.getSongs" } else { "app.titlebar.downloads" });
+        let title = self.downloads.text();
+        let detail = match &self.downloads {
+            Badge::Active { percent, .. } => Some(format!("{percent}%")),
+            Badge::Finishing(_) => Some("…".into()),
+            Badge::Paused => Some(t("app.titlebar.downloadsPaused")),
+            Badge::Ready(count) => Some(count.to_string()),
+            Badge::Attention => Some("!".into()),
+            Badge::Idle => None,
+        };
+        self.guides.track(self.button("header-downloads", "", HeaderEvent::Downloads, cx), "downloads")
+            .aria_label(if self.downloads == Badge::Idle { label.clone() } else { title.clone() })
+            .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(title.clone()).build(window, cx))
+            .relative().gap_1().overflow_hidden()
+            .when(tight, |button| button.px(px(5.)))
+            .child(svg().path("header-downloads").size(px(12.)).text_color(rgb(TEXT)))
+            .when(!compact, |button| button.child(label))
+            .when_some(detail, |button, detail| {
+                if compact {
+                    button.child(div().absolute().top(px(3.)).right(px(3.)).size(px(5.)).rounded_full().bg(rgb(ACCENT)))
+                } else {
+                    button.child(singz_uikit::badge(detail, true))
+                }
+            })
+            .when(self.downloads != Badge::Idle, |button| {
+                if let Badge::Active { percent, .. } = self.downloads {
+                    button.child(div().absolute().bottom_0().left_0().h(px(2.)).w(relative(f32::from(percent) / 100.)).bg(rgb(ACCENT)))
+                } else { button }
+            })
     }
     pub fn set_review_fixture(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if self.review_fixture != enabled {
@@ -357,8 +359,8 @@ impl Header {
                 // The pill's label is a tracked label (0.01 em after every character).
                 let text = f32::from(window.text_system().shape_line(label.clone(), px(12.), &[run], None).width)
                     + 0.12 * label.chars().count() as f32;
-                // Horizontal padding (12 px, 9 px when tight) and a 1 px border on each side.
-                let padding = if window.viewport_size().width <= px(1000.) { 9. } else { 12. };
+                // Include the configured padding and a 1 px border on each side.
+                let padding = Self::right_pill_padding(id, window.viewport_size().width <= px(1000.));
                 let needed = text + 2. * (padding + 1.);
                 let bounds = self.guides.get(guide(id));
                 let actual = bounds.map(|b| f32::from(b.size.width));
@@ -389,8 +391,7 @@ impl Header {
             "header-import"=>self.loaded && (self.review_fixture || self.import_available),
             "header-projects"=>self.loaded && !self.catalog,
             "header-catalog"=>self.loaded && !self.training,
-            "header-monitor-status"=>crate::integration::fixture_mode() || self.review_fixture || self.monitor_label.is_some(),
-            "header-monitor-stop"=>!crate::integration::fixture_mode() && !self.review_fixture && self.monitor_label.is_some() && !self.monitor_stopping,
+            "header-monitor-status"=>crate::integration::fixture_mode() || self.review_fixture,
             _=>true,
         }
     }
@@ -399,16 +400,23 @@ impl Header {
     fn action_control(&self,id:&'static str,control:Stateful<Div>,action:HeaderEvent,cx:&mut Context<Self>)->Stateful<Div> {
         let focus=match id {
             "header-monitor-status"=>self.monitor_status_focus.clone(),
-            "header-monitor-stop"=>self.monitor_stop_focus.clone(),
             _=>self.controls[id].clone(),
         };
         let weak=cx.entity().downgrade();
         settings_control_with_focus(control,focus,self.action_enabled(id),move|_,cx| {
             let _=weak.update(cx,|header,cx| {
                 if header.action_enabled(id) { cx.emit(action.clone()); }
-                if matches!(id,"header-monitor-status"|"header-monitor-stop") { cx.stop_propagation(); }
+                if matches!(id,"header-monitor-status") { cx.stop_propagation(); }
             });
         })
+    }
+
+    fn right_pill_padding(id: &str, tight: bool) -> f32 {
+        match (tight, id) {
+            (true, "header-help") => 9.,
+            (true, _) => 6.,
+            _ => 12.,
+        }
     }
 
     fn right_button(
@@ -428,15 +436,10 @@ impl Header {
         // than none: the tracked label's measured width is quantized down to 1/64 px in
         // layout, which is smaller than the shaped width it compares against when it
         // paints, so a pill with room to spare painted "Saved ..." and "Regist...".
+        // Keep the text labels intact in the title bar at the 940 px minimum.
         #[allow(unused_mut)]
-        let mut pill = self.button(id, label.clone(), action, cx).text_center();
-        if tight {
-            // App.tsx tightens the header again at max-width 1000px (engine chip down to
-            // its dot). The 940 px minimum cannot hold Spanish's longest labels and the
-            // title editor's 96 px floor otherwise, so the pills give up 3 px of padding
-            // on each side there.
-            pill = pill.px(px(9.));
-        }
+        let mut pill = self.button(id, label.clone(), action, cx)
+            .text_center().px(px(Self::right_pill_padding(id, tight)));
         #[cfg(feature = "ui-tests")]
         self.pill_labels
             .borrow_mut()
@@ -486,13 +489,14 @@ impl Header {
 
 impl Render for Header {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // GPUI's blur event is gated by window activation. Reconcile local
+        // focus too, including a Tab walk in a window that stays inactive.
+        if self.editing && !self.title_input.read(cx).has_selection_focus(window, cx) {
+            self.commit_title(cx);
+        }
         #[cfg(feature = "ui-tests")]
         self.pill_labels.borrow_mut().clear();
-        // Stop may become disabled or the entire monitor control may unmount
-        // on any route. Recover only while that exact disappearing handle
-        // still owns focus; never replace a later pointer/keyboard focus.
-        if self.monitor_stop_focus.is_focused(window) && !self.action_enabled("header-monitor-stop")
-            || self.monitor_status_focus.is_focused(window) && !self.action_enabled("header-monitor-status") {
+        if self.monitor_status_focus.is_focused(window) && !self.action_enabled("header-monitor-status") {
             self.controls["header-settings"].focus(window,cx);
             cx.notify();
         }
@@ -531,7 +535,7 @@ impl Render for Header {
             .h_full()
             .flex()
             .items_center()
-            .gap(px(if compact { 8. } else { 14. }))
+            .gap(px(if tight { 4. } else if compact { 8. } else { 14. }))
             .font_family("SingZ Display 400")
             .font_weight(FontWeight::NORMAL)
             .text_color(rgb(TEXT))
@@ -614,6 +618,9 @@ impl Render for Header {
                         }),
                 )
             })
+            .when(crate::downloads_view::show_entries(), |d| {
+                d.child(self.downloads_button(compact, tight, cx))
+            })
             .when(self.loaded, |d| {
                 d.child(
                     div()
@@ -635,7 +642,11 @@ impl Render for Header {
                                     .max_w(px(360_f32.min(f32::from(window.viewport_size().width) * 0.4)))
                                     .min_w_0()
                                     .on_mouse_down_out(
-                                        cx.listener(|s, _, _, cx| s.commit_title(cx)),
+                                        cx.listener(|s, _, window, cx| {
+                                            if !crate::text_context_menu::owns_edit_focus(s.title_input.read(cx), window, cx) {
+                                                s.commit_title(cx);
+                                            }
+                                        }),
                                     )
                                     .on_key_down(cx.listener(|s, e: &KeyDownEvent, _, cx| {
                                         if e.keystroke.key == "escape" {
@@ -665,7 +676,7 @@ impl Render for Header {
                     .ml_auto()
                     .flex()
                     .items_center()
-                    .gap(px(if compact { 6. } else { 10. }))
+                    .gap(px(if tight { 3. } else if compact { 6. } else { 10. }))
                     .flex_shrink_0()
                     .when(compact, |right| right.min_w_0().flex_shrink_1())
                     .when(
@@ -687,14 +698,6 @@ impl Render for Header {
                                 .a11y_button(status_label)
                                 .when(true,|d|self.action_control("header-monitor-status",d,HeaderEvent::Settings,cx)),
                             )
-                        },
-                    )
-                    .when(
-                        !crate::integration::fixture_mode() && !self.review_fixture,
-                        |right| {
-                            right.when_some(self.monitor_label.clone(), |right, label| {
-                                right.child(self.monitor_control(&label, cx))
-                            })
                         },
                     )
                     .when(self.loaded, |d| {

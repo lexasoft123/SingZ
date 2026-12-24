@@ -3,6 +3,28 @@ use std::{collections::BTreeMap, fs, path::Path};
 pub const LOCALES: [&str; 15] = [
     "en", "ru", "zh-CN", "hi", "ja", "ko", "th", "id", "vi", "fil", "ms", "zh-TW", "tr", "es-419", "pt-BR",
 ];
+/// Key prefixes whose every literal use in GPUI source must exist in the English dictionary.
+pub const CHECKED_KEY_PREFIXES: [&str; 2] = ["player.voice.", "settings.buffer."];
+/// Keys under a checked prefix that the given source text names, in order of appearance.
+pub fn referenced_keys(source: &str) -> Vec<String> {
+    let mut found = vec![];
+    for prefix in CHECKED_KEY_PREFIXES {
+        let mut rest = source;
+        while let Some(at) = rest.find(prefix) {
+            let tail = &rest[at..];
+            let end = tail
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '_'))
+                .unwrap_or(tail.len());
+            let key = tail[..end].trim_end_matches('.');
+            // A bare prefix is a namespace test, not a key.
+            if key.len() > prefix.len() && !found.iter().any(|k| k == key) {
+                found.push(key.to_owned());
+            }
+            rest = &tail[end.max(1)..];
+        }
+    }
+    found
+}
 struct Parser<'a> {
     text: &'a str,
     pos: usize,
@@ -278,7 +300,10 @@ pub fn extract(root: &Path) -> Result<BTreeMap<String, BTreeMap<String, String>>
         let index = root.join(locale).join("index.ts");
         let text =
             fs::read_to_string(&index).map_err(|error| format!("{}: {error}", index.display()))?;
-        let parts = merge_order(&text).map_err(|error| format!("{}: {error}", index.display()))?;
+        let mut parts = merge_order(&text).map_err(|error| format!("{}: {error}", index.display()))?;
+        // Electron loads the voice namespace lazily. Native uses the same
+        // localized copy through its compiled catalog.
+        parts.push("voice".into());
         let mut dictionary = BTreeMap::new();
         for part in parts {
             let path = root.join(locale).join(format!("{part}.ts"));
@@ -295,6 +320,17 @@ pub fn extract(root: &Path) -> Result<BTreeMap<String, BTreeMap<String, String>>
         for (key, value) in parse(&text).map_err(|error| format!("{}: {error}", path.display()))? {
             if dictionary.insert(key.clone(), value).is_some() {
                 return Err(format!("{}: {key} is also defined in a shared namespace", path.display()));
+            }
+        }
+        // Electron lazily loads the same copy; the native renderer includes it
+        // in its downloads namespace without loading TypeScript at runtime.
+        let path = root.join(locale).join("torrent.ts");
+        let text = fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+        for (key, value) in parse(&text).map_err(|error| format!("{}: {error}", path.display()))? {
+            let suffix = key.strip_prefix("torrent.").ok_or_else(|| format!("{}: invalid torrent key {key}", path.display()))?;
+            let key = format!("downloads.{suffix}");
+            if dictionary.insert(key.clone(), value).is_some() {
+                return Err(format!("{}: duplicate download key {key}", path.display()));
             }
         }
         all.insert(locale.into(), dictionary);

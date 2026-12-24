@@ -96,7 +96,6 @@ pub(super) enum Job {
         provider_control::ProviderState,
         bool,
         bool,
-        bool,
     ),
     OutputProbe(String),
     Shutdown,
@@ -409,6 +408,10 @@ pub(super) fn run(
             continue;
         }
         match request {
+            Request::RecoverVoiceTake(song, take, reply) => {
+                let result = voice_runtime::recover_take(&song, &take);
+                let _ = reply.send(result.map(crate::voice::Response::Recovered).map_err(|error| error.to_string()));
+            }
             #[cfg(test)]
             Request::HoldJob(entered, release) => {
                 let _ = entered.send(());

@@ -1,8 +1,9 @@
 //! Native window creation is shared by startup and macOS Dock reopen.
 use super::*;
-use std::{cell::RefCell, future::Future, rc::Rc};
+use desktop_actions::DesktopExit;
 use desktop_window_state::{Bounds as SavedBounds, DisplaySnapshot, StateStore, WindowSnapshot};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::{cell::RefCell, future::Future, rc::Rc};
 
 static FIRST_FRAME_DONE: AtomicBool = AtomicBool::new(false);
 static STARTUP_CONSUMED: AtomicBool = AtomicBool::new(false);
@@ -270,13 +271,29 @@ fn open_native<V: Render>(
 
 actions!(desktop, [DesktopSettings, DesktopClose, DesktopQuit]);
 
+fn desktop_key_bindings(target_os: &str) -> Vec<KeyBinding> {
+    if target_os == "macos" {
+        vec![
+            KeyBinding::new("cmd-q", DesktopQuit, None),
+            KeyBinding::new("cmd-w", DesktopClose, None),
+            KeyBinding::new("cmd-,", DesktopSettings, None),
+        ]
+    } else {
+        vec![KeyBinding::new("ctrl-,", DesktopSettings, None)]
+    }
+}
+
 pub(super) fn install_actions(cx: &mut App) {
     cx.set_global(CurrentView::<Player>::default());
     cx.set_global(WindowRequest::default());
     cx.on_action(|_: &DesktopQuit, cx| {
-        // Latched before the platform is asked, so no window can open behind it.
-        cancel_open(cx);
-        cx.quit();
+        cx.defer(|cx| {
+            if let Some(view) = current_view::<Player>(cx) {
+                view.update(cx, |view, cx| view.request_desktop_exit(DesktopExit::Quit, cx));
+            } else {
+                DesktopExit::Quit.apply(cx);
+            }
+        });
     });
     // Quit from the Dock menu or the OS does not pass through `DesktopQuit`.
     cx.on_app_quit(|cx| {
@@ -298,19 +315,14 @@ pub(super) fn install_actions(cx: &mut App) {
     cx.on_action(|_: &DesktopClose, cx| {
         if let Some(view) = current_view::<Player>(cx).map(|view| view.downgrade()) {
             cx.defer(move |cx| {
-                let _ = view.update_in(cx, |_, window, _| window.remove_window());
+                let _ = view.update_in(cx, |view, window, cx| {
+                    view.request_desktop_exit(DesktopExit::Close(window.window_handle()), cx);
+                });
             });
         }
     });
-    #[cfg(target_os = "macos")]
-    {
-        cx.bind_keys([
-            KeyBinding::new("cmd-q", DesktopQuit, None),
-            KeyBinding::new("cmd-w", DesktopClose, None),
-            KeyBinding::new("cmd-,", DesktopSettings, None),
-        ]);
-        install_menus(cx);
-    }
+    cx.bind_keys(desktop_key_bindings(std::env::consts::OS));
+    install_menus(cx);
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -441,6 +453,14 @@ fn player_window(
                 let mut player = Player::new(window, cx);
                 player.desktop_window_state = Some(store);
                 player
+            });
+            let close_view = view.downgrade();
+            window.on_window_should_close(cx, move |window, cx| {
+                close_view
+                    .update(cx, |player, cx| {
+                        player.request_desktop_exit(DesktopExit::Close(window.window_handle()), cx);
+                    })
+                    .is_err()
             });
             // Installed where the window is built, not when the task resolves:
             // the Settings and Close commands, the updater and the crash notice
@@ -1052,5 +1072,24 @@ mod tests {
         assert!(cx.windows().is_empty());
         cx.update(|cx| cx.shutdown());
         assert_eq!(quits.get(), 1, "a Quit with no window skipped the application's quit hook");
+    }
+    #[test]
+    fn settings_is_in_each_desktop_platform_keymap() {
+        for (os, shortcut) in [
+            ("macos", "cmd-,"),
+            ("windows", "ctrl-,"),
+            ("linux", "ctrl-,"),
+        ] {
+            let bindings = desktop_key_bindings(os);
+            let binding = bindings
+                .iter()
+                .find(|binding| binding.action().as_any().is::<DesktopSettings>());
+            let expected = KeyBinding::new(shortcut, DesktopSettings, None);
+            assert_eq!(
+                binding.map(KeyBinding::keystrokes),
+                Some(expected.keystrokes()),
+                "{os}"
+            );
+        }
     }
 }

@@ -10,6 +10,7 @@ fn state(view:&Entity<Player>,w:&Window,cx:&App)->serde_json::Value {
     let p=view.read(cx);
     serde_json::json!({"drive":p.drive_snapshot,"library":p.library.read(cx).drive_state(w),
         "headerFocused":p.header.read(cx).focused_control(w),"searchFocused":p.library.read(cx).search_focused(w,cx),
+        "browseFocused":p.library.read(cx).browse_focused(w),
         "picker":p.project_picker.read(cx).state(w,cx),"pickerOpen":p.project_picker_open,
         "project":p.project.as_ref().map(|p|&p.dir),"projectFingerprint":p.project.as_ref().map(|p|&p.metadata_hash),
         "screen":p.screen as u8,"playing":p.playing,"position":p.playhead.position(),"epoch":p.native_epoch,
@@ -197,9 +198,9 @@ pub fn run(handle:AnyWindowHandle,view:Entity<Player>,out:PathBuf,cx:&mut App) {
      handle.update(cx,|_,w,cx|shot(&view,w,cx,&out,&format!("connect-{suffix}")))??;
      handle.update(cx,|_,w,cx|library(&view,w,cx,"library-drive-connect"))??;
      // Actual pointer focus belonged to Connect. Signing in disables that
-     // action before OAuth completes; ordinary search must own a mounted path.
+     // action before OAuth completes; the small catalog's Browse button takes focus.
      wait!(p,w,app=>p.drive_snapshot.signing_in&&!p.drive_snapshot.signed_in
-        &&p.library.read(app).search_focused(w,app)&&p.library.read(app).drive_state(w)["validFocus"]==true);
+        &&p.library.read(app).browse_focused(w)&&p.library.read(app).drive_state(w)["validFocus"]==true);
      handle.update(cx,|_,w,cx|marker(&out.join(format!("signin-focus-recovered-{suffix}.json")),&state(&view,w,cx)))??;
     } else {
      handle.update(cx,|_,w,cx|storage(&view,w,cx))??;wait!(p,w,app=>p.project_picker_open&&!p.project_picker.read(app).state(w,app)["loading"].as_bool().unwrap());

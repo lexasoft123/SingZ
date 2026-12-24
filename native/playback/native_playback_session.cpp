@@ -5228,8 +5228,8 @@ struct NativePlaybackSession::Impl {
   };
 
   explicit Impl(std::unique_ptr<AudioHostBackend> backend,
-                NativePlaybackTestHooks *hooks)
-      : host(std::move(backend)), testHooks(hooks),
+                NativePlaybackTestHooks *hooks, SharedAudioService& serviceOwner)
+      : service(serviceOwner), host(std::move(backend)), testHooks(hooks),
         sessionId(registerPlaybackSession()) {}
 
   ~Impl() {
@@ -5304,6 +5304,7 @@ struct NativePlaybackSession::Impl {
   // with prepared/open/running publication. It is never held across decode,
   // graph compilation or an AudioHost call.
   mutable std::mutex generationGate;
+  SharedAudioService& service;
   AudioHost host;
   std::unique_ptr<PreparedPlaybackGraph> prepared;
   // The lock-free position sink every generation of this session publishes
@@ -6126,17 +6127,26 @@ struct NativePlaybackSession::Impl {
 };
 
 NativePlaybackSession::NativePlaybackSession()
-    : impl_(std::make_unique<Impl>(createPlatformAudioHostBackend(), nullptr)) {
-}
+    : NativePlaybackSession(createPlatformAudioHostBackend(), nullptr,
+                            sharedAudioService()) {}
 
 NativePlaybackSession::NativePlaybackSession(
     std::unique_ptr<AudioHostBackend> backend)
-    : impl_(std::make_unique<Impl>(std::move(backend), nullptr)) {}
+    : NativePlaybackSession(std::move(backend), nullptr, sharedAudioService()) {}
 
 NativePlaybackSession::NativePlaybackSession(
     std::unique_ptr<AudioHostBackend> backend,
     NativePlaybackTestHooks *testHooks)
-    : impl_(std::make_unique<Impl>(std::move(backend), testHooks)) {}
+    : NativePlaybackSession(std::move(backend), testHooks, sharedAudioService()) {}
+
+NativePlaybackSession::NativePlaybackSession(
+    std::unique_ptr<AudioHostBackend> backend, SharedAudioService& service)
+    : NativePlaybackSession(std::move(backend), nullptr, service) {}
+
+NativePlaybackSession::NativePlaybackSession(
+    std::unique_ptr<AudioHostBackend> backend,
+    NativePlaybackTestHooks *testHooks, SharedAudioService& service)
+    : impl_(std::make_unique<Impl>(std::move(backend), testHooks, service)) {}
 
 NativePlaybackSession::~NativePlaybackSession() = default;
 
@@ -6511,7 +6521,7 @@ NativePlaybackSession::prepare(NativePlaybackPrepareConfig config,
   retainedRoute.requestedSampleRate=config.requestedSampleRate;retainedRoute.exclusive=config.exclusive;
   // Allocate the replacement graph for the retained host BEFORE materializing
   // DSP. Merely accepting a larger host at open would leave graph storage short.
-  config.maximumFrames=std::max(config.maximumFrames,sharedAudioService().retainedPlaybackCapacity(retainedRoute));
+  config.maximumFrames=std::max(config.maximumFrames,impl_->service.retainedPlaybackCapacity(retainedRoute));
   const double timePitchCorrection =
       config.transposeSemitones - 12.0 * std::log2(config.playbackRate);
   const bool needsTimePitch =
@@ -7036,7 +7046,7 @@ NativePlaybackSession::prepare(NativePlaybackPrepareConfig config,
       config.initialTransport, generation, impl_->testHooks);
   prepared->serviceOwnsMasterGain = config.serviceOwnsMasterGain;
   if (config.serviceOwnsMasterGain) {
-    auto& meter = sharedAudioService().masterMeterState();
+    auto& meter = impl_->service.masterMeterState();
     prepared->callback.serviceMeterPeakTarget = &meter.songPeak;
     prepared->callback.serviceMeterRmsTarget = &meter.songRms;
     prepared->callback.serviceMeterClipTarget = &meter.songClips;
@@ -7639,7 +7649,7 @@ NativePlaybackResult NativePlaybackSession::openOutput(
                    generation, impl_->state, impl_->lastError);
   }
   if (impl_->prepared->serviceOwnsMasterGain)
-    sharedAudioService().setMasterGain(impl_->prepared->masterGain);
+    impl_->service.setMasterGain(impl_->prepared->masterGain);
   impl_->state = NativePlaybackState::OutputOpen;
   impl_->lastHost = impl_->host.status();
   impl_->lastTerminal = {};
@@ -8737,7 +8747,7 @@ NativePlaybackResult NativePlaybackSession::setMasterGain(uint64_t generation,
   }
   impl_->prepared->masterGain = gain;
   if (impl_->prepared->serviceOwnsMasterGain)
-    sharedAudioService().setMasterGain(gain);
+    impl_->service.setMasterGain(gain);
   return impl_->success(generation);
 }
 
@@ -9134,7 +9144,7 @@ NativePlaybackStatus NativePlaybackSession::status() const {
     }
   }
   if (rendering == nullptr && impl_->serviceMasterMeterUsed) {
-    const auto meter = sharedAudioService().outputMeter();
+    const auto meter = impl_->service.outputMeter();
     result.outputPeak = meter.peak;
     // No graph means no per-generation clipping window.
     result.outputClippedBlocks = 0;
@@ -9246,7 +9256,7 @@ NativePlaybackSession::OutputMeter NativePlaybackSession::outputMeter() const no
     if (graph != nullptr && graph->serviceOwnsMasterGain)
       return graph->serviceOutputMeter();
     if (graph == nullptr && impl_->serviceMasterMeterUsed) {
-      const auto meter = sharedAudioService().outputMeter();
+      const auto meter = impl_->service.outputMeter();
       return {true, 0, meter.peak, 0, meter.rms};
     }
     if (graph == nullptr || graph->callback.outputLimiter.state == nullptr) return {};

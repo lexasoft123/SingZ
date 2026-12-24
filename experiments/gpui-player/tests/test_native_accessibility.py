@@ -92,7 +92,7 @@ import test_native_accessibility_routes as routes  # noqa: E402  (auditor, app r
 
 ROUTE_STATES = ('library', 'player', 'player-metronome', 'training', 'settings', 'log', 'models')
 # Overlays that take the whole window: dialog role, modal flag, trapped focus, Escape, focus return.
-MODAL_STATES = ('dialog-quick-start', 'dialog-whats-new', 'dialog-engine-setup', 'dialog-notice',
+MODAL_STATES = ('dialog-downloads', 'dialog-quick-start', 'dialog-whats-new', 'dialog-engine-setup', 'dialog-notice',
                 'dialog-drive-projects', 'dialog-project-picker', 'dialog-stem-export', 'dialog-lyrics-editor',
                 'dialog-library-import', 'dialog-project-delete', 'settings', 'log', 'models')
 # The AI-model setup wizard is persistent by design (source SetupWizard): Escape never closes it; its Close button does.
@@ -116,8 +116,8 @@ TOAST_TEXT, NOTICE_TEXT, STATUS_TEXT = 'Accessibility audit toast', 'Accessibili
 # Checked-in expected Tab ring per state (D-06 rule 6): ids in order, from the first stop after reset.
 EXPECTED_TAB_ORDER = {
     'announce-model-failed': [
-        'header-version', 'header-songs', 'header-training', 'header-monitor', 'header-log', 'header-engine',
-        'header-language', 'header-help', 'header-settings', 'input-state', 'library-song:"demo-0"',
+        'header-version', 'header-songs', 'header-training', 'header-downloads', 'header-monitor', 'header-log', 'header-engine',
+        'header-language', 'header-help', 'header-settings', 'library-downloads', 'input-state', 'library-song:"demo-0"',
         'library-delete:"demo-0"', 'library-song:"demo-1"', 'library-delete:"demo-1"', 'library-song:"demo-2"',
         'library-delete:"demo-2"', 'library-song:"demo-3"', 'library-delete:"demo-3"', 'library-song:"demo-4"',
         'library-delete:"demo-4"', 'library-song:"demo-5"', 'library-delete:"demo-5"', 'library-song:"demo-6"',
@@ -127,8 +127,8 @@ EXPECTED_TAB_ORDER = {
         'library-delete:"demo-11"',
     ],
     'announce-model-installed': [
-        'header-version', 'header-songs', 'header-training', 'header-monitor', 'header-log', 'header-engine',
-        'header-language', 'header-help', 'header-settings', 'input-state', 'library-song:"demo-0"',
+        'header-version', 'header-songs', 'header-training', 'header-downloads', 'header-monitor', 'header-log', 'header-engine',
+        'header-language', 'header-help', 'header-settings', 'library-downloads', 'input-state', 'library-song:"demo-0"',
         'library-delete:"demo-0"', 'library-song:"demo-1"', 'library-delete:"demo-1"', 'library-song:"demo-2"',
         'library-delete:"demo-2"', 'library-song:"demo-3"', 'library-delete:"demo-3"', 'library-song:"demo-4"',
         'library-delete:"demo-4"', 'library-song:"demo-5"', 'library-delete:"demo-5"', 'library-song:"demo-6"',
@@ -138,8 +138,8 @@ EXPECTED_TAB_ORDER = {
         'library-delete:"demo-11"',
     ],
     'announce-model-installing': [
-        'header-version', 'header-songs', 'header-training', 'header-monitor', 'header-log', 'header-engine',
-        'header-language', 'header-help', 'header-settings', 'input-state', 'library-song:"demo-0"',
+        'header-version', 'header-songs', 'header-training', 'header-downloads', 'header-monitor', 'header-log', 'header-engine',
+        'header-language', 'header-help', 'header-settings', 'library-downloads', 'input-state', 'library-song:"demo-0"',
         'library-delete:"demo-0"', 'library-song:"demo-1"', 'library-delete:"demo-1"', 'library-song:"demo-2"',
         'library-delete:"demo-2"', 'library-song:"demo-3"', 'library-delete:"demo-3"', 'library-song:"demo-4"',
         'library-delete:"demo-4"', 'library-song:"demo-5"', 'library-delete:"demo-5"', 'library-song:"demo-6"',
@@ -149,8 +149,8 @@ EXPECTED_TAB_ORDER = {
         'library-delete:"demo-11"',
     ],
     'announce-recording-failed': [
-        'header-version', 'header-songs', 'header-training', 'header-monitor', 'header-log', 'header-engine',
-        'header-language', 'header-help', 'header-settings', 'input-state', 'library-song:"demo-0"',
+        'header-version', 'header-songs', 'header-training', 'header-downloads', 'header-monitor', 'header-log', 'header-engine',
+        'header-language', 'header-help', 'header-settings', 'library-downloads', 'input-state', 'library-song:"demo-0"',
         'library-delete:"demo-0"', 'library-song:"demo-1"', 'library-delete:"demo-1"', 'library-song:"demo-2"',
         'library-delete:"demo-2"', 'library-song:"demo-3"', 'library-delete:"demo-3"', 'library-song:"demo-4"',
         'library-delete:"demo-4"', 'library-song:"demo-5"', 'library-delete:"demo-5"', 'library-song:"demo-6"',
@@ -160,8 +160,8 @@ EXPECTED_TAB_ORDER = {
         'library-delete:"demo-11"',
     ],
     'announce-recording-started': [
-        'header-version', 'header-songs', 'header-training', 'header-monitor', 'header-log', 'header-engine',
-        'header-language', 'header-help', 'header-settings', 'input-state', 'library-song:"demo-0"',
+        'header-version', 'header-songs', 'header-training', 'header-downloads', 'header-monitor', 'header-log', 'header-engine',
+        'header-language', 'header-help', 'header-settings', 'library-downloads', 'input-state', 'library-song:"demo-0"',
         'library-delete:"demo-0"', 'library-song:"demo-1"', 'library-delete:"demo-1"', 'library-song:"demo-2"',
         'library-delete:"demo-2"', 'library-song:"demo-3"', 'library-delete:"demo-3"', 'library-song:"demo-4"',
         'library-delete:"demo-4"', 'library-song:"demo-5"', 'library-delete:"demo-5"', 'library-song:"demo-6"',
@@ -171,8 +171,8 @@ EXPECTED_TAB_ORDER = {
         'library-delete:"demo-11"',
     ],
     'announce-recording-stopped': [
-        'header-version', 'header-songs', 'header-training', 'header-monitor', 'header-log', 'header-engine',
-        'header-language', 'header-help', 'header-settings', 'input-state', 'library-song:"demo-0"',
+        'header-version', 'header-songs', 'header-training', 'header-downloads', 'header-monitor', 'header-log', 'header-engine',
+        'header-language', 'header-help', 'header-settings', 'library-downloads', 'input-state', 'library-song:"demo-0"',
         'library-delete:"demo-0"', 'library-song:"demo-1"', 'library-delete:"demo-1"', 'library-song:"demo-2"',
         'library-delete:"demo-2"', 'library-song:"demo-3"', 'library-delete:"demo-3"', 'library-song:"demo-4"',
         'library-delete:"demo-4"', 'library-song:"demo-5"', 'library-delete:"demo-5"', 'library-song:"demo-6"',
@@ -182,8 +182,8 @@ EXPECTED_TAB_ORDER = {
         'library-delete:"demo-11"',
     ],
     'announce-training-result': [
-        'header-version', 'header-songs', 'header-training', 'header-monitor', 'header-log', 'header-engine',
-        'header-language', 'header-help', 'header-settings', 'input-state', 'library-song:"demo-0"',
+        'header-version', 'header-songs', 'header-training', 'header-downloads', 'header-monitor', 'header-log', 'header-engine',
+        'header-language', 'header-help', 'header-settings', 'library-downloads', 'input-state', 'library-song:"demo-0"',
         'library-delete:"demo-0"', 'library-song:"demo-1"', 'library-delete:"demo-1"', 'library-song:"demo-2"',
         'library-delete:"demo-2"', 'library-song:"demo-3"', 'library-delete:"demo-3"', 'library-song:"demo-4"',
         'library-delete:"demo-4"', 'library-song:"demo-5"', 'library-delete:"demo-5"', 'library-song:"demo-6"',
@@ -195,18 +195,19 @@ EXPECTED_TAB_ORDER = {
     'dialog-drive-projects': [
         'input-state', 'drive-projects-close',
     ],
+    'dialog-downloads': ['downloads-close'],
     'dialog-engine-setup': [
         'engine-setup-recheck', 'engine-setup-github', 'engine-setup-close', 'engine-setup-copy',
     ],
     'dialog-language-menu': [
-        'header-help', 'header-settings', 'input-state', 'library-song:"demo-0"', 'library-delete:"demo-0"',
+        'header-help', 'header-settings', 'library-downloads', 'input-state', 'library-song:"demo-0"', 'library-delete:"demo-0"',
         'library-song:"demo-1"', 'library-delete:"demo-1"', 'library-song:"demo-2"', 'library-delete:"demo-2"',
         'library-song:"demo-3"', 'library-delete:"demo-3"', 'library-song:"demo-4"', 'library-delete:"demo-4"',
         'library-song:"demo-5"', 'library-delete:"demo-5"', 'library-song:"demo-6"', 'library-delete:"demo-6"',
         'library-song:"demo-7"', 'library-delete:"demo-7"', 'library-song:"demo-8"', 'library-delete:"demo-8"',
         'library-song:"demo-9"', 'library-delete:"demo-9"', 'library-song:"demo-10"',
         'library-delete:"demo-10"', 'library-song:"demo-11"', 'library-delete:"demo-11"', 'header-version',
-        'header-songs', 'header-training', 'header-monitor', 'header-log', 'header-engine', 'header-language',
+        'header-songs', 'header-training', 'header-downloads', 'header-monitor', 'header-log', 'header-engine', 'header-language',
     ],
     'dialog-library-import': [
         'library-import-copy', 'library-import-move', 'library-import-close',
@@ -235,8 +236,8 @@ EXPECTED_TAB_ORDER = {
         'whats-new-telegram', 'whats-new-full-notes', 'whats-new-done', 'whats-new-close',
     ],
     'library': [
-        'header-version', 'header-songs', 'header-training', 'header-monitor', 'header-log', 'header-engine',
-        'header-language', 'header-help', 'header-settings', 'input-state', 'library-song:"demo-0"',
+        'header-version', 'header-songs', 'header-training', 'header-downloads', 'header-monitor', 'header-log', 'header-engine',
+        'header-language', 'header-help', 'header-settings', 'library-downloads', 'input-state', 'library-song:"demo-0"',
         'library-delete:"demo-0"', 'library-song:"demo-1"', 'library-delete:"demo-1"', 'library-song:"demo-2"',
         'library-delete:"demo-2"', 'library-song:"demo-3"', 'library-delete:"demo-3"', 'library-song:"demo-4"',
         'library-delete:"demo-4"', 'library-song:"demo-5"', 'library-delete:"demo-5"', 'library-song:"demo-6"',
@@ -252,7 +253,7 @@ EXPECTED_TAB_ORDER = {
         'model-close',
     ],
     'player': [
-        'header-version', 'header-songs', 'header-training', 'header-monitor', 'header-log', 'header-engine',
+        'header-version', 'header-songs', 'header-training', 'header-downloads', 'header-monitor', 'header-log', 'header-engine',
         'header-language', 'header-help', 'header-settings', 'add-track', 'NamedInteger("all-track", 2)',
         'NamedInteger("m", 0)', 'NamedInteger("s", 0)', 'NamedInteger("gain", 0)', 'NamedInteger("m", 1)',
         'NamedInteger("s", 1)', 'NamedInteger("gain", 1)', 'NamedInteger("m", 2)', 'NamedInteger("s", 2)',
@@ -264,7 +265,7 @@ EXPECTED_TAB_ORDER = {
         'transport-tempo-up', 'transport-karaoke', 'transport-split', 'transport-stem-files',
     ],
     'player-metronome': [
-        'header-version', 'header-songs', 'header-training', 'header-monitor', 'header-log', 'header-engine',
+        'header-version', 'header-songs', 'header-training', 'header-downloads', 'header-monitor', 'header-log', 'header-engine',
         'header-language', 'header-help', 'header-settings', 'add-track', 'NamedInteger("all-track", 2)',
         'NamedInteger("m", 0)', 'NamedInteger("s", 0)', 'NamedInteger("gain", 0)', 'NamedInteger("m", 1)',
         'NamedInteger("s", 1)', 'NamedInteger("gain", 1)', 'NamedInteger("m", 2)', 'NamedInteger("s", 2)',
@@ -286,8 +287,8 @@ EXPECTED_TAB_ORDER = {
         'settings-close',
     ],
     'status': [
-        'header-version', 'header-songs', 'header-training', 'header-monitor', 'header-log', 'header-engine',
-        'header-language', 'header-help', 'header-settings', 'input-state', 'library-song:"demo-0"',
+        'header-version', 'header-songs', 'header-training', 'header-downloads', 'header-monitor', 'header-log', 'header-engine',
+        'header-language', 'header-help', 'header-settings', 'library-downloads', 'input-state', 'library-song:"demo-0"',
         'library-delete:"demo-0"', 'library-song:"demo-1"', 'library-delete:"demo-1"', 'library-song:"demo-2"',
         'library-delete:"demo-2"', 'library-song:"demo-3"', 'library-delete:"demo-3"', 'library-song:"demo-4"',
         'library-delete:"demo-4"', 'library-song:"demo-5"', 'library-delete:"demo-5"', 'library-song:"demo-6"',
@@ -297,8 +298,8 @@ EXPECTED_TAB_ORDER = {
         'library-delete:"demo-11"',
     ],
     'toast': [
-        'header-version', 'header-songs', 'header-training', 'header-monitor', 'header-log', 'header-engine',
-        'header-language', 'header-help', 'header-settings', 'input-state', 'library-song:"demo-0"',
+        'header-version', 'header-songs', 'header-training', 'header-downloads', 'header-monitor', 'header-log', 'header-engine',
+        'header-language', 'header-help', 'header-settings', 'library-downloads', 'input-state', 'library-song:"demo-0"',
         'library-delete:"demo-0"', 'library-song:"demo-1"', 'library-delete:"demo-1"', 'library-song:"demo-2"',
         'library-delete:"demo-2"', 'library-song:"demo-3"', 'library-delete:"demo-3"', 'library-song:"demo-4"',
         'library-delete:"demo-4"', 'library-song:"demo-5"', 'library-delete:"demo-5"', 'library-song:"demo-6"',
@@ -308,11 +309,12 @@ EXPECTED_TAB_ORDER = {
         'library-delete:"demo-11"',
     ],
     'training': [
-        'header-version', 'header-songs', 'header-training', 'header-monitor', 'header-log', 'header-engine',
+        'header-version', 'header-songs', 'header-training', 'header-downloads', 'header-monitor', 'header-log', 'header-engine',
         'header-language', 'header-help', 'header-settings', 'NamedInteger("training-level", 0)',
         'NamedInteger("training-level", 1)', 'NamedInteger("training-level", 2)', 'training-progress',
         'NamedInteger("training-exercise", 0)', 'NamedInteger("training-exercise", 1)',
         'NamedInteger("training-exercise", 2)', 'NamedInteger("training-exercise", 3)',
+        'NamedInteger("training-exercise", 7)',
         'NamedInteger("training-exercise", 4)', 'NamedInteger("training-exercise", 5)',
         'NamedInteger("training-exercise", 6)',
     ],
@@ -410,6 +412,10 @@ def judge_state(entry, tree, tab, back, native):
         row = next((n for n in native if n['id'] == ident), None)
         if len(found) != 1 or not row or (row.get('value') or '').strip('​') != text:
             fails.append(f'{where}: no {role} live region carrying {text!r} (tree {len(found)}, native {row and row.get("value")!r})')
+    if state == 'dialog-stem-export':
+        status = [n['aria'] for n in nodes.values() if element_of(n.get('element_id')) == 'export-status']
+        if len(status) != 1 or (status[0].get('role'), status[0].get('live')) != ('Status', 'Polite'):
+            fails.append(f'{where}: expected one export-status node with Status role and Polite live setting, got {status}')
     # Rule 6: the ring is the checked-in list, and Shift+Tab walks it backwards.
     ring = [s.get('id') for s in tab['stops']]
     if [s.get('id') for s in back['stops']] != ring[::-1]:

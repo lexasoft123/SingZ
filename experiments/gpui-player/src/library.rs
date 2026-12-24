@@ -45,6 +45,7 @@ pub enum LibraryEvent {
     },
     OpenProject(std::path::PathBuf),
     Browse,
+    Downloads,
     ManageStorage,
     Drive(crate::drive_state::Action),
     DriveBrowse,
@@ -167,8 +168,12 @@ pub struct LibraryScreen {
     drive_bounds: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, Bounds<Pixels>>>>,
     revealed_drive_focus: Option<String>,
     card_focus: std::cell::RefCell<std::collections::HashMap<(std::path::PathBuf,bool),FocusHandle>>,
+    removed_card_focus: Vec<FocusHandle>,
+    browse_focus: FocusHandle,
     search: Entity<InputState>,
+    downloads_focus: FocusHandle,
     query: String,
+    clear_search_input: bool,
     open_song: Option<SharedString>,
     animation_epoch: Instant,
     animation_time: Option<f32>,
@@ -234,7 +239,7 @@ impl LibraryScreen {
         ]);
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(t("library.dropScreen.searchPlaceholder")));
         let subscription = cx.subscribe_in(&search, window, |this, state, event, _, cx| {
-            if matches!(event, InputEvent::Change) {
+            if matches!(event, InputEvent::Change) && this.search_visible() {
                 let query = state.read(cx).value().to_string();
                 if this.query != query {
                     this.query = query;
@@ -244,6 +249,7 @@ impl LibraryScreen {
         });
         Self {
             native_root: String::new(),
+            downloads_focus: cx.focus_handle().tab_stop(true),
             delete_error: None,
             drive: Default::default(),
             #[cfg(feature = "ui-tests")]
@@ -252,6 +258,8 @@ impl LibraryScreen {
             drive_bounds: Default::default(),
             revealed_drive_focus: None,
             card_focus: Default::default(),
+            removed_card_focus: vec![],
+            browse_focus: cx.focus_handle().tab_stop(true),
             guides: Default::default(),
             page_scroll: ScrollHandle::new(),
             songs: if crate::integration::fixture_mode() {
@@ -264,6 +272,7 @@ impl LibraryScreen {
             },
             search,
             query: String::new(),
+            clear_search_input: false,
             open_song: None,
             animation_epoch: Instant::now(),
             animation_time: None,
@@ -397,7 +406,7 @@ impl LibraryScreen {
             ["library-drive-cancel","library-drive-sync","library-drive-browse"].into_iter().find(|id|self.drive_control_enabled(id))
         } else if self.drive_control_enabled("library-drive-connect") {Some("library-drive-connect")} else {None};
         if let Some(id)=target {self.drive_handle(id,cx).focus(window,cx);}
-        else {self.focus_search(window,cx);}
+        else {self.focus_catalog(window,cx);}
     }
     fn drive_action(
         &self, id: &str, label: &str, action: crate::drive_state::Action,
@@ -503,6 +512,10 @@ impl LibraryScreen {
         CATALOG_DELIVERIES.fetch_add(1, std::sync::atomic::Ordering::Release);
         if self.songs != songs {
             self.songs = songs;
+            if !self.search_visible() {
+                self.clear_search_input |= !self.search.read(cx).value().is_empty();
+                self.query.clear();
+            }
             self.prune_card_focus();
             cx.notify();
         }
@@ -544,9 +557,24 @@ impl LibraryScreen {
         }
         self.page_scroll.set_offset(offset);
     }
+    pub fn search_visible(&self) -> bool {
+        self.songs.len() > 6
+    }
+
     pub fn focus_search(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.search_visible() {
+            return;
+        }
         let focus = self.search.read(cx).focus_handle(cx);
         focus.focus(window, cx);
+    }
+
+    fn focus_catalog(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search_visible() {
+            self.focus_search(window, cx);
+        } else {
+            self.browse_focus.focus(window, cx);
+        }
     }
     fn song_key(&self, index:usize)->std::path::PathBuf {
         self.songs[index].project_dir.clone().unwrap_or_else(||format!("demo-{index}").into())
@@ -560,7 +588,14 @@ impl LibraryScreen {
     /// was a cost that grew with the library.
     fn prune_card_focus(&mut self) {
         let existing=(0..self.songs.len()).map(|index|self.song_key(index)).collect::<std::collections::HashSet<_>>();
-        self.card_focus.borrow_mut().retain(|(key,_),_|existing.contains(key));
+        self.card_focus.get_mut().retain(|(key, _), focus| {
+            if existing.contains(key) {
+                true
+            } else {
+                self.removed_card_focus.push(focus.clone());
+                false
+            }
+        });
     }
     fn card_focus_handle(&self,key:std::path::PathBuf,delete:bool,cx:&mut Context<Self>)->FocusHandle {
         self.card_focus.borrow_mut().entry((key,delete)).or_insert_with(||cx.focus_handle().tab_stop(true)).clone()
@@ -574,7 +609,10 @@ impl LibraryScreen {
             else if let Some(current)=current {
                 let Some(index)=order.iter().position(|key|key==&current) else{return false;};
                 if backwards {
-                    if index==0 {self.focus_search(window,cx);cx.notify();return true;}
+                    if index==0 {
+                        if !self.search_visible() {return false;}
+                        self.focus_search(window,cx);cx.notify();return true;
+                    }
                     order.get(index-1).cloned()
                 }else{order.get(index+1).cloned()}
             }else{None};
@@ -594,6 +632,10 @@ impl LibraryScreen {
     #[cfg(feature = "ui-tests")]
     pub fn search_focused(&self, window: &Window, cx: &App) -> bool {
         self.search.read(cx).focus_handle(cx).is_focused(window)
+    }
+    #[cfg(feature = "ui-tests")]
+    pub fn browse_focused(&self, window: &Window) -> bool {
+        self.browse_focus.is_focused(window)
     }
     pub fn set_open_song(&mut self, title: Option<SharedString>, cx: &mut Context<Self>) {
         if self.open_song != title {
@@ -838,6 +880,14 @@ impl LibraryScreen {
 
 impl Render for LibraryScreen {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.search_visible() && self.search.read(cx).focus_handle(cx).is_focused(window) {
+            self.browse_focus.focus(window, cx);
+        } else if self.search_visible() && self.browse_focus.is_focused(window) {
+            self.focus_search(window, cx);
+        }
+        if std::mem::take(&mut self.clear_search_input) {
+            self.search.update(cx, |input, cx| input.set_value("", window, cx));
+        }
         #[cfg(feature = "ui-tests")]
         self.delete_bounds.borrow_mut().clear();
         #[cfg(feature = "ui-tests")]
@@ -865,7 +915,10 @@ impl Render for LibraryScreen {
             if let Ok(mut shown) = LAST_RENDERED_QUERY.lock() { shown.clone_from(&self.query); }
         }
         let focused_card=self.card_focus.borrow().iter().find(|(_,f)|f.is_focused(window)).map(|((key,_),_)|key.clone());
-        if focused_card.is_some_and(|key|!indices.iter().any(|index|self.song_key(*index)==key)) {self.focus_search(window,cx);}
+        let removed_focus = self.removed_card_focus.drain(..).any(|focus| focus.is_focused(window));
+        if removed_focus || focused_card.is_some_and(|key|!indices.iter().any(|index|self.song_key(*index)==key)) {
+            self.focus_catalog(window, cx);
+        }
         let width = (f32::from(window.viewport_size().width) - 80.)
             .min(880.)
             .max(240.);
@@ -906,6 +959,23 @@ impl Render for LibraryScreen {
         // that requires a continuous display-link request. Its current phase
         // is rendered when the catalog changes and then remains still.
         let native = self.native_catalog();
+        let browse_label = t("library.common.browseFiles");
+        let browse = ghost_pill("library-browse", browse_label.clone())
+            .text_size(px(14.))
+            .line_height(px(16.5))
+            .h(px(36.5))
+            .flex_shrink_0();
+        let browse = if self.search_visible() {
+            browse.on_click(cx.listener(|_, _, _, cx| cx.emit(LibraryEvent::Browse)))
+        } else {
+            let owner = cx.weak_entity();
+            crate::a11y::button(
+                singz_uikit::song_button_with_focus(browse, self.browse_focus.clone(), true, move |_, cx| {
+                    let _ = owner.update(cx, |_, cx| cx.emit(LibraryEvent::Browse));
+                }),
+                browse_label,
+            )
+        };
         let description = match self.open_song.as_ref() {
             Some(song)=>tv("library.dropScreen.catalogHint", &[("song",song.to_string())]),
             None=>t("library.dropScreen.dropHintDesc"),
@@ -988,17 +1058,18 @@ impl Render for LibraryScreen {
                             .mb(px(28.))
                             .child(singz_uikit::tracked_label(description, 0.).wrap()),
                     )
-                    .child(
-                        ghost_pill(
-                            "library-browse",
-                            t("library.common.browseFiles"),
-                        )
-                        .text_size(px(14.))
-                        .line_height(px(16.5))
-                        .h(px(36.5))
-                        .flex_shrink_0()
-                        .on_click(cx.listener(|_, _, _, cx| cx.emit(LibraryEvent::Browse)))
-                        .when(true, |d| self.guides.track_box(d, "browse", [1.; 4])),
+                    .child(div().flex().flex_wrap().justify_center().gap_2()
+                        .child(self.guides.track_box(browse, "browse", [1.; 4]))
+                        .when(crate::downloads_view::show_entries(), |row| row.child({
+                            let weak = cx.weak_entity();
+                            let downloads = singz_uikit::settings_control_with_focus(
+                                ghost_pill("library-downloads", t("library.dropScreen.getSongs"))
+                                    .text_size(px(14.)).line_height(px(16.5)).h(px(36.5)).flex_shrink_0(),
+                                self.downloads_focus.clone(), true,
+                                move |_, cx| { let _ = weak.update(cx, |_, cx| cx.emit(LibraryEvent::Downloads)); },
+                            );
+                            self.guides.track_box(downloads, "downloads", [1.; 4])
+                        }))
                     )
                     .child(
                         div()
@@ -1047,7 +1118,11 @@ impl Render for LibraryScreen {
                             )
                             // The production title is width:100%; flex-shrink
                             // resolves its nominal 200px input to this DOM width.
-                            .child(catalog_search(&self.search).accessibility_id("library-search").aria_label(crate::i18n::t("library.dropScreen.searchPlaceholder")).w(px(164.671875)).h(px(29.))),
+                            .when(self.search_visible(), |header| header.child(
+                                catalog_search(&self.search).accessibility_id("library-search")
+                                    .aria_label(t("library.dropScreen.searchPlaceholder"))
+                                    .w(px(164.671875)).h(px(29.)),
+                            )),
                     )
                     .child(
                         div()

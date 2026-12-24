@@ -5,6 +5,42 @@ mod build_config;
 mod build_graph;
 mod build_i18n;
 
+/// A `player.voice.*` or `settings.buffer.*` key that GPUI source names but the shared
+/// dictionary lacks would render as the raw key: fail the build instead.
+fn check_referenced_i18n_keys(
+    dictionaries: &std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+) {
+    let src = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("src");
+    println!("cargo:rerun-if-changed={}", src.display());
+    let english = &dictionaries["en"];
+    let mut missing = vec![];
+    let mut pending = vec![src];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(&directory).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs")
+                // Its negative control names a key that must not exist.
+                && path.file_name().is_some_and(|name| name != "i18n_tests.rs")
+            {
+                println!("cargo:rerun-if-changed={}", path.display());
+                let Ok(text) = fs::read_to_string(&path) else { continue };
+                for key in build_i18n::referenced_keys(&text) {
+                    if !english.contains_key(&key) {
+                        missing.push(format!("{}: {key}", path.display()));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "Source names i18n keys the shared dictionary lacks:\n{}",
+        missing.join("\n")
+    );
+}
+
 fn main() {
     let i18n_root =
         PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../../src/shared/i18n");
@@ -12,6 +48,7 @@ fn main() {
     println!("cargo:rerun-if-changed={}", i18n_root.display());
     let dictionaries = build_i18n::extract(&i18n_root)
         .expect("Source i18n dictionaries must remain literal string objects");
+    check_referenced_i18n_keys(&dictionaries);
     fs::write(
         PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("i18n.json"),
         serde_json::to_vec(&dictionaries).unwrap(),
@@ -107,7 +144,7 @@ fn embed_analyzer_source_hash(root: &std::path::Path) {
 }
 
 // The accessibility receipt names the shared UIKit actually compiled: the locked git source, not a sibling checkout.
-// The GPUI migration branch builds against a local UIKit path override; that is labelled as such and refused in release.
+// The build graph rejects local UIKit path overrides in release builds.
 fn embed_uikit_source(release: bool) {
     println!("cargo:rerun-if-changed=Cargo.lock");
     let lock = fs::read_to_string("Cargo.lock").expect("Cargo.lock must be readable");

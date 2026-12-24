@@ -15,8 +15,8 @@ experiments/gpui-player/target/debug/singz-gpui-player
 experiments/gpui-player/target/debug/singz-gpui-player --project /path/to/project
 ```
 
-The build installs singz-gpui-audio, singz-gpui-input, the existing singz-analyze CLI,
-and the shared CREPE tiny model and license under pitch/.
+The build installs the shared audio helper, the existing singz-analyze CLI, and
+the CREPE tiny model and license under pitch/.
 The helper defaults to the UI executable's directory. For a release build, pass
 `experiments/gpui-player/target/release/singz-gpui-audio` to the build script.
 `SINGZ_GPUI_AUDIO_HELPER` can select an explicit helper executable, and
@@ -102,44 +102,32 @@ Explicit output/input choices write `audio.json`; writes lock, preserve unknown
 fields, sync and atomically replace the file. Enumeration runs on its own worker
 and uses a cancellable native process, never the UI or transport command queue.
 
-Microphone capture uses zCore AudioInput and the existing zDSP CREPE tiny module in
-`singz-gpui-input`. PCM stays inside the native process; bounded JSON replies carry
+The shared audio helper owns microphone capture and runs the existing zDSP CREPE
+tiny module. PCM stays inside the native process; bounded JSON replies carry
 only coherent pitch, level, channel, timing and route metadata. Settings passively
 previews the selected input when permission already exists. An explicit Enable/Retry
 or player microphone click can request permission; opening Settings never prompts.
 The player displays the live trail and octave-wrapped pitch matching while playing.
 Settings owns a separate capture generation and closing it restores requested player
-matching. Stop/replacement reaps the previous helper before another input owner starts.
+matching. The worker releases the previous capture generation before opening its successor.
 
 Saved input UID/channel choices preserve unrelated preferences. Invalid/missing
 routes report errors rather than retaining old meter/pitch data. Both native frame
 age and receipt age gate freshness; an unchanged sequence cannot renew stale data.
 macOS permission querying/requesting uses AVFoundation. The shared Linux ALSA
 playback/capture provider is restored; its current Linux build and runtime
-qualification are in progress. Windows monitoring retains its existing
-qualification refusal. Windows capture has been exercised with native PCM replay;
+qualification are in progress. Monitoring and buffer adjustment are macOS-only.
+Windows capture has been exercised with native PCM replay;
 physical microphone capture remains unqualified.
 
-Experimental headphone monitoring uses the existing pure-C++ AudioMonitorSession.
-Choose a same-device duplex input/output route, distinct physical output channels,
-and confirm wired headphones before Start. Confirmation is transient: route edits,
-Stop, and reopening Settings clear it. Saved confirmation is never trusted.
-Starting first stops/reaps input preview, then waits for playback's physical-output
-release receipt, retaining decoded song audio and current transport/mix state.
-The monitor owns the output only after that receipt. Gain updates use the existing
-native ramp without restarting the monitor generation; pre/post RMS and actual
-buffer size are shown in the graph. SINGZ_MUTE keeps monitoring disabled and its
-post output at zero, including after gain changes.
-
-Stop, leaving Settings, native monitor refusal and project replacement all reap
-monitoring before restoring the retained playback graph paused. Explicit Play is
-required to resume. Playback commands, output choices and project loads during a
-handoff wait in a bounded queue; native output-opening controls refuse while
-parked, and backend dispatch also fences project/output changes behind the lease.
-Park receipts prove physical output release with no quarantine/other retained graph;
-they deliberately retain decoded PCM and are not globally-empty fallback leases.
-There is no alternate playback/DSP path. Unsupported routes retain the core's
-provider/platform refusals and restore playback paused.
+The **Speaker** control in Settings enables live voice monitoring on the app's
+selected audio output. Monitoring joins the common mixer and master stage, so
+playback and training cues can continue while monitoring. The audio helper
+holds the capture once and shares it with take recording where the selected
+input permits it. The gain control updates the existing monitor generation.
+Settings shows the estimated round trip and typed route or permission
+refusals. `SINGZ_MUTE` also applies to monitoring. See
+[ADR 0019](../../docs/adr/0019-gpui-voice-through-the-common-mixer.md).
 
 Saved format-1 graph playback is now connected; see [native graph qualification](NATIVE_GRAPH_REVIEW.md).
 Still incomplete: explicit graph-edit API integration and full topology/platform qualification, general song recording, key re-detection,
@@ -168,17 +156,12 @@ python3 experiments/gpui-player/tests/test_native_audio.py \
   experiments/gpui-player/target/debug/singz-gpui-audio --hardware
 
 cargo build --locked --features ui-tests --manifest-path experiments/gpui-player/Cargo.toml
-python3 experiments/gpui-player/tests/test_native_monitor_ui.py \
+python3 experiments/gpui-player/tests/test_native_voice_monitor_ui.py \
   experiments/gpui-player/target/debug/singz-gpui-player /tmp/singz-native-monitor-ui
-python3 experiments/gpui-player/tests/test_native_monitor.py \
-  experiments/gpui-player/target/debug/singz-gpui-audio \
-  experiments/gpui-player/target/debug/singz-gpui-input /tmp/singz-native-monitor
-# Optional real muted same-device duplex handoff; requires existing permission:
-# append --hardware --hardware-monitor to test_native_monitor.py
 python3 experiments/gpui-player/tests/test_native_microphone.py \
   experiments/gpui-player/target/debug/singz-gpui-player /tmp/singz-native-microphone
 python3 experiments/gpui-player/tests/test_native_input.py \
-  experiments/gpui-player/target/debug/singz-gpui-input /tmp/singz-native-input
+  experiments/gpui-player/target/debug/singz-gpui-audio /tmp/singz-native-input
 python3 experiments/gpui-player/tests/test_native_settings.py \
   experiments/gpui-player/target/debug/singz-gpui-player /tmp/singz-native-settings
 python3 experiments/gpui-player/tests/test_native_analysis.py \
@@ -512,7 +495,7 @@ open. Training sample recording remains a completed independent checkpoint.
 
 The source `VocalTraining.tsx::TrainingRecording` workflow is implemented in
 `training_recording.rs`, `training_recording_host.rs`, `microphone.rs` and
-`tools/native/singz-gpui-input.cpp`, with controls in `training_running.rs` and
+`tools/native/gpui_voice.cpp`, with controls in `training_running.rs` and
 shared UIKit training controls. It is not a general player/transport recorder and
 does not add a custom track. Non-identification training exposes Record/Stop
 sample and Save training WAV, with the source active cue/respond/feedback rules.

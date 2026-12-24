@@ -1,10 +1,11 @@
 //! Audio ownership can fail while the document and editor remain valid.
 use super::*;
+use playback_failure::Diagnostic;
 
 pub(super) struct PendingRecovery {
     epoch: u64,
     serial: u64,
-    notice: Option<String>,
+    notice: Option<Notice>,
 }
 pub(super) struct PendingPublication {
     epoch: u64,
@@ -17,17 +18,31 @@ pub(super) struct PendingPublication {
 }
 
 impl Player {
+    pub(super) fn playback_recovery_pending(&self) -> bool {
+        self.audio_recovery.is_some()
+            || self.source_publication.as_ref().is_some_and(|p| p.route.is_some() && p.reading)
+    }
+
     pub(super) fn transport_failed(&mut self, epoch: u64, error: String, cx: &mut Context<Self>) {
+        self.transport_failed_with_diagnostic(epoch, error, Diagnostic::Transport, cx);
+    }
+
+    pub(super) fn transport_failed_with_diagnostic(
+        &mut self, epoch: u64, error: String, diagnostic: Diagnostic, cx: &mut Context<Self>,
+    ) {
         if epoch != self.native_epoch || self.loading {
             return;
         }
+        let user_initiated = self.screen == Screen::Player
+            && self.active_layers(cx).is_empty()
+            && self.transport_flight.play_started_by_user
+            && self.transport_flight.native_play.payload() == Some(&true);
         // Retain the error before cue cancellation revokes its generation. The
         // worker sends TransportFailed before its generation-specific error.
         let exercise_failed = self.practice.as_ref().is_some_and(|run| run.phase != training_run::Phase::Summary)
             && (self.screen == Screen::Training
                 || matches!(self.screen, Screen::Settings | Screen::Log | Screen::Models)
                     && self.previous_screen == Screen::Training);
-        self.monitor_flight.monitor_publication_epoch = None;
         let queued_save = self.transport_flight.native_rate_save_requested
             || self.metronome_flight.metronome_save_requested
             || self.carry_flight.carry_save_requested;
@@ -55,6 +70,7 @@ impl Player {
         self.carry_flight.carry_stamp = None;
         self.carry_flight.carry_attempt_stamp = None;
         self.pause_practice(cx);
+        self.transport.update(cx, |transport, cx| { transport.dismiss_popovers(cx); });
         if exercise_failed {
             if let Some(run) = &mut self.practice {
                 run.fail(error.clone());
@@ -92,22 +108,33 @@ impl Player {
             self.settings
                 .update(cx, |s, cx| s.route_failed(message.clone(), cx));
         }
-        self.notice = Some(message);
+        if self.project.is_some() && !exercise_failed && self.audio_recovery.is_none() {
+            self.playback_failure.show(epoch, diagnostic, user_initiated);
+        }
+        if exercise_failed || self.project.is_none() || self.lyrics_editor_open
+            || matches!(self.screen, Screen::Training | Screen::Library)
+            || queued_save
+        {
+            self.notice = Some(Notice::error(message));
+        }
         cx.notify();
     }
 
-    pub(super) fn begin_audio_recovery(&mut self, uid: String, cx: &mut Context<Self>) {
-        if self.audio_recovery.is_some() {
-            return;
-        }
-        if self.saving
+    pub(super) fn project_operation_blocks_recovery(&self) -> bool {
+        self.saving
             || self.source_job.is_some()
             || self.tracks_flight.tracks_pending.is_some()
             || self.carry_flight.carry.is_some()
             || self.metronome_flight.metronome.is_some()
             || self.rate_busy()
             || self.loading
-        {
+    }
+
+    pub(super) fn begin_audio_recovery(&mut self, uid: String, cx: &mut Context<Self>) {
+        if self.audio_recovery.is_some() {
+            return;
+        }
+        if self.project_operation_blocks_recovery() {
             self.settings.update(cx, |s, cx| {
                 s.route_failed(
                     "Wait for the current project operation before retrying output.".into(),
@@ -178,6 +205,12 @@ impl Player {
                 let expected_lane_ids: Option<Vec<String>> = project.lanes.iter()
                     .map(|(slot, _)| project.lane_id(*slot).map(str::to_owned))
                     .collect();
+                let expected_lane_ids = expected_lane_ids.map(|mut ids| {
+                    if recovered.media.is_none() && self.has_native_take_lane() {
+                        ids.push(crate::voice::TAKE_LANE.into());
+                    }
+                    ids
+                });
                 if !expected_lane_ids.as_deref().is_some_and(|ids| integration::lane_ids_match(ids, &status.lane_ids)) {
                     let error = format!("Recovered playback lane IDs did not match the loaded project (expected {}, received {})", expected_lane_ids.as_ref().map_or(0, Vec::len), status.lane_ids.len());
                     self.settings.update(cx, |s, cx| s.route_failed(error.clone(), cx));
@@ -187,9 +220,13 @@ impl Player {
                 self.playhead.reset(status.position);
                 if !self.playhead.admit((&status).into(), Instant::now()) { return; }
                 self.tracks_audio_failed = false;
+                self.playback_failure.clear();
                 self.settings.update(cx, |settings, cx| settings.set_playback_status(Some(&status), cx));
                 self.native_graph = status.graph_generation;
                 self.native_lane_revision = status.lane_revision;
+                if recovered.media.is_some() {
+                    self.reset_voice_lane_for_song_graph();
+                }
                 self.native_carry_revision = status.carry_revision;
                 self.transport_flight.native_rate_generation_floor = 0;
                 self.native_rate = status.rate;
@@ -240,16 +277,19 @@ impl Player {
                     self.last_playback_status = Some(status);
                 }
                 if self.notice == pending.notice {
-                    self.notice = recovered.preference_error;
+                    self.notice = recovered.preference_error.map(Notice::error);
                 }
             }
             Err(error) => {
                 self.settings
                     .update(cx, |s, cx| s.set_route(uid, None, Some(error.clone()), cx));
                 if epoch == self.native_epoch && !self.loading && self.tracks_audio_failed {
-                    self.notice = Some(format!(
-                        "Output recovery failed: {error}. Your project and edits are retained."
-                    ));
+                    self.playback_failure.show(epoch, Diagnostic::recovery(&error), false);
+                    if self.lyrics_editor_open || matches!(self.screen, Screen::Training | Screen::Library) {
+                        self.notice = Some(Notice::error(format!(
+                            "Output recovery failed: {error}. Your project and edits are retained."
+                        )));
+                    }
                 }
             }
         }
@@ -257,7 +297,6 @@ impl Player {
     }
 
     pub(super) fn cancel_source_publication(&mut self, cx: &mut Context<Self>) {
-        self.monitor_flight.monitor_publication_epoch = None;
         if self
             .source_publication
             .take()
@@ -400,14 +439,7 @@ impl Player {
                     .route
                     .or_else(|| pending.recover.then(|| self.settings.read(cx).output_uid()))
                 {
-                    if self.monitor_busy() {
-                        // Reading/adopting storage does not own monitoring.
-                        // Keep its generation alive and prepare published media
-                        // only after the matching clean release acknowledgment.
-                        self.monitor_flight.monitor_publication_epoch = Some(self.native_epoch);
-                    } else {
-                        self.begin_audio_recovery(uid, cx);
-                    }
+                    self.begin_audio_recovery(uid, cx);
                 }
             }
             Err(error) => {
@@ -420,39 +452,9 @@ impl Player {
                     .update(cx, |s, cx| s.route_failed(message.clone(), cx));
                 pending.route = None;
                 self.source_publication = Some(pending);
-                self.notice = Some(message);
+                self.notice = Some(Notice::error(message));
             }
         }
         cx.notify();
-    }
-
-    pub(super) fn restore_monitor_publication(&mut self, cx: &mut Context<Self>) {
-        if self.monitor_busy() {
-            return;
-        }
-        let Some(epoch) = self.monitor_flight.monitor_publication_epoch else { return; };
-        if epoch != self.native_epoch || self.project.is_none() || !self.tracks_audio_failed {
-            self.monitor_flight.monitor_publication_epoch = None;
-            return;
-        }
-        // A second storage Save may still be writing when Stop completes.
-        // Keep this intent (and the command queue) until that writer settles,
-        // including when an explicit queued route will own the preparation.
-        if self.saving || self.source_job.is_some() || self.tracks_flight.tracks_pending.is_some()
-            || self.carry_flight.carry.is_some() || self.metronome_flight.metronome.is_some()
-            || self.rate_busy() || self.loading || self.audio_recovery.is_some()
-        { return; }
-        // Only the next queued owner can supersede this preparation. A later
-        // route/Open must not cause an earlier Play to be silently discarded.
-        let replacement = self.monitor_flight.monitor_actions.front().is_some_and(|action| matches!(
-            action, DeferredAudio::Open(_) | DeferredAudio::SourceOutput(_, _, _) | DeferredAudio::Output(_)
-        ));
-        if replacement {
-            self.monitor_flight.monitor_publication_epoch = None;
-            return;
-        }
-        self.monitor_flight.monitor_publication_epoch = None;
-        let uid = self.settings.read(cx).output_uid();
-        self.begin_audio_recovery(uid, cx);
     }
 }

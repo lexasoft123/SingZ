@@ -1,0 +1,357 @@
+//! Drives production controls in the hidden GPUI window. The Python parent
+//! owns the temporary local web fixtures and the loopback seeder.
+use super::*;
+use crate::{Player, Screen, ui_training_run::draw};
+use anyhow::{Context as _, Result, ensure};
+use serde_json::json;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+fn key(window: &mut Window, cx: &mut App, name: &'static str) {
+    let stroke = Keystroke::parse(name).unwrap();
+    window.dispatch_keystroke(stroke.clone(), cx);
+    window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke: stroke }), cx);
+    draw(window, cx);
+}
+
+fn press(view: &Entity<Player>, window: &mut Window, cx: &mut App, id: &str) -> Result<()> {
+    draw(window, cx);
+    let downloads = view.read(cx).downloads.read(cx);
+    let focus = downloads
+        .bindings
+        .get(id)
+        .cloned()
+        .with_context(|| format!("Missing download control {id}"))?;
+    ensure!(
+        downloads.tab_order.contains(&focus),
+        "Download control {id} is disabled"
+    );
+    focus.focus(window, cx);
+    key(window, cx, "enter");
+    Ok(())
+}
+
+fn header(view: &Entity<Player>, window: &mut Window, cx: &mut App) -> Result<()> {
+    draw(window, cx);
+    for _ in 0..50 {
+        key(window, cx, "tab");
+        if view
+            .read(cx)
+            .header
+            .read(cx)
+            .focused_control(window)
+            .as_deref()
+            == Some("header-downloads")
+        {
+            key(window, cx, "enter");
+            return Ok(());
+        }
+    }
+    anyhow::bail!("Title-bar Downloads did not receive Tab focus")
+}
+
+fn enter(view: &Entity<Player>, field: Field, value: &str, window: &mut Window, cx: &mut App) {
+    let input = view.read(cx).downloads.read(cx).inputs[field as usize].clone();
+    input.update(cx, |input, cx| {
+        input.set_value(value, window, cx);
+        input.focus(window, cx);
+    });
+    key(window, cx, "enter");
+}
+
+fn snapshot(
+    view: &Entity<Player>,
+    window: &mut Window,
+    cx: &mut App,
+    directory: &Path,
+    case: &str,
+) -> Result<()> {
+    draw(window, cx);
+    ensure!(
+        !window.is_visible() && !window.is_window_active(),
+        "Downloads window acquired global focus"
+    );
+    let player = view.read(cx);
+    let view = player.downloads.read(cx);
+    let output = directory.join(format!(
+        "{case}-{}",
+        f32::from(window.viewport_size().width) as u32
+    ));
+    window
+        .render_to_image()?
+        .save(output.with_extension("png"))?;
+    let report = json!({
+        "case": case, "viewport": [f32::from(window.viewport_size().width), f32::from(window.viewport_size().height)],
+        "scale": window.scale_factor(), "locale": i18n::current().as_str(), "phase": format!("{:?}", view.state.page),
+        "busy": view.busy(), "focusInside": view.focus_inside(window, cx),
+        "a11y": window.debug_a11y_tree_json().and_then(|tree| serde_json::from_str::<serde_json::Value>(&tree).ok()),
+        "jobs": view.state.queue.downloads.iter().map(|job| json!({"index": job.index, "state": format!("{:?}", job.state), "done": job.done})).collect::<Vec<_>>(),
+    });
+    fs::write(
+        output.with_extension("json"),
+        serde_json::to_vec_pretty(&report)?,
+    )?;
+    Ok(())
+}
+
+async fn capture(
+    handle: AnyWindowHandle,
+    view: &Entity<Player>,
+    cx: &mut AsyncApp,
+    out: &Path,
+    case: &str,
+) -> Result<()> {
+    for (width, height) in [(1280., 800.), (1060., 640.)] {
+        let requested = size(px(width), px(height));
+        handle.update(cx, |_, w, cx| {
+            w.resize(requested);
+            draw(w, cx);
+        })?;
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            let ready = handle.update(cx, |_, w, cx| {
+                crate::ui_accessibility_routes::native_ax();
+                draw(w, cx);
+                w.viewport_size() == requested && w.is_a11y_active()
+            })?;
+            if ready {
+                break;
+            }
+            ensure!(
+                Instant::now() < until,
+                "Downloads viewport or AX adapter did not settle at {width}x{height}"
+            );
+            cx.background_executor()
+                .timer(Duration::from_millis(25))
+                .await;
+        }
+        handle.update(cx, |_, w, cx| snapshot(view, w, cx, out, case))??;
+    }
+    Ok(())
+}
+
+fn audio_health(player: &Player) -> Result<(u64, u64, u64)> {
+    let status = player
+        .transport_flight
+        .timing_status
+        .as_ref()
+        .context("No audio status")?;
+    ensure!(
+        status.playing && status.observed_master_gain == Some(0.),
+        "Audio budget needs muted playback"
+    );
+    status
+        .observed_download_audio
+        .context("The audio helper omitted callback counters")
+}
+
+async fn wait(
+    handle: AnyWindowHandle,
+    owner: &Entity<Player>,
+    cx: &mut AsyncApp,
+    limit: u64,
+    step: &str,
+    condition: impl Fn(&Player, &DownloadsView) -> bool,
+) -> Result<()> {
+    let end = Instant::now() + Duration::from_secs(limit);
+    loop {
+        if handle.update(cx, |_, window, cx| {
+            let player = owner.read(cx);
+            let view = player.downloads.read(cx);
+            let reached = condition(player, view);
+            if reached {
+                draw(window, cx);
+            }
+            reached
+        })? {
+            return Ok(());
+        }
+        if Instant::now() >= end {
+            let state = handle.update(cx, |_, _, cx| {
+                owner.read(cx).downloads.read(cx).state.clone()
+            })?;
+            anyhow::bail!(
+                "Downloads step {step} timed out: page {:?}, issue {:?}, jobs {:?}",
+                state.page,
+                state.error.map(|issue| issue.key),
+                state
+                    .queue
+                    .downloads
+                    .iter()
+                    .map(|job| (job.index, job.state, job.done))
+                    .collect::<Vec<_>>()
+            );
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(25))
+            .await;
+    }
+}
+
+pub(crate) fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        let result: Result<()> = async {
+            fs::create_dir_all(&out)?;
+            let phase = std::env::var("SINGZ_GPUI_DOWNLOADS_PHASE")?;
+            crate::ui_training_run::settle_whats_new(handle, &view, cx).await?;
+            macro_rules! watch {
+                ($secs:literal, $label:literal, $p:ident, $d:ident => $predicate:expr) => {
+                    wait(handle, &view, cx, $secs, $label, |$p, $d| $predicate).await?
+                };
+            }
+            macro_rules! press {
+                ($id:expr) => { handle.update(cx, |_, w, cx| press(&view, w, cx, $id))?? };
+            }
+            macro_rules! shot {
+                ($name:expr) => { capture(handle, &view, cx, &out, $name).await? };
+            }
+            macro_rules! enter {
+                ($field:expr, $value:expr) => { handle.update(cx, |_, w, cx| enter(&view, $field, $value, w, cx))? };
+            }
+            if phase == "start" {
+                handle.update(cx, |_, w, cx| header(&view, w, cx))??;
+                watch!(25, "sign-in required", _p, d => d.open && !d.busy() && d.state.page == Page::Account && !d.state.connected && d.state.error.is_none());
+                shot!("account");
+                handle.update(cx, |_, w, cx| -> Result<()> {
+                    for action in ["tab", "tab", "tab", "tab", "shift-tab", "shift-tab"] {
+                        key(w, cx, action);
+                        ensure!(view.read(cx).downloads.read(cx).focus_inside(w, cx), "Tab escaped Downloads");
+                    }
+                    key(w, cx, "escape");
+                    Ok(())
+                })??;
+                watch!(5, "Escape closes Downloads", _p, d => !d.open);
+                handle.update(cx, |_, w, cx| -> Result<()> {
+                    ensure!(view.read(cx).header.read(cx).focused_control(w).as_deref() == Some("header-downloads"), "Downloads did not restore opener focus");
+                    key(w, cx, "enter");
+                    Ok(())
+                })??;
+                watch!(25, "reopen account", _p, d => d.open && !d.busy() && d.state.page == Page::Account);
+                press!("downloads-connect");
+                watch!(45, "challenge sign-in", _p, d => !d.busy() && d.state.connected && d.state.page == Page::Search);
+                shot!("songs-empty");
+                handle.update(cx, |_, w, cx| {
+                    let input = view.read(cx).downloads.read(cx).inputs[Field::Artist as usize].clone();
+                    input.update(cx, |input, cx| input.set_value("Fixture", w, cx));
+                })?;
+                enter!(Field::Title, "first");
+                watch!(45, "artist and song", _p, d => !d.busy() && d.state.songs.as_ref().is_some_and(|songs| songs.match_count == 1));
+                shot!("song-result");
+                press!("downloads-mode-release");
+                watch!(5, "release mode", _p, d => !d.busy() && d.state.kind == SearchKind::Releases);
+                enter!(Field::Query, "Expired");
+                watch!(45, "expired session notice", _p, d => !d.busy() && d.state.error.as_ref().is_some_and(|issue| issue.key == "sessionExpired"));
+                shot!("expired");
+                press!("downloads-expired-sign-in");
+                watch!(45, "sign in again", _p, d => !d.busy() && d.state.connected);
+                enter!(Field::Query, "Nothing");
+                watch!(45, "no releases", _p, d => !d.busy() && d.state.searched && d.state.releases.is_empty() && d.state.error.is_none());
+                shot!("no-releases");
+                enter!(Field::Query, "Fixture");
+                watch!(45, "release results", _p, d => !d.busy() && d.state.releases.len() == 1);
+                press!("downloads-release-77001");
+                watch!(45, "choose a release", _p, d => !d.busy() && d.state.listing.as_ref().is_some_and(|(_, listing)| listing.files.len() == 2));
+                shot!("release-files");
+                press!("downloads-file-1");
+                watch!(5, "select second file", _p, d => !d.busy() && d.state.selected == Some(1));
+                press!("downloads-add-selected");
+                watch!(55, "queue second file", _p, d => !d.busy() && d.state.page == Page::Downloads && d.state.queue.downloads.len() == 1);
+                press!("downloads-cancel-77001-1");
+                watch!(10, "cancel second file", _p, d => !d.busy() && d.state.queue.downloads.is_empty());
+                shot!("queue-empty");
+                press!("downloads-find");
+                watch!(5, "return to release", _p, d => !d.busy() && d.state.page == Page::Search && d.state.listing.is_some());
+                press!("downloads-file-0");
+                watch!(5, "select first file", _p, d => !d.busy() && d.state.selected == Some(0));
+                press!("downloads-add-selected");
+                watch!(50, "loopback payload transfer", _p, d => !d.busy() && d.state.queue.downloads.iter().any(|job| job.index == 0 && job.done > 0 && job.state == DownloadState::Downloading));
+                shot!("transferring");
+                press!("downloads-queue-control");
+                watch!(12, "pause", _p, d => !d.busy() && d.state.queue.paused && d.state.queue.downloads[0].done > 0);
+                shot!("paused");
+                let done = handle.update(cx, |_, _, cx| view.read(cx).downloads.read(cx).state.queue.downloads[0].done)?;
+                press!("downloads-queue-control");
+                wait(handle, &view, cx, 20, "resume without restart", |_, d| !d.busy() && !d.state.queue.paused && d.state.queue.downloads.iter().any(|job| job.done > done && job.state == DownloadState::Downloading)).await?;
+                fs::write(out.join("restarted-progress"), done.to_string())?;
+            } else if phase == "resume" {
+                let audio = std::env::var_os("SINGZ_GPUI_DOWNLOADS_AUDIO_BASELINE").map(PathBuf::from);
+                if let Some(path) = audio.as_ref() {
+                    handle.update(cx, |_, _, cx| view.update(cx, |player, cx| player.open_source(path.clone(), cx)))?;
+                    watch!(55, "load muted baseline", p, _d => p.loaded_song && !p.loading && p.screen == Screen::Player);
+                    handle.update(cx, |_, _, cx| view.update(cx, |player, cx| player.native_transport(crate::transport::TransportEvent::Play, cx)))?;
+                    watch!(15, "muted audio callback", p, _d => audio_health(p).is_ok());
+                }
+                watch!(25, "lazy startup queue badge", _p, d => d.badge == Badge::Paused && !d.open);
+                crate::ui_training_run::settle_whats_new(handle, &view, cx).await?;
+                handle.update(cx, |_, w, cx| header(&view, w, cx))??;
+                watch!(25, "paused with remaining bytes after restart", _p, d => !d.busy() && d.state.connected && d.state.queue.paused && d.state.queue.downloads.iter().any(|job| job.done > 0 && job.done < job.size));
+                let site_idle = Instant::now();
+                fs::write(out.join("site-last-request"), b"account complete")?;
+                shot!("restart-paused");
+                let audio_baseline = if audio.is_some() {
+                    let start = handle.update(cx, |_, _, cx| audio_health(view.read(cx)))??;
+                    cx.background_executor().timer(Duration::from_secs(3)).await;
+                    let idle = handle.update(cx, |_, _, cx| audio_health(view.read(cx)))??;
+                    ensure!(idle.0 > start.0, "Muted baseline never rendered a callback");
+                    Some((start, idle))
+                } else { None };
+                press!("downloads-queue-control");
+                watch!(85, "Ready", _p, d => !d.busy() && d.state.queue.downloads.iter().any(|job| job.state == DownloadState::Complete));
+                if let Some((start, idle)) = audio_baseline {
+                    let transfer = handle.update(cx, |_, _, cx| audio_health(view.read(cx)))??;
+                    fs::write(out.join("audio-counters.json"), serde_json::to_vec_pretty(&json!({"fields":["callbacks","xruns","deadlineMisses"],"baselineStart":start,"baselineEnd":idle,"transferEnd":transfer}))?)?;
+                    ensure!(transfer.0 > idle.0 && transfer.1 == idle.1 && transfer.2 == idle.2, "Native playback added xruns or deadline misses during the transfer");
+                }
+                shot!("ready");
+                press!("downloads-open-77001-0");
+                watch!(55, "audio opened through source import", p, d => !d.open && !p.loading && p.loaded_song
+                    && p.project.is_some() && p.screen == Screen::Player && p.song_title.to_lowercase().contains("first"));
+                let title = handle.update(cx, |_, _, cx| view.read(cx).song_title.to_string())?;
+                fs::write(out.join("opened-song"), title)?;
+                let remaining = Duration::from_secs(64).saturating_sub(site_idle.elapsed());
+                if !remaining.is_zero() { cx.background_executor().timer(remaining).await; }
+            } else if phase == "idle" {
+                cx.background_executor().timer(Duration::from_secs(5)).await;
+                handle.update(cx, |_, _, cx| {
+                    let d = view.read(cx).downloads.read(cx);
+                    ensure!(!d.open && d.badge == Badge::Idle, "Idle launch opened Downloads unexpectedly");
+                    Ok::<_, anyhow::Error>(())
+                })??;
+                handle.update(cx, |_, _, cx| view.update(cx, |p, cx| {
+                    p.downloads.update(cx, |d, cx| {
+                        d.open = true;
+                        d.state.page = Page::Downloads;
+                        d.state.queue.downloads.push(Download {
+                            release: "77001".into(), index: 0, name: "Fixture.wav".into(), size: 100,
+                            done: 99, speed: 0, state: DownloadState::Downloading, error: String::new(),
+                        });
+                        d.update_from_host(Update::PollStarted(1, "Fixture.wav".into()), cx);
+                        d.request_default_focus(cx);
+                    });
+                    cx.notify();
+                }))?;
+                watch!(5, "finishing during blocked poll", _p, d => d.badge == Badge::Finishing("Fixture.wav".into()) && d.state.error.is_none());
+                shot!("finishing");
+                handle.update(cx, |_, _, cx| view.update(cx, |p, cx| {
+                    p.downloads.update(cx, |d, cx| {
+                        let mut complete = d.state.clone();
+                        complete.queue.downloads[0].state = DownloadState::Complete;
+                        d.update_from_host(Update::PollDone(1, complete), cx);
+                    });
+                }))?;
+                watch!(5, "finishing cleared on queue reply", _p, d => d.badge == Badge::Ready(1));
+            } else { anyhow::bail!("Unknown downloads test phase"); }
+            fs::write(out.join("passed"), phase)?;
+            Ok(())
+        }.await;
+        if let Err(error) = result {
+            eprintln!("DOWNLOADS_E2E: {error:#}");
+            let _ = fs::write(out.join("error"), format!("{error:#}"));
+            let _ = handle.update(cx, |_, window, cx| snapshot(&view, window, cx, &out, "failure"));
+        }
+        let _ = cx.update(|cx| cx.quit());
+    }).detach();
+}

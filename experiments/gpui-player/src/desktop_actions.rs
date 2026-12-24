@@ -1,7 +1,49 @@
 //! Shared native desktop actions for window controls, menus and application exit.
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(super) enum DesktopExit {
+    Quit,
+    Close(AnyWindowHandle),
+}
+
+impl DesktopExit {
+    pub(super) fn apply(self, cx: &mut App) {
+        match self {
+            Self::Quit => {
+                desktop_lifecycle::cancel_open(cx);
+                cx.quit();
+            }
+            Self::Close(window) => { let _ = window.update(cx, |_, window, _| window.remove_window()); }
+        }
+    }
+}
+
 impl Player {
+    pub(super) fn request_desktop_exit(&mut self, exit: DesktopExit, cx: &mut Context<Self>) {
+        if self.desktop_exit.is_some() {
+            // A quit requested while the window is closing still quits the app.
+            if matches!(exit, DesktopExit::Quit) { self.desktop_exit = Some(exit); }
+            return;
+        }
+        self.retain_source_edits();
+        let Some(backend) = self.backend.take() else {
+            cx.defer(move |cx| exit.apply(cx));
+            return;
+        };
+        self.desktop_exit = Some(exit);
+        // GPUI's app-quit observer has a shorter deadline than a native
+        // retirement. Finish and publish pending takes before asking GPUI to
+        // quit or destroy the window, while the foreground can still run.
+        let stopped = cx.background_spawn(async move { drop(backend) });
+        cx.spawn(async move |player, cx| {
+            stopped.await;
+            if let Ok(Some(exit)) = player.update(cx, |this, _| this.desktop_exit.take()) {
+                let _ = cx.update(|cx| exit.apply(cx));
+            }
+        }).detach();
+    }
+
     pub(super) fn enter_desktop_catalog(&mut self, cx:&mut Context<Self>) {
         self.restart_cycle.observe_component(false);
         self.transport.update(cx,|transport,cx|transport.set_output_mounted(false,self.master_volume,cx));
@@ -66,11 +108,6 @@ impl Player {
         if self.screen == Screen::Settings {
             self.screen = self.previous_screen;
         } else {
-            // Active monitoring retains its explicit headphone consent while the
-            // persistent header continues to own Stop outside Settings.
-            if !self.monitor_busy() {
-                self.mic_prefs.headphones = false;
-            }
             self.settings
                 .update(cx, |settings, cx| settings.on_open(cx));
             self.previous_screen = self.screen;
@@ -90,6 +127,7 @@ impl Player {
             return;
         }
         self.desktop_shutdown_done = true;
+        self.downloads.update(cx, |downloads, _| downloads.shutdown());
         if let Some(store) = &mut self.desktop_window_state {
             store.flush();
         }

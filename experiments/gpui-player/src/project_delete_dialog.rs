@@ -295,18 +295,12 @@ impl Render for DeleteDialog {
                 ("size", size.clone()),
             ],
         );
-        // App.handleDeleted actually stops and unloads the open project. Its old
-        // English note said playback continued; this intentional correction follows
-        // the native host behavior and the user's requested copy.
-        let note = format!(
-            "{}{}",
-            if details.opened {
-                "This is the song you have open — deleting it stops playback and closes it. "
-            } else {
-                ""
-            },
-            t("library.dropScreen.resplitNote")
-        );
+        let resplit_note = t("library.dropScreen.resplitNote");
+        let note = if details.opened {
+            format!("{} {resplit_note}", t("library.dropScreen.deleteOpenProjectNote"))
+        } else {
+            resplit_note
+        };
         let card = ui::project_delete_card(w.viewport_size())
             .id("project-delete-card")
             .key_context("SingZProjectDelete")

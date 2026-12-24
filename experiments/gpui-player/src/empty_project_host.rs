@@ -61,6 +61,10 @@ impl Player {
             let expected: Option<Vec<String>> = project.lanes.iter()
                 .map(|(slot, _)| project.lane_id(*slot).map(str::to_owned))
                 .collect();
+            let expected = expected.map(|mut ids| {
+                if self.has_native_take_lane() { ids.push(crate::voice::TAKE_LANE.into()); }
+                ids
+            });
             if !expected.as_deref().is_some_and(|ids| integration::lane_ids_match(ids, &status.lane_ids)) {
                 return;
             }

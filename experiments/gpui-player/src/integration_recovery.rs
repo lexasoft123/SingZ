@@ -107,20 +107,35 @@ pub(super) fn prepare(
     provider:crate::audio_devices::Provider,
     provider_retired:Arc<AtomicU64>,
     manifest:Option<jobs::Manifest>,
+    existing:Option<Connection>,
 ) -> Result<(Connection, Status, RecoveredMedia)> {
     anyhow::ensure!(
         uid.len() <= 2000 && !uid.contains('\0'),
         "Invalid output device"
     );
     let mut project = request.project.clone();
-    let (mut child, receipt) = Connection::open(
-        Some(&project),
-        epoch,
-        latest.clone(),
-        alive.clone(),
-        handoff,
-        uid,provider,provider_retired,manifest,
-    )?;
+    let mut child=if let Some(child)=existing {child}else {
+        Connection::open(None,epoch,latest.clone(),alive.clone(),handoff,uid,provider,provider_retired,None)?.0
+    };
+    child.epoch=epoch;
+    // Provider/output is established before master, then the paused project.
+    // A healthy same-project recovery uses the existing in-process route seam.
+    if child.ownership["parked"]==true {child.command("unpark")?;}
+    child.output_route(uid).map_err(|error|anyhow::anyhow!("{}",match error {
+        LaneReplaceFailure::Refused(e)|LaneReplaceFailure::Disconnected(e)|LaneReplaceFailure::Committed(e)=>e}))?;
+    child.command(&format!("master {}",project.master))?;
+    let receipt=if child.load_id==epoch {
+        // A publication reanchors this same open song to its saved files. It
+        // is not another Open epoch: use the existing lane transaction rather
+        // than recycling a project loadId or replacing the process.
+        if child.project_dir.as_ref()!=Some(&project.dir) {
+            child.replace_lanes(&project).map_err(|error|anyhow::anyhow!("{}",match error {
+                LaneReplaceFailure::Refused(e)|LaneReplaceFailure::Disconnected(e)|LaneReplaceFailure::Committed(e)=>e}))?;
+            child.project_dir=Some(project.dir.clone());child.loaded_stamps=project.lane_stamps.clone();
+            child.loaded_lanes=project.lanes.iter().filter_map(|(slot,_)|project.lane_specs.iter().find(|lane|lane.slot==*slot).cloned()).collect();
+        }
+        child.raw_command_for("status",Duration::from_secs(10))?
+    }else {child.load_project(&project,epoch,manifest)?};
     let initial = Status::parse_prepare(&receipt)?;
     let media = RecoveredMedia {
         peaks: peaks_from(&receipt, true)?,
@@ -213,6 +228,30 @@ pub(super) fn settled_seek(child: &mut Connection, position: f64) -> Result<Stat
         );
         thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[derive(Default)]
+pub(crate) struct AutomaticRecoveryBudget {
+    epoch:u64,
+    consecutive:u8,
+    automatic_serial:Option<u64>,
+}
+impl AutomaticRecoveryBudget {
+    pub(crate) fn permits(&self,epoch:u64)->bool {self.epoch!=epoch || self.consecutive<3}
+    pub(crate) fn admitted(&mut self,epoch:u64,serial:u64) {
+        if self.epoch!=epoch {self.reset(epoch);}
+        assert!(self.permits(epoch));
+        self.consecutive+=1;
+        self.automatic_serial=Some(serial);
+    }
+    pub(crate) fn finished(&mut self,epoch:u64,serial:u64,success:bool) {
+        if self.epoch==epoch && self.automatic_serial==Some(serial) {
+            // A paused automatic restore alone must not enable an endless
+            // crash/restore loop. Normal Open, manual reload or Play resets it.
+            self.automatic_serial=None;
+        }else if success {self.reset(epoch);}
+    }
+    pub(crate) fn reset(&mut self,epoch:u64) {self.epoch=epoch;self.consecutive=0;self.automatic_serial=None;}
 }
 
 #[cfg(test)]

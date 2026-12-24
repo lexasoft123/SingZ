@@ -4,7 +4,7 @@ Native twin of the persistence legs of tests/e2e/mac/audio-devices-e2e.cjs. Thre
 app processes share one isolated config directory and a synthetic device inventory
 (no hardware is opened, capture is disabled, output is muted):
 
-  choose   real clicks pick output channels 7 and 8 of a duplex device; the choice
+  choose   a real click picks input channel 7 of a duplex device; the choice
            reaches audio.json;
   restart  the saved choice is read back: the same Settings controls show the same
            labels, and merely opening Settings leaves audio.json byte for byte as it was;
@@ -21,6 +21,7 @@ import atexit
 import hashlib
 import json
 import os
+import platform
 from pathlib import Path
 import shutil
 import signal
@@ -130,21 +131,30 @@ with tempfile.TemporaryDirectory(prefix='singz-settings-relaunch-') as temporary
 
         # ---- choose: real clicks reached the file ------------------------------------------
         saved = json.loads(saved_after_choose)
-        assert saved['monitorOutputUid'] == 'singz:fake-duplex' and saved['monitorOutputChannels'] == [6, 7], saved
-        assert choose['outputs'] == [6, 7] and choose['labels']['left'] and choose['labels']['right'], choose
-        assert choose['labels']['left'] != choose['labels']['right'], choose['labels']
+        assert saved['inputUid'] == 'singz:fake-duplex' and saved['inputChannel'] == 6, saved
+        assert choose['inputChannel'] == 6 and choose['labels']['channel'], choose
 
         # ---- restart: the same choice comes back, and opening Settings rewrites nothing ----
-        assert restart['outputs'] == [6, 7] and restart['monitorOutput'] == 'singz:fake-duplex', ('the saved channel choice was not restored', restart)
-        assert restart['labels']['left'] == choose['labels']['left'] and restart['labels']['right'] == choose['labels']['right'], ('Settings shows a different choice after relaunch', choose['labels'], restart['labels'])
-        assert restart['labels']['monitorOutput'] == choose['labels']['monitorOutput'], (choose['labels'], restart['labels'])
+        assert restart['inputChannel'] == 6 and restart['input'] == 'singz:fake-duplex', ('the saved channel choice was not restored', restart)
+        assert restart['labels']['channel'] == choose['labels']['channel'], ('Settings shows a different choice after relaunch', choose['labels'], restart['labels'])
+        assert restart['labels']['input'] == choose['labels']['input'], (choose['labels'], restart['labels'])
         assert 'unavailable' not in json.dumps(restart['labels']).lower(), restart['labels']
         assert restart['audioJsonBeforeOpen'] == saved_after_choose.decode() == restart['audioJson'], 'opening Settings rewrote audio.json'
 
+        # ---- buffer size: per device, saved on choice, shown again after relaunch ----------
+        if platform.system() == 'Darwin':
+            assert saved['bufferFrames'] == {'singz:fake-duplex': 512}, saved
+            assert '512' in (choose['labels']['bufferSize'] or ''), choose['labels']
+            assert restart['labels']['bufferSize'] == choose['labels']['bufferSize'], ('the saved buffer size is not shown after relaunch', choose['labels'], restart['labels'])
+            assert 'unavailable' not in restart['labels']['bufferSize'].lower(), restart['labels']
+            assert '512' not in (missing['labels']['bufferSize'] or ''), ('a vanished device\'s size is shown for another device', missing['labels'])
+        else:
+            assert 'bufferFrames' not in saved, ('the disabled buffer control wrote a size off macOS', saved)
+
         # ---- missing: the unplugged device is reported, never replaced ---------------------
-        assert missing['outputs'] == [6, 7] and missing['monitorOutput'] == 'singz:fake-duplex', ('a missing device was silently replaced', missing)
-        assert 'unavailable' in (missing['labels']['monitorOutput'] or '').lower(), ('the missing monitoring device is not reported as unavailable', missing['labels'])
-        assert missing['labels']['left'] != choose['labels']['left'], ('Settings still presents the vanished device\'s channel as selectable', missing['labels'])
+        assert missing['inputChannel'] == 6 and missing['input'] == 'singz:fake-duplex', ('a missing device was silently replaced', missing)
+        assert 'unavailable' in (missing['labels']['input'] or '').lower(), ('the missing input device is not reported as unavailable', missing['labels'])
+        assert missing['labels']['channel'] != choose['labels']['channel'], ('Settings still presents the vanished device\'s channel as selectable', missing['labels'])
         assert missing['audioJson'] == saved_after_choose.decode() == audio_json.read_text(), 'the missing-device run rewrote the singer\'s choice'
         (out / 'settings-relaunch.json').write_text(json.dumps({'saved': saved, 'labels': {k: v['labels'] for k, v in states.items()}, 'synthetic': True, 'hidden': True, 'muted': True}, indent=2))
     finally:

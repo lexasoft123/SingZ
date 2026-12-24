@@ -45,6 +45,7 @@ pub enum Layer {
     DriveProjects,
     ProjectDelete,
     LyricsEditor,
+    Downloads,
     /// Settings, Log and Models: full-screen pages, painted above the dialogs.
     Page,
     LoadingScrim,
@@ -54,7 +55,7 @@ pub enum Layer {
     Notice,
 }
 
-pub const PAINT_ORDER: [Layer; 14] = [
+pub const PAINT_ORDER: [Layer; 15] = [
     Layer::WhatsNew,
     Layer::EngineSetup,
     Layer::StemExport,
@@ -63,6 +64,7 @@ pub const PAINT_ORDER: [Layer; 14] = [
     Layer::DriveProjects,
     Layer::ProjectDelete,
     Layer::LyricsEditor,
+    Layer::Downloads,
     Layer::Page,
     Layer::LoadingScrim,
     Layer::SourceScrim,
@@ -152,7 +154,7 @@ mod tests {
 
     /// The source text each layer is added by in `Player::render`; every marker is unique in `main.rs`, and the
     /// layers must appear in exactly `PAINT_ORDER`.
-    const MARKERS: [(Layer, &[&str]); 14] = [
+    const MARKERS: [(Layer, &[&str]); 15] = [
         (Layer::WhatsNew, &["root.child(self.whats_new.clone())"]),
         (Layer::EngineSetup, &["root.child(self.engine_setup.clone())"]),
         (Layer::StemExport, &["root.child(self.stem_export_dialog.clone())"]),
@@ -161,6 +163,7 @@ mod tests {
         (Layer::DriveProjects, &["root.child(self.drive_projects.clone())"]),
         (Layer::ProjectDelete, &["root.child(self.project_delete.clone())"]),
         (Layer::LyricsEditor, &[".child(self.lyrics_editor.clone())"]),
+        (Layer::Downloads, &["root.child(self.downloads.clone())"]),
         (Layer::Page, &[".child(self.settings.clone())", "root.child(self.log_panel.clone())", "root.child(self.models.clone())"]),
         (Layer::LoadingScrim, &["id(\"loading-scrim\")"]),
         (Layer::SourceScrim, &["id(\"source-job-scrim\")"]),
@@ -192,7 +195,7 @@ mod tests {
         assert_eq!(topmost_of(all), Some(Layer::Notice));
         assert_eq!(topmost_of(Active::default()), None);
         // The regression: a source scrim is painted above every dialog, so it owns input.
-        for dialog in [Layer::ProjectPicker, Layer::DriveProjects, Layer::ProjectDelete, Layer::LibraryImport] {
+        for dialog in [Layer::ProjectPicker, Layer::DriveProjects, Layer::ProjectDelete, Layer::LibraryImport, Layer::Downloads] {
             let a = Active::default().with(dialog, true).with(Layer::SourceScrim, true);
             assert_eq!(topmost_of(a), Some(Layer::SourceScrim), "{dialog:?} under a source scrim");
         }

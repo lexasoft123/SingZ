@@ -335,7 +335,6 @@ fn run(requests: Receiver<Job>, dispatcher: Sender, context: Context) {
                 provider,
                 mut state,
                 connection,
-                monitor,
                 training,
             ) => {
                 let mut uid = String::new();
@@ -350,7 +349,6 @@ fn run(requests: Receiver<Job>, dispatcher: Sender, context: Context) {
                     renderer,
                     provider,
                     connection,
-                    monitor,
                     training,
                     &training_intent,
                     &mut uid,

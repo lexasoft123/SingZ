@@ -62,6 +62,22 @@ index 0000000..5cd1911
 +CoreText fonts for color emoji bitmaps, and OpenType hmtx emoji advances. Per-window
 +text layout caches clear on policy or device-scale changes and reject old layout
 +indices. Existing platform shaping APIs retain their default implementations.
+diff --git a/src/app.rs b/src/app.rs
+index e247dd4..9541b71 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -3010,6 +3010,11 @@ impl App {
+         self.active_drag.is_some()
+     }
+ 
++    /// Returns whether the active drag carries a value of this type.
++    pub fn active_drag_is<T: 'static>(&self) -> bool {
++        self.active_drag.as_ref().is_some_and(|drag| drag.value.is::<T>())
++    }
++
+     /// Gets the cursor style of the currently active drag operation.
+     pub fn active_drag_cursor_style(&self) -> Option<CursorStyle> {
+         self.active_drag.as_ref().and_then(|drag| drag.cursor_style)
 diff --git a/src/elements/div.rs b/src/elements/div.rs
 index 9b34aa2..33e5c66 100644
 --- a/src/elements/div.rs
@@ -1138,6 +1154,20 @@ index 1eea420..84798c6 100644
          self.subpixel_rendering.hash(state);
          self.dilation.hash(state);
      }
+diff --git a/src/window/a11y/debug.rs b/src/window/a11y/debug.rs
+index ae98aa5..641be12 100644
+--- a/src/window/a11y/debug.rs
++++ b/src/window/a11y/debug.rs
+@@ -271,6 +271,9 @@ fn node_to_json(
+     if let Some(v) = node.orientation() {
+         aria.insert("orientation".into(), json!(format!("{v:?}")));
+     }
++    if let Some(v) = node.live() {
++        aria.insert("live".into(), json!(format!("{v:?}")));
++    }
+ 
+     // Numeric properties.
+     if let Some(v) = node.numeric_value() {
 diff --git a/src/window.rs b/src/window.rs
 index c2ba13d..36a81c8 100644
 --- a/src/window.rs

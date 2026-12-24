@@ -1656,6 +1656,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
 
 [[package]]
+name = "downloads-core"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "regex",
+ "serde",
+ "serde_json",
+ "unicode-normalization",
+]
+
+[[package]]
 name = "dunce"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7080,6 +7091,7 @@ dependencies = [
  "chrono",
  "core-foundation-sys",
  "dirs 6.0.0",
+ "downloads-core",
  "ed25519-dalek",
  "flate2",
  "futures-lite",
@@ -7112,6 +7124,7 @@ dependencies = [
 [[package]]
 name = "singz-uikit"
 version = "0.1.0"
+source = "git+https://github.com/lexasoft123/singz-ui.git?rev=c58887390d35a4c6cbdc6f2687b8ece542ca28ab#c58887390d35a4c6cbdc6f2687b8ece542ca28ab"
 dependencies = [
  "anyhow",
  "gpui-kit",

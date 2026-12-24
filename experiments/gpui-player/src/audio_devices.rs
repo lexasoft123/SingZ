@@ -19,7 +19,7 @@ use std::{
 mod provider;
 pub use provider::{Provider,ProviderAvailability,Providers,ProviderSnapshot,windows_provider,restored_provider,validate_output_uid,scoped_output_uid,verify_provider_receipt};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Device {
     pub uid: String,
     pub label: String,
@@ -27,6 +27,10 @@ pub struct Device {
     pub outputs: usize,
     pub input_probe_busy: bool,
     pub output_probe_busy: bool,
+    /// Nominal sample rate in Hz, 0 when the host did not report one.
+    pub sample_rate: f64,
+    /// Supported buffer sizes; all zero when the host did not report a range.
+    pub buffer: crate::audio_buffer::Range,
 }
 #[derive(Clone, Debug, Default)]
 pub struct Inventory {
@@ -54,6 +58,7 @@ impl Inventory {
                 "Invalid native device"
             );
             ensure!(seen.insert(uid), "Ambiguous native device UID");
+            let frames = |name: &str| d[name].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n <= 1 << 20).unwrap_or(0);
             let channels = |name: &str| -> Result<usize> {
                 let n = d[name].as_u64().context("Invalid device channel count")?;
                 ensure!(n <= 1024, "Too many device channels");
@@ -66,6 +71,12 @@ impl Inventory {
                 outputs: channels("outputChannels")?,
                 input_probe_busy: d["inputProbeBusy"].as_bool().unwrap_or(false),
                 output_probe_busy: d["outputProbeBusy"].as_bool().unwrap_or(false),
+                sample_rate: d["sampleRate"].as_f64().filter(|n| n.is_finite() && *n > 0.).unwrap_or(0.),
+                buffer: crate::audio_buffer::Range {
+                    minimum: frames("bufferMin"),
+                    maximum: frames("bufferMax"),
+                    fundamental: frames("bufferFundamental"),
+                },
             });
         }
         Ok(Self {
@@ -78,34 +89,18 @@ impl Inventory {
         self.devices.iter().filter(move |d|d.outputs>0&&(!windows||(d.uid.starts_with("wasapi:")||d.uid.starts_with("asio:"))==playback))
     }
     pub fn playback_outputs(&self)->impl Iterator<Item=&Device> {self.role_outputs(true,cfg!(windows))}
-    pub fn monitor_outputs(&self)->impl Iterator<Item=&Device> {self.role_outputs(false,cfg!(windows))}
-    pub fn monitor_output(&self,uid:&str)->Result<&Device> {
-        if cfg!(windows) {
-            // The independently probed WASAPI default is first among RAW
-            // monitor rows. ASIO identifiers are never translated to capture.
-            self.monitor_outputs().find(|d|uid.is_empty()||d.uid==uid).context("Selected native monitor output device is unavailable")
-        } else {self.output(uid)}
-    }
     pub fn output(&self, uid: &str) -> Result<&Device> {
         let uid=if uid.is_empty(){&self.default_output}else{uid};
         self.playback_outputs().find(|d|d.uid==uid).context("Selected native output device is unavailable")
     }
 }
 /// Build roles from separate native probes, preserving opaque backend IDs.
-/// Only the actual WASAPI probe contributes input and independent monitor rows.
+/// Only the actual WASAPI probe contributes input rows.
 fn windows_roles(wasapi:&Inventory,playback:Option<&Inventory>)->Result<Inventory> {
     let mut devices:Vec<Device>=vec![];
     for source in &wasapi.devices {
         if source.inputs>0 {let mut d=source.clone();d.outputs=0;devices.push(d);}
     }
-    let default_monitor=wasapi.default_output.strip_prefix("wasapi:").unwrap_or("");
-    for source in &wasapi.devices {
-        if source.outputs==0 {continue;}
-        let uid=source.uid.strip_prefix("wasapi:").context("Independent monitor probe returned a non-WASAPI output")?;
-        if let Some(d)=devices.iter_mut().find(|d|d.uid==uid){d.outputs=source.outputs;d.output_probe_busy=source.output_probe_busy;}
-        else {let mut d=source.clone();d.uid=uid.into();d.inputs=0;devices.push(d);}
-    }
-    devices.sort_by_key(|d|!(d.outputs>0&&d.uid==default_monitor));
     if let Some(playback)=playback {for source in &playback.devices {if source.outputs>0 {let mut d=source.clone();d.inputs=0;ensure!(!devices.iter().any(|old|old.uid==d.uid),"Ambiguous playback/capture UID");devices.push(d);}}}
     Ok(Inventory{devices,default_input:wasapi.default_input.clone(),default_output:playback.map(|p|p.default_output.clone()).unwrap_or_default()})
 
@@ -265,7 +260,7 @@ pub fn inventory_with_provider(alive:&Arc<AtomicBool>,selected:Provider)->Result
         let wasapi=native_inventory(alive,Provider::Wasapi,true)?;
         if selected==Provider::Wasapi {return windows_roles(&wasapi,Some(&wasapi));}
         // Unavailable playback never substitutes WASAPI playback. Independent
-        // capture/monitor devices remain actual WASAPI facts.
+        // capture devices remain actual WASAPI facts.
         let playback=native_inventory(alive,selected,true).ok();
         return windows_roles(&wasapi,playback.as_ref());
     }
@@ -273,9 +268,6 @@ pub fn inventory_with_provider(alive:&Arc<AtomicBool>,selected:Provider)->Result
     #[cfg(target_os="linux")]
     retain_linux_capabilities(&mut inventory,&mut capability_cache().lock().unwrap_or_else(|e|e.into_inner()));
     Ok(inventory)
-}
-pub fn raw_monitor_uid(uid:&str)->String {
-    if cfg!(windows) {uid.strip_prefix("wasapi:").unwrap_or(uid).into()}else{uid.into()}
 }
 /// Holds the preference file lease through publication and any rollback.
 /// Its filesystem operations must never run under the UI admission gate.
@@ -405,6 +397,53 @@ pub fn save_karaoke(enabled: bool) -> Result<Value> {
 pub(crate) fn save_karaoke_at(directory: &Path, enabled: bool) -> Result<Value> {
     patch_at(directory, json!({"karaoke":enabled}))
 }
+/// The saved live-monitor level in dB (`voiceMonitorGainDb`), clamped to the slider's range.
+/// Its own key: the retired duplex monitor's `gain` is never read for the voice monitor.
+pub fn voice_monitor_gain() -> Result<f64> {
+    Ok(crate::voice_monitor_ui::clamp_gain(
+        load()?.get("voiceMonitorGainDb").and_then(Value::as_f64).unwrap_or(crate::voice_monitor_ui::GAIN_DEFAULT_DB),
+    ))
+}
+pub fn save_voice_monitor_gain(db: f64) -> Result<()> {
+    ensure!(db.is_finite(), "Invalid monitor level");
+    patch_at(&directory(), json!({"voiceMonitorGainDb": crate::voice_monitor_ui::clamp_gain(db)})).map(|_| ())
+}
+/// The saved per-device buffer sizes (`bufferFrames`), filtered by main's rules.
+pub fn buffer_preferences() -> Result<crate::audio_buffer::Preferences> {
+    Ok(crate::audio_buffer::preferences(load()?.get("bufferFrames").unwrap_or(&Value::Null)))
+}
+/// Saves `frames` for every device in `uids` and returns the whole saved map. Compare-and-swap
+/// on the file's current value, so a concurrent writer is never overwritten with a stale map.
+pub fn save_buffer_size(uids: &[String], frames: u32) -> Result<crate::audio_buffer::Preferences> {
+    save_buffer_size_at(&directory(), uids, frames)
+}
+fn save_buffer_size_at(dir: &Path, uids: &[String], frames: u32) -> Result<crate::audio_buffer::Preferences> {
+    ensure!(crate::audio_buffer::valid_size(u64::from(frames)), "Invalid buffer size");
+    ensure!(
+        uids.iter().all(|uid| !uid.is_empty() && uid.len() <= 4096 && !uid.contains('\0')),
+        "Invalid audio device"
+    );
+    for _ in 0..4 {
+        let before = load_at(dir)?.get("bufferFrames").cloned();
+        let map = crate::audio_buffer::with_size(
+            &crate::audio_buffer::preferences(before.as_ref().unwrap_or(&Value::Null)),
+            uids,
+            frames,
+        );
+        ensure!(map.len() <= 256, "Too many saved buffer sizes");
+        let mut changed = false;
+        let result = patch_at_checked(dir, json!({"bufferFrames": map}), |current| {
+            changed = current.get("bufferFrames") != before.as_ref();
+            !changed
+        });
+        match result {
+            Ok(_) => return Ok(map),
+            Err(_) if changed => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    anyhow::bail!("Audio preferences kept changing")
+}
 fn patch_at(dir: &Path, patch: Value) -> Result<Value> {
     patch_at_checked(dir, patch, |_| true)
 }
@@ -452,6 +491,56 @@ fn patch_at_checked(dir: &Path, patch: Value, accept: impl FnOnce(&Value) -> boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("singz-buffer-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_buffer_size_is_saved_per_device_and_keeps_everything_else() {
+        let dir = scratch("save");
+        fs::write(dir.join("audio.json"), br#"{"outputUid":"keep","futureKey":{"a":1},"bufferFrames":{"other":512}}"#).unwrap();
+        let map = save_buffer_size_at(&dir, &["out".into(), "in".into()], 256).unwrap();
+        assert_eq!(map, crate::audio_buffer::Preferences::from([("in".into(), 256), ("other".into(), 512), ("out".into(), 256)]));
+        let raw: Value = serde_json::from_slice(&fs::read(dir.join("audio.json")).unwrap()).unwrap();
+        assert_eq!(raw["outputUid"], "keep");
+        assert_eq!(raw["futureKey"], json!({"a": 1}));
+        assert_eq!(raw["bufferFrames"], json!({"in": 256, "other": 512, "out": 256}));
+        // The next process reads the same map back, filtered by main's rules.
+        fs::write(dir.join("audio.json"), br#"{"bufferFrames":{"good":64,"bad":100,"":128}}"#).unwrap();
+        let reread = crate::audio_buffer::preferences(&load_at(&dir).unwrap()["bufferFrames"]);
+        assert_eq!(reread, crate::audio_buffer::Preferences::from([("good".into(), 64)]));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_invalid_size_or_device_is_refused_and_the_file_is_untouched() {
+        let dir = scratch("refuse");
+        let original = br#"{"bufferFrames":{"a":128}}"#;
+        fs::write(dir.join("audio.json"), original).unwrap();
+        for frames in [0, 8, 100, 8192] {
+            assert!(save_buffer_size_at(&dir, &["a".into()], frames).is_err(), "{frames}");
+        }
+        assert!(save_buffer_size_at(&dir, &["".into()], 128).is_err());
+        assert!(save_buffer_size_at(&dir, &["a\0b".into()], 128).is_err());
+        assert!(save_buffer_size_at(&dir, &["x".repeat(4097)], 128).is_err());
+        assert_eq!(fs::read(dir.join("audio.json")).unwrap(), original);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_full_map_refuses_one_more_device() {
+        let dir = scratch("cap");
+        let full: serde_json::Map<String, Value> = (0..256).map(|n| (format!("u{n:03}"), json!(128))).collect();
+        fs::write(dir.join("audio.json"), serde_json::to_vec(&json!({"bufferFrames": full})).unwrap()).unwrap();
+        assert!(save_buffer_size_at(&dir, &["one-more".into()], 64).is_err());
+        assert!(save_buffer_size_at(&dir, &["u007".into()], 64).is_ok(), "an existing device can still change");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn preference_lease_unlocks_before_a_forked_child_drops_its_descriptor() {
@@ -487,7 +576,7 @@ mod tests {
         drop(tx);patch_at(&dir,json!({"karaoke":true})).unwrap();fs::remove_dir_all(dir).unwrap();
     }
     #[test]
-    fn windows_capture_and_monitor_roles_only_come_from_the_independent_wasapi_probe() {
+    fn windows_capture_roles_only_come_from_the_independent_wasapi_probe() {
         let inventory=|default:&str,input:&str,rows:Value|Inventory::parse(&json!({"protocol":1,"ok":true,"defaultOutputUid":default,"defaultInputUid":input,"devices":rows})).unwrap();
         let row=|uid:&str,inputs:usize,outputs:usize|json!({"uid":uid,"label":uid,"inputChannels":inputs,"outputChannels":outputs});
         let wasapi=inventory("wasapi:default-device","mic",json!([row("other",1,0),row("wasapi:other",0,2),row("mic",2,0),row("wasapi:default-device",0,4)]));
@@ -495,15 +584,15 @@ mod tests {
         let merged=windows_roles(&wasapi,Some(&asio)).unwrap();
         assert_eq!(merged.default_input,"mic");assert_eq!(merged.default_output,"asio:driver-output");
         assert_eq!(merged.role_outputs(true,true).map(|d|d.uid.as_str()).collect::<Vec<_>>(),vec!["asio:driver-output"]);
-        assert_eq!(merged.role_outputs(false,true).map(|d|d.uid.as_str()).collect::<Vec<_>>(),vec!["default-device","other"]);
+        assert_eq!(merged.role_outputs(false,true).count(),0);
         assert!(!merged.devices.iter().any(|d|d.uid=="asio-input"));
-        let duplex=merged.devices.iter().find(|d|d.uid=="other").unwrap();assert_eq!((duplex.inputs,duplex.outputs),(1,2));
+        let duplex=merged.devices.iter().find(|d|d.uid=="other").unwrap();assert_eq!((duplex.inputs,duplex.outputs),(1,0));
         assert_eq!(merged.devices.iter().map(|d|&d.uid).collect::<std::collections::HashSet<_>>().len(),merged.devices.len());
         let unavailable=windows_roles(&wasapi,None).unwrap();
         assert!(unavailable.default_output.is_empty());assert_eq!(unavailable.role_outputs(true,true).count(),0);
-        assert_eq!(unavailable.default_input,"mic");assert_eq!(unavailable.role_outputs(false,true).count(),2);
+        assert_eq!(unavailable.default_input,"mic");assert_eq!(unavailable.role_outputs(false,true).count(),0);
         let wasapi_playback=windows_roles(&wasapi,Some(&wasapi)).unwrap();
-        assert_eq!(wasapi_playback.role_outputs(true,true).count(),2);assert_eq!(wasapi_playback.role_outputs(false,true).count(),2);
+        assert_eq!(wasapi_playback.role_outputs(true,true).count(),2);assert_eq!(wasapi_playback.role_outputs(false,true).count(),0);
     }
     #[test]
     fn provider_commit_preserves_independent_capture_and_unknown_preferences() {
@@ -572,14 +661,13 @@ mod tests {
     }
     #[cfg(windows)]
     #[test]
-    fn windows_playback_requires_scoped_outputs_while_raw_rows_remain_monitor_facts() {
+    fn windows_playback_requires_scoped_outputs() {
         let inventory=Inventory::parse(&json!({"protocol":1,"ok":true,"defaultOutputUid":"wasapi:output","devices":[
-            {"uid":"output","label":"Independent monitor","inputChannels":0,"outputChannels":2},
+            {"uid":"output","label":"Unscoped output","inputChannels":0,"outputChannels":2},
             {"uid":"wasapi:output","label":"Playback","inputChannels":0,"outputChannels":2}]})).unwrap();
         assert_eq!(inventory.output("").unwrap().uid,"wasapi:output");
         assert!(inventory.output("output").is_err());
         assert!(inventory.output("asio:output").is_err());
-        assert_eq!(inventory.monitor_output("output").unwrap().uid,"output");
     }
     #[test]
     fn busy_linux_inventory_uses_proven_facts_without_resurrecting_endpoints() {
@@ -634,7 +722,7 @@ pub(crate) fn import_preferences(directory: &Path, patch: Value) -> Result<()> {
     let _ = output_uid(&patch)?;
     let _ = crate::microphone::Prefs::read(&patch)?;
     patch_at_checked(directory, patch, |raw| {
-        let defaults = serde_json::json!({"outputUid":"","inputUid":"","inputChannel":0,"monitorOutputUid":"","monitorOutputChannels":[0,1],"monitorGainDb":-18,"nativeAudioProvider":Provider::platform_default().as_str()});
+        let defaults = serde_json::json!({"outputUid":"","inputUid":"","inputChannel":0,"voiceMonitorGainDb":crate::voice_monitor_ui::GAIN_DEFAULT_DB,"nativeAudioProvider":Provider::platform_default().as_str()});
         defaults.as_object().unwrap().iter().all(|(key,default)| raw.get(key).is_none_or(|value| value.is_null() || value==default))
     }).map(|_| ())
 }

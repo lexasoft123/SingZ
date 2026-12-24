@@ -9,8 +9,11 @@ fn header(view:&Entity<Player>,w:&mut Window,cx:&mut App,id:&str)->anyhow::Resul
 }
 fn state(view:&Entity<Player>,w:&Window,cx:&App)->serde_json::Value {
  let p=view.read(cx);let service=p.locale_service.snapshot();
+ let library = &p.library.read(cx).guides;
+ let library_actions = ["browse", "downloads"].map(|id| library.get(id).map(|bounds|
+    [bounds.left(), bounds.top(), bounds.right(), bounds.bottom()].map(f32::from)));
  serde_json::json!({"locale":p.language_state,"localePending":service.pending,"localeSequence":service.sequence,"localeError":service.error,
-  "menu":p.language_menu.read(cx).state(w,cx),"search":p.library.read(cx).review_snapshot()["query"],
+  "menu":p.language_menu.read(cx).state(w,cx),"search":p.library.read(cx).review_snapshot()["query"],"libraryActions":library_actions,
   "carry":p.carry_popover.read(cx).state(w,cx),"metronomeCaption":p.metronome_ui.read(cx).caption(),
   "log":p.log_panel.read(cx).state(w,cx),
   "quickStart":p.quick_start.read(cx).snapshot(),"release":p.whats_new.read(cx).state(w,cx),
@@ -168,9 +171,42 @@ pub fn run(handle:AnyWindowHandle,view:Entity<Player>,out:PathBuf,cx:&mut App){l
    wait!(p,w,app=>w.viewport_size()==size(px(width),px(height)));
    for language in Language::ALL {
     choose!(language,"enter");
-    handle.update(cx,|_,w,cx|->anyhow::Result<()>{draw(w,cx);let header=view.read(cx).header.clone();let b=header.read(cx).rename_bounds.get().ok_or_else(||anyhow::anyhow!("Title pencil missing"))?;click(w,cx,b.center());draw(w,cx);anyhow::ensure!(header.read(cx).is_editing(),"Title editor did not open");let bounds=header.read(cx).guides.get("title-editor").ok_or_else(||anyhow::anyhow!("Title editor bounds missing"))?;let _=bounds;shot(&view,w,cx,&out,&format!("{}-title-{}",prefix,language.as_str()))?;key(w,cx,"escape");Ok(())})??;
+    handle.update(cx, |_, w, cx| -> anyhow::Result<()> {
+        draw(w, cx);
+        let header = view.read(cx).header.clone();
+        let pencil = header.read(cx).rename_bounds.get().ok_or_else(|| anyhow::anyhow!("Title pencil missing"))?;
+        click(w, cx, pencil.center());
+        draw(w, cx);
+        anyhow::ensure!(header.read(cx).is_editing(), "Title editor did not open");
+        anyhow::ensure!(header.read(cx).guides.get("title-editor").is_some(), "Title editor bounds missing");
+        shot(&view, w, cx, &out, &format!("{prefix}-title-{}", language.as_str()))?;
+        use crate::downloads_view::Badge;
+        for badge in [Badge::Active { name: "Fixture".into(), percent: 99 }, Badge::Paused] {
+            header.update(cx, |header, cx| header.set_downloads(badge.clone(), cx));
+            draw(w, cx);
+            let editor = header.read(cx).guides.get("title-editor")
+                .ok_or_else(|| anyhow::anyhow!("Title editor disappeared with {badge:?}"))?;
+            anyhow::ensure!(editor.size.width >= px(96.),
+                "Title editor is {:?} at {width}px in {} with {badge:?}", editor.size.width, language.as_str());
+        }
+        header.update(cx, |header, cx| header.set_downloads(Badge::Idle, cx));
+        key(w, cx, "escape");
+        Ok(())
+    })??;
     handle.update(cx,|_,w,cx|header(&view,w,cx,"settings"))??;wait!(p,w,app=>p.screen==Screen::Settings);
     handle.update(cx,|_,w,cx|shot(&view,w,cx,&out,&format!("{}-settings-{}",prefix,language.as_str())))??;
+    // The monitor and buffer lines in their longest states: every note on, then the longest typed reason.
+    handle.update(cx,|_,w,cx|->anyhow::Result<()>{
+     let longest=crate::voice_monitor_ui::Reason::ALL.into_iter().max_by_key(|r|r.text().chars().count()).unwrap();
+     for (kind,on,reason) in [("on",Some(true),None),("reason",None,Some(longest))] {
+      view.read(cx).settings.clone().update(cx,|s,cx|s.set_voice_fixture(on,reason,cx));
+      draw(w,cx);draw(w,cx);
+      let mut fit=view.read(cx).settings.read(cx).voice_fit();fit["state"]=kind.into();fit["longestReason"]=longest.token().into();
+      std::fs::write(out.join(format!("{prefix}-voice-{kind}-{}.json",language.as_str())),serde_json::to_vec_pretty(&fit)?)?;
+      if matches!(language.as_str(),"en"|"ru"|"de"|"ja") {w.render_to_image()?.save(out.join(format!("{prefix}-voice-{kind}-{}.png",language.as_str())))?;}
+     }
+     view.read(cx).settings.clone().update(cx,|s,cx|s.set_voice_fixture(None,None,cx));Ok(())
+    })??;
     handle.update(cx,|_,w,cx|key(w,cx,"escape"))?;wait!(p,w,app=>p.screen==Screen::Player);
     handle.update(cx,|_,w,cx|header(&view,w,cx,"catalog"))??;wait!(p,w,app=>p.screen==Screen::Library);
     handle.update(cx,|_,w,cx|shot(&view,w,cx,&out,&format!("{}-library-{}",prefix,language.as_str())))??;

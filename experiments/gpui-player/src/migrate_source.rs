@@ -54,7 +54,7 @@ pub(super) fn profile_exists(path: &Path) -> Result<bool> {
     Ok(false)
 }
 
-fn linked(meta: &Metadata) -> bool {
+pub(super) fn linked(meta: &Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -71,7 +71,7 @@ pub(super) fn ordinary_path(path: &Path) -> Result<()> {
     ensure!(!linked(&meta), "Linked migration path");
     Ok(())
 }
-fn same(a: &Metadata, b: &Metadata) -> bool {
+pub(super) fn same(a: &Metadata, b: &Metadata) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;

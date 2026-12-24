@@ -22,12 +22,11 @@ entry has `"patch_pending": true` until its SingZ patch lands.
 | `gpui_platform_linux` | 0.3.0 | Pending | `gpui-pre-linux.patch` |
 | `gpui_renderer_wgpu` | 0.3.0 | Pending | `gpui-pre-wgpu.patch` |
 | `gpui_platform_windows` | 0.3.0 | Pending | `gpui-pre-windows.patch` |
-| `gpui-component` | 1.0.0 | Pending | `gpui-component.patch` |
+| `gpui-component` | 1.0.0 | `gpui-component.patch` | 0.9.0 patch in the parity branch history |
 
-The historical patches remain as source material for the port. The Component
-patch targets 0.9.0, rejects hunks on 1.0.0, and supplies the Linux-only
-`WindowFrameStyle` API used by the app. It stays pending until that behavior
-is ported and verified on Linux.
+The historical patches remain as source material for the ports. The Component
+patch supplies the Linux `WindowFrameStyle` API and the application-wide input
+context menu. The Linux client frame still needs VM qualification.
 
 Port one crate at a time.
 
@@ -47,18 +46,12 @@ The check also verifies each active patch file against its pinned SHA-256.
 Update [NOTICE](NOTICE) and the [dependency review receipt](DEPENDENCY-REVIEW.md#refreshing-the-package-inputs)
 when the patch set changes.
 
-## UIKit local override (migration branch only)
+## UIKit source
 
-`singz-uikit` is a git dependency on `lexasoft123/singz-ui` at `2a2ec962`, which does not compile
-against official GPUI. The fixes live on a local `codex/gpui-upstream` branch of a clone at
-`build/singz-ui` (untracked, git-ignored; its push URL is disabled) and `Cargo.toml` points at it
-with `[patch."https://github.com/lexasoft123/singz-ui.git"] singz-uikit = { path = "../../build/singz-ui/gpui" }`.
-`build.rs` labels that build `path-override` and refuses it in release builds. The kit branch is
-not pushed; ask its owner before publishing. To recreate the clone on another machine, apply the
-kit's patch series (`git am`) on top of `2a2ec962`, or fetch the branch once it is published. The
-last commit of the series is marked `TEMPORARY(gpui-upstream)`: it stubs three SingZ GPUI
-extensions and is dropped when the core patch is ported. To end the override, delete that
-`[patch...]` section and pin the published revision on the `singz-uikit` line.
+`singz-uikit` resolves to the published `lexasoft123/singz-ui` revision
+`c58887390d35a4c6cbdc6f2687b8ece542ca28ab`. The app and UIKit both pin
+`gpui-kit` to 1.0.0. `build.rs` embeds the locked source in the application's
+build metadata and refuses local UIKit path overrides for release builds.
 
 Verified when the old `gpui-pre` set was generated: materializing from the published archives reproduces the previous
 committed `vendor/` byte for byte, excluding the per-crate `Cargo.lock` files (ignored by Cargo for
@@ -85,6 +78,5 @@ Notes for integration:
 - Archives come from `--cache`, `~/.cargo/registry/cache` (sha-checked), then crates.io; a
   cold machine needs the network once. `--patches DIR` / `--out DIR` retarget the lock and
   output (used by `tests/shared/test_gpui_vendor.py`).
-- Licensing: see `NOTICE` (all six crates are Apache-2.0; its text still describes the old
-  `gpui-pre` set and is rewritten with the packaging work after the patches are ported).
+- Licensing and the applied modifications are documented in `NOTICE`.
 - Python 3.9+ stdlib only; needs `git` on PATH.

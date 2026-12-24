@@ -5,7 +5,7 @@ p=argparse.ArgumentParser();p.add_argument('helper',type=Path);p.add_argument('o
 with tempfile.TemporaryDirectory(prefix='singz-native-met-') as folder:
  source=Path(folder)/'cue song — тест.wav'
  with wave.open(str(source),'wb') as audio:audio.setparams((1,2,48000,0,'NONE','not compressed'));audio.writeframes(bytes(48000*12*2))
- child=subprocess.Popen([str(helper),*([] if a.hardware else ['--test-fake-host']),'vocals',str(source)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True,env={**os.environ,'SINGZ_MUTE':'1'})
+ child=subprocess.Popen([str(helper),*([] if a.hardware else ['--test-fake-host'])],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True,env={**os.environ,'SINGZ_MUTE':'1'})
  selector=selectors.DefaultSelector();selector.register(child.stdout,selectors.EVENT_READ);receipts=[]
  def read():
   assert selector.select(15),'Native metronome timed out';line=child.stdout.readline();assert line,'Helper exited';v=json.loads(line);assert v['protocol']==1 and v['masterGain']==0 and v['referenceGain']==0 and v['cueGain']==0 and v['outputPeak']==0,('mute',v);receipts.append(v);return v
@@ -24,7 +24,9 @@ with tempfile.TemporaryDirectory(prefix='singz-native-met-') as folder:
    for i in range(0,len(values),96):command(f'met-{key} {i} {len(values[i:i+96])} '+' '.join(str(n) for n in values[i:i+96]))
   staged=command('status');assert staged['graphGeneration']==before['graphGeneration'],'Staging changed live graph';return command('met-apply',ok)
  try:
-  initial=read();assert initial['ok'];g=initial['graphGeneration'];v=command('pause');assert v['baseCallbacks']==0 and not v['playing']
+  startup=read();assert startup['ok'] and startup['trainingOnly'] and startup['graphGeneration']==0,startup
+  command('project-begin 1 1 0 1');command('project-lane '+'vocals'.encode().hex()+' '+str(source).encode().hex())
+  initial=command('project-apply');g=initial['graphGeneration'];v=command('pause');assert v['baseCallbacks']==0 and not v['playing']
   # Failed staging and planner validation retain the prior playable graph.
   for bad in ['met-apply','met-preview 2','met-begin 1 0 .7 1 4 0 0 0','met-begin 0 3 .7 1 4 0 0 0','met-begin 0 0 nan 1 4 0 0 0','met-begin 0 0 .7 1 5 0 0 0','met-begin 0 0 .7 1 4 4 2 0','met-begin 0 0 .7 1 4 0 20001 0']:
    assert command(bad,False)['graphGeneration']==g

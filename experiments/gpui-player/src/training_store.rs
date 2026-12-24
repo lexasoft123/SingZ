@@ -443,8 +443,9 @@ fn worker(dir: PathBuf, jobs: Arc<(Mutex<Jobs>, Condvar)>, view: Arc<Mutex<Arc<S
 #[cfg(test)]
 mod tests {
     use super::super::{
-        training_domain::{Kind, Task},
+        training_domain::{Kind, MelodyLevel, Task, melody_tests},
         training_progress::tests::complete,
+        training_session::{Response, Session},
     };
     use super::*;
     struct Fixture(PathBuf);
@@ -601,6 +602,54 @@ mod tests {
         assert_eq!(p.format_version, 2);
         save_preferences(&f.0, &p).unwrap();
         assert_eq!(load_preferences(&f.0).unwrap(), p);
+    }
+    #[test]
+    fn melody_store_keeps_existing_profile_and_round_trips_completion() {
+        let fixture = Fixture::new();
+        let old = include_bytes!("../tests/fixtures/training-melody/pre-melody-profile.json");
+        let profile_path = fixture.0.join("training-preferences.json");
+        fs::write(&profile_path, old).unwrap();
+        let profile = load_preferences(&fixture.0).unwrap();
+        assert_eq!(
+            profile,
+            Preferences {
+                length: 2,
+                ..Default::default()
+            }
+        );
+        save_preferences(&fixture.0, &profile).unwrap();
+        assert_eq!(
+            read_json(&profile_path).unwrap().unwrap(),
+            serde_json::from_slice::<Value>(old).unwrap()
+        );
+
+        let options = Preferences {
+            exercise: Kind::Melody,
+            melody_level: Some(MelodyLevel::Chromatic),
+            melody_length: Some(7),
+            ..profile
+        };
+        save_preferences(&fixture.0, &options).unwrap();
+        assert_eq!(load_preferences(&fixture.0).unwrap(), options);
+        let stored = read_json(&profile_path).unwrap().unwrap();
+        assert_eq!(stored["preferences"]["melodyLevel"], "chromatic");
+        assert_eq!(stored["preferences"]["melodyLength"], 7);
+
+        let vector: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/training-melody/completion.json"
+        ))
+        .unwrap();
+        let mut session = Session::new(melody_tests::config(&vector["config"])).unwrap();
+        session.start();
+        let results = serde_json::from_value(vector["response"].clone()).unwrap();
+        session.record(1, Response::Vocal(results), None).unwrap();
+        let expected: Completion = serde_json::from_value(vector["receipt"].clone()).unwrap();
+        let receipt = Completion::create(&session, expected.completed_at).unwrap();
+        assert_eq!(receipt, expected);
+        assert!(!record(&fixture.0, &receipt).unwrap());
+        assert_eq!(load_receipts(&fixture.0).unwrap(), [receipt.clone()]);
+        assert!(record(&fixture.0, &receipt).unwrap());
+        assert_eq!(load_receipts(&fixture.0).unwrap(), [receipt]);
     }
     #[test]
     fn history_is_lifetime_even_when_recent_ui_is_limited_to_one_hundred() {

@@ -8,7 +8,7 @@ import sys
 
 helper = Path(sys.argv[1]).resolve()
 hardware = '--hardware' in sys.argv[2:]
-child = subprocess.Popen([str(helper), *([] if hardware else ['--test-fake-host']), '--training-only'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env={**os.environ, 'SINGZ_MUTE': '1'})
+child = subprocess.Popen([str(helper), *([] if hardware else ['--test-fake-host'])], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env={**os.environ, 'SINGZ_MUTE': '1'})
 selector = selectors.DefaultSelector()
 selector.register(child.stdout, selectors.EVENT_READ)
 def read():
@@ -51,9 +51,38 @@ try:
     assert command('cue 2 3 1 1 2 0 1 60')['cueActive']
     stopped = command('cue-cancel 2')
     assert not stopped['cueActive'] and stopped['cueNotes'] == []
+    prefix = 'cue-timed 3 3 .65 .7 .1 .18 .18 .18 .032 .22 1 1 0 1 3 60 64 67'
+    for suffix in (' durations', ' durations .7 .65', ' durations .01', ' durations nan', ' unknown .7'):
+        rejected = command(prefix + suffix, False)
+        assert rejected['cueGeneration'] == 2 and not rejected['cueActive']
+
+    fixture = Path(__file__).parent / 'fixtures/training-melody/cues.json'
+    cases = json.loads(fixture.read_text())
+    assert [case['config']['melodyLength'] for case in cases] == [3, 5, 7]
+    purposes = {'context': 0, 'answer': 2}
+    for generation, case in enumerate(cases, 3):
+        references = case['references']
+        sequence_gap = case['sequenceGapMs'] / 1000
+        context_gap = case['contextGapMs'] / 1000
+        answer_gap = case['answerGapMs'] / 1000
+        duration = references[0][3] / 1000
+        parts = ['cue-timed', generation, 3, .65, duration, sequence_gap, context_gap, .18,
+                 answer_gap, .032, .22, 1, len(references)]
+        for purpose, articulation, notes, _ in references:
+            parts += [purposes[purpose], int(articulation == 'together'), len(notes), *notes]
+        parts += ['durations', *(milliseconds / 1000 for _, _, _, milliseconds in references)]
+        receipt = command(' '.join(map(str, parts)))
+        actual = [[note['cueIndex'], note['midi'], round(note['start'] * 1000), round(note['end'] * 1000)]
+                  for note in receipt['cueNotes']]
+        expected = [[index, *voice] for index, voices in enumerate(case['voices']) for voice in voices]
+        assert receipt['cueGeneration'] == generation and actual == expected, (case['config'], actual, expected)
+        elapsed = int(receipt['cueEndHostNs']) - int(receipt['cueStartHostNs'])
+        assert round(elapsed / 1_000_000) == case['totalMs'], (case['config'], elapsed)
+        command(f'cue-cancel {generation}')
+
     child.stdin.write('quit\n'); child.stdin.flush()
     assert child.wait(timeout=5) == 0
 finally:
     if child.poll() is None: child.kill(); child.wait(timeout=10)
     selector.close(); child.stdin.close(); child.stdout.close()
-print('PASS: training-only lazy output, source Test timing, transport refusal, physical Park and paused restore')
+print('PASS: training-only lazy output, source Test and Melody cue timing, transport refusal, physical Park and paused restore')

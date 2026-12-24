@@ -1,47 +1,112 @@
 diff --git a/APP_FRAME.md b/APP_FRAME.md
 new file mode 100644
-index 0000000..2258029
+index 0000000..4e0a9a4
 --- /dev/null
 +++ b/APP_FRAME.md
-@@ -0,0 +1,15 @@
+@@ -0,0 +1,9 @@
 +# App-owned Linux frame
 +
-+Pinned `gpui-component` 0.9.0, published archive SHA-256:
-+`45bbfdba0efa392190f2fd446ec311325302eb047d5ce45dc1bcf189cb18f5eb`.
++Pinned `gpui-component` 1.0.0, published archive SHA-256:
++`9f7120d6584a1008974c4cd47085dc7e3a418db22dc499fa2fac062961300339`.
 +
 +The optional application global `WindowFrameStyle` overrides the generic
 +client-frame shadow and border sizes. Without it, the published defaults and
-+explicit `WindowBorder` builder settings remain unchanged. The SingZ prototype
-+sets both sizes to zero on Linux, because its own header and resize grips own
-+the frame and its layouts use the complete client viewport.
++explicit `WindowBorder` builder settings apply. SingZ sets both sizes to zero
++on Linux so its own header and resize grips can use the whole viewport.
+diff --git a/src/input/input.rs b/src/input/input.rs
+index aa4a8c2..772acef 100644
+--- a/src/input/input.rs
++++ b/src/input/input.rs
+@@ -19,7 +19,7 @@ use crate::{RoleOverride, Selectable, StyledExt, h_flex};
+ use crate::{Sizable, StyleSized};
+ use gpui_base::InputBase as BaseInput;
+ use gpui_base::input::Editor as BaseEditor;
+-use gpui_base::input::InputContextMenuCapabilities;
++pub use gpui_base::input::InputContextMenuCapabilities;
+ use gpui_base::{LayoutDirection, LogicalStyledExt as _};
+ use rust_i18n::t;
+ 
+@@ -27,6 +27,18 @@ use super::state::{TextInputState, sync_focused_input_registry};
+ use super::{GutterStyle, InputContentType, InputState, sync_native_content_type};
+ use crate::ThemeStyled as _;
+ 
++struct DefaultInputContextMenu(fn(InputContextMenuCapabilities, &mut App) -> NativeMenu);
++impl Global for DefaultInputContextMenu {}
 +
-+This avoids the generic 20px Linux shadow padding shifting the application's
-+controls and dialogs. No component theme, text rasterization or other control
-+behavior changes. The native Linux backend still removes server decorations;
-+this setting controls only the component root's extra client frame.
++/// Sets the application-wide right-click menu for inputs without a custom
++/// menu builder. Capabilities are calculated by the input at the press.
++pub fn set_default_input_context_menu(
++    builder: fn(InputContextMenuCapabilities, &mut App) -> NativeMenu,
++    cx: &mut App,
++) {
++    cx.set_global(DefaultInputContextMenu(builder));
++}
++
+ /// Set when the platform draws the touch selection UI of a focused input.
+ #[derive(Default)]
+ struct NativeTouchSelection(bool);
+@@ -768,13 +780,17 @@ impl RenderOnce for Input {
+         let misspelling = state.context_menu_misspelling();
+         state.on_context_menu(
+             Rc::new(move |_, capabilities, position, window, cx| {
+-                let menu = match custom.as_ref() {
+-                    Some(custom) => custom(NativeMenu::new(), window, cx),
+-                    None => {
+-                        let misspelling = misspelling(cx);
+-                        let menu = spelling_context_menu(NativeMenu::new(), misspelling.as_ref());
+-                        default_context_menu(menu, capabilities)
+-                    }
++                let menu = if let Some(custom) = custom.as_ref() {
++                    custom(NativeMenu::new(), window, cx)
++                } else if let Some(builder) =
++                    cx.try_global::<DefaultInputContextMenu>()
++                        .map(|builder| builder.0)
++                {
++                    builder(capabilities, cx)
++                } else {
++                    let misspelling = misspelling(cx);
++                    let menu = spelling_context_menu(NativeMenu::new(), misspelling.as_ref());
++                    default_context_menu(menu, capabilities)
+                 };
+                 menu.show(position, window, cx);
+             }),
 diff --git a/src/lib.rs b/src/lib.rs
-index 6e935d6..b520a98 100644
+index 6d2c558..6e023e7 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -119,7 +119,7 @@ pub use theme::*;
+@@ -122,7 +122,9 @@ pub use theme::*;
  pub use time::{calendar, date_picker, time_field};
  pub use title_bar::*;
  pub use virtual_list::{VirtualList, VirtualListScrollHandle, h_virtual_list, v_virtual_list};
--pub use window_border::{WindowBorder, window_border, window_paddings};
-+pub use window_border::{WindowFrameStyle, WindowBorder, window_border, window_paddings};
+-pub use window_border::{WindowBorder, window_border, window_corner_radii, window_paddings};
++pub use window_border::{
++    WindowBorder, WindowFrameStyle, window_border, window_corner_radii, window_paddings,
++};
  pub use window_ext::WindowExt;
  
  rust_i18n::i18n!("locales", fallback = "en");
+diff --git a/src/sheet.rs b/src/sheet.rs
+index 839070b..d3ffcbd 100644
+--- a/src/sheet.rs
++++ b/src/sheet.rs
+@@ -158,7 +158,7 @@ impl RenderOnce for Sheet {
+         let placement = self.placement;
+         let selection_scope = self.selection_scope;
+         let close_focus = self.focus_handle.clone();
+-        let frame_insets = crate::window_border::window_content_insets(window);
++        let frame_insets = crate::window_border::window_content_insets(window, cx);
+         let safe_insets = crate::window_border::window_safe_insets(window);
+         let frame_insets = Edges {
+             top: frame_insets.top.max(safe_insets.top),
 diff --git a/src/window_border.rs b/src/window_border.rs
-index 2e950d6..1467847 100644
+index 2799a23..b794b9f 100644
 --- a/src/window_border.rs
 +++ b/src/window_border.rs
-@@ -21,6 +21,15 @@ const RESIZE_HIT_SIZE: Pixels = px(4.0);
- /// corners, so keep the generic window wrapper square until rounded content masks exist.
- pub(crate) const BORDER_RADIUS: Pixels = px(0.0);
+@@ -16,6 +16,14 @@ const BORDER_SIZE: Pixels = px(1.0);
+ /// Half-width of the resize hit band on each side of the visible frame (inner border).
+ const RESIZE_HIT_SIZE: Pixels = px(4.0);
  
-+/// Application-owned chrome may opt out of the generic Linux frame. The
-+/// default remains unchanged for every other consumer.
++/// Application-owned chrome can override the generic client frame.
 +#[derive(Clone, Copy)]
 +pub struct WindowFrameStyle {
 +    pub shadow_size: Pixels,
@@ -49,21 +114,56 @@ index 2e950d6..1467847 100644
 +}
 +impl gpui::Global for WindowFrameStyle {}
 +
- /// Create a new window border.
- pub fn window_border() -> WindowBorder {
-     WindowBorder::new()
-@@ -143,6 +152,10 @@ impl ParentElement for WindowBorder {
+ /// The window's current corner radii: the theme's `window.radius`
+ /// ([`crate::Theme::window_radius`]) for every corner of a client-decorated
+ /// window that isn't next to a tiled edge, zero otherwise.
+@@ -119,23 +127,27 @@ pub fn window_paddings(window: &Window) -> Edges<Pixels> {
+ /// This is [`window_paddings`] plus the frame's own border, which the window
+ /// wrapper draws on every side it is not tiled against. Allows to lay an element
+ /// flush against the inside of the window frame.
+-pub(crate) fn window_content_insets(window: &Window) -> Edges<Pixels> {
+-    let shadow_size = window.client_inset().unwrap_or(SHADOW_SIZE);
++pub(crate) fn window_content_insets(window: &Window, cx: &App) -> Edges<Pixels> {
+     match window.window_decorations() {
+         Decorations::Server => Edges::all(px(0.0)),
+         Decorations::Client { tiling } => {
++            let frame = cx.try_global::<WindowFrameStyle>().copied();
++            let shadow_size = window
++                .client_inset()
++                .unwrap_or_else(|| frame.map_or(SHADOW_SIZE, |frame| frame.shadow_size));
++            let border_size = frame.map_or(BORDER_SIZE, |frame| frame.border_size);
+             let mut insets = client_frame_insets(shadow_size, &tiling);
+             if !tiling.top {
+-                insets.top += BORDER_SIZE;
++                insets.top += border_size;
+             }
+             if !tiling.bottom {
+-                insets.bottom += BORDER_SIZE;
++                insets.bottom += border_size;
+             }
+             if !tiling.left {
+-                insets.left += BORDER_SIZE;
++                insets.left += border_size;
+             }
+             if !tiling.right {
+-                insets.right += BORDER_SIZE;
++                insets.right += border_size;
+             }
+             insets
+         }
+@@ -180,16 +192,23 @@ impl RenderOnce for WindowBorder {
+         let Decorations::Client { tiling } = decorations else {
+             unreachable!("client border requires client decorations");
+         };
++        let frame = cx
++            .try_global::<WindowFrameStyle>()
++            .copied()
++            .unwrap_or(WindowFrameStyle {
++                shadow_size: self.shadow_size,
++                border_size: BORDER_SIZE,
++            });
  
- impl RenderOnce for WindowBorder {
-     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-+        let frame = cx.try_global::<WindowFrameStyle>().copied().unwrap_or(WindowFrameStyle {
-+            shadow_size: self.shadow_size,
-+            border_size: BORDER_SIZE,
-+        });
-         let decorations = window.window_decorations();
-         let mut children = self.children;
-         if !uses_client_border(decorations) {
-@@ -159,11 +172,11 @@ impl RenderOnce for WindowBorder {
+         // Keep the platform client inset stable. When the window is tiled on all sides we stop drawing
          // shadow padding, but `set_client_inset` must still use the full shadow size. Clearing it
          // makes the first resize after restore double-count the shadow in `compute_outer_size`, and
          // the window jumps larger.
@@ -77,9 +177,9 @@ index 2e950d6..1467847 100644
          };
          let resize_hit_size = self.resize_hit_size;
          window.set_client_inset(platform_inset);
-@@ -235,10 +248,10 @@ impl RenderOnce for WindowBorder {
-                         div.rounded_tl(BORDER_RADIUS)
-                     })
+@@ -256,10 +275,10 @@ impl RenderOnce for WindowBorder {
+                     .rounded_bl(radii.bottom_left)
+                     .rounded_br(radii.bottom_right)
                      .border_color(border_color)
 -                    .when(!tiling.top, |div| div.border_t(BORDER_SIZE))
 -                    .when(!tiling.bottom, |div| div.border_b(BORDER_SIZE))
@@ -89,6 +189,6 @@ index 2e950d6..1467847 100644
 +                    .when(!tiling.bottom, |div| div.border_b(frame.border_size))
 +                    .when(!tiling.left, |div| div.border_l(frame.border_size))
 +                    .when(!tiling.right, |div| div.border_r(frame.border_size))
-                     .when(!tiling.is_tiled(), |div| {
-                         let opacity = if is_window_active { 1.0 } else { 0.7 };
-                         div.shadow(vec![
+                     .on_mouse_move(|_e, _, cx| {
+                         cx.stop_propagation();
+                     })

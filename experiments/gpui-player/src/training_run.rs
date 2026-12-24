@@ -22,6 +22,15 @@ pub struct CuePlan {
     pub countdown: f64,
     pub initial: bool,
 }
+const REFERENCE_CUE_GAP_SECONDS: f32 = 0.18;
+pub(super) const TARGET_COMPLETION_HOLD_MS: u64 = 250;
+pub(super) fn target_gap_ns(kind: domain::Kind) -> u64 {
+    if kind == domain::Kind::Melody {
+        80_000_000
+    } else {
+        350_000_000
+    }
+}
 /// Immutable presentation of a completed receipt. It never contains an answer
 /// or observations for a future/current unanswered prompt.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,6 +52,8 @@ pub struct Snapshot {
     pub current: usize,
     pub total: usize,
     pub target: usize,
+    pub target_locked: bool,
+    pub melody_grid: Option<domain::MelodyGrid>,
     pub progress: f32,
     pub display_midi: Option<f64>,
     pub countdown: Option<u32>,
@@ -179,6 +190,8 @@ impl Run {
             current: self.displayed_prompt().index,
             total: self.session.prompts().len(),
             target: self.target,
+            target_locked: self.live.locked,
+            melody_grid: self.displayed_prompt().melody_grid(config),
             progress: self.live.progress as f32,
             display_midi: self.live.display_midi,
             countdown: self.countdown(),
@@ -485,7 +498,7 @@ impl Run {
                     false,
                 ));
             } else {
-                self.target_start = self.last_capture + 350_000_000;
+                self.target_start = self.last_capture.saturating_add(target_gap_ns(prompt.kind));
                 self.phase = Phase::Respond;
                 self.gate = Some(training_capture::Gate::new(
                     self.capture_generation,
@@ -510,21 +523,32 @@ impl Run {
                         }
                 })
                 .sum();
+            let melody = self.session.config().kind == domain::Kind::Melody;
             let seconds = references[0].duration_seconds;
             self.phase = Phase::Cue;
             return Ok(Some(CuePlan {
-                cues: references.into_iter().map(|r| r.cue).collect(),
+                cues: references
+                    .into_iter()
+                    .map(|r| {
+                        let mut cue = r.cue;
+                        cue.duration = (r.duration_seconds != seconds)
+                            .then(|| Duration::from_secs_f32(r.duration_seconds));
+                        cue
+                    })
+                    .collect(),
                 timing: audio::Timing {
                     note_duration: seconds,
                     sequence_gap: 0.1,
-                    context_gap: 0.18,
-                    question_gap: 0.18,
-                    answer_gap: 0.18,
+                    context_gap: REFERENCE_CUE_GAP_SECONDS,
+                    question_gap: REFERENCE_CUE_GAP_SECONDS,
+                    answer_gap: REFERENCE_CUE_GAP_SECONDS,
                     attack: 0.032,
                     release: 0.22f32.min(seconds * 0.36),
                     peak_gain: 1.,
                 },
-                countdown: if initial {
+                countdown: if melody {
+                    0.
+                } else if initial {
                     (if events > 1 { events as f64 * 2. } else { 3. }).max(duration.ceil())
                 } else {
                     seconds.ceil() as f64
@@ -555,12 +579,14 @@ impl Run {
                     observation.midi = None;
                 }
                 let prompt = self.session.current().unwrap();
-                self.live = self.tracker.update(
+                let hold_ms = lock::target_hold_ms(prompt.kind);
+                self.live = self.tracker.update_with_hold(
                     observation.at,
                     observation.midi,
                     observation.confidence,
                     prompt.targets[self.target].midi as f64,
                     lock::MIN_CONFIDENCE,
+                    hold_ms,
                 )?;
                 self.observations.push(observation);
                 if self.observations.len() > 512 {
@@ -581,10 +607,12 @@ impl Run {
                         &self.observations,
                         Some((self.session.config().low, self.session.config().high)),
                         Default::default(),
-                        Some(lock::HOLD_MS),
+                        Some(hold_ms),
                     )?);
                     self.phase = Phase::Completing;
-                    self.deadline = Some(Instant::now() + Duration::from_millis(250));
+                    self.deadline = Some(
+                        Instant::now() + Duration::from_millis(TARGET_COMPLETION_HOLD_MS),
+                    );
                 }
             }
         }
@@ -595,6 +623,78 @@ impl Run {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn melody_run_matches_each_note_in_order_before_recording() {
+        let config = domain::Config {
+            length: 1,
+            melody_length: Some(3),
+            ..Default::default()
+        }.select_melody(true).unwrap();
+        let mut run = Run::new(config, 0, 0.65, 10.).unwrap();
+        let mut mic = microphone::View {
+            phase: microphone::Phase::Live,
+            owner: training_capture::TRAINING_OWNER,
+            generation: 1,
+            sequence: 1,
+            capture_host_ns: 1_000_000_000,
+            clarity: 1.,
+            ..Default::default()
+        };
+        let plan = run.tick(&mic).unwrap().unwrap();
+        run.cue_requested(1, &plan);
+        run.cue_receipt(&audio::Status {
+            generation: 1,
+            start_host_ns: 1,
+            end_host_ns: mic.capture_host_ns,
+            now_host_ns: mic.capture_host_ns,
+            active: false,
+            output_latency_ms: 0.,
+            notes: vec![],
+        });
+        assert_eq!(run.phase, Phase::Respond);
+        let mut frame = |run: &mut Run, midi: u8, elapsed: u64| {
+            mic.capture_host_ns += elapsed * 1_000_000;
+            mic.sequence += 1;
+            mic.frequency = (440. * 2f64.powf((f64::from(midi) - 69.) / 12.)) as f32;
+            assert!(run.tick(&mic).unwrap().is_none());
+        };
+        let phrase: Vec<_> = run.displayed_prompt().targets.iter().map(|target| target.midi).collect();
+        for _ in 0..15 {
+            frame(&mut run, phrase[1], 40);
+        }
+        assert_eq!(run.target, 0);
+        assert!(run.results.is_empty());
+        for (index, note) in phrase.into_iter().enumerate() {
+            for _ in 0..20 {
+                frame(&mut run, note, 40);
+                if run.phase == Phase::Completing {
+                    break;
+                }
+            }
+            assert_eq!(run.target, index);
+            assert_eq!(run.phase, Phase::Completing);
+            assert!(run.snapshot().target_locked);
+            assert_eq!(run.results.len(), index + 1);
+            assert!(run.session.results().is_empty());
+            assert_eq!(run.results[index].classification, session::Classification::OnTarget);
+
+            run.deadline = Some(Instant::now());
+            frame(&mut run, note, 40);
+            if index < 2 {
+                assert_eq!(run.phase, Phase::Respond);
+                assert_eq!(run.target, index + 1);
+                assert_eq!(run.target_start - run.last_capture, 80_000_000);
+                assert!(run.observations.last().unwrap().at < (run.target_start - run.origin) as f64 / 1e6);
+                assert_eq!(run.live.progress, 0.);
+                assert!(!run.snapshot().target_locked);
+            }
+        }
+        assert_eq!(run.phase, Phase::Feedback);
+        assert_eq!(run.session.state(), session::State::Completed);
+        assert_eq!(run.session.results().len(), 1);
+        assert_eq!(run.snapshot().correct, 1);
+    }
+
     fn identify() -> Run {
         Run::new(
             domain::Config {

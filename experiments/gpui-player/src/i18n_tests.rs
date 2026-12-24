@@ -253,6 +253,7 @@ multiline`,
 /// Every string the native shell used to type in Rust. Each must resolve in all
 /// 15 locales; a missing key would come back as the key itself.
 const NATIVE_ONLY_KEYS: &[&str] = &[
+    "library.dropScreen.deleteOpenProjectNote",
     "main.menu.settings",
     "main.menu.quit",
     "main.menu.window",
@@ -265,6 +266,7 @@ const NATIVE_ONLY_KEYS: &[&str] = &[
     "settings.output.loadingDevices",
     "settings.mic.noChannels",
     "settings.mic.waiting",
+    "training.audioSafetyBlocked",
     "settings.mic.permissionRequired",
     "settings.mic.unavailable",
     "settings.mic.off",
@@ -272,7 +274,6 @@ const NATIVE_ONLY_KEYS: &[&str] = &[
     "settings.mic.previewOff",
     "settings.mic.enable",
     "settings.mic.retry",
-    "settings.monitor.startPausesPlayback",
     "settings.route.applying",
     "settings.dsp.alwaysOn",
     "microphone.recording.noActive",
@@ -280,7 +281,6 @@ const NATIVE_ONLY_KEYS: &[&str] = &[
     "microphone.error.recordingFailed",
     "player.pitch.micStopping",
     "player.pitch.micUnavailableShort",
-    "player.pitch.micMonitoringOwns",
     "player.pitch.warning.invalid",
     "player.pitch.warning.invalidDuration",
     "player.pitch.warning.differentDuration",
@@ -327,6 +327,8 @@ const NATIVE_ONLY_KEYS: &[&str] = &[
     "quickStart.step.lyrics.body",
     "quickStart.step.practice.title",
     "quickStart.step.practice.body",
+    "quickStart.step.record.title",
+    "quickStart.step.record.body",
     "quickStart.step.training.title",
     "quickStart.step.training.body",
     "quickStart.step.sync.title",
@@ -338,7 +340,6 @@ const NATIVE_ONLY_KEYS: &[&str] = &[
     "quickStart.karaoke.title",
     "quickStart.karaoke.body",
     // D-06 / C-60: accessible names and announcements added for assistive technology.
-    "a11y.monitor.stop",
     "a11y.announce.splitDone",
     "a11y.announce.analysisDone",
     "a11y.announce.driveSignedIn",
@@ -351,6 +352,10 @@ const NATIVE_ONLY_KEYS: &[&str] = &[
     "a11y.announce.modelInstalling",
     "a11y.announce.modelInstalled",
     "a11y.announce.modelFailed",
+    "app.edit.cut",
+    "app.edit.paste",
+    "app.drop.release",
+    "library.logPanel.copy",
 ];
 /// English is a deliberate answer for these (the word is the same in that language).
 const SAME_AS_ENGLISH: &[(&str, &str)] = &[("fil", "main.menu.window")];
@@ -458,4 +463,34 @@ fn converted_native_strings_stay_out_of_shipped_rust_source() {
         }
     }
     assert!(found.is_empty(), "user-visible text is typed in Rust again:\n{}", found.join("\n"));
+}
+#[test]
+fn voice_and_buffer_keys_reach_every_locale_and_are_translated() {
+    // The lazy `voice` namespace and `settings.buffer.*` are reused unchanged from the desktop.
+    let keys = [
+        "player.voice.monitorOff", "player.voice.monitorOn", "player.voice.monitorBadge",
+        "player.voice.monitorLevel", "player.voice.monitorHint", "player.voice.announceMonitorOn",
+        "player.voice.monReasonPlatform", "player.voice.monReasonLatency", "player.voice.monReasonError",
+        "settings.buffer.label", "settings.buffer.option", "settings.buffer.pending", "settings.buffer.unsupported",
+    ];
+    for key in keys {
+        let english = lookup(Locale::En, key, &[]);
+        assert!(!english.is_empty() && english != key, "English is missing {key}");
+        for locale in Locale::ALL {
+            let text = lookup(locale, key, &[]);
+            assert!(!text.is_empty() && text != key, "{} is missing {key}", locale.as_str());
+        }
+    }
+    assert_eq!(lookup(Locale::En, "player.voice.monitorBadge", &[("ms", "12".into())]), "12 ms");
+}
+#[test]
+fn referenced_voice_keys_are_found_and_unknown_ones_are_detected() {
+    let source = r#"t("player.voice.monReasonPlatform") + tv("settings.buffer.option", &[]) + "player.voice.ghostKey.""#;
+    let keys = extraction::referenced_keys(source);
+    assert_eq!(keys, ["player.voice.monReasonPlatform", "player.voice.ghostKey", "settings.buffer.option"]);
+    let english = &dictionaries()["en"];
+    let missing: Vec<_> = keys.iter().filter(|key| !english.contains_key(key.as_str())).collect();
+    assert_eq!(missing, ["player.voice.ghostKey"], "the check must reject a key the dictionary lacks");
+    // A bare namespace prefix is not a key.
+    assert!(extraction::referenced_keys("starts_with(\"player.voice.\")").is_empty());
 }

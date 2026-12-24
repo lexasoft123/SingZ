@@ -5,6 +5,13 @@ use super::{
     training_scoring::Observation,
 };
 pub const TRAINING_OWNER: u8 = 4;
+
+/// Whether training has a local capture API. Device and permission errors are
+/// reported by the existing capture owner when a vocal session opens input.
+pub fn api_available() -> bool {
+    crate::integration::audio_helper_path().is_ok_and(|path| path.is_file())
+}
+
 pub struct Gate {
     generation: u64,
     origin: u64,
@@ -107,10 +114,10 @@ mod tests {
         assert!(gate.ingest(&view).unwrap().detector_reset);
     }
     #[test]
-    fn physical_monitoring_and_unknown_clocks_never_score() {
+    fn starting_capture_and_unknown_clocks_never_score() {
         let mut gate = Gate::new(1, 100);
         let mut view = View {
-            phase: Phase::Monitoring,
+            phase: Phase::Starting,
             owner: TRAINING_OWNER,
             generation: 1,
             sequence: 1,

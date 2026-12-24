@@ -31,6 +31,10 @@ pub(super) async fn settle_whats_new(handle: AnyWindowHandle, view: &Entity<Play
     Ok(())
 }
 pub(super) fn click(window: &mut Window, cx: &mut App, position: Point<Pixels>) {
+    click_button(window, cx, position, MouseButton::Left);
+}
+
+pub(super) fn click_button(window: &mut Window, cx: &mut App, position: Point<Pixels>, button: MouseButton) {
     window.dispatch_event(
         PlatformInput::MouseMove(MouseMoveEvent {
             position,
@@ -43,7 +47,7 @@ pub(super) fn click(window: &mut Window, cx: &mut App, position: Point<Pixels>) 
     window.dispatch_event(
         PlatformInput::MouseDown(MouseDownEvent {
             position,
-            button: MouseButton::Left,
+            button,
             click_count: 1,
             ..Default::default()
         }),
@@ -52,7 +56,7 @@ pub(super) fn click(window: &mut Window, cx: &mut App, position: Point<Pixels>) 
     window.dispatch_event(
         PlatformInput::MouseUp(MouseUpEvent {
             position,
-            button: MouseButton::Left,
+            button,
             click_count: 1,
             ..Default::default()
         }),

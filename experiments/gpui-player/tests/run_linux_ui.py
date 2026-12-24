@@ -21,8 +21,7 @@ DRIVERS = {
     'recovery': 'test_native_audio_recovery.py',
     'publication': 'test_native_audio_recovery.py',
     'publication-live': 'test_native_audio_recovery.py',
-    'monitor-publication': 'test_native_monitor_publication.py',
-    'monitor': 'test_native_monitor_ui.py',
+    'voice-monitor': 'test_native_voice_monitor_ui.py',
     'training-recovery': 'test_native_training_recovery.py',
     'training-recovery-song': 'test_native_training_recovery.py',
     'training-run': 'test_native_training_run.py',
@@ -52,7 +51,7 @@ app, out = args.app.resolve(), args.out.resolve()
 out.mkdir(parents=True, exist_ok=False)
 sha = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
 paths = {app: 'ui', **{app.with_name(name): 'helper' for name in
-    ('singz-gpui-audio', 'singz-gpui-input', 'singz-analyze')}}
+    ('singz-gpui-audio', 'singz-analyze')}}
 hz, page = os.sysconf('SC_CLK_TCK'), os.sysconf('SC_PAGE_SIZE')
 
 
@@ -84,7 +83,8 @@ def processes():
                 if any(owner['pid'] == pid for owner in owned.values()):
                     raise
                 continue
-            if value and value['executable'] in paths:
+            if value and (value['executable'] in paths or (
+                    value['executable'].parent == app.parent and value['executable'].name.startswith('singz-gpui-'))):
                 yield value
 
 
@@ -171,7 +171,8 @@ def qualify_drive_workflow():
             receipt(case / 'writer/commit-proof.json')
             receipt(case / 'recovery-journals.json')
             receipt(case / 'readonly-reader-remote.json')
-    assert not any(owner['executable'] == str(app.with_name('singz-gpui-input')) for owner in owned.values()), 'Drive workflow opened an input helper'
+    allowed = {str(app.with_name(row['file'])) for row in artifacts}
+    assert not any(owner['executable'] not in allowed for owner in owned.values()), 'Drive workflow opened an unexpected helper'
 
 
 with tempfile.TemporaryDirectory(prefix='singz-linux-ui-runtime-') as runtime:
@@ -239,7 +240,7 @@ with tempfile.TemporaryDirectory(prefix='singz-linux-ui-runtime-') as runtime:
                 current = list(processes())
                 for value in current:
                     key = (value['pid'], value['startTicks'])
-                    role = paths[value['executable']]
+                    role = paths.get(value['executable'], 'unexpected-helper')
                     owned[key] = {'pid': value['pid'], 'startTicks': value['startTicks'],
                                   'role': role, 'executable': str(value['executable'])}
                     prior = previous.get(key)
@@ -280,7 +281,7 @@ with tempfile.TemporaryDirectory(prefix='singz-linux-ui-runtime-') as runtime:
         for value in remaining:
             owned[(value['pid'], value['startTicks'])] = {
                 'pid': value['pid'], 'startTicks': value['startTicks'],
-                'role': paths[value['executable']], 'executable': str(value['executable'])}
+                'role': paths.get(value['executable'], 'unexpected-helper'), 'executable': str(value['executable'])}
         assert not remaining, 'Native process survived the workflow'
         assert all(sha(app.with_name(row['file'])) == row['sha256'] for row in artifacts), 'Native binary changed during workflow'
         if args.case in ('drive-retirement', 'drive-empty'):

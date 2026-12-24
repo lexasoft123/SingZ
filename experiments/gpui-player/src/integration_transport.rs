@@ -48,8 +48,8 @@ pub(super) const STATUS_IDLE: Duration = Duration::from_millis(500);
 /// decays geometrically and takes tens of seconds to reach exactly zero.
 pub(super) const METER_REST: f32 = 1.0e-4;
 /// How often to ask the helper for status given what the last one reported.
-pub(super) fn status_period_for(status: &Status, monitor_lease: bool, training: bool) -> Duration {
-    if status.playing || status.counting_in || status.cue.active || status.output_peak > METER_REST || monitor_lease || training {
+pub(super) fn status_period_for(status: &Status, monitor_running: bool, training: bool) -> Duration {
+    if status.playing || status.counting_in || status.cue.active || status.output_peak > METER_REST || monitor_running || training {
         STATUS_ACTIVE
     } else {
         STATUS_IDLE
@@ -76,7 +76,7 @@ pub(super) fn run(
     let _exit = ActorExit::new(events.clone(), latest.clone(), alive.clone());
     let mut connection: Option<Connection> = None;
     let mut active_training: Option<(u64, u64)> = None;
-    let mut monitor_lease = false;
+    let mut capture_cleanup = None;
     let mut poll = Instant::now();
     let mut status_period = STATUS_ACTIVE;
     let mut recovery_inflight = None;
@@ -91,7 +91,23 @@ pub(super) fn run(
     )> = None;
     let mut deferred = std::collections::VecDeque::<Request>::new();
     let mut ready = std::collections::VecDeque::<Request>::new();
+    let mut voice_session = voice_runtime::Session::default();
     while alive.load(Ordering::Acquire) {
+        if expire_voice_quarantine(&mut connection,&events,&latest) {
+            active_training=None;training_intent.store(0,Ordering::Release);
+            *telemetry.lock().unwrap_or_else(|e|e.into_inner())=None;
+        }
+        if let Some(child) = connection.as_mut() { child.cleanup_late_voice_begin(); }
+        if let Some(generation) = capture_cleanup {
+            // A timed-out begin/end may already have applied. Drain its reply
+            // before retrying the same generation's release on this pipe.
+            if connection.as_mut().is_none_or(|child| {
+                child.end_capture(generation).is_ok()
+                    || child.pipe_closed.load(Ordering::Acquire)
+            }) {
+                capture_cleanup = None;
+            }
+        }
         let current_epoch = latest.load(Ordering::Acquire);
         if pending_adoption.is_some_and(|pending| pending.epoch() != current_epoch) {
             reject_deferred(
@@ -108,46 +124,48 @@ pub(super) fn run(
             if let Some((_,_,child,_))=pending_recovery.take() {child.retire();}
             recovery_inflight = None;
         }
-        owner_busy.store(
-            connection.is_some()
-                || pending_recovery.is_some()
-                || monitor_lease
-                || active_training.is_some(),
-            Ordering::Release,
-        );
-        provider_state.publish(
-            &events,
-            latest.load(Ordering::Acquire),
-            connection.is_some() || pending_recovery.is_some(),
-            monitor_lease,
-            active_training.is_some(),
-            training_intent.load(Ordering::Acquire),
-        );
+        if pending_adoption.is_none() && !provider_inflight {
+            if connection.is_none() && voice_session.wants_idle_capture(current_epoch) {
+                // No project snapshot exists to drive the usual paused
+                // recovery. Attempt the no-song owner once for this loss.
+                voice_session.idle_epoch = None;
+                let result = Connection::open(
+                    None, current_epoch, latest.clone(), alive.clone(), copy_handoff.clone(),
+                    &output_uid, crate::audio_devices::Provider::from_code(provider_selected.load(Ordering::Acquire)),
+                    provider_retired.clone(), None,
+                );
+                match result {
+                    Ok((child, _)) => connection = Some(child),
+                    Err(error) => { let _ = events.send(Event::Voice(crate::voice::Notice::Rearmed(Err(error.to_string())))); }
+                }
+            }
+            if let Some(child) = connection.as_mut().filter(|child| child.epoch == current_epoch) {
+                voice_session.restore(child, &events);
+            }
+        }
+        let idle_helper=connection.as_ref().is_some_and(|c|c.project_dir.is_none())
+            && active_training.is_none() && training_intent.load(Ordering::Acquire)==0
+            && connection.as_ref().is_none_or(|c|!c.voice_busy() && c.awaiting_late_reply.is_none());
+        let logical_owner=connection.is_some() && !idle_helper;
+        owner_busy.store(logical_owner || pending_recovery.is_some() || active_training.is_some(),Ordering::Release);
+        provider_state.publish(&events,latest.load(Ordering::Acquire),logical_owner || pending_recovery.is_some(),
+            active_training.is_some(),training_intent.load(Ordering::Acquire),idle_helper);
         // Cancellation intent bypasses the bounded command queue. Navigation
         // must still retire a live cue if that queue is full.
         if let Some((epoch, generation)) = active_training {
             if training_intent.load(Ordering::Acquire) != generation
-                || latest.load(Ordering::Acquire) != epoch
             {
                 if let Some(child) = connection.as_mut().filter(|c| c.epoch == epoch) {
-                    match child.command(&format!("cue-cancel {generation}")) {
-                        Ok(status)
-                            if status.training_only
-                                && (training_intent.load(Ordering::Acquire) == 0
-                                    || latest.load(Ordering::Acquire) != epoch) =>
-                        {
-                            retire_connection(&mut connection)
-                        }
-                        Err(error) => retire_failed_connection(&mut connection,&error),
-                        _ => {}
-                    }
+                    if let Err(error)=child.command(&format!("cue-cancel {generation}")) {retire_failed_connection(&mut connection,&error);}
                 }
                 active_training = None;
             }
         }
         let request = if let Some(request) = ready.pop_front() {
             Ok(request)
-        } else if connection.is_none() && active_training.is_none() {
+        } else if connection.as_ref().is_none_or(|child| {
+            child.project_dir.is_none() && !child.voice_busy() && child.awaiting_late_reply.is_none()
+        }) && active_training.is_none() && capture_cleanup.is_none() {
             #[cfg(test)]
             jobs.hooks.idle_recv.store(true, Ordering::Release);
             let received = requests
@@ -202,6 +220,7 @@ pub(super) fn run(
         if request.as_ref().is_ok_and(|r| {
             provider_control::ownership_request(r)
                 || matches!(r, Request::AdoptOpen(..) | Request::AdoptRecovery(..))
+                || matches!(r, Request::Voice(..))
         }) {
             owner_busy.store(true, Ordering::Release);
         }
@@ -220,6 +239,80 @@ pub(super) fn run(
                 break;
             }
             Ok(Request::Wake) => {}
+            Ok(Request::Voice(epoch, request, reply, _lease)) => {
+                let result = (|| {
+                    ensure_project_load_current(epoch, &latest)?;
+                    ensure!(!provider_inflight, "Native audio is busy");
+                    if connection.is_none() {
+                        let (child, _) = Connection::open(
+                            None, epoch, latest.clone(), alive.clone(), copy_handoff.clone(),
+                            &output_uid, crate::audio_devices::Provider::from_code(provider_selected.load(Ordering::Acquire)),
+                            provider_retired.clone(), None,
+                        )?;
+                        connection = Some(child);
+                    }
+                    let child = connection.as_mut().filter(|child| child.epoch == epoch).context("Voice song changed")?;
+                    voice_session.request(child, &events, request)
+                })();
+                if let Err(error) = &result {
+                    if error.is::<take_lane::Fault>() && connection.is_some() {
+                        let event = transport_failure_event(epoch,error,last_native_position(&connection));
+                        retire_failed_connection(&mut connection,error);
+                        *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        publish_connection_failure(&mut connection,&events,event);
+                    }
+                }
+                if connection.as_ref().is_some_and(|child| child.pipe_closed.load(Ordering::Acquire)) {
+                    let position = last_native_position(&connection);
+                    discard_connection(&mut connection, ConnectionEnd::HelperExit);
+                    let _ = events.send(Event::HelperExited(epoch, HelperEof.to_string(), position, None));
+                }
+                let _ = reply.send(result.map_err(|error| error.to_string()));
+            }
+            Ok(Request::Microphone(command, reply, _permit)) => {
+                let begin = matches!(&command, capture::Command::Begin(..));
+                let cleanup = match &command {
+                    capture::Command::Begin(generation,..) | capture::Command::End(generation) => Some(*generation),
+                    _ => None,
+                };
+                let epoch = latest.load(Ordering::Acquire);
+                let result = (|| {
+                    if begin && connection.is_none() {
+                        anyhow::ensure!(pending_recovery.is_none(), "Audio recovery is in progress");
+                        let (child, _) = Connection::open(
+                            None, epoch, latest.clone(), alive.clone(), copy_handoff.clone(),
+                            &output_uid,
+                            crate::audio_devices::Provider::from_code(provider_selected.load(Ordering::Acquire)),
+                            provider_retired.clone(), None,
+                        )?;
+                        connection = Some(child);
+                    }
+                    anyhow::ensure!(!begin || capture_cleanup.is_none(), "Previous microphone release is pending");
+                    connection.as_mut().ok_or(capture::OwnerGone)?.capture_request(command)
+                })();
+                if let Err(error) = &result {
+                    if connection.as_ref().is_some_and(|child| {
+                        helper_exited(error) || child.pipe_closed.load(Ordering::Acquire)
+                    }) {
+                        let failed_epoch = connection.as_ref().unwrap().epoch;
+                        let failure = transport_failure_event(failed_epoch, &HelperEof.into(), last_native_position(&connection));
+                        discard_connection(&mut connection, ConnectionEnd::HelperExit);
+                        capture_cleanup = None;
+                        active_training = None;
+                        training_intent.store(0, Ordering::Release);
+                        *telemetry.lock().unwrap_or_else(|e|e.into_inner()) = None;
+                        if failed_epoch == latest.load(Ordering::Acquire) {
+                            let _ = events.send(failure);
+                        }
+                        let _ = reply.send(Err(capture::OwnerGone.into()));
+                        continue;
+                    }
+                    if capture_cleanup.is_none() && connection.is_some() {
+                        capture_cleanup = cleanup;
+                    }
+                }
+                let _ = reply.send(result);
+            }
             Ok(Request::OpenPreparationFailed(epoch, error)) => {
                 if pending_adoption == Some(PendingAdoption::Open(epoch)) {
                     reject_deferred_with_error(
@@ -276,12 +369,11 @@ pub(super) fn run(
                 let _ = jobs.send(jobs::Job::Forward(request, _provider_work.take()));
             }
             #[cfg(test)]
-            Ok(Request::ActorBarrier(ack)) => {
-                let _ = ack.send(());
+            Ok(Request::ProbeVoiceLeases(reply)) => {
+                let _=reply.send(connection.as_ref().map(|c|(c.helper.id().unwrap(),c.voice.capture_generation,c.voice.monitor_generation,c.voice.take_generation.is_some())));
             }
             #[cfg(test)]
-            Ok(Request::SetTestMonitor(leased, ack)) => {
-                monitor_lease = leased;
+            Ok(Request::ActorBarrier(ack)) => {
                 let _ = ack.send(());
             }
             #[cfg(test)]
@@ -306,10 +398,6 @@ pub(super) fn run(
                 }
                 let mut refused=false;
                 let result = (|| -> Result<Option<Status>> {
-                    anyhow::ensure!(
-                        !monitor_lease,
-                        "Stop microphone monitoring before playing training audio"
-                    );
                     if connection.is_none() {
                         let (child, _) = Connection::open(
                             None,
@@ -339,16 +427,8 @@ pub(super) fn run(
                         },
                         CommandOutcome::Fault(error)=>return Err(error),
                     };
-                    if training_intent.load(Ordering::Acquire) != generation
-                        || epoch != latest.load(Ordering::Acquire)
-                    {
-                        let stopped = child.command(&format!("cue-cancel {generation}"))?;
-                        if stopped.training_only
-                            && (training_intent.load(Ordering::Acquire) == 0
-                                || latest.load(Ordering::Acquire) != epoch)
-                        {
-                            retire_connection(&mut connection);
-                        }
+                    if training_intent.load(Ordering::Acquire) != generation {
+                        child.command(&format!("cue-cancel {generation}"))?;
                         return Ok(None);
                     }
                     Ok(Some(status))
@@ -356,10 +436,14 @@ pub(super) fn run(
                 if let Err(error) = &result && !refused {
                     retire_failed_connection(&mut connection,error);
                     *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                    let _ = events.send(Event::TransportFailed(epoch, format!("{error:#}")));
+                    publish_connection_failure(&mut connection,&events,Event::TransportFailed(epoch, format!("{error:#}")));
                 }
-                if matches!(&result, Ok(Some(_))) {
+                if let Ok(Some(status))=&result {
                     active_training = Some((epoch, generation));
+                    // This receipt also changes the song's output ownership
+                    // (notably a zero-lane document). Publish it with the cue
+                    // event instead of leaving UI state at its pre-cue poll.
+                    *telemetry.lock().unwrap_or_else(|e|e.into_inner())=Some((epoch,status.clone()));
                 }
                 let _ = events.send(Event::Training(
                     epoch,
@@ -374,13 +458,17 @@ pub(super) fn run(
                 let result = (|| -> Result<Option<Status>> {
                     if let Some(child) = connection.as_mut().filter(|c| c.epoch == epoch) {
                         let status = child.command(&format!("cue-cancel {generation}"))?;
+                        // A skipped Training request never replaces the helper's
+                        // previous cue generation. A different generation means
+                        // there is no cue for this cancel to report.
+                        if status.cue.generation != generation {
+                            return Ok(None);
+                        }
                         if status.training_only
                             && training_intent.load(Ordering::Acquire) == 0
-                            && status.cue.generation == generation
                             && !status.cue.active
                             && status.cue.start_host_ns == 0
                         {
-                            retire_connection(&mut connection);
                             return Ok(None);
                         }
                         return Ok(Some(status));
@@ -390,50 +478,12 @@ pub(super) fn run(
                 if let Err(error) = &result {
                     retire_failed_connection(&mut connection,error);
                     *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                    let _ = events.send(Event::TransportFailed(epoch, format!("{error:#}")));
+                    publish_connection_failure(&mut connection,&events,Event::TransportFailed(epoch, format!("{error:#}")));
                 }
                 *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 let _ = events.send(Event::Training(
                     epoch,
                     generation,
-                    result.map_err(|e| format!("{e:#}")),
-                ));
-            }
-            Ok(Request::Park(epoch, serial, parked)) => {
-                let result = (|| -> Result<Option<Status>> {
-                    anyhow::ensure!(
-                        epoch == latest.load(Ordering::Acquire),
-                        "Playback project changed during monitoring handoff"
-                    );
-                    if let Some(child) = connection.as_mut().filter(|c| c.epoch == epoch) {
-                        let status = child.command(if parked { "park" } else { "unpark" })?;
-                        anyhow::ensure!(
-                            status.parked == parked && (!parked || status.physical_output_released),
-                            "Playback output release was not confirmed"
-                        );
-                        Ok(Some(status))
-                    } else {
-                        Ok(None)
-                    }
-                })();
-                if result.is_ok() {
-                    monitor_lease = parked;
-                }
-                if result.is_err() {
-                    monitor_lease = false;
-                    // Never leave an uncertain live output behind a failed handoff.
-                    // Connection Drop kills/waits before the failure is published.
-                    drop(connection.take());
-                    let _ = events.send(Event::TransportFailed(
-                        epoch,
-                        "Native playback handoff failed; retry the output route in Settings".into(),
-                    ));
-                }
-                *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                let _ = events.send(Event::Parked(
-                    epoch,
-                    serial,
-                    parked,
                     result.map_err(|e| format!("{e:#}")),
                 ));
             }
@@ -446,11 +496,11 @@ pub(super) fn run(
                         // Fault only this backend's child, and reap/publish before
                         // a queued command can misclassify its resulting broken pipe.
                         let _ = child.helper.kill();
-                        drop(connection.take());
+                        discard_connection(&mut connection,ConnectionEnd::HelperExit);
                         *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         training_intent.store(0, Ordering::Release);
                         active_training = None;
-                        let _ = events.send(Event::TransportFailed(epoch, "Native audio process exited".into()));
+                        publish_connection_failure(&mut connection,&events,Event::TransportFailed(epoch, crate::i18n::t("player.failure.providerFailure")));
                     }
                 }
             }
@@ -474,7 +524,7 @@ pub(super) fn run(
                     Ok(OwnedAudioProbe {
                         epoch,
                         helper_pid,
-                        monitor_leased: monitor_lease,
+                        monitor_leased: child.voice.monitor_generation != 0,
                         active_training,
                         status,
                     })
@@ -491,9 +541,9 @@ pub(super) fn run(
                     ));
                     continue;
                 }
-                let result = if monitor_lease || active_training.is_some() {
+                let result = if active_training.is_some() {
                     Err(RateFailure::Refused(
-                        "Release microphone monitoring/training before changing tempo".into(),
+                        "Stop training before changing tempo".into(),
                     ))
                 } else {
                     match connection.as_mut().filter(|c| c.epoch == epoch) {
@@ -529,10 +579,10 @@ pub(super) fn run(
                         let _ = events.send(Event::Rate(epoch, serial, Err(error)));
                     }
                     Err(RateFailure::Transport(error)) => {
-                        drop(connection.take());
+                        discard_connection(&mut connection,ConnectionEnd::CommandFailure);
                         let _ = jobs.send(jobs::Job::Stop(epoch));
                         *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                        let _ = events.send(Event::RateTransportFailed(epoch, serial, error));
+                        publish_connection_failure(&mut connection,&events,Event::RateTransportFailed(epoch, serial, error));
                     }
                 }
             }
@@ -547,9 +597,9 @@ pub(super) fn run(
                     ));
                     continue;
                 }
-                let result = if monitor_lease || active_training.is_some() {
+                let result = if active_training.is_some() {
                     Err(LaneReplaceFailure::Refused(
-                        "Release microphone monitoring/training before changing Carry the line"
+                        "Stop training before changing Carry the line"
                             .into(),
                     ))
                 } else {
@@ -592,16 +642,16 @@ pub(super) fn run(
                         let _ = events.send(Event::Carry(epoch, serial, Err(error)));
                     }
                     Err(LaneReplaceFailure::Disconnected(error)) => {
-                        drop(connection.take());
+                        discard_connection(&mut connection,ConnectionEnd::CommandFailure);
                         let _ = jobs.send(jobs::Job::Stop(epoch));
                         *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                        let _ = events.send(Event::CarryTransportFailed(epoch, serial, error));
+                        publish_connection_failure(&mut connection,&events,Event::CarryTransportFailed(epoch, serial, error));
                     }
                     Err(LaneReplaceFailure::Committed(error)) => {
-                        drop(connection.take());
+                        discard_connection(&mut connection,ConnectionEnd::CommandFailure);
                         let _ = jobs.send(jobs::Job::Stop(epoch));
                         *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                        let _ = events.send(Event::CarryCommittedFailed(
+                        publish_connection_failure(&mut connection,&events,Event::CarryCommittedFailed(
                             epoch,
                             serial,
                             plan.desired,
@@ -629,10 +679,6 @@ pub(super) fn run(
                 };
                 let mut refused=false;
                 let result = (|| -> Result<Status> {
-                    anyhow::ensure!(
-                        !monitor_lease,
-                        "Stop microphone monitoring before changing metronome audio"
-                    );
                     let child = connection
                         .as_mut()
                         .filter(|c| c.epoch == epoch)
@@ -647,10 +693,10 @@ pub(super) fn run(
                         CommandOutcome::Fault(error)=>Err(error),
                     }
                 })();
-                if result.is_err() && !monitor_lease && !refused {
+                if result.is_err() && !refused {
                     retire_failed_connection(&mut connection,result.as_ref().unwrap_err());
                     *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                    let _ = events.send(Event::TransportFailed(
+                    publish_connection_failure(&mut connection,&events,Event::TransportFailed(
                         epoch,
                         "Native metronome update failed; retry the output route in Settings".into(),
                     ));
@@ -723,13 +769,14 @@ pub(super) fn run(
                     Err(error) => {
                         // A failed read may leave a late reply in the stream.
                         // Supersession cannot make a faulted connection safe to reuse.
+                        let failure=transport_failure_event(epoch,&error,last_native_position(&connection));
                         retire_failed_connection(&mut connection,&error);
                         training_intent.store(0, Ordering::Release);
                         active_training = None;
                         *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         if alive.load(Ordering::Acquire) && epoch == latest.load(Ordering::Acquire)
                         {
-                            let _ = events.send(Event::TransportFailed(epoch, error.to_string()));
+                            publish_connection_failure(&mut connection,&events,failure);
                         }
                     }
                 }
@@ -751,11 +798,11 @@ pub(super) fn run(
                             Some((epoch, status));
                     }
                     Err(error) => {
-                        drop(connection.take());
+                        discard_connection(&mut connection,ConnectionEnd::CommandFailure);
                         *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         training_intent.store(0, Ordering::Release);
                         active_training = None;
-                        let _ = events.send(Event::TransportFailed(
+                        publish_connection_failure(&mut connection,&events,Event::TransportFailed(
                             epoch,
                             format!("Native source restoration failed: {error:#}"),
                         ));
@@ -766,8 +813,8 @@ pub(super) fn run(
                 if epoch != latest.load(Ordering::Acquire) {
                     continue;
                 }
-                let result = if monitor_lease || active_training.is_some() {
-                    Err(RateFailure::Refused("Release microphone monitoring/training before changing the playback region".into()))
+                let result = if active_training.is_some() {
+                    Err(RateFailure::Refused("Stop training before changing the playback region".into()))
                 } else {
                     match connection.as_mut().filter(|c| c.epoch == epoch) {
                         Some(child) => child.region(target, duration),
@@ -784,9 +831,9 @@ pub(super) fn run(
                         let _ = events.send(Event::Region(epoch, serial, Err(error)));
                     }
                     Err(RateFailure::Transport(error)) => {
-                        drop(connection.take());
+                        discard_connection(&mut connection,ConnectionEnd::CommandFailure);
                         *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                        let _ = events.send(Event::TransportFailed(epoch, error));
+                        publish_connection_failure(&mut connection,&events,Event::TransportFailed(epoch, error));
                     }
                 }
             }
@@ -812,11 +859,12 @@ pub(super) fn run(
                             let _=events.send(Event::Error(epoch,error,Severity::Refused(refused)));
                         }
                         CommandOutcome::Fault(e) => {
+                            let failure=transport_failure_event(epoch,&e,last_native_position(&connection));
                             retire_failed_connection(&mut connection,&e);
                             *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
                             training_intent.store(0, Ordering::Release);
                             active_training = None;
-                            let _ = events.send(Event::TransportFailed(epoch, e.to_string()));
+                            publish_connection_failure(&mut connection,&events,failure);
                         }
                     }
                 }
@@ -832,48 +880,25 @@ pub(super) fn run(
                     manifest,
                     pending: _pending,
                 } = prepared;
-                if monitor_lease {
-                    let _ = events.send(Event::Error(
-                        epoch,
-                        "Stop microphone monitoring before opening a project".into(),
-                        Severity::Fatal,
-                    ));
-                    if pending_adoption == Some(PendingAdoption::Open(epoch)) {
-                        reject_deferred_with_error(
-                            &mut deferred,
-                            retire_adoption(&mut pending_adoption, &mut pending_lane_met),
-                            &events,
-                            "Stop microphone monitoring before opening a project",
-                            true,
-                        );
-                    }
-                    continue;
-                }
-
                 if !adopt_current(epoch, None, &latest, &alive) {
                     continue;
                 }
-                let result = (|| -> Result<(Connection, Project, Status, Vec<Vec<f32>>)> {
-                    // Validate before retiring the previous output. Reaping proves it no longer owns a device.
+                let result = (|| -> Result<(Project, Status, Vec<Vec<f32>>)> {
+                    // Validate the recovery path before releasing the previous project.
                     if let Some(target) = confirmed.as_ref() {
                         verify_delete_recovery_path(&path, target)?;
                     }
-                    retire_connection(&mut connection);
-                    let prepared = Connection::open(
-                        Some(&project),
-                        epoch,
-                        latest.clone(),
-                        alive.clone(),
-                        copy_handoff.clone(),
-                        &output_uid,
-                        crate::audio_devices::Provider::from_code(
-                            provider_selected.load(Ordering::Acquire),
-                        ),
-                        provider_retired.clone(),
-                        manifest,
-                    )?;
-                    let (mut child, value) =
-                        checked_delete_recovery(&path, confirmed.as_ref(), prepared)?;
+                    if connection.is_none() {
+                        let (mut child,_)=Connection::open(
+                            None,epoch,latest.clone(),alive.clone(),copy_handoff.clone(),
+                            &output_uid,crate::audio_devices::Provider::from_code(provider_selected.load(Ordering::Acquire)),
+                            provider_retired.clone(),None)?;
+                        voice_session.restore_buffers(&mut child, &events)?;
+                        connection=Some(child);
+                    }
+                    let value=connection.as_mut().unwrap().load_project(&project,epoch,manifest)?;
+                    let value=checked_delete_recovery(&path,confirmed.as_ref(),value)?;
+                    let child=connection.as_mut().unwrap();
                     child.command(&format!("master {}", project.master))?;
                     // Prepare even gridless intent: previews and the global
                     // count-in preference must survive songs without settings.
@@ -888,9 +913,7 @@ pub(super) fn run(
                             u8::from(project.solo[*i])
                         ))?;
                     }
-                    if epoch != latest.load(Ordering::Acquire) {
-                        bail!("Project load superseded")
-                    }
+                    ensure_project_load_current(epoch,&latest)?;
                     let status = Status::parse_prepare(&value)?;
                     let expected_lane_ids: Vec<String> = project.lanes.iter()
                         .filter_map(|(slot, _)| project.lane_id(*slot).map(str::to_owned))
@@ -932,12 +955,12 @@ pub(super) fn run(
                     checked_delete_recovery(
                         &path,
                         confirmed.as_ref(),
-                        (child, project, status, peaks),
+                        (project, status, peaks),
                     )
                 })();
                 match result {
-                    Ok((child, mut project, status, peaks)) => {
-                        connection = Some(child);
+                    Ok((mut project, status, peaks)) => {
+                        if let Some((_,generation))=active_training {active_training=Some((epoch,generation));}
                         if pending_adoption == Some(PendingAdoption::Open(epoch)) {
                             retire_adoption(&mut pending_adoption, &mut pending_lane_met);
                             ready.append(&mut deferred);
@@ -964,10 +987,14 @@ pub(super) fn run(
                                 true,
                             );
                         }
-                        // A remaining connection is the previous healthy owner:
-                        // a failed prepared child was local to the closure and
-                        // has already taken the fault Drop path.
-                        retire_connection(&mut connection);
+                        if e.is::<ProjectLoadRefused>() {
+                            if let Some(child)=connection.as_mut() {
+                                if let Err(error)=child.unload_project(epoch){retire_failed_connection(&mut connection,&error);}
+                            }
+                        }else {retire_failed_connection(&mut connection,&e);}
+                        if connection.as_ref().is_some_and(Connection::voice_busy) {
+                            publish_connection_failure(&mut connection,&events,Event::TransportFailed(epoch,error.clone()));
+                        }
                         let _ = events.send(Event::Error(epoch, error, Severity::Fatal));
                     }
                 }
@@ -1000,11 +1027,11 @@ pub(super) fn run(
                     ));
                     continue;
                 };
-                if monitor_lease || active_training.is_some() {
+                if active_training.is_some() {
                     let _ = events.send(Event::LanesReplaced(
                         epoch,
                         serial,
-                        Err("Release microphone monitoring/training before editing tracks".into()),
+                        Err("Stop training before editing tracks".into()),
                     ));
                     continue;
                 }
@@ -1065,8 +1092,7 @@ pub(super) fn run(
                     }
                     continue;
                 };
-                if monitor_lease
-                    || active_training.is_some()
+                if active_training.is_some()
                     || child.loaded_lanes != previous
                     || child.loaded_stamps != stamps
                 {
@@ -1141,15 +1167,14 @@ pub(super) fn run(
                         let _ = jobs.send(jobs::Job::Restart(refused_analysis, epoch));
                     }
                     Err(LaneReplaceFailure::Disconnected(error)) => {
-                        drop(connection.take());
+                        discard_connection(&mut connection,ConnectionEnd::CommandFailure);
                         *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                        let _ = events.send(Event::LanesTransportFailed(epoch, serial, error));
+                        publish_connection_failure(&mut connection,&events,Event::LanesTransportFailed(epoch, serial, error));
                     }
                     Err(LaneReplaceFailure::Committed(error)) => {
-                        drop(connection.take());
+                        discard_connection(&mut connection,ConnectionEnd::CommandFailure);
                         *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                        let _ = events
-                            .send(Event::LanesCommittedFailed(epoch, serial, candidate, error));
+                        publish_connection_failure(&mut connection,&events,Event::LanesCommittedFailed(epoch, serial, candidate, error));
                     }
                 }
                 if pending_adoption == Some(PendingAdoption::Lanes(epoch, serial)) {
@@ -1181,8 +1206,8 @@ pub(super) fn run(
                     if let Some(child) = &mut connection {
                         child.epoch = epoch;
                     }
-                } else {
-                    retire_connection(&mut connection);
+                } else if let Some(child)=connection.as_mut() {
+                    if let Err(error)=child.unload_project(epoch){retire_failed_project_connection(&mut connection,&error,epoch,&events);}
                 }
                 let _ =
                     copy_handoff.compare_exchange(epoch, 0, Ordering::AcqRel, Ordering::Acquire);
@@ -1204,7 +1229,7 @@ pub(super) fn run(
                 if !adopt_current(epoch, None, &latest, &alive) {
                     continue;
                 }
-                retire_connection(&mut connection);
+                if let Some(child)=connection.as_mut(){if let Err(error)=child.unload_project(epoch){retire_failed_project_connection(&mut connection,&error,epoch,&events);}}
                 *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 let _ = jobs.send(jobs::Job::Rename(
                     epoch,
@@ -1229,7 +1254,7 @@ pub(super) fn run(
                             "Project changed before deletion could start"
                         );
                         active_training = None;
-                        retire_connection(&mut connection);
+                        if let Some(child)=connection.as_mut(){if let Err(error)=child.unload_project(epoch){retire_failed_project_connection(&mut connection,&error,epoch,&events);}}
                         copy_handoff.store(0, Ordering::Release);
                         *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     } else {
@@ -1260,6 +1285,12 @@ pub(super) fn run(
                 ));
             }
             Ok(Request::Provider(serial, revision, epoch, renderer, provider)) => {
+                if connection.as_ref().is_some_and(Connection::voice_busy) {
+                    provider_state.snapshot.revision+=1;
+                    let mut refused=provider_state.snapshot.clone();refused.request=serial;
+                    refused.can_change=false;refused.error=provider_control::require_voice_idle(true).err().map(|e|e.to_string());
+                    let _=events.send(Event::Provider(refused));continue;
+                }
                 // Keep admission reserved across the complete jobs round trip;
                 // new owners must never see a new provider with the old UID.
                 if provider_inflight || provider_state.reserved.load(Ordering::Acquire) {
@@ -1271,6 +1302,11 @@ pub(super) fn run(
                         Some("Audio provider eligibility changed; refresh Settings".into());
                     let _ = events.send(Event::Provider(refused));
                     continue;
+                }
+                // Provider factories are process-fixed. Reap an idle helper
+                // only for an explicitly admitted provider-change request.
+                if idle_helper && revision==provider_state.snapshot.revision && epoch==latest.load(Ordering::Acquire) {
+                    if let Ok(Some(child))=take_connection(&mut connection,ConnectionEnd::ProviderChange){child.retire();}
                 }
                 let state = provider_state.clone();
                 {
@@ -1289,7 +1325,6 @@ pub(super) fn run(
                     provider,
                     state,
                     connection.is_some(),
-                    monitor_lease,
                     active_training.is_some(),
                 ));
             }
@@ -1311,9 +1346,9 @@ pub(super) fn run(
                     &events,
                     latest.load(Ordering::Acquire),
                     connection.is_some(),
-                    monitor_lease,
                     active_training.is_some(),
                     training_intent.load(Ordering::Acquire),
+                    false,
                 );
                 if provider_state.snapshot.revision == revision {
                     provider_state.snapshot.revision += 1;
@@ -1323,10 +1358,6 @@ pub(super) fn run(
             Ok(Request::Output(uid)) => {
                 let epoch = connection.as_ref().map_or(0, |c| c.epoch);
                 let result = (|| -> Result<Option<Status>> {
-                    anyhow::ensure!(
-                        !monitor_lease,
-                        "Stop microphone monitoring before changing playback output"
-                    );
                     anyhow::ensure!(
                         uid.len() <= 2000 && !uid.contains('\0'),
                         "Invalid output device"
@@ -1343,9 +1374,9 @@ pub(super) fn run(
                                 LaneReplaceFailure::Disconnected(error)
                                 | LaneReplaceFailure::Committed(error),
                             ) => {
-                                drop(connection.take());
+                                discard_connection(&mut connection,ConnectionEnd::CommandFailure);
                                 *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                                let _ = events.send(Event::TransportFailed(epoch, error.clone()));
+                                publish_connection_failure(&mut connection,&events,Event::TransportFailed(epoch, error.clone()));
                                 bail!("{error}");
                             }
                         };
@@ -1377,7 +1408,7 @@ pub(super) fn run(
                 }
             }
             Ok(Request::OutputProbed(uid, result)) => {
-                if connection.is_some() || monitor_lease {
+                if connection.is_some() {
                     let _ = events.send(Event::OutputChanged(
                         0,
                         output_uid.clone(),
@@ -1429,10 +1460,6 @@ pub(super) fn run(
                         "Output recovery superseded"
                     );
                     anyhow::ensure!(
-                        !monitor_lease,
-                        "Stop microphone monitoring before recovering playback output"
-                    );
-                    anyhow::ensure!(
                         uid.len() <= 2000 && !uid.contains('\0'),
                         "Invalid output device"
                     );
@@ -1447,14 +1474,23 @@ pub(super) fn run(
                                 LaneReplaceFailure::Disconnected(error)
                                 | LaneReplaceFailure::Committed(error),
                             ) => {
-                                drop(connection.take());
+                                discard_connection(&mut connection,ConnectionEnd::CommandFailure);
                                 *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
                                 bail!("{error}");
                             }
                         };
                         (status, None, None)
                     } else {
-                        retire_connection(&mut connection);
+                        let mut existing=take_connection(&mut connection,ConnectionEnd::RecoveryTransfer)?;
+                        if existing.is_none() && voice_session.has_buffers() {
+                            let (mut child, _) = Connection::open(
+                                None, epoch, latest.clone(), alive.clone(), copy_handoff.clone(), &uid,
+                                crate::audio_devices::Provider::from_code(provider_selected.load(Ordering::Acquire)),
+                                provider_retired.clone(), None,
+                            )?;
+                            voice_session.restore_buffers(&mut child, &events)?;
+                            existing = Some(child);
+                        }
                         *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         active_training = None;
                         training_intent.store(0, Ordering::Release);
@@ -1470,6 +1506,7 @@ pub(super) fn run(
                             ),
                             provider_retired.clone(),
                             manifest,
+                            existing,
                         )?;
                         (status, Some(media), Some(child))
                     };
@@ -1496,7 +1533,7 @@ pub(super) fn run(
                     && connection.is_none()
                     && epoch == latest.load(Ordering::Acquire)
                 {
-                    let _ = events.send(Event::TransportFailed(
+                    publish_connection_failure(&mut connection,&events,Event::TransportFailed(
                         epoch,
                         "Native output is unavailable".into(),
                     ));
@@ -1566,10 +1603,15 @@ pub(super) fn run(
                                     &events,
                                 );
                             }
-                            drop(connection.take());
+                            discard_connection(&mut connection,ConnectionEnd::CommandFailure);
                             *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
                             let error = format!("Recovered playback lane IDs differed from the loaded project (expected {}, received {})", expected_lane_ids.len(), recovered.status.lane_ids.len());
                             let _ = events.send(Event::OutputRecovered(epoch, serial, uid, Err(error)));
+                            continue;
+                        }
+                        if connection.as_ref().is_some_and(Connection::voice_busy) {
+                            child.retire();
+                            let _=events.send(Event::OutputRecovered(epoch,serial,uid,Err(provider_control::VoiceActive.to_string())));
                             continue;
                         }
                         connection = Some(child);
@@ -1590,7 +1632,7 @@ pub(super) fn run(
                                 &events,
                             );
                         }
-                        drop(connection.take());
+                        discard_connection(&mut connection,ConnectionEnd::CommandFailure);
                         *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         let _ = events.send(Event::OutputRecovered(epoch, serial, uid, Err(error)));
                     }
@@ -1612,10 +1654,17 @@ pub(super) fn run(
                 let epoch = child.epoch;
                 match child.command("status") {
                     Ok(s) => {
-                        status_period = status_period_for(&s, monitor_lease, active_training.is_some());
+                        status_period = status_period_for(&s, child.voice.monitor_generation != 0, active_training.is_some());
+                        if child.voice_recording() {
+                            status_period = STATUS_ACTIVE;
+                            if let Err(error) = child.sample_voice() {
+                                child.voice_notice(crate::voice::Notice::Failed(error.to_string()));
+                            }
+                        }
                         *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = Some((epoch, s));
                     }
                     Err(e) => {
+                        let failure=transport_failure_event(epoch,&e,last_native_position(&connection));
                         retire_failed_connection(&mut connection,&e);
                         *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         training_intent.store(0, Ordering::Release);
@@ -1625,7 +1674,7 @@ pub(super) fn run(
                         // transport failure for either adopted epoch.
                         if alive.load(Ordering::Acquire) && epoch == latest.load(Ordering::Acquire)
                         {
-                            let _ = events.send(Event::TransportFailed(epoch, e.to_string()));
+                            publish_connection_failure(&mut connection,&events,failure);
                         }
                     }
                 }
@@ -1680,7 +1729,10 @@ fn reject_deferred_with_error(
             Request::Carry(e, s, _, _) => Event::Carry(e, s, Err(error)),
             Request::Region(e, s, ..) => Event::Region(e, s, Err(error)),
             Request::Training(e, phrase) => Event::Training(e, phrase.generation, Err(error)),
-            Request::Park(e, s, parked) => Event::Parked(e, s, parked, Err(error)),
+            Request::Voice(_, _, reply, _lease) => {
+                let _ = reply.send(Err(error));
+                continue;
+            }
             Request::Output(uid) => Event::OutputChanged(
                 pending.map_or(0, PendingAdoption::epoch),
                 uid,

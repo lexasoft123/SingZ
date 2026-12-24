@@ -22,12 +22,14 @@ and copyright notices. The six archives have no separate upstream NOTICE.
 
 SingZ modifies gpui 0.3.0. The changes in gpui.patch cover fractional layout,
 CSS text scaling and baselines, glyph masks, dictionary line breaks, pinch
-hit testing, and test hooks for repaint and accessibility.
+hit testing, typed active drag inspection, repaint and accessibility test hooks,
+and live-region metadata in the accessibility dump.
 
   Added: FRACTIONAL_LAYOUT.md, src/layout_precision.rs, src/singz_core_tests.rs.
-  Modified: src/elements/div.rs, src/elements/text.rs, src/gpui.rs,
+  Modified: src/app.rs, src/elements/div.rs, src/elements/text.rs, src/gpui.rs,
   src/platform.rs, src/taffy.rs, src/text_system.rs, src/text_system/line.rs,
-  src/text_system/line_layout.rs, src/text_system/line_wrapper.rs, src/window.rs.
+  src/text_system/line_layout.rs, src/text_system/line_wrapper.rs, src/window.rs,
+  src/window/a11y/debug.rs.
 
 SingZ modifies gpui_platform_apple 0.3.0. The changes in
 gpui_platform_apple.patch cover GPU grain, drawable presentation observations,
@@ -38,8 +40,15 @@ and CoreText rasterization and scaling for CSS text.
   Modified: src/gpui_platform_apple.rs, src/metal_renderer.rs, src/shaders.metal,
   src/text_system.rs.
 
-The patches for gpui_platform_linux, gpui_platform_windows, gpui_renderer_wgpu,
-and gpui-component are still pending on these versions. The vendor lock
+SingZ modifies gpui-component 1.0.0. The changes in gpui-component.patch add
+an application-wide default input context menu and an override for the generic
+client frame's shadow and border sizes.
+
+  Added: APP_FRAME.md.
+  Modified: src/input/input.rs, src/lib.rs, src/sheet.rs, src/window_border.rs.
+
+The patches for gpui_platform_linux, gpui_platform_windows, and gpui_renderer_wgpu
+are still pending on these versions. The vendor lock
 selects the unmodified upstream archives for those crates during development.
 
 SingZ distributes its changes to the above crates under Apache-2.0.

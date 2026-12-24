@@ -1,10 +1,13 @@
 //! Native composition of VocalTraining's session and summary surfaces.
 use super::*;
 use crate::{
-    training_domain::{Direction, Kind, Quality, Role, Task},
+    training_domain::{Direction, Kind, MelodyGrid, Quality, Role, Task},
     training_run::{Phase, Snapshot},
     training_session::Answer,
 };
+#[path = "training_running_melody.rs"]
+mod melody;
+
 impl TrainingScreen {
     fn result_acknowledgement(&self, run:&Snapshot, compact:bool) -> Option<Stateful<Div>> {
         let acknowledgement=run.acknowledgement.as_ref()?;
@@ -261,7 +264,10 @@ impl TrainingScreen {
         };
         let reveal = run.prompt.task != Task::Identify || run.phase == Phase::Feedback;
         let target = &run.prompt.targets[run.target.min(run.prompt.targets.len() - 1)];
-        let size = if compact {
+        let is_melody = run.melody_grid.is_some();
+        let size = if is_melody {
+            30.
+        } else if compact {
             (height * 0.12).clamp(68., 86.)
         } else {
             (height * 0.13).clamp(80., 144.)
@@ -277,7 +283,7 @@ impl TrainingScreen {
                 ),
             )
             .child(Self::text(progress, 12., DIM).font_family(MONO_400));
-        let sequence = div()
+        let sequence = (!is_melody).then(|| div()
             .h(px(if compact { 26. } else { 34. }))
             .flex()
             .justify_center()
@@ -305,7 +311,7 @@ impl TrainingScreen {
                                 "?".into()
                             })
                     }),
-            );
+            ));
         let label = if run.prompt.task == Task::Identify && !reveal {
             match run.prompt.kind {
                 Kind::Note => t("training.kindLabel.identifyNote"),
@@ -329,9 +335,23 @@ impl TrainingScreen {
                         name
                     }
                 }
+                Kind::Melody => t("training.exercise.melody.label"),
                 Kind::Mixed => unreachable!(),
             }
         };
+        let grid = run.melody_grid.as_ref().map(|grid| {
+            let width = f32::from(window.viewport_size().width) - 48.;
+            let max_width = ((height - 640.) * (190. / 160.) + 290.).clamp(245., 480.);
+            let acknowledgement_width = if run.acknowledgement.is_some()
+                && matches!(run.phase, Phase::Respond | Phase::Completing)
+            {
+                100.
+            } else {
+                0.
+            };
+            self.melody_grid(grid, run, width.clamp(1., max_width - acknowledgement_width))
+        });
+        let current_note = if reveal { target.note_name.clone() } else { "?".into() };
         let target_stage = self.probe("training-run-target-stage",
             div().id("training-run-target-stage")
                 .flex_none()
@@ -348,6 +368,7 @@ impl TrainingScreen {
                 } else {
                     (height * 0.28).clamp(176., 226.)
                 }))
+                .when(is_melody, |stage| stage.h(Length::Auto).min_h_0().flex_none().gap(px(6.)))
                 .flex()
                 .flex_col()
                 .items_center()
@@ -355,26 +376,28 @@ impl TrainingScreen {
                     training_eyebrow(format!("{} · {label}", key_label(&run.key)))
                         .h(px(if compact { 18. } else { 24. })),
                 )
-                .child(sequence)
+                .children(sequence)
+                .children(grid)
                 .child(
-                    div().flex_1().flex().items_center().child(
+                    self.probe("training-run-current-target", div().id("training-run-current-target")
+                      .when(is_melody, |target| target.role(gpui_kit::accesskit::Role::Label)
+                          .aria_label(current_note.clone()))
+                      .when(!is_melody, |target| target.flex_1())
+                      .flex().items_center().child(
                         tracked_text(
-                            if reveal {
-                                target.note_name.clone()
-                            } else {
-                                "?".into()
-                            },
+                            current_note,
                             DISPLAY_800,
                             size,
                             -size * 0.07,
                             TEXT,
                         )
                         .line_height(size * 0.86),
-                    ),
+                    )),
                 ));
         let mut stage = self.probe("training-run-stage",div().id("training-run-stage"))
             .flex_1()
             .min_h_0()
+            .when(is_melody, |stage| stage.overflow_y_scroll().restrict_scroll_to_axis())
             .w_full()
             .max_w(px(1040.))
             .mx_auto()
@@ -466,7 +489,7 @@ impl TrainingScreen {
                         "training.session.runway.holdInstruction",
                         &[
                             ("cents", run.tolerance.to_string()),
-                            ("seconds", "1.5".into()),
+                            ("seconds", labels::hold_seconds(run.prompt.kind)),
                         ],
                     ),
                     Some(c) if c.abs() <= run.tolerance as f32 => {

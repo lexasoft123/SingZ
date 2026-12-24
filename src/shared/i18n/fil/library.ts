@@ -110,7 +110,7 @@ export const library: Translation<typeof en> = {
   "library.logPanel.thisSession": "Ang sesyon na ito",
   "library.logPanel.linesTail": "huling {shown} ng {total} linya  I-save sa file ay may lahat ng mga ito",
   "library.logPanel.linesCount": "{n} linya",
-  "library.logPanel.copy": "Pag-copy",
+  "library.logPanel.copy": "Kopyahin",
   "library.logPanel.copied": "Pag-i-copy ✓",
   "library.logPanel.saveToFile": "Mag-save sa file...",
   "library.logPanel.loading": "Naglo-load…",

@@ -77,12 +77,12 @@ pub(super) fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, c
             let deadline=Instant::now()+Duration::from_secs(15);
             loop {
                 cx.background_executor().timer(Duration::from_millis(50)).await;
-                let notice=cx.update(|cx|->anyhow::Result<Option<String>> {
+                let notice=cx.update(|cx|->anyhow::Result<Option<Notice>> {
                     let reopened=desktop_lifecycle::current_view::<Player>(cx).ok_or_else(||anyhow::anyhow!("No live player after reopen"))?;
                     cx.windows()[0].update(cx,|_,w,cx|super::ui_training_run::draw(w,cx))?;
                     Ok(reopened.read(cx).notice.clone())
                 })?;
-                if notice==Some(i18n::t("app.crash.internal")) {break;}
+                if notice==Some(Notice::error(i18n::t("app.crash.internal"))) {break;}
                 anyhow::ensure!(Instant::now()<deadline,"Reopened player never received the background-panic notice: {notice:?}");
             }
             std::fs::write(out.join("result.json"),serde_json::to_vec_pretty(&serde_json::json!({

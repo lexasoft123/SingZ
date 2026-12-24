@@ -216,7 +216,7 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, dir: PathBuf, cx: &mut
                             // A notice is a real modal: the backdrop, the Close control and the
                             // modal clock freeze all engage (`output_covered`).
                             let open = action == "open-modal";
-                            handle.update(cx, |_, _, app| view.update(app, |p, cx| { p.notice = open.then(|| "Idle-redraw modal probe".to_owned()); cx.notify(); }))?;
+                            handle.update(cx, |_, _, app| view.update(app, |p, cx| { p.notice = open.then(|| Notice::information("Idle-redraw modal probe")); cx.notify(); }))?;
                             Ok(serde_json::json!({"modal": open}))
                         }
                         "launch" => {

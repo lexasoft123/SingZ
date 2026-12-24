@@ -17,6 +17,8 @@
 
 namespace singz {
 
+class SharedAudioService;
+
 inline constexpr uint32_t kNativePlaybackMaximumLanes = 16;
 inline constexpr uint32_t kNativePlaybackMaximumTrainingWindows = 16384;
 inline constexpr uint32_t kNativePlaybackMaximumGraphNodes = 128;
@@ -913,6 +915,13 @@ public:
   explicit NativePlaybackSession(std::unique_ptr<AudioHostBackend> backend);
   NativePlaybackSession(std::unique_ptr<AudioHostBackend> backend,
                         NativePlaybackTestHooks *testHooks);
+  // The service must outlive the session and its retired callbacks. Existing
+  // constructors retain the process singleton; isolated owners inject theirs.
+  NativePlaybackSession(std::unique_ptr<AudioHostBackend> backend,
+                        SharedAudioService& service);
+  NativePlaybackSession(std::unique_ptr<AudioHostBackend> backend,
+                        NativePlaybackTestHooks *testHooks,
+                        SharedAudioService& service);
   ~NativePlaybackSession();
   NativePlaybackSession(const NativePlaybackSession &) = delete;
   NativePlaybackSession &operator=(const NativePlaybackSession &) = delete;

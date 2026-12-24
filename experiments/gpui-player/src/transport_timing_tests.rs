@@ -29,6 +29,8 @@ fn status(seconds: f64, total: usize, per_bar: usize, pre: f64) -> Status {
         observed_lanes: serde_json::Value::Null,
         #[cfg(feature="ui-tests")]
         observed_master_gain: None,
+        #[cfg(feature = "ui-tests")]
+        observed_download_audio: None,
         #[cfg(feature="ui-tests")]
         observed_provider: None,
         #[cfg(feature="ui-tests")]

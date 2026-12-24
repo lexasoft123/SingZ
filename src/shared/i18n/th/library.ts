@@ -110,7 +110,7 @@ export const library: Translation<typeof en> = {
   "library.logPanel.thisSession": "การประชุมนี้",
   "library.logPanel.linesTail": "{shown} จาก {total} เส้น  Save to file มีทั้งหมด",
   "library.logPanel.linesCount": "{n} เส้น",
-  "library.logPanel.copy": "รับรอง",
+  "library.logPanel.copy": "คัดลอก",
   "library.logPanel.copied": "สําเนา ✓",
   "library.logPanel.saveToFile": "เก็บไว้เพื่อเอกสาร",
   "library.logPanel.loading": "กำลังโหลด…",

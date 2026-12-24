@@ -3,12 +3,13 @@
 use super::*;
 use std::{path::PathBuf, time::Duration};
 pub fn run(out: PathBuf, cx: &mut App) {
+    let backend = integration::Backend::new(cx.text_system().clone());
     cx.spawn(async move|cx|{
  let result:anyhow::Result<()>=async{
   std::fs::create_dir_all(&out)?;
   anyhow::ensure!(std::env::var_os("SINGZ_GPUI_CAPTURE_FIXTURE").is_some(),"Native capture fixture required");
-  let service=microphone::Service::new();
-  service.start(microphone::Intent{prefs:Default::default(),request_permission:false,owner:training_capture::TRAINING_OWNER,serial:1,monitor:false})?;
+  let service=microphone::Service::new(backend.microphone_transport());
+  service.start(microphone::Intent{prefs:Default::default(),request_permission:false,owner:training_capture::TRAINING_OWNER,serial:1})?;
   let deadline=Instant::now()+Duration::from_secs(15);
   let initial=loop{cx.background_executor().timer(Duration::from_millis(20)).await;let frame=service.snapshot();anyhow::ensure!(!matches!(frame.phase,microphone::Phase::Error|microphone::Phase::Permission),"{:?}",frame.error);if frame.phase==microphone::Phase::Live&&frame.sequence>0&&frame.capture_host_ns>0{break frame;}anyhow::ensure!(Instant::now()<deadline,"Native CREPE startup timed out");};
   anyhow::ensure!(initial.fixture,"Capture adapter must use native PCM replay");

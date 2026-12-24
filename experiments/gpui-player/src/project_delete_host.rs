@@ -1,7 +1,15 @@
 //! Library confirmation and native project retirement. All filesystem work is
 //! dispatched to the backend; a loaded-project failure reopens paused audio.
 use super::*;
-use std::time::Duration;
+use std::{path::Path, time::Duration};
+
+pub(super) fn is_open_project(
+    target_dir: &Path,
+    loaded_dir: Option<&Path>,
+    source_dir: Option<&Path>,
+) -> bool {
+    loaded_dir == Some(target_dir) || source_dir == Some(target_dir)
+}
 
 impl Player {
     pub(super) fn cancel_delete_inspection(&mut self) {
@@ -36,12 +44,12 @@ impl Player {
             library.set_delete_error(Some(format!("Could not delete it: {error}")), cx)
         });
     }
-    fn delete_target_loaded(&self, dir: &std::path::Path) -> bool {
-        self.project.as_ref().is_some_and(|p| p.dir == dir)
-            || self
-                .source_target
-                .as_ref()
-                .is_some_and(|target| target.dir == dir)
+    fn delete_target_loaded(&self, dir: &Path) -> bool {
+        is_open_project(
+            dir,
+            self.project.as_ref().map(|p| p.dir.as_path()),
+            self.source_target.as_ref().map(|target| target.dir.as_path()),
+        )
     }
     pub(super) fn begin_project_delete(&mut self, dir: std::path::PathBuf, cx: &mut Context<Self>) {
         if self.screen != Screen::Library
@@ -77,7 +85,7 @@ impl Player {
         cx.notify();
     }
     pub(super) fn close_project_delete(&mut self, cx: &mut Context<Self>) {
-        if self.delete_flight.delete.is_some() || self.delete_flight.delete_waiting_monitor.is_some() {
+        if self.delete_flight.delete.is_some() {
             return;
         }
         self.cancel_delete_inspection();
@@ -125,7 +133,7 @@ impl Player {
         cx.notify();
     }
     pub(super) fn confirm_project_delete(&mut self, cx: &mut Context<Self>) {
-        if self.delete_flight.delete.is_some() || self.delete_flight.delete_waiting_monitor.is_some() {
+        if self.delete_flight.delete.is_some() {
             return;
         }
         let Some(target) = self.delete_target.as_ref() else {
@@ -148,12 +156,6 @@ impl Player {
             return;
         }
         self.project_delete.update(cx, |d, cx| d.set_busy(true, cx));
-        if self.delete_target_loaded(&target.dir) && self.monitor_busy() {
-            self.monitor_flight.monitor_requested = false;
-            self.delete_flight.delete_waiting_monitor = Some(Instant::now());
-            cx.notify();
-            return;
-        }
         self.dispatch_project_delete(cx);
     }
     fn dispatch_project_delete(&mut self, cx: &mut Context<Self>) {
@@ -219,24 +221,6 @@ impl Player {
             }
         }
         cx.notify();
-    }
-    pub(super) fn poll_project_delete(&mut self, cx: &mut Context<Self>) {
-        if let Some(started) = self.delete_flight.delete_waiting_monitor {
-            if !self.monitor_busy() {
-                self.delete_flight.delete_waiting_monitor = None;
-                self.dispatch_project_delete(cx);
-            } else if started.elapsed() > Duration::from_secs(8) {
-                self.delete_flight.delete_waiting_monitor = None;
-                self.project_delete
-                    .update(cx, |d, cx| d.set_busy(false, cx));
-                self.close_project_delete(cx);
-                self.delete_error(
-                    "Could not finish microphone monitoring cleanup. The project was not deleted."
-                        .into(),
-                    cx,
-                );
-            }
-        }
     }
     pub(super) fn deleted_project(
         &mut self,
@@ -374,5 +358,4 @@ impl Player {
 pub(super) struct DeleteFlight {
     pub(super) delete_inspect: inflight::Inflight<std::path::PathBuf>,
     pub(super) delete: inflight::Inflight<DeletePending>,
-    pub(super) delete_waiting_monitor: Option<Instant>,
 }

@@ -62,7 +62,7 @@ fn flag(receiver: Obj, method: &str) -> bool { responds(receiver, method) && sen
 /// which activates the real AccessKit macOS adapter. It neither enables
 /// VoiceOver nor needs a global accessibility permission, and activates nothing.
 #[cfg(target_os = "macos")]
-fn native_ax() -> Vec<serde_json::Value> {
+pub(super) fn native_ax() -> Vec<serde_json::Value> {
     let app = send!(Obj, unsafe { objc_getClass(c"NSApplication".as_ptr()) }, "sharedApplication");
     let windows = object(app, "windows");
     let mut pending = vec![];
@@ -148,6 +148,7 @@ fn any_dialog(p: &Player, cx: &App) -> bool {
         || p.lyrics_editor_open || p.project_picker_open || p.drive_projects_open || p.library_import_open
         || p.stem_export_open || p.engine_setup.read(cx).is_open() || p.whats_new.read(cx).is_open()
         || p.quick_start.read(cx).is_open() || p.carry_open || p.metronome_open
+        || p.downloads.read(cx).is_open()
 }
 const PROBE_STATE: State = State { name: "probe", needs_backend: false, opener: None, closes_on_escape: false, open: |_, _, _| {}, reached: |_, _| true };
 const STATES: &[State] = &[
@@ -169,6 +170,8 @@ const STATES: &[State] = &[
         reached: |p, _| p.screen == Screen::Models },
     State { name: "dialog-language-menu", needs_backend: false, opener: Some("header-language"), closes_on_escape: true, open: |v, w, cx| v.update(cx, |p, cx| p.open_language_menu(w, cx)),
         reached: |p, cx| p.language_menu.read(cx).is_open() },
+    State { name: "dialog-downloads", needs_backend: false, opener: Some("header-downloads"), closes_on_escape: true, open: |v, _, cx| header(v, cx, header::HeaderEvent::Downloads),
+        reached: |p, cx| p.downloads.read(cx).is_open() },
     State { name: "dialog-quick-start", needs_backend: false, opener: Some("header-help"), closes_on_escape: true, open: |v, _, cx| v.update(cx, |p, cx| p.open_quick_start(false, cx)),
         reached: |p, cx| p.quick_start.read(cx).is_open() },
     State { name: "dialog-whats-new", needs_backend: false, opener: Some("header-version"), closes_on_escape: true, open: |v, _, cx| header(v, cx, header::HeaderEvent::WhatsNew),
@@ -176,7 +179,7 @@ const STATES: &[State] = &[
     State { name: "dialog-engine-setup", needs_backend: false, opener: None, closes_on_escape: true, open: |v, _, cx| v.update(cx, |p, cx| p.open_engine_setup(cx)),
         reached: |p, cx| p.engine_setup.read(cx).is_open() },
     State { name: "dialog-notice", needs_backend: false, opener: None, closes_on_escape: true,
-        open: |v, _, cx| v.update(cx, |p, cx| { p.notice = Some("Accessibility audit notice".into()); cx.notify(); }),
+        open: |v, _, cx| v.update(cx, |p, cx| { p.notice = Some(Notice::error("Accessibility audit notice")); cx.notify(); }),
         reached: |p, _| p.notice.is_some() },
     State { name: "dialog-drive-projects", needs_backend: false, opener: None, closes_on_escape: true, open: |v, w, cx| v.update(cx, |p, cx| p.open_drive_projects(w, cx)),
         reached: |p, _| p.drive_projects_open },

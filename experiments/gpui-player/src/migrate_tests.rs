@@ -3,6 +3,497 @@ use crate::{
     audio_devices::{Device, Inventory},
     training_domain::{Kind, Task},
 };
+
+#[derive(Debug)]
+pub(super) struct VoiceImportStop;
+impl std::fmt::Display for VoiceImportStop {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("interrupted voice take migration")
+    }
+}
+impl std::error::Error for VoiceImportStop {}
+
+const VOICE_DIR: &str = "voice-takes";
+const IMPORT_NEW_SONG: &str = "new-song";
+const IMPORT_EXISTING_SONG: &str = "existing-song";
+const COMPLETE_TAKE: &str = "711a02de-c0d5-4922-adbd-1e4d7b662f8a";
+const RECOVERED_TAKE: &str = "bd4e750a-16e6-41f0-81d0-d31cd350f44c";
+const COLLIDING_TAKE: &str = "93de3c0e-bf4a-48ba-82f5-f96340dedd5e";
+const ORPHAN_TAKE: &str = "0b4b73de-ac12-4aa3-8530-b6c247b1826d";
+const WAV_FIXTURE: &[u8] = include_bytes!("../tests/fixtures/voice-takes/orphan.wav");
+
+fn voice_wav() -> Vec<u8> {
+    let mut wav = WAV_FIXTURE.to_vec();
+    // Cross a copy-buffer boundary so an interrupted visible WAV can have a
+    // valid header and still be missing samples.
+    wav.resize(44 + 128 * 1024, 0);
+    let len = wav.len() as u32;
+    wav[4..8].copy_from_slice(&(len - 8).to_le_bytes());
+    wav[40..44].copy_from_slice(&(len - 44).to_le_bytes());
+    wav
+}
+
+fn write_take(dir: &Path, song: &str, id: &str, status: Option<&str>, wav: &[u8]) {
+    let dir = dir.join(VOICE_DIR).join(song);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(format!("{id}.wav")), wav).unwrap();
+    if let Some(status) = status {
+        let mut sidecar: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/voice-takes/electron-complete.json"
+        ))
+        .unwrap();
+        sidecar["takeId"] = json!(id);
+        sidecar["songId"] = json!(song);
+        sidecar["status"] = json!(status);
+        sidecar["audio"]["fileName"] = json!(format!("{id}.wav"));
+        sidecar["audio"]["byteSize"] = json!(wav.len());
+        fs::write(
+            dir.join(format!("{id}.json")),
+            serde_json::to_vec_pretty(&sidecar).unwrap(),
+        )
+        .unwrap();
+    }
+}
+
+fn voice_fixture() -> Fixture {
+    let f = Fixture::new(source::Platform::Mac, "SingZ");
+    f.import(); // A C-40 receipt may already exist when WP10 ships.
+    let wav = voice_wav();
+    write_take(
+        &f.profile,
+        IMPORT_NEW_SONG,
+        COMPLETE_TAKE,
+        Some("complete"),
+        &wav,
+    );
+    write_take(&f.profile, IMPORT_NEW_SONG, ORPHAN_TAKE, None, &wav);
+    write_take(
+        &f.profile,
+        IMPORT_EXISTING_SONG,
+        RECOVERED_TAKE,
+        Some("recovered"),
+        &wav,
+    );
+    write_take(
+        &f.profile,
+        IMPORT_EXISTING_SONG,
+        COLLIDING_TAKE,
+        Some("complete"),
+        &wav,
+    );
+    write_take(
+        &f.config,
+        IMPORT_EXISTING_SONG,
+        COLLIDING_TAKE,
+        Some("partial-device-lost"),
+        WAV_FIXTURE,
+    );
+    let origin = f.profile.join(VOICE_DIR).join(IMPORT_NEW_SONG);
+    for (id, sidecar) in [
+        ("malformed", b"{bad".as_slice()),
+        ("future", b"{\"version\":2}"),
+    ] {
+        write_take(&f.profile, IMPORT_NEW_SONG, id, None, &wav);
+        fs::write(origin.join(format!("{id}.json")), sidecar).unwrap();
+    }
+    fs::copy(
+        origin.join(format!("{COMPLETE_TAKE}.json")),
+        origin.join("sidecar-only.json"),
+    )
+    .unwrap();
+    fs::create_dir(origin.join(".conform")).unwrap();
+    fs::write(origin.join(".conform/example.wav"), &wav).unwrap();
+    fs::write(origin.join("recording.wav.tmp"), b"unfinished").unwrap();
+    f
+}
+
+fn expected_voice_files(f: &Fixture) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut expected = bytes(&f.config.join(VOICE_DIR));
+    for (song, take, has_sidecar) in [
+        (IMPORT_NEW_SONG, COMPLETE_TAKE, true),
+        (IMPORT_NEW_SONG, ORPHAN_TAKE, false),
+        (IMPORT_EXISTING_SONG, RECOVERED_TAKE, true),
+    ] {
+        for ext in if has_sidecar {
+            &["wav", "json"][..]
+        } else {
+            &["wav"][..]
+        } {
+            let path = PathBuf::from(song).join(format!("{take}.{ext}"));
+            expected.insert(
+                path.clone(),
+                fs::read(f.profile.join(VOICE_DIR).join(path)).unwrap(),
+            );
+        }
+    }
+    expected
+}
+
+fn assert_voice_finished(f: &Fixture, expected: &BTreeMap<PathBuf, Vec<u8>>) {
+    let root = f.config.join(VOICE_DIR);
+    assert_eq!(&bytes(&root), expected);
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+    let receipt = &f.raw("migration.json")["items"]["voice-takes"];
+    assert_eq!(
+        receipt,
+        &json!({
+            "outcome": "import",
+            "reason": "validated-source",
+            "voice_counts": {"songs": 2, "takes": 3, "skipped": 3, "kept-native": 1}
+        })
+    );
+    let store = crate::voice::store::Store::new(&f.config).unwrap();
+    let new = store.list(IMPORT_NEW_SONG).unwrap();
+    assert_eq!(new.len(), 2);
+    assert!(
+        new.iter()
+            .any(|take| take.take_id == COMPLETE_TAKE && take.status == "complete")
+    );
+    assert!(
+        new.iter()
+            .any(|take| take.take_id == ORPHAN_TAKE && take.status == "recovered")
+    );
+    let existing = store.list(IMPORT_EXISTING_SONG).unwrap();
+    assert_eq!(existing.len(), 2);
+    assert!(
+        existing
+            .iter()
+            .any(|take| take.take_id == COLLIDING_TAKE && take.status == "partial-device-lost")
+    );
+    assert!(
+        existing
+            .iter()
+            .any(|take| take.take_id == RECOVERED_TAKE && take.status == "recovered")
+    );
+    assert_eq!(&bytes(&root), expected);
+}
+
+fn root_for(f: &Fixture) -> PathBuf {
+    f.config.join(VOICE_DIR)
+}
+
+fn ample_space(_: &Path) -> Result<u64> {
+    Ok(u64::MAX)
+}
+
+#[test]
+fn voice_import_copies_valid_takes_once_and_keeps_native_collision() {
+    let f = voice_fixture();
+    let source_before = bytes(&f.profile);
+    let expected = expected_voice_files(&f);
+    assert_eq!(
+        finish_voice(&f.config, &f.profiles, &ample_space, &|_, _| Ok(())).unwrap(),
+        1
+    );
+    assert_voice_finished(&f, &expected);
+    let all_before = bytes(&f.config);
+    finish_voice(
+        &f.config,
+        &f.profiles,
+        &|_| panic!("terminal receipt probed"),
+        &|_, _| panic!("terminal receipt performed a filesystem mutation"),
+    )
+    .unwrap();
+    assert_eq!(bytes(&f.config), all_before);
+    assert_eq!(bytes(&f.profile), source_before);
+}
+
+#[test]
+fn voice_import_keeps_a_native_take_created_during_staging() {
+    let f = voice_fixture();
+    let destination = root_for(&f).join(IMPORT_EXISTING_SONG);
+    let wav_name = format!("{RECOVERED_TAKE}.wav");
+    let store = crate::voice::store::Store::new(&f.config).unwrap();
+    let inserted = std::cell::Cell::new(false);
+    finish_voice(&f.config, &f.profiles, &ample_space, &|op, path| {
+        if op == "copy-write"
+            && path.file_name().unwrap() == wav_name.as_str()
+            && !inserted.replace(true)
+        {
+            store.with_song_lock(IMPORT_EXISTING_SONG, |_| {
+                write_take(
+                    &f.config,
+                    IMPORT_EXISTING_SONG,
+                    RECOVERED_TAKE,
+                    Some("partial-device-lost"),
+                    WAV_FIXTURE,
+                );
+                Ok(())
+            })?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert!(inserted.get());
+    assert_eq!(fs::read(destination.join(wav_name)).unwrap(), WAV_FIXTURE);
+    assert_eq!(
+        store
+            .read(IMPORT_EXISTING_SONG, RECOVERED_TAKE)
+            .unwrap()
+            .value()["status"],
+        "partial-device-lost"
+    );
+    assert_eq!(
+        f.raw("migration.json")["items"]["voice-takes"]["voice_counts"],
+        json!({"songs": 1, "takes": 2, "skipped": 3, "kept-native": 2})
+    );
+}
+
+#[test]
+fn voice_import_defers_a_native_recording_without_delaying_other_songs() {
+    let f = voice_fixture();
+    let expected = expected_voice_files(&f);
+    let store = crate::voice::store::Store::new(&f.config).unwrap();
+    let recording = store.reserve(IMPORT_EXISTING_SONG, "recording").unwrap();
+    finish_voice(&f.config, &f.profiles, &ample_space, &|_, _| Ok(())).unwrap();
+    assert_eq!(store.list(IMPORT_EXISTING_SONG).unwrap().len(), 1);
+    assert_eq!(store.list(IMPORT_NEW_SONG).unwrap().len(), 2);
+    let receipt = &f.raw("migration.json")["items"]["voice-takes"];
+    assert_eq!(receipt["outcome"], "retry-later");
+    assert_eq!(receipt["reason"], "native-take-active");
+    drop(recording);
+    finish_voice(&f.config, &f.profiles, &ample_space, &|_, _| Ok(())).unwrap();
+    assert_voice_finished(&f, &expected);
+}
+
+#[test]
+fn voice_import_recovers_after_each_filesystem_mutation() {
+    use std::cell::Cell;
+    let uninterrupted = voice_fixture();
+    let total = Cell::new(0);
+    finish_voice(
+        &uninterrupted.config,
+        &uninterrupted.profiles,
+        &ample_space,
+        &|_, _| {
+            total.set(total.get() + 1);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(total.get() > 25);
+    let final_receipt = uninterrupted.raw("migration.json");
+    for stop in 1..=total.get() {
+        let f = voice_fixture();
+        let expected = expected_voice_files(&f);
+        let source_before = bytes(&f.profile);
+        let operations = Cell::new(0);
+        let point = std::cell::RefCell::new(None);
+        let result = finish_voice(&f.config, &f.profiles, &ample_space, &|op, path| {
+            operations.set(operations.get() + 1);
+            if operations.get() == stop {
+                point.replace(Some(format!("{op} {}", path.display())));
+                return Err(VoiceImportStop.into());
+            }
+            Ok(())
+        });
+        assert!(
+            result.unwrap_err().is::<VoiceImportStop>(),
+            "checkpoint {stop}"
+        );
+        let label = point.into_inner().unwrap();
+        let store = crate::voice::store::Store::new(&f.config).unwrap();
+        for song in [IMPORT_NEW_SONG, IMPORT_EXISTING_SONG] {
+            let summaries = match store.list(song) {
+                Ok(summaries) => summaries,
+                Err(error) => {
+                    assert!(
+                        root_for(&f)
+                            .join(crate::voice::store::IMPORT_JOURNAL)
+                            .join(song)
+                            .join(crate::voice::store::IMPORT_PENDING)
+                            .is_file(),
+                        "{label} unexpectedly blocked listing {song}: {error}"
+                    );
+                    continue;
+                }
+            };
+            for take in summaries {
+                let path = PathBuf::from(song).join(format!("{}.wav", take.take_id));
+                assert_eq!(
+                    &fs::read(root_for(&f).join(&path)).unwrap(),
+                    &expected[&path],
+                    "{label} exposed incomplete or overwritten audio"
+                );
+                let sidecar = path.with_extension("json");
+                if let Some(original) = expected.get(&sidecar) {
+                    assert_eq!(
+                        &fs::read(root_for(&f).join(sidecar)).unwrap(),
+                        original,
+                        "{label} exposed audio before its sidecar"
+                    );
+                }
+            }
+        }
+        finish_voice(&f.config, &f.profiles, &ample_space, &|_, _| Ok(())).unwrap();
+        assert_voice_finished(&f, &expected);
+        assert_eq!(
+            f.raw("migration.json"),
+            final_receipt,
+            "restart changed the receipt after {label}"
+        );
+        assert_eq!(
+            bytes(&f.profile),
+            source_before,
+            "source changed after {label}"
+        );
+    }
+}
+
+#[test]
+fn voice_import_low_space_copies_nothing_and_caps_retries() {
+    let f = voice_fixture();
+    let takes_before = bytes(&root_for(&f));
+    let source_before = bytes(&f.profile);
+    for attempt in 1..=20 {
+        finish_voice(
+            &f.config,
+            &f.profiles,
+            &|volume| {
+                assert_eq!(volume, root_for(&f));
+                Ok(1024 * 1024 * 1024)
+            },
+            &|_, _| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(bytes(&root_for(&f)), takes_before);
+        assert_eq!(fs::read_dir(root_for(&f)).unwrap().count(), 1);
+        let record = f.raw("migration.json");
+        let entry = &record["items"]["voice-takes"];
+        assert_eq!(record["voice_attempts"], attempt);
+        if attempt < 20 {
+            assert_eq!(entry["outcome"], "retry-later");
+            assert_eq!(entry["reason"], "insufficient-space");
+        } else {
+            assert_eq!(entry["outcome"], "skip-invalid");
+            assert_eq!(entry["reason"], "insufficient-space-after-20-launches");
+        }
+    }
+    finish_voice(
+        &f.config,
+        &f.profiles,
+        &|_| panic!("retry cap was ignored"),
+        &|_, _| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(bytes(&f.profile), source_before);
+}
+
+#[test]
+fn voice_import_defers_entire_growing_song_and_completes_other_songs() {
+    use std::cell::Cell;
+    let f = voice_fixture();
+    let expected = expected_voice_files(&f);
+    let mut source_before = bytes(&f.profile);
+    let path = PathBuf::from(VOICE_DIR)
+        .join(IMPORT_NEW_SONG)
+        .join(format!("{COMPLETE_TAKE}.wav"));
+    let modified = Cell::new(false);
+    finish_voice(&f.config, &f.profiles, &ample_space, &|op, target| {
+        if op == "copy-write" && target.file_name() == path.file_name() && !modified.replace(true) {
+            OpenOptions::new()
+                .append(true)
+                .open(f.profile.join(&path))?
+                .write_all(&[0, 0])?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert!(modified.get());
+    source_before.get_mut(&path).unwrap().extend([0, 0]);
+    assert_eq!(bytes(&f.profile), source_before);
+    assert!(!root_for(&f).join(IMPORT_NEW_SONG).exists());
+    assert!(
+        root_for(&f)
+            .join(IMPORT_EXISTING_SONG)
+            .join(format!("{RECOVERED_TAKE}.json"))
+            .is_file()
+    );
+    let receipt = &f.raw("migration.json")["items"]["voice-takes"];
+    assert_eq!(receipt["outcome"], "retry-later");
+    assert_eq!(receipt["reason"], "source-changing");
+    assert_eq!(receipt["voice_counts"]["takes"], 1);
+    source_before
+        .get_mut(&path)
+        .unwrap()
+        .truncate(voice_wav().len());
+    fs::write(f.profile.join(&path), &source_before[&path]).unwrap();
+    finish_voice(&f.config, &f.profiles, &ample_space, &|_, _| Ok(())).unwrap();
+    assert_voice_finished(&f, &expected);
+    assert_eq!(bytes(&f.profile), source_before);
+}
+
+#[test]
+fn voice_import_resumes_a_merge_with_electron_offline() {
+    let f = voice_fixture();
+    let expected = expected_voice_files(&f);
+    let result = finish_voice(&f.config, &f.profiles, &ample_space, &|op, path| {
+        if op == "rename"
+            && path
+                == root_for(&f)
+                    .join(IMPORT_EXISTING_SONG)
+                    .join(format!("{RECOVERED_TAKE}.wav"))
+        {
+            return Err(VoiceImportStop.into());
+        }
+        Ok(())
+    });
+    assert!(result.unwrap_err().is::<VoiceImportStop>());
+    let store = crate::voice::store::Store::new(&f.config).unwrap();
+    assert!(store.list(IMPORT_EXISTING_SONG).is_err());
+    let offline = f.profile.with_file_name("offline");
+    fs::rename(&f.profile, &offline).unwrap();
+    let source_before = bytes(&offline);
+
+    finish_voice(&f.config, &f.profiles, &ample_space, &|_, _| Ok(())).unwrap();
+    let library = store.list(IMPORT_EXISTING_SONG).unwrap();
+    assert!(library.iter().any(|take| take.take_id == RECOVERED_TAKE));
+    let imported = PathBuf::from(IMPORT_EXISTING_SONG).join(format!("{RECOVERED_TAKE}.json"));
+    assert_eq!(
+        fs::read(root_for(&f).join(&imported)).unwrap(),
+        expected[&imported]
+    );
+    let receipt = &f.raw("migration.json")["items"]["voice-takes"];
+    assert_eq!(receipt["outcome"], "retry-later");
+    assert_eq!(receipt["reason"], "source-profile-unavailable");
+    assert_eq!(bytes(&offline), source_before);
+
+    fs::rename(&offline, &f.profile).unwrap();
+    finish_voice(&f.config, &f.profiles, &ample_space, &|_, _| Ok(())).unwrap();
+    assert_voice_finished(&f, &expected);
+    assert_eq!(bytes(&f.profile), source_before);
+}
+
+#[test]
+fn voice_import_skips_oversized_wav_before_probing_space() {
+    let f = Fixture::new(source::Platform::Mac, "SingZ");
+    f.import();
+    write_take(&f.profile, IMPORT_NEW_SONG, ORPHAN_TAKE, None, WAV_FIXTURE);
+    let wav = f
+        .profile
+        .join(VOICE_DIR)
+        .join(IMPORT_NEW_SONG)
+        .join(format!("{ORPHAN_TAKE}.wav"));
+    OpenOptions::new()
+        .write(true)
+        .open(&wav)
+        .unwrap()
+        .set_len(4 * 1024 * 1024 * 1024 + 1)
+        .unwrap();
+    finish_voice(
+        &f.config,
+        &f.profiles,
+        &|_| panic!("oversized file entered the space budget"),
+        &|_, _| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(fs::read_dir(root_for(&f)).unwrap().count(), 0);
+    let receipt = &f.raw("migration.json")["items"]["voice-takes"];
+    assert_eq!(receipt["outcome"], "skip-invalid");
+    assert_eq!(receipt["voice_counts"]["skipped"], 1);
+    assert_eq!(fs::metadata(wav).unwrap().len(), 4 * 1024 * 1024 * 1024 + 1);
+}
+
 struct Fixture {
     root: PathBuf,
     config: PathBuf,
@@ -105,6 +596,7 @@ fn inventory_for(windows: bool) -> Result<Inventory> {
                 outputs: 2,
                 input_probe_busy: false,
                 output_probe_busy: false,
+                ..Default::default()
             },
             Device {
                 uid: "mic".into(),
@@ -113,6 +605,7 @@ fn inventory_for(windows: bool) -> Result<Inventory> {
                 outputs: 0,
                 input_probe_busy: false,
                 output_probe_busy: false,
+                ..Default::default()
             },
         ],
         default_output: playback_uid(windows).into(),
@@ -154,8 +647,8 @@ fn windows_audio_fixture_imports_scoped_playback_and_raw_capture() {
     let audio = f.raw("audio.json");
     assert_eq!(audio["outputUid"], "wasapi:speaker");
     assert_eq!(audio["inputUid"], "mic");
-    assert_eq!(audio["monitorOutputUid"], "speaker");
-    assert_eq!(audio["monitorOutputChannels"], json!([1, 0]));
+    assert!(audio.get("monitorOutputUid").is_none());
+    assert!(audio.get("monitorOutputChannels").is_none());
 }
 fn bytes(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     fn visit(root: &Path, p: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
@@ -789,9 +1282,9 @@ fn electron_writer_export_is_imported_with_its_exact_values() {
     let audio = f.raw("audio.json");
     assert_eq!(audio["inputUid"], "mic");
     assert_eq!(audio["inputChannel"], 1);
-    assert_eq!(audio["monitorOutputUid"], "speaker");
-    assert_eq!(audio["monitorOutputChannels"], json!([1, 0]));
-    assert_eq!(audio["monitorGainDb"], -12.0);
+    assert!(audio.get("monitorOutputUid").is_none());
+    assert!(audio.get("monitorOutputChannels").is_none());
+    assert!(audio.get("voiceMonitorGainDb").is_none());
     assert_eq!(audio["karaoke"], true);
     let met = f.raw("metronome.json");
     assert_eq!(

@@ -31,7 +31,7 @@ with tempfile.TemporaryDirectory(prefix='singz-alsa-recovery-') as temp:
         audio.setparams((2, 2, 48000, 0, 'NONE', 'not compressed'))
         audio.writeframes(struct.pack('<hh', 4096, -4096) * (48000 * 12))
     with (out / 'helper.stderr.log').open('w') as stderr:
-        child = subprocess.Popen([str(helper), '--output', args.output_uid, 'vocals', str(source)],
+        child = subprocess.Popen([str(helper), '--output', args.output_uid],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
             env={**os.environ, 'SINGZ_MUTE': '1'}, text=True, bufsize=1, start_new_session=True)
         selector = selectors.DefaultSelector()
@@ -48,8 +48,11 @@ with tempfile.TemporaryDirectory(prefix='singz-alsa-recovery-') as temp:
                 assert value['protocol'] == 1 and value['ok'], value
                 return value
 
-            records['prepared'] = reply()
-            proven = next(d for d in records['prepared']['deviceInventory']['devices']
+            startup=reply();assert startup['trainingOnly'] and startup['graphGeneration']==0,startup
+            begun=reply('project-begin 1 1 0 1')
+            reply('project-lane '+'vocals'.encode().hex()+' '+str(source).encode().hex())
+            records['prepared'] = reply('project-apply')
+            proven = next(d for d in begun['deviceInventory']['devices']
                           if d['uid'] == args.output_uid)
             assert proven['outputChannels'] > 0, 'Prepare omitted proven output capabilities'
             reply('play')

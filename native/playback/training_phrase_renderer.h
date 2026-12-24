@@ -2,6 +2,7 @@
 #include <zcore/media/decoded_audio.h>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace singz {
@@ -11,6 +12,7 @@ struct TrainingCue {
   TrainingPurpose purpose = TrainingPurpose::Question;
   bool together = false;
   std::vector<int> notes;
+  std::optional<double> noteDuration = std::nullopt;
 };
 struct TrainingPhraseTiming {
   double noteDuration = .55, sequenceGap = .1;

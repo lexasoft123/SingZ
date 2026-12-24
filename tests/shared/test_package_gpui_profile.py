@@ -124,7 +124,10 @@ class ProfileTests(unittest.TestCase):
         names = json.loads((ROOT / 'tests/shared/gpui-gated-env-names.json').read_text())
         found = {match for path in (ROOT / 'experiments/gpui-player/src').rglob('*.rs')
                  for match in re.findall(r'"(SINGZ_[A-Z0-9_]+)"', path.read_text())}
-        self.assertEqual(sorted(found - operator), names)
+        # Older native helpers used this override. Keep rejecting it in
+        # packaged binaries even though the current Rust sources omit it.
+        retired = {'SINGZ_GPUI_PITCH_MODEL'}
+        self.assertEqual(sorted((found - operator) | retired), names)
 
 
 if __name__ == '__main__':

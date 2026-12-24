@@ -63,9 +63,9 @@ impl Player {
         self.playing = false;
         self.playhead.stop_projection();
 
-        self.notice = Some(format!(
+        self.notice = Some(Notice::error(format!(
             "{error} Your previous tracks are retained. Retry the output route in Settings to resume playback."
-        ));
+        )));
         cx.notify();
     }
     pub(super) fn failed_custom_lanes(
@@ -102,9 +102,9 @@ impl Player {
             epoch: self.native_epoch,
             graph_generation: self.native_graph,
         });
-        self.notice = Some(format!(
+        self.notice = Some(Notice::error(format!(
             "{error} Your requested tracks are retained. Save the project or retry the output route in Settings to resume playback."
-        ));
+        )));
         cx.notify();
     }
     pub(super) fn lane_color(&self, slot: usize) -> u32 {
@@ -140,7 +140,6 @@ impl Player {
             || self.rename_pending.is_some()
             || self.import_pending.is_some()
             || self.project_library_moving
-            || self.monitor_busy()
             || self.transport_flight.counting_in
             || self.metronome_flight.metronome.is_some()
             || self.metronome_flight.metronome_save_requested
@@ -208,7 +207,7 @@ impl Player {
         }
         if self.custom_tracks_busy() {
             self.notice =
-                Some("Wait for the current project operation before changing tracks.".into());
+                Some(Notice::information("Wait for the current project operation before changing tracks."));
             cx.notify();
             return;
         }
@@ -246,7 +245,7 @@ impl Player {
             Ok(Err(error)) => {
                 let _ = this.update(cx, |this, cx| {
                     if this.native_epoch == epoch {
-                        this.notice = Some(error.to_string());
+                        this.notice = Some(Notice::error(error.to_string()));
                         cx.notify();
                     }
                 });
@@ -327,7 +326,7 @@ impl Player {
                 Ok(()) => {
                     self.track_rename = None;
                 }
-                Err(error) => { self.tracks_flight.tracks_pending.cancel(); self.notice = Some(error.to_string()); },
+                Err(error) => { self.tracks_flight.tracks_pending.cancel(); self.notice = Some(Notice::error(error.to_string())); },
             }
         }
         cx.notify();
@@ -388,6 +387,7 @@ impl Player {
                 self.settings.update(cx, |settings, cx| settings.set_playback_status(Some(&status), cx));
                 self.native_graph = status.graph_generation;
                 self.native_lane_revision = status.lane_revision;
+                self.reset_voice_lane_for_song_graph();
                 self.native_carry_revision=status.carry_revision;
                 #[cfg(feature = "ui-tests")]
                 {
@@ -424,7 +424,7 @@ impl Player {
                     .update(cx, |t, cx| t.set_duration(status.duration, cx));
                 if !added.is_empty() {
                     let names = added.join(", ");
-                    self.notice = Some(if status.duration > previous + 0.05 {
+                    self.notice = Some(Notice::information(if status.duration > previous + 0.05 {
                         format!(
                             "Added {names}. The song now ends at {}:{:02}.",
                             (status.duration / 60.) as u32,
@@ -432,19 +432,18 @@ impl Player {
                         )
                     } else {
                         format!("Added {names}, aligned from the start of the song.")
-                    });
+                    }));
                 }
                 self.pitch_strip.update(cx, |strip, cx| {
                     strip.update_native_timeline(project.pitch.clone(), cx)
                 });
                 if !project.track_warnings.is_empty() {
                     let warning = project.track_warnings.join("\n");
-                    self.notice = Some(
-                        self.notice
-                            .take()
-                            .map(|notice| format!("{notice}\n{warning}"))
-                            .unwrap_or(warning),
-                    );
+                    if let Some(notice) = &mut self.notice {
+                        notice.append_line(&warning);
+                    } else {
+                        self.notice = Some(Notice::information(warning));
+                    }
                 }
                 let empty = project.empty_tracks;
                 self.project = Some(project);
@@ -456,7 +455,7 @@ impl Player {
                 }
                 self.edit_seq += 1;
             }
-            Err(error) => self.notice = Some(format!("Could not change tracks: {error}")),
+            Err(error) => self.notice = Some(Notice::error(format!("Could not change tracks: {error}"))),
         }
         cx.notify();
     }

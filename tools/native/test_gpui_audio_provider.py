@@ -29,13 +29,16 @@ def main():
     env['SINGZ_MUTE'] = '1'
     records = []
 
-    def run(argv, commands=None, ok=True):
+    def run(argv, commands=None, ok=True, refused=False):
         result = subprocess.run([str(helper), *argv], input=commands, text=True,
                                 encoding='utf-8', capture_output=True, timeout=30, env=env,
                                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
         rows = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
         assert rows and all(row['protocol'] == 1 for row in rows), result
-        if ok:
+        if refused:
+            assert result.returncode == 0 and sum(row['ok'] is False for row in rows) == 1, result
+            assert rows[0]['ok'] and rows[-1]['ok'], rows
+        elif ok:
             assert result.returncode == 0 and all(row['ok'] is True for row in rows), result
         else:
             assert result.returncode != 0 and rows[0]['ok'] is False, result
@@ -59,8 +62,10 @@ def main():
 
     for provider in ('wasapi', 'asio'):
         if not by_id[provider]['available']:
-            for mode in ('--devices', '--training-only', '--empty-project'):
-                denied = run(['--test-fake-host', '--provider', provider, mode], ok=False)[0]
+            for mode in ('inventory', 'no-project', 'empty-project'):
+                argv=['--test-fake-host', '--provider', provider] + (['--devices'] if mode=='inventory' else [])
+                commands='project-begin 1 1 0 0\nproject-apply\nquit\n' if mode=='empty-project' else None
+                denied = run(argv, commands, ok=False)[0]
                 assert denied['provider'] == provider and denied['backendProvider'] is None, denied
                 assert denied['fixture'] is True and denied['errorCode'] == by_id[provider]['errorCode'], denied
                 assert denied['detail'] == by_id[provider]['detail'], denied
@@ -92,41 +97,47 @@ def main():
                                        for i in range(16000)))
         invalid = root / 'invalid.wav'
         invalid.write_bytes(b'Not a WAV or any supported audio container')
-        # Startup errors must preserve provider attribution, so a real source
-        # failure is never hidden by Rust's mandatory provenance validation.
-        for source, code, message in [(root / 'missing.wav', 'source-unavailable', 'Cannot open audio source'),
-                                      (invalid, 'invalid-source-duration', 'Cannot determine native lane duration')]:
-            denied = run(['--test-fake-host', *explicit, '--output', inventory['defaultOutputUid'],
-                          'vocals', str(source)], ok=False)[0]
-            assert denied['provider'] == default and denied['fixture'] is True, denied
-            assert denied['backendProvider'] is None and denied['errorCode'] == code and denied['error'] == message, denied
-        denied = run(['--test-fake-host', *explicit, '--tempo', 'invalid', 'vocals', str(pcm)], ok=False)[0]
-        assert denied['provider'] == default and denied['fixture'] is True and denied['errorCode'] == 'invalid-arguments', denied
-        denied = run(['--test-fake-host', *explicit, '--graph-manifest', str(root / 'missing.graph'),
-                      'vocals', str(pcm)], ok=False)[0]
-        assert denied['provider'] == default and denied['fixture'] is True and denied['errorCode'] == 'invalid-graph', denied
-        for mode in ('ordinary', '--training-only', '--empty-project'):
-            argv = ['--test-fake-host', *explicit]
-            if mode != 'ordinary':
-                argv.append(mode)
-            argv += ['--output', inventory['defaultOutputUid']]
-            if mode == 'ordinary':
-                argv += ['vocals', str(pcm)]
-            session = run(argv, 'status\nquit\n')
+        def project_commands(source=None, graph=None, *, apply=True):
+            commands=f"project-begin 1 1 0 {int(source is not None)}\n"
+            if source is not None:commands+="project-lane "+"vocals".encode().hex()+" "+str(source).encode().hex()+"\n"
+            if graph is not None:commands+="project-graph "+str(graph).encode().hex()+"\n"
+            if apply:commands+="project-apply\n"
+            return commands
+        # Project refusals preserve the live provider and leave no fallback
+        # graph. They are control receipts, rather than process startup exits.
+        argv=["--test-fake-host",*explicit,"--output",inventory["defaultOutputUid"]]
+        for source,message in [(root/"missing.wav","Cannot open ordinary bounded replacement audio source"),
+                               (invalid,"Cannot decode bounded replacement audio source")]:
+            session=run(argv,project_commands(source)+"status\nquit\n",refused=True)
+            denied=next(row for row in session if row["ok"] is False)
+            assert denied["provider"]==default and denied["backendProvider"]=="fake" and denied["fixture"] is True,denied
+            assert denied["error"]==message and denied["loadId"]==1 and denied["graphGeneration"]==0,denied
+            assert session[-1]["laneIds"]==[] and session[-1]["baseCallbacks"]==0,session[-1]
+        session=run(argv,"project-begin 1 invalid 0 1\nstatus\nquit\n",refused=True)
+        denied=next(row for row in session if row["ok"] is False)
+        assert denied["provider"]==default and denied["fixture"] is True and denied["loadId"]==0 and denied["graphGeneration"]==0,denied
+        session=run(argv,project_commands(pcm,root/"missing.graph",apply=False)+"status\nquit\n",refused=True)
+        denied=next(row for row in session if row["ok"] is False)
+        assert denied["provider"]==default and denied["fixture"] is True and denied["loadId"]==1 and denied["graphGeneration"]==0,denied
+        assert session[-1]["laneIds"]==[] and session[-1]["baseCallbacks"]==0,session[-1]
+        for mode in ("ordinary","no-project","empty-project"):
+            commands="" if mode=="no-project" else project_commands(pcm if mode=="ordinary" else None)
+            session=run(argv,commands+"status\nquit\n")
+            assert session[-1]["trainingOnly"]==(mode=="no-project") and session[-1]["emptyProject"]==(mode=="empty-project"),session[-1]
             for row in session:
-                assert row['provider'] == default and row['backendProvider'] == 'fake' and row['fixture'] is True, row
-                assert row['outputUid'] == inventory['defaultOutputUid'], row
-                if 'deviceInventory' in row:
-                    nested = row['deviceInventory']
-                    assert nested['provider'] == default and nested['backendProvider'] == 'fake' and nested['fixture'] is True, nested
-                    assert nested['defaultOutputUid'] == inventory['defaultOutputUid'], nested
+                assert row["provider"]==default and row["backendProvider"]=="fake" and row["fixture"] is True,row
+                assert row["outputUid"]==inventory["defaultOutputUid"],row
+                if "deviceInventory" in row:
+                    nested=row["deviceInventory"]
+                    assert nested["provider"]==default and nested["backendProvider"]=="fake" and nested["fixture"] is True,nested
+                    assert nested["defaultOutputUid"]==inventory["defaultOutputUid"],nested
 
         if windows:
             for uid in ('asio:foreign-output', 'unscoped-output', 'wasapi:'):
-                denied = run(['--test-fake-host', '--provider', 'wasapi', '--empty-project', '--output', uid], ok=False)[0]
+                denied = run(['--test-fake-host', '--provider', 'wasapi', '--output', uid], ok=False)[0]
                 assert denied['errorCode'] == 'provider-device-mismatch', denied
             wrong = 'asio:foreign-output'.encode().hex()
-            argv = ['--test-fake-host', '--provider', 'wasapi', '--empty-project', '--output', inventory['defaultOutputUid']]
+            argv = ['--test-fake-host', '--provider', 'wasapi', '--output', inventory['defaultOutputUid']]
             # Rejected route commands keep their accepted provider, old route
             # and generation. The helper exits successfully after explicit Quit.
             result = subprocess.run([str(helper), *argv], input=f'output {wrong}\nstatus\nquit\n',

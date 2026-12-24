@@ -66,6 +66,35 @@ Live acceptance: Joe Cocker / First We Take Manhattan returns seven verified
 MP3 files in topic 5859639, including file 1582 in ORIGINAL CD/1999 - No Ordinary
 World (8,957,887 bytes). The implementation contains no artist/topic special case.
 
+## Native GPUI desktop
+
+The macOS GPUI app uses `singz-gpui-site` for sign-in, search and metadata and
+`singz-gpui-torrent` for the queue. The site helper uses a named WebKit data
+store, which requires macOS 14 or later. SingZ keeps the store identifier in
+its downloads root. WebKit keeps the session data and removes the store on
+sign-out. The app log omits search text and release titles.
+
+The title bar and library both open the downloads dialog. A retained queue is
+checked after the first frame and restored paused after a restart. A late queue
+reply during completion shows **Finishing** with the song name. Opening a Ready
+song sends a private copy through the player's usual file-opening path. The
+retained original stays in Ready until you remove it. Downloaded audio uses disk
+space in the queue, and opening it makes an additional temporary copy.
+
+On first use alongside Electron, GPUI can adopt a one-time copy of the queue,
+metadata and completed imports. It waits for the staged copy before opening
+either helper. Electron's original stays in place. Incomplete songs from the
+Electron queue restart from zero, and each app manages its own queue after the
+copy. Windows WebView2 and GPUI release packaging are covered separately in
+[ADR 0020](adr/0020-gpui-song-downloads.md). Linux shows downloads as unsupported.
+
+The native-mac downloads driver uses synthetic WebKit pages and a loopback-only
+seeder with real WAV files. It drives the hidden GPUI window and checks sign-in,
+search, file selection, pause, cancel, restart recovery, and Ready-to-player
+handoff. Its arguments and deadline are listed in the
+[native-mac verifier lane](../.claude/agents/e2e-verifier.md#platform-native-mac-gpui-native-app-local-mac).
+The account-owner live check remains a separate release step.
+
 ## Build
 
 Requirements: Python 3.12+, CMake, a C++17 toolchain, Perl and make. Windows

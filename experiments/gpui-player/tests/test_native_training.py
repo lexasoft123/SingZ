@@ -20,7 +20,7 @@ with tempfile.TemporaryDirectory(prefix='singz-native-training-') as folder:
     with wave.open(str(source), 'wb') as audio:
         audio.setparams((1, 2, 48000, 0, 'NONE', 'not compressed'))
         audio.writeframes(b''.join(struct.pack('<h', int(4000 * math.sin(i * math.tau * 220 / 48000))) for i in range(48000 * 8)))
-    child = subprocess.Popen([str(helper), *([] if hardware else ['--test-fake-host']), 'vocals', str(source)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env={**os.environ, 'SINGZ_MUTE': '1'})
+    child = subprocess.Popen([str(helper), *([] if hardware else ['--test-fake-host'])], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env={**os.environ, 'SINGZ_MUTE': '1'})
     selector = selectors.DefaultSelector()
     selector.register(child.stdout, selectors.EVENT_READ)
     receipts = []
@@ -47,7 +47,10 @@ with tempfile.TemporaryDirectory(prefix='singz-native-training-') as folder:
             time.sleep(.02)
         raise AssertionError(value)
     try:
-        assert read()['ok']
+        startup=read();assert startup['ok'] and startup['trainingOnly'] and startup['graphGeneration']==0,startup
+        command('project-begin 1 1 0 1')
+        command('project-lane '+'vocals'.encode().hex()+' '+str(source).encode().hex())
+        command('project-apply')
         # A cue starts native callbacks while preserving paused song transport.
         # Schema: cue generation instrument gain cueCount (purpose together count notes)...
         first = command('cue 1 0 .65 1 1 0 1 60')
