@@ -48,12 +48,11 @@ spec = importlib.util.spec_from_file_location('interface_perf', Path(__file__).w
 perf = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(perf)
 audio_helper = app.with_name('singz-gpui-audio.exe' if os.name == 'nt' else 'singz-gpui-audio')
-input_helper = app.with_name('singz-gpui-input.exe' if os.name == 'nt' else 'singz-gpui-input')
 model = app.with_name('pitch') / 'crepe-tiny.bin'
-assert all(p.is_file() for p in [app, audio_helper, input_helper, model]), 'Requires built ui-tests app, both native helpers and existing local CREPE model'
+assert all(p.is_file() for p in [app, audio_helper, model]), 'Requires built ui-tests app, the native audio helper and its local CREPE model'
 for name in ['result.json', 'failure.txt']:
     (out / name).unlink(missing_ok=True)
-binary_hash, audio_hash, input_hash, model_hash, source_hash = map(sha, [app, audio_helper, input_helper, model, source])
+binary_hash, audio_hash, model_hash, source_hash = map(sha, [app, audio_helper, model, source])
 front_before = foreground()
 with tempfile.TemporaryDirectory(prefix='singz-training-recording-recovery-') as temporary:
     root = Path(temporary).resolve()
@@ -66,8 +65,8 @@ with tempfile.TemporaryDirectory(prefix='singz-training-recording-recovery-') as
     env.update(SINGZ_MUTE='1', SINGZ_NO_SYNC='1', SINGZ_NO_SYSTEM_ENGINES='1',
                SINGZ_GPUI_BACKGROUND='1', SINGZ_GPUI_TEST_NO_CAPTURE='1',
                SINGZ_GPUI_CONFIG_DIR=str(config), SINGZ_GPUI_PROJECTS_ROOT=str(root / 'library'),
-               SINGZ_GPUI_AUDIO_HELPER=str(audio_helper), SINGZ_GPUI_INPUT_HELPER=str(input_helper),
-               SINGZ_GPUI_PITCH_MODEL=str(model), SINGZ_GPUI_CAPTURE_FIXTURE=str(fixture),
+               SINGZ_GPUI_AUDIO_HELPER=str(audio_helper),
+               SINGZ_GPUI_CAPTURE_FIXTURE=str(fixture),
                SINGZ_GPUI_TRAINING_RECORDING_RECOVERY_TEST=str(out),
                SINGZ_GPUI_ANALYZER=str(root / 'missing-analyzer'),
                SINGZ_GPUI_LRCLIB_URL='http://127.0.0.1:1/api',
@@ -215,7 +214,7 @@ with tempfile.TemporaryDirectory(prefix='singz-training-recording-recovery-') as
             assert rec['take']['id'] == takes['first']['id'] and rec['ui']['saveVisible']
     (out / 'synthetic-e4.wav').write_bytes(fixture.read_bytes())
     (out / 'fixture.json').write_text(json.dumps({'appSha256': binary_hash,
-        'audioHelperSha256': audio_hash, 'inputHelperSha256': input_hash, 'crepeModelSha256': model_hash,
+        'audioHelperSha256': audio_hash, 'crepeModelSha256': model_hash,
         'testSourceSha256': source_hash, 'sourceFilesSha256': {str(p.relative_to(source.parent.parent)): sha(p) for p in [source, source.with_name('main.rs'), source.with_name('microphone.rs'), source.with_name('training_recording.rs'), source.with_name('training_recording_host.rs')]},
         'syntheticPcmSha256': fixture_hash, 'sampleRate': 16000, 'frequencyHz': 330, 'platform': platform.platform(),
         'isolatedProfilesAndLibrary': True, 'oneAppProcess': True, 'noNode': True, 'hidden': True, 'muted': True,

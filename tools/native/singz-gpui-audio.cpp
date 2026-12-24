@@ -696,6 +696,8 @@ int run(int argc, char** argv) {
   bool testFailProjectPrepareOnce=false;
   bool testFailProjectCleanup=false;
   bool testFailOutputSwap=false;
+  bool captureFixturePaused=false;
+  std::string captureFixture;
   std::string requestedProvider;
   int first=1;
   auto providerFailure=[&](const std::string& id,const std::string& code,const std::string& message,int exitCode=1) {
@@ -707,6 +709,12 @@ int run(int argc, char** argv) {
   while(first<argc) {
     const std::string option=argv[first];
     if(option=="--test-fake-host") {if(fake)return providerFailure(requestedProvider,"invalid-arguments","Duplicate fake host option",2);fake=true;++first;}
+    else if(option=="--test-capture-fixture") {
+      if(!captureFixture.empty()||first+1>=argc||!*argv[first+1])
+        return providerFailure(requestedProvider,"invalid-arguments","Expected one capture fixture",2);
+      captureFixture=argv[first+1];first+=2;
+    }
+    else if(option=="--test-capture-fixture-paused") {captureFixturePaused=true;++first;}
     else if(option=="--no-stream-lanes") {if(forceDecodedLanes)return providerFailure(requestedProvider,"invalid-arguments","Duplicate decoded-lane override",2);forceDecodedLanes=true;++first;}
     else if(option=="--test-fail-project-prepare-once") {if(testFailProjectPrepareOnce)return providerFailure(requestedProvider,"invalid-arguments","Duplicate project failure injection",2);testFailProjectPrepareOnce=true;++first;}
     else if(option=="--test-fail-unpark-prepare-once") {if(testFailUnparkPrepareOnce)return providerFailure(requestedProvider,"invalid-arguments","Duplicate unpark failure injection",2);testFailUnparkPrepareOnce=true;++first;}
@@ -717,6 +725,10 @@ int run(int argc, char** argv) {
     } else if(option=="--devices") {if(devicesOnly)return providerFailure(requestedProvider,"invalid-arguments","Duplicate inventory option",2);devicesOnly=true;++first;}
     else break;
   }
+  if((!captureFixture.empty()&&(!muted||std::string(std::getenv("SINGZ_MUTE"))!="1"))||
+     (captureFixturePaused&&captureFixture.empty()))
+    return providerFailure(requestedProvider,"invalid-arguments","PCM capture fixtures require mute",2);
+  if(!captureFixture.empty())fake=true;
   if((forceDecodedLanes||testFailUnparkPrepareOnce||testFailUnparkBeforeLeaseClaimOnce||testFailProjectPrepareOnce)&&!fake)
     return providerFailure(requestedProvider,"invalid-arguments","Native test options require the fake host",2);
   singz::tools::GpuiAudioProviderSelection providerSelection;
@@ -763,7 +775,12 @@ int run(int argc, char** argv) {
   CueSamples cueSamples{sampleDirectory};
   singz::tools::GpuiVoice::Options voiceOptions;
   voiceOptions.fake=fake;
-  if(!fake)voiceOptions.modelPath=(sampleDirectory.parent_path()/"pitch"/"crepe-tiny.bin").string();
+  if(!fake||!captureFixture.empty()) {
+    const auto model=(sampleDirectory.parent_path()/"pitch"/"crepe-tiny.bin").u8string();
+    voiceOptions.modelPath.assign(model.begin(),model.end());
+  }
+  voiceOptions.captureFixture=std::move(captureFixture);
+  voiceOptions.captureFixturePaused=captureFixturePaused;
   singz::tools::GpuiVoice voice(*service,engine,std::move(voiceOptions));
   uint64_t cueGeneration=0,cueStart=0,cueEnd=0;
   double cueGain=0;
@@ -853,7 +870,7 @@ int run(int argc, char** argv) {
     if(monitorHeld&&!monitoring&&emptyProject&&!cueMixer.active(cueGeneration))service->parkOutput();
     monitorHeld=monitoring;
   };
-  auto reply = [&](const NativePlaybackResult& receipt, bool peaks=false) {
+  auto reply = [&](const NativePlaybackResult& receipt, bool peaks=false, bool closing=false) {
     parkIdleOutput();
     auto s = parked?parkedStatus:engine.status();
     const auto baseHost=service->status();
@@ -897,6 +914,7 @@ int run(int argc, char** argv) {
     std::cout << "{\"protocol\":1,\"ok\":" << (receipt.ok?"true":"false");
     voice.outputPreference(selectedOutput);
     voice.writeStatus(std::cout);
+    if(closing)voice.writeClosingRecording(std::cout);
     std::cout<<",\"selectedOutput\":"<<singz::tools::jsonString(selectedOutput)<<",\"serviceOutputUid\":"<<singz::tools::jsonString(service->activeOutputUid());
     std::cout<<",\"serviceOwnsMasterGain\":"<<(config.serviceOwnsMasterGain?"true":"false");
     if(testHost && peaks)testHost->writeProbe(std::cout);
@@ -1530,7 +1548,7 @@ int run(int argc, char** argv) {
       }
       reply(result,lanesCommitted);continue;
     }
-    if(command=="quit" && validEnd()) {quitCleaned=voice.close();result.ok=quitCleaned;reply(result);break;}
+    if(command=="quit" && validEnd()) {quitCleaned=voice.close();result.ok=quitCleaned;reply(result,false,true);break;}
     const bool emptyCueCommand=command=="cue" || command=="cue-timed" || command=="cue-confirm" || command=="cue-cancel" || command=="cue-gain";
     if(emptyProject && emptyCueCommand && !emptyNeverClaimed && (!emptyCleanup || !emptyCleanup->globallyComplete())){result.message="Empty project cleanup is uncertain; reopen before training";reply(result);continue;}
     if(trainingOnly && command=="master" && input>>a && validEnd() && std::isfinite(a) && a>=0 && a<=4){

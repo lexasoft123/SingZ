@@ -40,33 +40,14 @@ pub fn before_start() {
         .spawn()
         .unwrap();
     std::fs::write(dir.join("eof.pid"), eof.id().to_string()).unwrap();
-    // Exercise the real input-service registration with a caller-provided fake
-    // helper; no physical capture is started in this hidden, muted fixture.
-    let microphone = if std::env::var_os("SINGZ_C22_INPUT_PID").is_some() {
-        let service = microphone::Service::new();
-        service
-            .start(microphone::Intent {
-                prefs: microphone::Prefs::default(),
-                request_permission: false,
-                owner: 1,
-                serial: 1,
-                monitor: false,
-            })
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while service.snapshot().phase != microphone::Phase::Live {
-            assert!(Instant::now() < deadline, "fake input helper did not start");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        Some(service)
-    } else {
-        None
-    };
+    // Exercise the shared helper's real registration before GPUI starts.
+    // The explicitly supplied stub ignores EOF, so only registry cleanup
+    // terminates it when the panic hook runs.
+    if std::env::var_os("SINGZ_C22_INPUT_PID").is_some() {
+        integration::retain_crash_fixture_helper().unwrap();
+    }
     // Keep the children and their stdin alive until the panic hook runs.
-    std::hint::black_box((&dummy, &registration, &eof, &microphone));
-    // Keep the fixture service alive even if the hook is disabled, so only
-    // registry termination can stop a helper that ignores stdin EOF.
-    std::mem::forget(microphone);
+    std::hint::black_box((&dummy, &registration, &eof));
     panic!("injected main panic");
 }
 #[cfg(not(unix))]

@@ -4,12 +4,16 @@
 #include <voice_monitor_client.h>
 #include <native/electron/take_writer.h>
 #include <zcore/audio/capture_recording.h>
+#include <zcore/media/wav.h>
 #include <zdsp/analysis/pitch_analysis_module.h>
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <ctime>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <mutex>
 #include <sstream>
@@ -17,6 +21,12 @@
 #if defined(__APPLE__)
 #include <mach/mach_time.h>
 extern const char* gpuiMicrophonePermission(bool);
+extern const char* gpuiRequestMicrophonePermissionAsync();
+#elif defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #endif
 
 namespace singz::tools {
@@ -26,8 +36,25 @@ uint64_t hostNow() {
 #if defined(__APPLE__)
   static const auto scale=[] {mach_timebase_info_data_t t{};mach_timebase_info(&t);return t;}();
   return static_cast<uint64_t>(static_cast<long double>(mach_absolute_time())*scale.numer/scale.denom);
+#elif defined(_WIN32)
+  static const auto frequency=[] {LARGE_INTEGER f{};QueryPerformanceFrequency(&f);return f.QuadPart;}();
+  LARGE_INTEGER count{};QueryPerformanceCounter(&count);
+  return static_cast<uint64_t>(static_cast<long double>(count.QuadPart)*1e9L/frequency);
 #else
   return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
+#endif
+}
+double cpuSeconds() {
+#if defined(_WIN32)
+  FILETIME created{},exited{},kernel{},user{};
+  if(!GetProcessTimes(GetCurrentProcess(),&created,&exited,&kernel,&user))return 0.;
+  ULARGE_INTEGER k{},u{};
+  k.LowPart=kernel.dwLowDateTime;k.HighPart=kernel.dwHighDateTime;
+  u.LowPart=user.dwLowDateTime;u.HighPart=user.dwHighDateTime;
+  return (k.QuadPart+u.QuadPart)*1e-7;
+#else
+  const auto ticks=std::clock();
+  return ticks==static_cast<std::clock_t>(-1)?0.:static_cast<double>(ticks)/CLOCKS_PER_SEC;
 #endif
 }
 bool end(std::istream& in) { in >> std::ws; return in.eof(); }
@@ -37,7 +64,7 @@ bool positive(std::istream& in,uint64_t& value) {
   return r.ec==std::errc{}&&r.ptr==s.data()+s.size()&&value>0;
 }
 bool uid(std::istream& in,std::string& value) {
-  std::string token;if(!(in>>token)||token.size()>3600)return false;
+  std::string token;if(!(in>>token)||token.size()>4000)return false;
   value.clear();if(token=="-")return true;
   if(token.size()%2)return false;
   auto hex=[](char c)->int {if(c>='0'&&c<='9')return c-'0';if(c>='a'&&c<='f')return c-'a'+10;return -1;};
@@ -107,6 +134,68 @@ class FakeVoiceInput final : public AudioInputBackend {
   std::atomic<bool> running_{false};std::thread thread_;
 };
 std::unique_ptr<AudioInputBackend> fakeInput() {return std::make_unique<FakeVoiceInput>();}
+
+class FixtureVoiceInput final : public AudioInputBackend {
+ public:
+  FixtureVoiceInput(std::string path,bool paused):path_(std::move(path)),paused_(paused) {}
+  ~FixtureVoiceInput() override {stop();}
+  AudioInputResult open(const AudioInputConfig& config,AudioInputPush push,void* context) override {
+    std::ifstream size(std::filesystem::u8path(path_),std::ios::binary|std::ios::ate);
+    if(!size||size.tellg()>16*1024*1024||config.channel!=0)
+      return AudioInputResult::failure(AudioInputState::Error,"Invalid capture fixture",config.channel);
+    auto wav=readWavMono(path_);
+    if(!wav.ok||wav.channels!=1||wav.samples.empty()||wav.sampleRate<8000||wav.sampleRate>192000)
+      return AudioInputResult::failure(AudioInputState::Error,"Cannot read capture fixture",config.channel);
+    rate_=wav.sampleRate;
+    samples_=std::move(wav.samples);
+    push_=push;context_=context;
+    return result();
+  }
+  AudioInputResult start() override {
+    if(paused_)return result();
+    running_.store(true);
+    thread_=std::thread([this] {
+      std::array<float,512> pcm{};
+      uint64_t frame=0;
+      const auto start=Clock::now();
+      const auto host=hostNow();
+      while(running_.load(std::memory_order_acquire)) {
+        for(size_t i=0;i<pcm.size();++i)pcm[i]=samples_[(frame+i)%samples_.size()];
+        const auto first=host+frame*1000000000/rate_;
+        if(position_)position_(context_,pcm.data(),pcm.size(),first,first,AudioInputTimestampQuality::CallbackEstimate,{double(frame),true});
+        else push_(context_,pcm.data(),pcm.size(),first,first,AudioInputTimestampQuality::CallbackEstimate);
+        frame+=pcm.size();
+        std::this_thread::sleep_until(start+std::chrono::nanoseconds(frame*1000000000/rate_));
+      }
+    });
+    return result();
+  }
+  void setPositionPush(AudioInputPositionPush push) override {position_=push;}
+  void stop() override {
+    running_.store(false,std::memory_order_release);
+    if(thread_.joinable())thread_.join();
+  }
+  bool takeFailure(std::string&) override {return false;}
+ private:
+  AudioInputResult result() const {
+    auto r=AudioInputResult::success(AudioInputState::Running,rate_,0);
+    r.deviceUid="fixture";r.deviceChannels=1;r.inputBufferFrames=512;
+    return r;
+  }
+  const std::string path_;
+  const bool paused_;
+  uint64_t rate_{0};
+  std::vector<float> samples_;
+  AudioInputPush push_{};AudioInputPositionPush position_{};void* context_{};
+  std::atomic<bool> running_{false};std::thread thread_;
+};
+// The executable has one command-thread voice owner. Fixture configuration
+// is process-local, like the existing fake-host controls above.
+std::string fixtureInputPath;
+bool fixtureInputPaused{false};
+std::unique_ptr<AudioInputBackend> fixtureInput() {
+  return std::make_unique<FixtureVoiceInput>(fixtureInputPath,fixtureInputPaused);
+}
 }
 
 struct GpuiVoice::State {
@@ -115,20 +204,22 @@ struct GpuiVoice::State {
   TakeWriter writer;
   uint64_t generation{0}, monitorGeneration{0}, takeGeneration{0};
   bool armed{false}, takePresent{false};
-  std::string takeId, takeDirectory;
+  std::string takeId, takeDirectory, inputLabel;
   TakeWriteResult lastTake;
   std::unique_ptr<zdsp::analysis::PitchAnalysisModule> analyzer;
   std::shared_ptr<CaptureRecording> recording;
-  uint64_t recordingId{0};std::string recordingPath;
+  uint64_t recordingId{0};std::string recordingPath,closingRecording;
   std::mutex pitchMutex;
-  uint64_t pitchSequence{0},pitchHostNs{0};float frequency{0},clarity{0},rms{0};double inferenceMs{0};
+  uint64_t pitchSequence{0},pitchHostNs{0},pitchResets{0};
+  zdsp::analysis::LiveInputFrame pitch{};
+  double inferenceMs{0};
   State(SharedAudioService& service,VoiceMonitorCapture::BackendFactory factory)
       :capture(factory),monitor(service,capture) {}
   AudioInputSink sink() {return [this](const AudioInputBlockView& block) {
     writer.append(block);
     if(recording)recording->append(block);
     if(analyzer)analyzer->push(block,[this](const zdsp::analysis::AnalysisWindow& w) {
-      std::lock_guard lock(pitchMutex);++pitchSequence;frequency=w.analysis.frequency;clarity=w.analysis.clarity;rms=w.analysis.rms;
+      std::lock_guard lock(pitchMutex);++pitchSequence;pitch=w.analysis;pitchResets=w.resetCount;
       pitchHostNs=(w.start.flags&zdsp::CaptureTimeSampleHostValid)?w.start.sampleHostTime.value:0;
       inferenceMs=analyzer->inferenceMs();
     });
@@ -137,17 +228,37 @@ struct GpuiVoice::State {
 GpuiVoice::GpuiVoice(SharedAudioService& s,NativePlaybackSession& p,Options o):service_(s),session_(p),options_(std::move(o)) {}
 GpuiVoice::~GpuiVoice() {close();}
 GpuiVoice::State& GpuiVoice::ensureState() {
-  if(!state_)state_=std::make_unique<State>(service_,options_.fake?fakeInput:options_.captureFactory);
+  if(!state_) {
+    auto factory=options_.captureFactory;
+    if(!options_.captureFixture.empty()) {
+      fixtureInputPath=options_.captureFixture;
+      fixtureInputPaused=options_.captureFixturePaused;
+      factory=fixtureInput;
+    }else if(options_.fake)factory=fakeInput;
+    state_=std::make_unique<State>(service_,std::move(factory));
+  }
   return *state_;
 }
-std::string GpuiVoice::permission(bool request) const {
+std::string GpuiVoice::permission(bool request, bool async) const {
   if(options_.fake)return "granted";
   if(options_.permission)return options_.permission(request);
 #if defined(__APPLE__)
-  return gpuiMicrophonePermission(request);
+  return async?gpuiRequestMicrophonePermissionAsync():gpuiMicrophonePermission(request);
 #else
-  return "granted";
+  return audioInputBackendSupported()?"granted":"unsupported";
 #endif
+}
+std::vector<AudioInputDevice> GpuiVoice::inputDevices() const {
+  if(!options_.captureFixture.empty()) {
+    std::error_code error;
+    const auto size=std::filesystem::file_size(std::filesystem::u8path(options_.captureFixture),error);
+    if(error||size>16*1024*1024)return {};
+    const auto info=readWavInfo(options_.captureFixture);
+    if(!info.ok||info.channels!=1||info.frames<=0||info.sampleRate<8000||info.sampleRate>192000)return {};
+    return {{"fixture","Native PCM fixture",true,double(info.sampleRate),1,{}}};
+  }
+  if(options_.fake||options_.captureFactory!=createPlatformAudioInputBackend)return service_.inputDevices();
+  return enumerateAudioInputDevices();
 }
 bool GpuiVoice::active() const {return state_&&(state_->capture.users(VoiceCaptureUser::Arm)||state_->capture.users(VoiceCaptureUser::Monitor)||state_->capture.users(VoiceCaptureUser::Take));}
 bool GpuiVoice::monitoring() const {return state_&&state_->capture.users(VoiceCaptureUser::Monitor);}
@@ -181,13 +292,39 @@ std::string GpuiVoice::finishRecording() {
   if(!take)return failure("no-recording","No training recording is active");
   const auto target=std::filesystem::u8path(s.recordingPath);
   const auto staging=target.parent_path()/(".writing-"+std::to_string(s.recordingId));
+  struct EmptyStageGuard {
+    const std::filesystem::path& path;
+    bool owned{false};
+    ~EmptyStageGuard() {
+      if(!owned)return;
+      std::error_code ec;
+      if(std::filesystem::is_directory(std::filesystem::symlink_status(path,ec))&&!ec&&
+         std::filesystem::is_empty(path,ec)&&!ec)std::filesystem::remove(path,ec);
+    }
+  } cleanup{staging};
+  const auto receipt=[&](const char* state) {
+    return "{\"id\":"+std::to_string(s.recordingId)+
+      ",\"generation\":"+std::to_string(s.generation)+",\"state\":"+jsonString(state)+
+      ",\"path\":"+jsonString(s.recordingPath)+",\"filename\":"+jsonString(take->filename);
+  };
   try {
-    if(!std::filesystem::create_directory(staging))throw std::runtime_error("Cannot exclusively stage microphone recording");
+    if(!std::filesystem::is_directory(std::filesystem::symlink_status(target.parent_path()))||
+       !std::filesystem::create_directory(staging))throw std::runtime_error("Cannot exclusively stage microphone recording");
+    cleanup.owned=true;
     const auto temp=staging/target.filename();const auto u=temp.u8string();
     const auto seconds=take->save(std::string(u.begin(),u.end()));
     std::filesystem::create_hard_link(temp,target);std::filesystem::remove(temp);std::filesystem::remove(staging);
-    std::ostringstream o;o<<"\"ok\":true,\"recording\":{\"id\":"<<s.recordingId<<",\"state\":\"finished\",\"filename\":"<<jsonString(target.filename().string())<<",\"seconds\":"<<seconds<<",\"sampleRate\":"<<take->rate<<'}';return o.str();
-  }catch(const std::exception& e){return failure("recording-error",e.what());}
+    std::ostringstream o;o<<std::setprecision(17)<<receipt("finished")
+      <<",\"seconds\":"<<seconds<<",\"sampleRate\":"<<take->rate<<'}';
+    s.closingRecording=o.str();
+    return "\"ok\":true,\"recording\":"+s.closingRecording;
+  }catch(const std::exception& e){
+    s.closingRecording=receipt("error")+'}';
+    return failure("recording-error",e.what())+",\"recording\":"+s.closingRecording;
+  }
+}
+void GpuiVoice::writeClosingRecording(std::ostream& out) const {
+  if(state_&&!state_->closingRecording.empty())out<<",\"recording\":"<<state_->closingRecording;
 }
 std::string GpuiVoice::buffers() {
 #if !defined(__APPLE__)
@@ -224,6 +361,7 @@ std::string GpuiVoice::buffers() {
 bool GpuiVoice::close() {
   if(!state_)return true;
   auto& s=*state_;bool ok=true;
+  s.closingRecording.clear();
   if(s.takePresent){(void)finishTake(false);ok=s.lastTake.error.empty();}
   if(s.recording){const auto r=finishRecording();ok=ok&&r.find("\"ok\":true")!=std::string::npos;}
   s.monitor.close();s.monitorGeneration=0;
@@ -243,11 +381,12 @@ std::optional<std::string> GpuiVoice::command(const std::string& action,std::ist
       if(state_)state_->monitor.refuse("error");return "\"ok\":true";
     }
     if(action=="mic-permission") {
-      std::string request;in>>request;if(!end(in)||(!request.empty()&&request!="request"))return invalid();
-      return "\"ok\":true,\"permission\":"+jsonString(permission(request=="request"));
+      std::string request;in>>request;
+      if(!end(in)||(!request.empty()&&request!="request"&&request!="request-async"))return invalid();
+      return "\"ok\":true,\"permission\":"+jsonString(permission(!request.empty(),request=="request-async"));
     }
     if(action=="inputs"&&end(in)) {
-      o<<"\"ok\":true,\"devices\":[";const auto rows=service_.inputDevices();
+      o<<"\"ok\":true,\"devices\":[";const auto rows=inputDevices();
       for(size_t i=0;i<rows.size();++i){const auto& d=rows[i];if(i)o<<',';o<<"{\"uid\":"<<jsonString(d.uid)<<",\"label\":"<<jsonString(d.label)<<",\"isDefault\":"<<(d.isDefault?"true":"false")<<",\"sampleRate\":"<<d.sampleRate<<",\"channels\":"<<d.channels<<",\"channelLabels\":";warnings(o,d.channelLabels);o<<'}';}o<<']';return o.str();
     }
     if(action=="presentation") {
@@ -261,20 +400,33 @@ std::optional<std::string> GpuiVoice::command(const std::string& action,std::ist
     }
     if(action=="capture-begin") {
       uint64_t gen=0;std::string device;uint32_t channel=0;
-      if(!positive(in,gen)||!uid(in,device)||!(in>>channel)||!end(in)||channel>=kAudioHostMaxChannels)return invalid();
+      if(!positive(in,gen)||!uid(in,device)||!(in>>channel)||channel>=kAudioHostMaxChannels)return invalid();
+      std::string mode;
+      if(in>>mode && mode!="passive")return invalid();
+      if(!end(in))return invalid();
       if(gen<=lastCapture_)return failure("stale-generation","Capture generation must increase");
       if(state_&&(state_->armed||taking()))return failure("busy","A capture owner or take is active");
       lastCapture_=gen;
-      if(permission(true)!="granted")return failure("permission","Microphone permission must be granted");
-      const auto devices=service_.inputDevices();if(device.empty())for(const auto& d:devices)if(d.isDefault){device=d.uid;break;}
+      const auto access=permission(mode!="passive");
+      if(access!="granted")return failure("permission","Microphone permission must be granted")+
+        ",\"permission\":"+jsonString(access);
+      if(!options_.captureFixture.empty())device="fixture";
+      const auto devices=inputDevices();
+      const auto selected=std::find_if(devices.begin(),devices.end(),[&](const auto& d){return device.empty()?d.isDefault:d.uid==device;});
+      if(selected==devices.end()||channel>=selected->channels)return failure("no-input","Selected native input or channel is unavailable");
+      device=selected->uid;
       auto& s=ensureState();
       auto analyzer=std::make_unique<zdsp::analysis::PitchAnalysisModule>(zdsp::analysis::PitchAnalysisConfig{
         options_.modelPath.empty()?zdsp::analysis::PitchDetectorKind::Yin:zdsp::analysis::PitchDetectorKind::CrepeTiny,options_.modelPath,gen});
-      s.capture.synchronizeDelivery([&]{s.writer.resetCaptureTelemetry();s.analyzer=std::move(analyzer);});
+      s.capture.synchronizeDelivery([&]{
+        s.writer.resetCaptureTelemetry();s.analyzer=std::move(analyzer);
+        std::lock_guard lock(s.pitchMutex);
+        s.pitchSequence=0;s.pitchHostNs=0;s.pitchResets=0;s.pitch={};s.inferenceMs=0;
+      });
       auto config=service_.inputBufferConfig(AudioInputConfig{device,channel});
       const auto r=s.capture.retain(VoiceCaptureUser::Arm,config,s.sink(),&devices);
       if(!r.ok){s.capture.synchronizeDelivery([&]{s.analyzer.reset();});return failure("no-input",r.error);}
-      s.generation=gen;s.armed=true;
+      s.generation=gen;s.armed=true;s.inputLabel=selected->label;
       o<<"\"ok\":true,\"generation\":"<<gen<<",\"ownershipGeneration\":"<<gen<<",\"sampleRate\":"<<r.sampleRate
        <<",\"bufferFrames\":"<<r.inputBufferFrames<<",\"deviceUid\":"<<jsonString(r.deviceUid)<<",\"channel\":"<<channel;return o.str();
     }
@@ -289,7 +441,7 @@ std::optional<std::string> GpuiVoice::command(const std::string& action,std::ist
     }
     if(action=="capture-stats"&&end(in)) {
       o<<"\"ok\":true,\"state\":"<<jsonString(state_?audioInputStateName(state_->capture.state()):"idle")
-       <<",\"ownershipGeneration\":"<<(state_?state_->generation:0);
+       <<",\"ownershipGeneration\":"<<(state_?state_->generation:0)<<",\"cpuSeconds\":"<<cpuSeconds();
       const auto r=state_?state_->capture.openingResult():AudioInputResult{};
       const auto stats=state_?state_->capture.stats():AudioInputStats{};
       const auto level=state_?state_->writer.level():TakeInputLevel{};
@@ -298,6 +450,9 @@ std::optional<std::string> GpuiVoice::command(const std::string& action,std::ist
       const auto gaps=state_?state_->writer.gapStats():TakeGapStats{};
       const bool stable=r.inputLatencySource=="reported"&&(!r.inputLatencyStable||r.inputLatencyStable->load(std::memory_order_acquire));
       o<<",\"sampleRate\":"<<r.sampleRate<<",\"bufferFrames\":"<<r.inputBufferFrames<<",\"deviceUid\":"<<jsonString(r.deviceUid)
+       <<",\"deviceLabel\":"<<jsonString(state_?state_->inputLabel:"")
+       <<",\"channel\":"<<r.channel<<",\"deviceChannels\":"<<r.deviceChannels
+       <<",\"captureError\":"<<jsonString(state_?state_->capture.lastError():"")
        <<",\"peakDb\":"<<level.peakDb<<",\"rmsDb\":"<<level.rmsDb<<",\"lastSampleHostNs\":"<<jsonString(std::to_string(state_?state_->writer.lastSampleHostNs():0))
        <<",\"stampHostNs\":"<<jsonString(std::to_string(stamp.hostNs))<<",\"takeFrame\":"<<stamp.takeFrame
        <<",\"takeFrameHostNs\":"<<jsonString(std::to_string(stamp.hostNs))
@@ -316,7 +471,18 @@ std::optional<std::string> GpuiVoice::command(const std::string& action,std::ist
        <<",\"bufferWarnings\":"<<stats.bufferWarnings<<",\"renderSliceDrops\":"<<stats.renderSliceDrops;
       if(options_.fake)o<<",\"captureOpens\":"<<fakeOpens.load();
       o<<",\"pitch\":{";
-      if(state_){std::lock_guard lock(state_->pitchMutex);const auto& s=*state_;o<<"\"sequence\":"<<s.pitchSequence<<",\"hostTimeNs\":"<<jsonString(std::to_string(s.pitchHostNs))<<",\"frequency\":"<<s.frequency<<",\"clarity\":"<<s.clarity<<",\"rms\":"<<s.rms<<",\"inferenceMs\":"<<s.inferenceMs;}
+      if(state_&&state_->armed) {
+        std::lock_guard lock(state_->pitchMutex);
+        const auto& s=*state_;
+        const auto now=hostNow();
+        o<<"\"sequence\":"<<s.pitchSequence<<",\"hostTimeNs\":"<<jsonString(std::to_string(s.pitchHostNs))
+         <<",\"ageMs\":";
+        if(s.pitchHostNs&&now>=s.pitchHostNs)o<<(now-s.pitchHostNs)/1e6;
+        else o<<"null";
+        o<<",\"resets\":"<<s.pitchResets<<",\"frequency\":"<<s.pitch.frequency<<",\"clarity\":"<<s.pitch.clarity
+         <<",\"rms\":"<<s.pitch.rms<<",\"peak\":"<<s.pitch.peak<<",\"inferenceMs\":"<<s.inferenceMs
+         <<",\"detector\":"<<jsonString(options_.modelPath.empty()?"yin":"crepe-tiny");
+      }
       o<<'}';return o.str();
     }
     if(action=="take-start") {
@@ -402,11 +568,13 @@ std::optional<std::string> GpuiVoice::command(const std::string& action,std::ist
       if(!state_||!state_->armed||gen!=state_->generation)return failure("stale-generation","No matching capture owner");
       auto& s=*state_;
       if(action=="finish"){if(!s.recording||id!=s.recordingId)return failure("no-recording","No matching training recording");return finishRecording();}
+      if(s.capture.state()!=AudioInputState::Running)return failure("no-input","Training recording needs running input");
       const auto target=std::filesystem::u8path(path);
-      if(s.recording||!target.is_absolute()||path.size()>1800||!CaptureRecording::validName(target.filename().string())||std::filesystem::exists(std::filesystem::symlink_status(target))||!std::filesystem::is_directory(std::filesystem::symlink_status(target.parent_path())))return failure("invalid-recording","Invalid, existing or overlapping recording destination");
+      if(s.recording||!target.is_absolute()||path.size()>3000||!CaptureRecording::validName(target.filename().string())||std::filesystem::exists(std::filesystem::symlink_status(target))||!std::filesystem::is_directory(std::filesystem::symlink_status(target.parent_path())))return failure("invalid-recording","Invalid, existing or overlapping recording destination");
       auto take=std::make_shared<CaptureRecording>();take->filename=target.filename().string();s.recordingId=id;s.recordingPath=path;
       s.capture.synchronizeDelivery([&]{s.recording=std::move(take);});
-      o<<"\"ok\":true,\"recording\":{\"id\":"<<id<<",\"state\":\"started\",\"filename\":"<<jsonString(target.filename().string())<<'}';return o.str();
+      o<<"\"ok\":true,\"recording\":{\"id\":"<<id<<",\"generation\":"<<gen
+       <<",\"state\":\"started\",\"path\":"<<jsonString(path)<<",\"filename\":"<<jsonString(target.filename().string())<<'}';return o.str();
     }
     return invalid();
   }catch(const std::exception& e){return failure("error",e.what());}
