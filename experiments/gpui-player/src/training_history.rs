@@ -69,7 +69,7 @@ impl TrainingScreen {
         let recent = training_history_section()
             .child(Self::heading(t("training.progress.recent.heading"), 18.).mb(px(10.)))
             .child(div().border_t_1().border_color(rgba(LINE_STRONG)).children(
-                self.history.receipts.iter().take(100).map(|r| {
+                self.history.receipts.iter().take(100).enumerate().map(|(index, r)| {
                     let key = crate::training_music::note_name(
                         60 + r.key.tonic_pc as i32,
                         r.key.tonic_pc as usize,
@@ -83,6 +83,11 @@ impl TrainingScreen {
                                 .to_string()
                         })
                         .unwrap_or_else(|| "—".into());
+                    let exercise = format!(
+                        "{} · {}",
+                        key_label(&format!("{key} {}", r.key.mode)),
+                        readable(crate::training_progress::name(r.exercise))
+                    );
                     div()
                         .flex()
                         .items_baseline()
@@ -92,15 +97,10 @@ impl TrainingScreen {
                         .border_color(rgba(LINE))
                         .child(Self::text(date, 12., DIM).w(px(110.)).flex_none())
                         .child(
-                            Self::text(
-                                format!(
-                                    "{} · {}",
-                                    key_label(&format!("{key} {}", r.key.mode)),
-                                    readable(crate::training_progress::name(r.exercise))
-                                ),
-                                12.5,
-                                TEXT,
-                            )
+                            Self::text(exercise.clone(), 12.5, TEXT)
+                            .id(("training-history-exercise", index))
+                            .role(gpui_kit::accesskit::Role::Label)
+                            .aria_label(exercise)
                             .font_family(DISPLAY_700)
                             .flex_1(),
                         )
@@ -156,6 +156,7 @@ fn readable(value: &str) -> String {
         "chord-tone" => t("training.exercise.chordTone.label"),
         "arpeggio" => t("training.exercise.arpeggio.label"),
         "scale" => t("training.program.scaleLabel"),
+        "melody" => t("training.exercise.melody.label"),
         "mixed" => t("training.exercise.mixed.label"),
         "root" => capitalize(t("training.word.root")).into(),
         "third" => capitalize(t("training.word.third")).into(),

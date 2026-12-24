@@ -128,7 +128,7 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, cx: &mut App) {
                     output().join("notice.json"),
                     serde_json::to_vec(&notice).unwrap(),
                 );
-                if notice != wanted || (expected == "none" && !quiet_complete) {
+                if notice.as_deref() != wanted.as_deref() || (expected == "none" && !quiet_complete) {
                     let _ = std::fs::write(
                         output().join("failure.txt"),
                         format!("expected {wanted:?}, got {notice:?}"),

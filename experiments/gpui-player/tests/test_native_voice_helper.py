@@ -1,0 +1,294 @@
+#!/usr/bin/env python3
+"""ADR 0019 WP2 protocol/lifecycle acceptance using only native fake backends.
+
+Usage: test_native_voice_helper.py HELPER OUT [--baseline-helper HELPER]
+No real input, native device, permission request or audible output is used. The
+master PCM probe explicitly unmutes only the --test-fake-host in-memory backend.
+"""
+from __future__ import annotations
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import select
+import struct
+import subprocess
+import time
+import wave
+
+from native_test_process import kill_now
+
+
+class Helper:
+    def __init__(self, path: Path, *, muted=True, legacy=False):
+        env = dict(os.environ, SINGZ_MUTE='1')
+        if not muted:
+            env.pop('SINGZ_MUTE', None)
+        self.child = subprocess.Popen([str(path.resolve()), '--test-fake-host'],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
+        self.buffer = b''
+        self.legacy = legacy
+        self.startup = self.read()
+        assert legacy or self.startup.get('voice') == 1, self.startup
+        assert self.startup['ok'] and self.startup['backendProvider'] == 'fake'
+
+    def read(self):
+        deadline = time.monotonic() + 10
+        while b'\n' not in self.buffer:
+            remaining = deadline-time.monotonic()
+            assert remaining > 0 and select.select([self.child.stdout], [], [], remaining)[0], 'voice helper reply deadline'
+            chunk = os.read(self.child.stdout.fileno(), 65536)
+            assert chunk, f'voice helper EOF: {self.child.poll()}'
+            self.buffer += chunk
+            assert len(self.buffer) < 1024*1024, 'oversized voice reply'
+        line, self.buffer = self.buffer.split(b'\n', 1)
+        def unique(pairs):
+            value={}
+            for key,entry in pairs:
+                assert key not in value, f'duplicate helper JSON field: {key}'
+                value[key]=entry
+            return value
+        return json.loads(line,object_pairs_hook=unique)
+
+    def command(self, text, accepted=True):
+        self.child.stdin.write((text+'\n').encode()); self.child.stdin.flush()
+        value = self.read()
+        assert value['ok'] == accepted, (text, value)
+        assert self.legacy or value.get('voice') == 1, value
+        return value
+
+    def close(self):
+        if self.child.poll() is None:
+            self.child.stdin.close()
+            try:
+                self.child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.child.kill(); self.child.wait(timeout=5)
+                raise
+        self.child.stdout.close()
+
+
+def tone(path):
+    with wave.open(str(path), 'wb') as f:
+        f.setparams((1, 2, 48000, 0, 'NONE', 'uncompressed'))
+        f.writeframes(struct.pack('<h', 4095)*(48000*3))
+
+
+def load(h, epoch, source):
+    h.command(f'project-begin {epoch} 1 0 1')
+    h.command(f'project-lane {"song".encode().hex()} {str(source).encode().hex()}')
+    return h.command('project-apply')
+
+
+def pcm(path):
+    with wave.open(str(path), 'rb') as f:
+        assert f.getnchannels() == 1 and f.getsampwidth() == 2 and f.getframerate() == 48000
+        frames=f.getnframes(); data=f.readframes(frames)
+        assert len(data) == frames*2 and frames > 0
+        return frames
+
+
+def stats(pid):
+    rss, clock = subprocess.check_output(['ps','-p',str(pid),'-o','rss=,time='], text=True, timeout=10).split()
+    minutes, seconds = clock.split(':')
+    return dict(rssKiB=int(rss), cpuSeconds=int(minutes)*60+float(seconds))
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('helper', type=Path); parser.add_argument('out', type=Path)
+    parser.add_argument('--baseline-helper', type=Path)
+    parser.add_argument('--master-only', action='store_true')
+    parser.add_argument('--capture-contract-only', action='store_true')
+    args=parser.parse_args(); args.out=args.out.resolve(); args.out.mkdir(parents=True,exist_ok=True)
+    result={}; started=time.monotonic(); source=args.out/'song.wav'; tone(source)
+    take_root=args.out/f'takes-{time.time_ns()}'; take_root.mkdir()
+    def measure(name, fn):
+        at=time.monotonic(); value=fn(); result[name]=dict(seconds=time.monotonic()-at, **value)
+        print(json.dumps({name:result[name]}), flush=True)
+    def leases():
+        h=Helper(args.helper)
+        try:
+            assert h.startup['testOutputOpens'] == 0 and not h.startup['voiceActive']
+            h.command('mic-permission'); h.command('capture-stats'); h.command('monitor-status')
+            assert h.command('status')['testOutputOpens'] == 0
+            h.command('capture-begin 101 - 0'); assert h.command('status')['testOutputOpens'] == 0
+            time.sleep(.15); h.command('monitor-begin 201 - 0 0')
+            h.command(f'take-start 101 all "{take_root}"'); time.sleep(.15)
+            s=h.command('capture-stats')
+            required={'firstSampleCaptured','firstSampleHostNs','firstSampleQuality','gapPaddedFrames','gapPaddedBlocks','gapUntrustedTimestampBlocks','gapRegressions','gapOverflow','takeActive','takeCompleted','takeFrameHostNs'}
+            assert required <= s.keys(), required-s.keys()
+            assert s['firstSampleCaptured'] and int(s['firstSampleHostNs'])>0 and s['firstSampleQuality']=='hardware'
+            assert s['takeActive'] and not s['takeCompleted'] and not s['gapOverflow']
+            assert s['inputLatencySource']=='unknown' and not s['inputLatencyStable']
+            (args.out/'capture-stats-active-take.json').write_text(json.dumps(s,indent=2)+'\n')
+            assert (s['captureOpens'],s['armUsers'],s['monitorUsers'],s['takeUsers']) == (1,1,1,1)
+            assert s['pitch']['sequence'] > 0 and 210 < s['pitch']['frequency'] < 230, s['pitch']
+            for command in ('capture-end 100','take-finish 100','take-cancel 100','monitor-end 200','capture-begin 101 - 0'):
+                refused=h.command(command,False); assert refused['reason']=='stale-generation'
+            h.command('project-begin 1 1 0 0',False)
+            receipt=h.command('take-finish 101'); assert receipt['frames'] > 0 and receipt['droppedBlocks']==0
+            h.command('monitor-end 201'); h.command('capture-end 101')
+            return dict(pid=h.child.pid, captureOpens=s['captureOpens'], pitchHz=s['pitch']['frequency'], frames=receipt['frames'], staleRefusals=5, armOutputOpens=0)
+        finally: h.close()
+    if not args.master_only: measure('leases',leases)
+    if args.capture_contract_only:
+        result['seconds']=time.monotonic()-started
+        (args.out/'result.json').write_text(json.dumps(result,indent=2)+'\n')
+        return
+    def continuity():
+        h=Helper(args.helper)
+        try:
+            h.command('capture-begin 301 - 0'); time.sleep(.15); h.command('monitor-begin 401 - 0 -6'); time.sleep(.2)
+            before=h.command('monitor-status'); output=h.command('status')['testOutputOpens']; rows=[]
+            for epoch in range(1,5):
+                load(h,epoch,source); h.command('play'); time.sleep(.1)
+                after=h.command('monitor-status'); status=h.command('status')
+                assert after['monitorGeneration']==401 and after['captureGeneration']==301
+                assert after['missingFrames']==before['missingFrames'], (before,after)
+                assert status['testOutputOpens']==output, (output,status['testOutputOpens'])
+                rows.append(dict(loadId=epoch,opens=status['testOutputOpens'],missing=after['missingFrames']))
+                h.command(f'project-unload {epoch}')
+            # Both failure paths run with actual leases in the native helper.
+            for command in ('project-begin 5 1 0 0','project-unload 5'):
+                h.command('test-fail-project-cleanup'); r=h.command(command,False)
+                assert 'cleanup is uncertain' in r['error'] and (r['captureGeneration'],r['monitorGeneration'])==(301,401)
+            load(h,6,source)
+            old_song=take_root/'old-song'; old_song.mkdir()
+            h.command(f'take-start 301 old-song "{old_song}"'); time.sleep(.1)
+            h.command('test-fail-project-cleanup'); retained=h.command('project-unload 6',False)
+            assert retained['takeActive'] and (retained['captureGeneration'],retained['monitorGeneration'])==(301,401)
+            refused=h.command('project-begin 7 1 0 0',False); assert refused['error']=='take-recording'
+            finished=h.command('take-finish 301'); assert Path(finished['path']).parent==old_song
+            load(h,7,source); assert h.command('capture-stats')['armUsers']==1
+            return dict(pid=h.child.pid, switches=rows, missingDelta=after['missingFrames']-before['missingFrames'], outputReopens=0, captureGeneration=301, monitorGeneration=401, oldSongTakeFrames=finished['frames'])
+        finally: h.close()
+    if not args.master_only: measure('continuity',continuity)
+    def shutdown():
+        h=Helper(args.helper)
+        try:
+            h.command('capture-begin 1 - 0'); h.command(f'take-start 1 quit "{take_root}"'); time.sleep(.12)
+            at=time.monotonic(); r=h.command('quit'); h.child.wait(timeout=.75); elapsed=(time.monotonic()-at)*1000
+            assert r['lastTake']['ok'] and pcm(take_root/'quit.wav')==r['lastTake']['frames']; assert elapsed<750
+        finally: h.close()
+        h=Helper(args.helper)
+        try:
+            h.command('capture-begin 1 - 0'); h.command(f'take-start 1 killed "{take_root}"'); time.sleep(.15)
+            kill_now(h.child.pid)
+            h.child.wait(timeout=5)
+        finally: h.close()
+        h=Helper(args.helper)
+        try: recovered=h.command(f'test-take-recover "{take_root / "killed.wav"}"'); assert pcm(take_root/'killed.wav')==recovered['frames']
+        finally: h.close()
+        return dict(quitMs=elapsed, quitFrames=r['lastTake']['frames'], recoveredFrames=recovered['frames'])
+    if not args.master_only: measure('shutdown',shutdown)
+    def master():
+        rows=[]
+        for muted in (False,True):
+            h=Helper(args.helper,muted=muted)
+            try:
+                for gain in (.25,1.,2.):
+                    h.command(f'master {gain}'); load(h,int(gain*4),source); h.command('play'); time.sleep(.15)
+                    r=h.command('status'); expected=0 if muted else 4095/32768*gain
+                    error=max(abs(x-expected) for x in r['testOutputSamples'][-2048:]); assert error<=1e-6,(gain,error)
+                    assert r['serviceOwnsMasterGain']
+                    rows.append(dict(muted=muted,gain=gain,maxSongError=error)); h.command(f'project-unload {int(gain*4)}')
+                h.command('master 1'); load(h,9,source); h.command('lane 0 0 0 0'); h.command('play'); h.command('test-voice-constant')
+                h.command('capture-begin 1 - 0'); time.sleep(.15); h.command('monitor-begin 1 - 0 0'); time.sleep(.2)
+                h.command('master 1'); time.sleep(.15); unity=h.command('status')['testOutputSamples']
+                h.command('master .25'); time.sleep(.15); quarter=h.command('status')['testOutputSamples']
+                a=math.sqrt(sum(x*x for x in unity)/len(unity)); b=math.sqrt(sum(x*x for x in quarter)/len(quarter))
+                if muted: assert max(map(abs,unity+quarter))==0
+                else:
+                    assert max(abs(x-.125) for x in unity) <= 1e-6
+                    assert max(abs(x-.03125) for x in quarter) <= 1e-6, 'WP2 singleton: monitor must follow quarter master gain'
+                    assert .249 < b/a < .251,(a,b)
+                rows.append(dict(muted=muted,voiceUnityRms=a,voiceQuarterRms=b,ratio=b/a if a else None))
+            finally: h.close()
+        return dict(rows=rows)
+    measure('master',master)
+    def output_lifetime():
+        rows=[]
+        for armed in (False,True):
+            h=Helper(args.helper)
+            try:
+                if armed: h.command('capture-begin 1 - 0')
+                h.command('monitor-begin 1 - 0 -6'); time.sleep(.12)
+                refused=h.command('park',False)
+                assert refused['errorCode']=='voice-active' and refused['error']!='voice-active'
+                ended=h.command('monitor-end 1'); assert ended['physicalOutputReleased']
+                before=h.command('status'); time.sleep(.08); after=h.command('status')
+                assert after['physicalOutputReleased'] and before['testRenderedFrames']==after['testRenderedFrames']
+                h.command('park'); assert h.command('status')['physicalOutputReleased']
+                h.command('monitor-begin 2 - 0 -6'); time.sleep(.12)
+                lost=h.command('test-monitor-loss'); assert lost['physicalOutputReleased']
+                assert not h.command('monitor-status')['running']
+                if armed: assert h.command('capture-stats')['armUsers']==1
+                rows.append(dict(armed=armed,renderedAfterStop=after['testRenderedFrames'],released=True))
+            finally: h.close()
+        return dict(rows=rows)
+    def cue_confirmation():
+        h=Helper(args.helper)
+        try:
+            h.command('cue 1 0 1 1 0 0 1 60')
+            deadline=time.monotonic()+5
+            while True:
+                ended=h.command('status')
+                if not ended['cueActive']: break
+                assert time.monotonic()<deadline, 'cue phrase did not end'
+                time.sleep(.025)
+            assert ended['baseHostState']==2, (ended['baseHostState'],ended['cueActive'])
+            confirmed=h.command('cue-confirm 1 1')
+            assert confirmed['baseHostState']==2 and confirmed['cueActive'], (confirmed['baseHostState'],confirmed['cueActive'])
+            return dict(baseHostState=confirmed['baseHostState'],cueActive=confirmed['cueActive'])
+        finally: h.close()
+    def output_rollback():
+        h=Helper(args.helper)
+        try:
+            h.command('output '+h.startup['outputUid'].encode().hex())
+            load(h,1,source); h.command('play'); h.command('capture-begin 1 - 0'); time.sleep(.15)
+            h.command('monitor-begin 1 - 0 -6'); time.sleep(.12)
+            before=h.command('status'); h.command('test-default alternate'); h.command('test-fail-output-swap')
+            failed=h.command('output '+b'singz:fake-new-default'.hex(),False)
+            assert 'Injected output swap failure' in failed['error'],failed
+            after=h.command('status'); monitor=h.command('monitor-status')
+            assert after['outputUid']==before['outputUid'] and after['selectedOutput']==before['selectedOutput']
+            assert after['serviceOutputUid']==before['serviceOutputUid']==after['outputUid']
+            assert monitor['running'] and (after['captureGeneration'],after['monitorGeneration'])==(1,1)
+            return dict(pid=h.child.pid,outputUid=after['outputUid'],selectedOutput=after['selectedOutput'],monitorRunning=True)
+        finally: h.close()
+    def quit_failure():
+        h=Helper(args.helper)
+        folder=take_root/'quit-error'; folder.mkdir(); target=folder/'SingZ-microphone-close-failure.wav'
+        try:
+            h.command('capture-begin 1 - 0'); h.command(f'record 1 41 "{target}"'); time.sleep(.08)
+            target.write_bytes(b'preserve-existing')
+            receipt=h.command('quit',False); assert h.child.wait(timeout=.75)!=0
+            assert target.read_bytes()==b'preserve-existing'
+            assert (folder/'.writing-41'/target.name).is_file()
+            return dict(exitCode=h.child.returncode,existingPreserved=True,recoverableStaging=True)
+        finally: h.close()
+    if not args.master_only:
+        measure('cueConfirmation',cue_confirmation)
+        measure('outputLifetime',output_lifetime)
+        measure('outputRollback',output_rollback)
+        measure('quitFailure',quit_failure)
+    if args.baseline_helper:
+        def unused():
+            rows=[]
+            for path in (args.baseline_helper,args.helper):
+                h=Helper(path,legacy=path==args.baseline_helper)
+                try:
+                    before=stats(h.child.pid); time.sleep(10); idle=stats(h.child.pid)
+                    load(h,1,source); after=stats(h.child.pid)
+                    rows.append(dict(helper=str(path),before=before,idle=idle,afterProject=after))
+                finally: h.close()
+            delta=rows[1]['idle']['rssKiB']-rows[0]['idle']['rssKiB']; project=rows[1]['afterProject']['rssKiB']-rows[0]['afterProject']['rssKiB']
+            assert delta<=2048 and project<=2048,(delta,project)
+            return dict(rows=rows,idleDeltaKiB=delta,projectDeltaKiB=project)
+        measure('unusedRss',unused)
+    result['seconds']=time.monotonic()-started
+    (args.out/'result.json').write_text(json.dumps(result,indent=2)+'\n')
+
+if __name__=='__main__': main()

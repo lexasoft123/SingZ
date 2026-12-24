@@ -1,7 +1,15 @@
 //! Library confirmation and native project retirement. All filesystem work is
 //! dispatched to the backend; a loaded-project failure reopens paused audio.
 use super::*;
-use std::time::Duration;
+use std::{path::Path, time::Duration};
+
+pub(super) fn is_open_project(
+    target_dir: &Path,
+    loaded_dir: Option<&Path>,
+    source_dir: Option<&Path>,
+) -> bool {
+    loaded_dir == Some(target_dir) || source_dir == Some(target_dir)
+}
 
 impl Player {
     pub(super) fn cancel_delete_inspection(&mut self) {
@@ -36,12 +44,12 @@ impl Player {
             library.set_delete_error(Some(format!("Could not delete it: {error}")), cx)
         });
     }
-    fn delete_target_loaded(&self, dir: &std::path::Path) -> bool {
-        self.project.as_ref().is_some_and(|p| p.dir == dir)
-            || self
-                .source_target
-                .as_ref()
-                .is_some_and(|target| target.dir == dir)
+    fn delete_target_loaded(&self, dir: &Path) -> bool {
+        is_open_project(
+            dir,
+            self.project.as_ref().map(|p| p.dir.as_path()),
+            self.source_target.as_ref().map(|target| target.dir.as_path()),
+        )
     }
     pub(super) fn begin_project_delete(&mut self, dir: std::path::PathBuf, cx: &mut Context<Self>) {
         if self.screen != Screen::Library

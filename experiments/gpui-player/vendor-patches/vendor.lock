@@ -7,7 +7,7 @@
       "version": "0.3.11",
       "archive_sha256": "9303c771abf2acff2a96d706f69d9a82088c4770173a07cce88f0002431d887d",
       "patch": "gpui-pre.patch",
-      "patch_sha256": "67648283a40daf8f5b06ed38c8c031e72dddd004b6623f14773f81008069e53e"
+      "patch_sha256": "d56e3a110fef4dfe5b5637989c3369c45e153cc2c36ca03ac906c2956785878d"
     },
     {
       "name": "gpui-pre-apple",
@@ -42,7 +42,7 @@
       "version": "0.9.0",
       "archive_sha256": "45bbfdba0efa392190f2fd446ec311325302eb047d5ce45dc1bcf189cb18f5eb",
       "patch": "gpui-component.patch",
-      "patch_sha256": "4e1ef4f06716ba089c6122323138eebfbf42f6732aff90bcd06eb61711b9e669"
+      "patch_sha256": "b6b664c4917be4e20b764c47deba3957a0c325af2089ed9605586b2796ef24de"
     }
   ]
 }

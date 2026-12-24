@@ -19,6 +19,7 @@ export const native: Translation<typeof en> = {
   "library.drive.checking": "Google Drive 확인 중…",
   "library.drive.finishingSync": "Drive 동기화 마무리 중…",
   "library.picker.noPlayable": "이 폴더에는 재생할 수 있는 프로젝트가 없습니다",
+  "library.dropScreen.deleteOpenProjectNote": "현재 이 곡이 열려 있습니다. 프로젝트를 삭제하면 재생이 중지되고 곡이 닫힙니다.",
   "library.folders.savedInPlace": "프로젝트 폴더 · 제자리에 저장",
   "library.recovery.renamedFolderWarning": "이름이 바뀐 실제 폴더를 복구했지만, 제목이 다른 더 최신의 저장된 메타데이터는 그대로 유지했습니다.",
   "drive.auth.callbackInvalid": "로그인 콜백이 올바르지 않습니다. SingZ로 돌아가 다시 시도하세요.",

@@ -76,9 +76,13 @@ impl EventEmitter<HeaderEvent> for Header {}
 impl Header {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx));
-        let subscription = cx.subscribe_in(&input, window, |this, _, event, _, cx| {
-            if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                this.commit_title(cx);
+        let subscription = cx.subscribe_in(&input, window, |this, input, event, window, cx| {
+            match event {
+                InputEvent::PressEnter { .. } => this.commit_title(cx),
+                InputEvent::Blur if !crate::text_context_menu::owns_edit_focus(input.read(cx), window, cx) => {
+                    this.commit_title(cx);
+                }
+                _ => {}
             }
         });
         Self {
@@ -522,6 +526,11 @@ impl Header {
 
 impl Render for Header {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // GPUI's blur event is gated by window activation. Reconcile local
+        // focus too, including a Tab walk in a window that stays inactive.
+        if self.editing && !self.title_input.read(cx).has_selection_focus(window, cx) {
+            self.commit_title(cx);
+        }
         #[cfg(feature = "ui-tests")]
         self.pill_labels.borrow_mut().clear();
         // Stop may become disabled or the entire monitor control may unmount
@@ -672,7 +681,11 @@ impl Render for Header {
                                     .max_w(px(360_f32.min(f32::from(window.viewport_size().width) * 0.4)))
                                     .min_w_0()
                                     .on_mouse_down_out(
-                                        cx.listener(|s, _, _, cx| s.commit_title(cx)),
+                                        cx.listener(|s, _, window, cx| {
+                                            if !crate::text_context_menu::owns_edit_focus(s.title_input.read(cx), window, cx) {
+                                                s.commit_title(cx);
+                                            }
+                                        }),
                                     )
                                     .on_key_down(cx.listener(|s, e: &KeyDownEvent, _, cx| {
                                         if e.keystroke.key == "escape" {

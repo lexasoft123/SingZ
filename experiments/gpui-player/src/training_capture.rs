@@ -5,6 +5,20 @@ use super::{
     training_scoring::Observation,
 };
 pub const TRAINING_OWNER: u8 = 4;
+
+/// Whether training has a local capture API. Device and permission errors are
+/// reported by the existing capture owner when a vocal session opens input.
+pub fn api_available() -> bool {
+    let executable = gated_env!("SINGZ_GPUI_INPUT_HELPER")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::current_exe().ok().map(|app| {
+                app.with_file_name(if cfg!(windows) { "singz-gpui-input.exe" } else { "singz-gpui-input" })
+            })
+        });
+    executable.is_some_and(|path| path.is_file())
+}
+
 pub struct Gate {
     generation: u64,
     origin: u64,

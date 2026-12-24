@@ -108,7 +108,7 @@ impl Player {
                 backend.adopt_carry_preferences(self.native_epoch, self.carry.config.clone())
             {
                 diagnostics::event("carry", error.to_string(), diagnostics::Level::Error);
-                self.notice = Some(error.to_string());
+                self.notice = Some(Notice::error(error.to_string()));
                 cx.notify();
             }
         }
@@ -168,7 +168,7 @@ impl Player {
         let plan = match self.carry_plan_for(desired) {
             Ok(plan) => plan,
             Err(e) => {
-                self.notice = Some(format!("Could not apply Carry the line: {e}"));
+                self.notice = Some(Notice::error(format!("Could not apply Carry the line: {e}")));
                 cx.notify();
                 return;
             }
@@ -189,7 +189,7 @@ impl Player {
                     );
                 }
                 Err(error) => {
-                    self.notice = Some(format!("Could not apply Carry the line: {error}"))
+                    self.notice = Some(Notice::error(format!("Could not apply Carry the line: {error}")))
                 }
             }
         }
@@ -256,14 +256,14 @@ impl Player {
             }
             Err(error) => {
                 let queued = std::mem::take(&mut self.carry_flight.carry_save_requested);
-                self.notice = Some(format!(
+                self.notice = Some(Notice::error(format!(
                     "Carry the line was not applied: {error}{}",
                     if queued {
                         format!(" {}", crate::i18n::t("carryLine.queuedSaveDidNotRun"))
                     } else {
                         String::new()
                     }
-                ));
+                )));
             }
         }
         cx.notify();
@@ -313,9 +313,9 @@ impl Player {
             }
             self.edit_seq += 1;
         }
-        self.notice = Some(format!(
+        self.notice = Some(Notice::error(format!(
             "{error} Retry the output route in Settings before resuming playback."
-        ));
+        )));
         cx.notify();
     }
     pub(super) fn flush_carry(&mut self, cx: &mut Context<Self>) {

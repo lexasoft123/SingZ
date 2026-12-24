@@ -19,6 +19,7 @@ export const native: Translation<typeof en> = {
   "library.drive.checking": "正在檢查 Google Drive…",
   "library.drive.finishingSync": "正在完成 Drive 同步…",
   "library.picker.noPlayable": "此資料夾中沒有可播放的專案",
+  "library.dropScreen.deleteOpenProjectNote": "這首歌目前已開啟。刪除專案會停止播放並關閉這首歌。",
   "library.folders.savedInPlace": "專案資料夾 · 就地儲存",
   "library.recovery.renamedFolderWarning": "已找回實際重新命名的資料夾，但保留了標題不同的較新已儲存中繼資料。",
   "drive.auth.callbackInvalid": "登入回呼無效。請返回 SingZ 重試。",

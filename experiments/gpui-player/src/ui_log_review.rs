@@ -45,6 +45,7 @@ fn escape(window: &mut Window, cx: &mut App) {
 }
 
 pub fn run(handle: AnyWindowHandle, view: Entity<Player>, directory: PathBuf, cx: &mut App) {
+    cx.set_global(text_context_menu::MenuCapture::default());
     cx.spawn(async move |cx| {
         let result: anyhow::Result<()> = async {
             std::fs::create_dir_all(&directory)?;
@@ -91,7 +92,32 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, directory: PathBuf, cx
                     w.dispatch_event(PlatformInput::MouseUp(MouseUpEvent{position:end,button:MouseButton::Left,click_count:1,..Default::default()}),cx);
                 })?;
                 cx.background_executor().timer(Duration::from_millis(30)).await;
-                handle.update(cx, |_,w,cx|->anyhow::Result<()>{anyhow::ensure!(gpui_kit::base::TextSelection::has_selection(w,cx),"Log row text selection did not start");Ok(())})??;
+                let context_point = point(px(width / 2. - 200.), px(y + 46.));
+                handle.update(cx, |_, w, cx| {
+                    w.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent {
+                        position: context_point, pressed_button: None, modifiers: Modifiers::default(),
+                    }), cx);
+                    ui_training_run::draw(w, cx);
+                })?;
+                handle.update(cx, |_, w, cx| -> anyhow::Result<()> {
+                    use gpui_kit::base::TextSelection;
+                    anyhow::ensure!(TextSelection::has_selection(w, cx), "Log row text selection did not start");
+                    let selection = TextSelection::selected_text(w, cx);
+                    anyhow::ensure!(!selection.trim().is_empty() && selection.len() < "UI review fixture row 1.".len(),
+                        "Expected a partial row selection, got {selection:?}");
+                    w.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
+                        position: context_point, button: MouseButton::Right, click_count: 1, ..Default::default()
+                    }), cx);
+                    let menus = text_context_menu::MenuCapture::take(cx);
+                    anyhow::ensure!(menus.len() == 1, "Selected log text did not request a context menu");
+                    text_context_menu::check_copy_selection(&menus[0], &selection)?;
+                    w.dispatch_event(PlatformInput::MouseUp(MouseUpEvent {
+                        position: context_point, button: MouseButton::Right, click_count: 1, ..Default::default()
+                    }), cx);
+                    ui_training_run::click_button(w, cx, point(px(7.), px(60.)), MouseButton::Right);
+                    anyhow::ensure!(text_context_menu::MenuCapture::take(cx).is_empty(), "Bare chrome requested a context menu");
+                    Ok(())
+                })??;
                 handle.update(cx, |_, w, cx| click(w, cx, width / 2. + 375., y))?;
                 // Entity events are delivered after the dispatch update returns.
                 cx.background_executor().timer(Duration::from_millis(30)).await;

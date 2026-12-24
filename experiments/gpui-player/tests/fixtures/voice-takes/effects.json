@@ -1,0 +1,369 @@
+[
+  {
+    "name": "empty",
+    "effects": [],
+    "valid": true
+  },
+  {
+    "name": "enabled",
+    "effects": [
+      {
+        "id": "pitch-follow",
+        "enabled": true,
+        "params": {
+          "manualOffsetSemitones": 2,
+          "preserveFormants": true
+        }
+      }
+    ],
+    "valid": true
+  },
+  {
+    "name": "bypassed",
+    "effects": [
+      {
+        "id": "pitch-follow",
+        "enabled": false,
+        "params": {
+          "manualOffsetSemitones": 2,
+          "preserveFormants": true
+        }
+      }
+    ],
+    "valid": true
+  },
+  {
+    "name": "maximum offset",
+    "effects": [
+      {
+        "id": "pitch-follow",
+        "enabled": false,
+        "params": {
+          "manualOffsetSemitones": 24,
+          "preserveFormants": true
+        }
+      }
+    ],
+    "valid": true
+  },
+  {
+    "name": "minimum offset",
+    "effects": [
+      {
+        "id": "pitch-follow",
+        "enabled": false,
+        "params": {
+          "manualOffsetSemitones": -24,
+          "preserveFormants": true
+        }
+      }
+    ],
+    "valid": true
+  },
+  {
+    "name": "fractional offset",
+    "effects": [
+      {
+        "id": "pitch-follow",
+        "enabled": false,
+        "params": {
+          "manualOffsetSemitones": 0.125,
+          "preserveFormants": true
+        }
+      }
+    ],
+    "valid": true
+  },
+  {
+    "name": "null",
+    "effects": null,
+    "valid": false
+  },
+  {
+    "name": "unknown slot",
+    "effects": [
+      {
+        "id": "reverb",
+        "enabled": false,
+        "params": {
+          "manualOffsetSemitones": 2,
+          "preserveFormants": true
+        }
+      }
+    ],
+    "valid": false
+  },
+  {
+    "name": "duplicate",
+    "effects": [
+      {
+        "id": "pitch-follow",
+        "enabled": false,
+        "params": {
+          "manualOffsetSemitones": 2,
+          "preserveFormants": true
+        }
+      },
+      {
+        "id": "pitch-follow",
+        "enabled": false,
+        "params": {
+          "manualOffsetSemitones": 2,
+          "preserveFormants": true
+        }
+      }
+    ],
+    "valid": false
+  },
+  {
+    "name": "too many",
+    "effects": [
+      {
+        "id": "pitch-follow",
+        "enabled": false,
+        "params": {
+          "manualOffsetSemitones": 2,
+          "preserveFormants": true
+        }
+      },
+      {
+        "id": "pitch-follow",
+        "enabled": false,
+        "params": {
+          "manualOffsetSemitones": 2,
+          "preserveFormants": true
+        }
+      },
+      {
+        "id": "pitch-follow",
+        "enabled": false,
+        "params": {
+          "manualOffsetSemitones": 2,
+          "preserveFormants": true
+        }
+      },
+      {
+        "id": "pitch-follow",
+        "enabled": false,
+        "params": {
+          "manualOffsetSemitones": 2,
+          "preserveFormants": true
+        }
+      },
+      {
+        "id": "pitch-follow",
+        "enabled": false,
+        "params": {
+          "manualOffsetSemitones": 2,
+          "preserveFormants": true
+        }
+      },
+      {
+        "id": "pitch-follow",
+        "enabled": false,
+        "params": {
+          "manualOffsetSemitones": 2,
+          "preserveFormants": true
+        }
+      },
+      {
+        "id": "pitch-follow",
+        "enabled": false,
+        "params": {
+          "manualOffsetSemitones": 2,
+          "preserveFormants": true
+        }
+      },
+      {
+        "id": "pitch-follow",
+        "enabled": false,
+        "params": {
+          "manualOffsetSemitones": 2,
+          "preserveFormants": true
+        }
+      },
+      {
+        "id": "pitch-follow",
+        "enabled": false,
+        "params": {
+          "manualOffsetSemitones": 2,
+          "preserveFormants": true
+        }
+      },
+      {
+        "id": "pitch-follow",
+        "enabled": false,
+        "params": {
+          "manualOffsetSemitones": 2,
+          "preserveFormants": true
+        }
+      },
+      {
+        "id": "pitch-follow",
+        "enabled": false,
+        "params": {
+          "manualOffsetSemitones": 2,
+          "preserveFormants": true
+        }
+      },
+      {
+        "id": "pitch-follow",
+        "enabled": false,
+        "params": {
+          "manualOffsetSemitones": 2,
+          "preserveFormants": true
+        }
+      },
+      {
+        "id": "pitch-follow",
+        "enabled": false,
+        "params": {
+          "manualOffsetSemitones": 2,
+          "preserveFormants": true
+        }
+      },
+      {
+        "id": "pitch-follow",
+        "enabled": false,
+        "params": {
+          "manualOffsetSemitones": 2,
+          "preserveFormants": true
+        }
+      },
+      {
+        "id": "pitch-follow",
+        "enabled": false,
+        "params": {
+          "manualOffsetSemitones": 2,
+          "preserveFormants": true
+        }
+      },
+      {
+        "id": "pitch-follow",
+        "enabled": false,
+        "params": {
+          "manualOffsetSemitones": 2,
+          "preserveFormants": true
+        }
+      },
+      {
+        "id": "pitch-follow",
+        "enabled": false,
+        "params": {
+          "manualOffsetSemitones": 2,
+          "preserveFormants": true
+        }
+      }
+    ],
+    "valid": false
+  },
+  {
+    "name": "unknown effect field",
+    "effects": [
+      {
+        "id": "pitch-follow",
+        "enabled": false,
+        "params": {
+          "manualOffsetSemitones": 2,
+          "preserveFormants": true
+        },
+        "extra": true
+      }
+    ],
+    "valid": false
+  },
+  {
+    "name": "unknown param",
+    "effects": [
+      {
+        "id": "pitch-follow",
+        "enabled": false,
+        "params": {
+          "manualOffsetSemitones": 2,
+          "preserveFormants": true,
+          "extra": true
+        }
+      }
+    ],
+    "valid": false
+  },
+  {
+    "name": "missing enabled",
+    "effects": [
+      {
+        "id": "pitch-follow",
+        "params": {
+          "manualOffsetSemitones": 2,
+          "preserveFormants": true
+        }
+      }
+    ],
+    "valid": false
+  },
+  {
+    "name": "null params",
+    "effects": [
+      {
+        "id": "pitch-follow",
+        "enabled": false,
+        "params": null
+      }
+    ],
+    "valid": false
+  },
+  {
+    "name": "wrong enabled",
+    "effects": [
+      {
+        "id": "pitch-follow",
+        "enabled": 1,
+        "params": {
+          "manualOffsetSemitones": 2,
+          "preserveFormants": true
+        }
+      }
+    ],
+    "valid": false
+  },
+  {
+    "name": "out of range",
+    "effects": [
+      {
+        "id": "pitch-follow",
+        "enabled": false,
+        "params": {
+          "manualOffsetSemitones": 24.001,
+          "preserveFormants": true
+        }
+      }
+    ],
+    "valid": false
+  },
+  {
+    "name": "string offset",
+    "effects": [
+      {
+        "id": "pitch-follow",
+        "enabled": false,
+        "params": {
+          "manualOffsetSemitones": "2",
+          "preserveFormants": true
+        }
+      }
+    ],
+    "valid": false
+  },
+  {
+    "name": "missing formants",
+    "effects": [
+      {
+        "id": "pitch-follow",
+        "enabled": false,
+        "params": {
+          "manualOffsetSemitones": 0
+        }
+      }
+    ],
+    "valid": false
+  }
+]

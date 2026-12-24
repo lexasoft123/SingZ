@@ -90,7 +90,7 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
   capture!("collision-1280.png");handle.update(cx,|_,_,cx|view.update(cx,|p,cx|{p.notice=None;cx.notify();}))?;
   // A notice that opens while nothing holds focus (a mouse click on a card that fails to open) must not leave the
   // window without focus when it closes: a real Tab then goes nowhere. The player root takes focus back.
-  handle.update(cx,|_,w,cx|{draw(w,cx);w.blur(cx);anyhow::ensure!(w.focused(cx).is_none(),"Fixture could not clear focus");view.update(cx,|p,cx|{p.notice=Some("Focus fixture".into());cx.notify();});draw(w,cx);Ok::<_,anyhow::Error>(())})??;
+  handle.update(cx,|_,w,cx|{draw(w,cx);w.blur(cx);anyhow::ensure!(w.focused(cx).is_none(),"Fixture could not clear focus");view.update(cx,|p,cx|{p.notice=Some(Notice::error("Focus fixture"));cx.notify();});draw(w,cx);Ok::<_,anyhow::Error>(())})??;
   handle.update(cx,|_,w,cx|{view.update(cx,|p,cx|{p.notice=None;cx.notify();});draw(w,cx);Ok::<_,anyhow::Error>(())})??;
   handle.update(cx,|_,w,cx|->anyhow::Result<()>{anyhow::ensure!(w.focused(cx).is_some(),"Focus was lost when the notice closed");key(w,cx,"tab");draw(w,cx);anyhow::ensure!(view.read(cx).header.read(cx).focused_control(w).is_some(),"A real Tab with nothing focused did not reach the first header control");Ok(())})??;
   handle.update(cx,|_,_,cx|view.update(cx,|p,cx|{p.focus_player=true;cx.notify();}))?;

@@ -105,7 +105,7 @@ impl Player {
         self.transport_flight.native_rate_deferred = None;
         self.monitor_flight.monitor_actions.retain(|action| !matches!(action, DeferredAudio::Rate(_, _)));
         let save = std::mem::take(&mut self.transport_flight.native_rate_save_requested);
-        self.notice = Some(format!("{error}{}",if save {" Queued Save did not run."} else {""}));
+        self.notice = Some(Notice::error(format!("{error}{}",if save {" Queued Save did not run."} else {""})));
         cx.notify();
     }
     fn dispatch_rate(&mut self, rate: f32, transpose: i32, cx: &mut Context<Self>) {
@@ -116,7 +116,7 @@ impl Player {
                 Err(error) => {
                     self.transport_flight.native_rate_pending.cancel();
                     let save=std::mem::take(&mut self.transport_flight.native_rate_save_requested);
-                    self.notice = Some(format!("Could not apply playback speed: {error}{}",if save {" Queued Save did not run."} else {""}));
+                    self.notice = Some(Notice::error(format!("Could not apply playback speed: {error}{}",if save {" Queued Save did not run."} else {""})));
                 }
             }
         } else {
@@ -156,14 +156,14 @@ impl Player {
             Err(error) => {
                 self.transport_flight.native_rate_queued = None;
                 let save = std::mem::take(&mut self.transport_flight.native_rate_save_requested);
-                self.notice = Some(format!(
+                self.notice = Some(Notice::error(format!(
                     "Playback speed was not applied: {error}{}",
                     if save {
                         " Queued Save did not run."
                     } else {
                         ""
                     }
-                ));
+                )));
             }
         }
         self.flush_queued_loop(cx);
@@ -195,10 +195,10 @@ impl Player {
 
         self.tracks_audio_failed = true;
         self.settings.update(cx, |settings, cx| settings.set_playback_status(None, cx));
-        self.notice = Some(format!(
+        self.notice = Some(Notice::error(format!(
             "{error}{} Retry the output route in Settings before resuming playback.",
             if queued_save { " Queued Save did not run." } else { "" }
-        ));
+        )));
         cx.notify();
     }
     pub(super) fn defer_rate_navigation(

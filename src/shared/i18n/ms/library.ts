@@ -110,7 +110,7 @@ export const library: Translation<typeof en> = {
   "library.logPanel.thisSession": "Sesi ini",
   "library.logPanel.linesTail": "{shown} daripada {total} baris  Simpan ke fail mempunyai mereka semua",
   "library.logPanel.linesCount": "{n} baris",
-  "library.logPanel.copy": "Copy",
+  "library.logPanel.copy": "Salin",
   "library.logPanel.copied": "Diterjemah ✓",
   "library.logPanel.saveToFile": "Simpan untuk fail...",
   "library.logPanel.loading": "Memuatkan…",

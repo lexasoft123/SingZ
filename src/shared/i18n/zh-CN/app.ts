@@ -101,6 +101,8 @@ export const app: Translation<AppStrings> = {
   'app.training.saveError': '训练档案或历史记录未保存：{error}',
 
   // ── drag & drop ──
+  'app.edit.cut': '剪切',
+  'app.edit.paste': '粘贴',
   'app.drop.release': '松开以加载',
 
   // ── analysis progress labels (HUD) ──

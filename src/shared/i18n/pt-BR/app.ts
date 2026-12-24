@@ -80,6 +80,8 @@ export const app: Translation<AppStrings> = {
   "app.training.unavailableBody": "Seus dados de treino salvos não foram alterados. Tente novamente quando estiver disponível.",
   "app.retry": "Tentar novamente",
   "app.training.saveError": "Histórico de treino ou perfil de treino não foi salvo: {error}",
+  "app.edit.cut": "Recortar",
+  "app.edit.paste": "Colar",
   "app.drop.release": "Solte para carregar",
   "app.analysis.readingMelody": "Detectando melodia",
   "app.analysis.findingBeat": "Detectando pulsos",

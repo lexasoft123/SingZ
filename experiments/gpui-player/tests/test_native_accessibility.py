@@ -313,6 +313,7 @@ EXPECTED_TAB_ORDER = {
         'NamedInteger("training-level", 1)', 'NamedInteger("training-level", 2)', 'training-progress',
         'NamedInteger("training-exercise", 0)', 'NamedInteger("training-exercise", 1)',
         'NamedInteger("training-exercise", 2)', 'NamedInteger("training-exercise", 3)',
+        'NamedInteger("training-exercise", 7)',
         'NamedInteger("training-exercise", 4)', 'NamedInteger("training-exercise", 5)',
         'NamedInteger("training-exercise", 6)',
     ],

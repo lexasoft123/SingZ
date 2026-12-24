@@ -80,6 +80,8 @@ export const app: Translation<AppStrings> = {
   "app.training.unavailableBody": "저장된 훈련 데이터가 변경되지 않았습니다. 저장소가 사용할 때 다시 시도하십시오.",
   "app.retry": "다시 시도",
   "app.training.saveError": "교육 프로필 또는 세션 역사 기록이 저장되지 않았습니다: {error}",
+  "app.edit.cut": "잘라내기",
+  "app.edit.paste": "붙여넣기",
   "app.drop.release": "로딩에 출력",
   "app.analysis.readingMelody": "멜로디를 읽는다",
   "app.analysis.findingBeat": "음색을 찾습니다",

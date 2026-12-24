@@ -8812,6 +8812,59 @@ void serviceMasterPinsOnlyTheAppGainAndPreservesTiming() {
   std::remove(wav.c_str());
 }
 
+void injectedServiceOwnsMasterAndMetersWithoutTouchingSingleton() {
+  auto& process = singz::sharedAudioService();
+  auto processBackend = std::make_unique<ManualOutputBackend>();
+  auto* processFake = processBackend.get();
+  CHECK(process.configureProvider(std::move(processBackend), "injection-singleton", true).ok);
+  CHECK(process.setMasterGain(0.75F));
+  const auto additive = [](void*, const singz::AudioHostRenderBlock& block) noexcept {
+    for (uint32_t ch = 0; ch < block.outputChannels; ++ch)
+      for (uint32_t f = 0; f < block.frames; ++f) block.output[ch][f] += 0.125F;
+    return true;
+  };
+  process.setTrainingRenderer(additive, nullptr);
+  CHECK(process.ensureOutput().ok && processFake->drive(256));
+  const auto singletonMeter = process.outputMeter();
+  const auto singletonReset = process.masterMeterState().resetEpoch.load();
+  const auto path = writeWav("injected-service.wav", 1, std::vector<float>(4096, 0.4F));
+  {
+    auto backend = std::make_unique<ManualOutputBackend>(); auto* fake = backend.get();
+    singz::SharedAudioService isolated(std::move(backend), "injection-local");
+    singz::NativePlaybackSession session(isolated.playbackBackend(nullptr, "injection-local"), isolated);
+    auto request = config(); request.serviceOwnsMasterGain = true; request.masterGain = 0.25F;
+    std::vector<singz::NativePlaybackLaneSource> sources; sources.push_back(lane("song", path));
+    CHECK(session.prepare(request, std::move(sources), 1).ok);
+    CHECK(session.openOutput(1).ok && session.start(1).ok && fake->drive(256));
+    CHECK(near(fake->left[255], pcm16(0.4F) * 0.25F, 1e-6F));
+    CHECK(near(session.outputMeter().peak, isolated.outputMeter().peak, 1e-6F));
+    CHECK(near(session.status().outputPeak, isolated.outputMeter().peak, 1e-6F));
+    CHECK(isolated.masterMeterState().songPeak.load() != nullptr);
+    CHECK(process.masterMeterState().songPeak.load() == nullptr);
+    CHECK(session.setMasterGain(1, 0.5F).ok && fake->drive(256));
+    CHECK(near(fake->left[255], pcm16(0.4F) * 0.5F, 1e-6F));
+    CHECK(session.unload(1).ok);
+    CHECK(near(session.outputMeter().peak, isolated.outputMeter().peak, 1e-6F));
+    CHECK(near(session.status().outputPeak, isolated.outputMeter().peak, 1e-6F));
+  }
+  CHECK(process.masterMeterState().resetEpoch.load() == singletonReset);
+  CHECK(process.outputMeter().callbacks == singletonMeter.callbacks);
+  CHECK(processFake->drive(256));
+  CHECK(near(processFake->left[255], 0.125F * 0.75F, 1e-6F));
+  // The zero-argument constructor still reads the singleton meter after a
+  // service-master preparation. It never opens its platform backend here.
+  {
+    singz::NativePlaybackSession defaults;
+    auto request = config(); request.serviceOwnsMasterGain = true;
+    std::vector<singz::NativePlaybackLaneSource> sources; sources.push_back(lane("song", path));
+    CHECK(defaults.prepare(request, std::move(sources), 1).ok);
+    CHECK(defaults.unload(1).ok);
+    CHECK(near(defaults.outputMeter().peak, process.outputMeter().peak, 1e-6F));
+  }
+  process.clearTrainingRenderer(); process.parkOutput(); CHECK(process.setMasterGain(1));
+  std::remove(path.c_str());
+}
+
 void songVolumeIsAppliedOnceThroughTheSharedService() {
   auto physical = std::make_unique<ManualOutputBackend>();
   auto* fake = physical.get();
@@ -9052,6 +9105,9 @@ int main() {
     std::puts("streaming stage regressions: ok");
     return 0;
   }
+  if (std::getenv("SINGZ_SERVICE_INJECTION_REGRESSION_ONLY")) {
+    injectedServiceOwnsMasterAndMetersWithoutTouchingSingleton(); return 0;
+  }
   playbackIsIndependentOfHostUptime();
   if (std::getenv("SINGZ_SERVICE_MASTER_IDLE_REGRESSION_ONLY")) {
     idleMeterDoesNotCarryClipsIntoTheNextSong(); return 0;
@@ -9108,6 +9164,7 @@ int main() {
     std::puts("native playback streaming tests: ok");
     return 0;
   }
+  injectedServiceOwnsMasterAndMetersWithoutTouchingSingleton();
   serviceMasterMeterReportsDeviceOutput();
   idleMeterDoesNotCarryClipsIntoTheNextSong();
   hotSongIsLimitedAfterTheServiceMaster();

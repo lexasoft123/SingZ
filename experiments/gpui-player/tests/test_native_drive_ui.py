@@ -379,7 +379,7 @@ with tempfile.TemporaryDirectory(prefix='singz-drive-ui-') as temporary:
                     if width == 1280:
                         signing_in = json.loads((out/stage/'signin-focus-recovered-1280.json').read_text())
                         assert signing_in['drive']['signingIn'] is True and signing_in['drive']['signedIn'] is False, signing_in
-                        assert signing_in['screen'] == 2 and signing_in['searchFocused'] is True and signing_in['headerFocused'] is None, signing_in
+                        assert signing_in['screen'] == 2 and signing_in['browseFocused'] is True and signing_in['searchFocused'] is False and signing_in['headerFocused'] is None, signing_in
                         assert signing_in['library']['driveOwnsFocus'] is False and signing_in['library']['validFocus'] is True, signing_in
                         assert signing_in['library']['focusedControl'] is None and signing_in['epoch'] == held['epoch'], signing_in
         final = server.state.snapshot()

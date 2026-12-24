@@ -11,6 +11,9 @@ pub(super) fn capitalize(value: String) -> String {
         first.to_uppercase().collect::<String>() + chars.as_str()
     })
 }
+pub(super) fn hold_seconds(kind: Kind) -> String {
+    (crate::training_lock::target_hold_ms(kind) / 1000.).to_string()
+}
 pub(super) fn key_label(value: &str) -> String {
     if let Some(tonic) = value.strip_suffix(" major") {
         tv("key.major", &[("tonic", tonic.into())])
@@ -130,6 +133,7 @@ pub(super) fn instruction(prompt: &Prompt) -> String {
                 .trim_end_matches(|c: char| c.is_ascii_digit() || c == '-'),
             direction(prompt.direction)
         ),
+        Kind::Melody => t("training.melody.help"),
         Kind::Mixed => String::new(),
     }
 }
@@ -189,7 +193,7 @@ fn identify_answer_reveal_in(prompt: &Prompt, locale: crate::i18n::Locale) -> Op
         },
         Kind::Chord => text("training.identify.answerChordTone",&[("role",word(match prompt.role.unwrap_or(Role::Root){Role::Root=>"training.word.root",Role::Third=>"training.word.third",Role::Fifth=>"training.word.fifth"})),("chord",chord())]),
         Kind::Arpeggio => text("training.identify.answerArpeggio",&[("degree",prompt.chord.as_ref()?.degree.to_string()),("chord",chord())]),
-        Kind::Scale|Kind::Mixed => return None,
+        Kind::Scale|Kind::Melody|Kind::Mixed => return None,
     })
 }
 

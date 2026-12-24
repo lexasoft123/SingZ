@@ -21,6 +21,8 @@ pub enum Answer {
     Arpeggio(u8, Quality),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(serde::Deserialize))]
+#[cfg_attr(test, serde(rename_all = "kebab-case"))]
 pub enum Classification {
     OnTarget,
     Close,
@@ -33,6 +35,8 @@ pub enum Classification {
     OutOfRange,
 }
 #[derive(Clone, Debug, Default)]
+#[cfg_attr(test, derive(serde::Deserialize))]
+#[cfg_attr(test, serde(rename_all = "camelCase"))]
 pub struct Metrics {
     pub median_cents_error: Option<f64>,
     pub stable_hold_ratio: Option<f64>,
@@ -41,7 +45,10 @@ pub struct Metrics {
     pub detected_midi: Option<f64>,
 }
 #[derive(Clone, Debug)]
+#[cfg_attr(test, derive(serde::Deserialize))]
+#[cfg_attr(test, serde(rename_all = "camelCase"))]
 pub struct TargetResult {
+    #[cfg_attr(test, serde(rename = "targetIndex"))]
     pub index: usize,
     pub classification: Classification,
     pub metrics: Metrics,
@@ -225,6 +232,7 @@ fn kind_name(kind: Kind) -> &'static str {
         Kind::Chord => "chord-tone",
         Kind::Arpeggio => "arpeggio",
         Kind::Scale => "scale",
+        Kind::Melody => "melody",
         Kind::Mixed => "mixed",
     }
 }
@@ -242,6 +250,12 @@ fn stable_config(config: &Config) -> String {
   "intervalSizes":intervals,"chordDegrees":degrees,"mixedKinds":kinds.into_iter().map(kind_name).collect::<Vec<_>>(),"scalePresentation":if config.guided_scale{"guided"}else{"phrase"}});
     if let Some(distance) = config.interval_semitones {
         value["intervalSemitones"] = distance.into();
+    }
+    if let Some(length) = config.melody_length {
+        value["melodyLength"] = length.into();
+    }
+    if let Some(level) = config.melody_level {
+        value["melodyLevel"] = json!(level);
     }
     canonical(&value)
 }
@@ -280,9 +294,16 @@ fn hash128(value: &str) -> String {
     format!("{hash:032x}")
 }
 fn session_id(config: &Config) -> String {
+    // Melody was introduced in source version 8. Retain the identity of
+    // already persisted native sessions for the other exercise families.
+    let version = if config.kind == Kind::Melody {
+        8
+    } else {
+        FORMAT_VERSION
+    };
     format!(
         "training-{}",
-        hash128(&format!("{FORMAT_VERSION}:{}", stable_config(config)))
+        hash128(&format!("{version}:{}", stable_config(config)))
     )
 }
 
