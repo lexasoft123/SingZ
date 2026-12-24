@@ -105,14 +105,7 @@ impl Connection {
             return Ok(());
         };
         let mix = lane.mix;
-        // The take is appended after the song lanes. Suppression must also
-        // clear solo so it cannot silence the accompaniment during capture.
-        let command = format!(
-            "lane {} 1 {} {}",
-            self.loaded_lanes.len(),
-            u8::from(mix.muted || suppressed),
-            u8::from(mix.solo && !suppressed)
-        );
+        let command = lane_command(self.loaded_lanes.len(), mix, suppressed);
         let status = self
             .command(&command)
             .map_err(|error| Fault(error.to_string()))?;
@@ -124,5 +117,34 @@ impl Connection {
             return Err(Fault("Native take mix addressed a different lane".into()).into());
         }
         Ok(())
+    }
+}
+
+/// The native lane command for the take, appended after the song lanes. Suppression must also
+/// clear solo so it cannot silence the accompaniment during capture.
+pub(super) fn lane_command(index: usize, mix: TakeMix, suppressed: bool) -> String {
+    format!(
+        "lane {index} {} {} {}",
+        mix.gain(),
+        u8::from(mix.muted || suppressed),
+        u8::from(mix.solo && !suppressed)
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn take_mix_defaults_to_the_native_maximum_and_scales_the_lane_command() {
+        let mix = TakeMix::default();
+        assert!((mix.gain() - 0.891).abs() < 1e-6);
+        assert_eq!(lane_command(2, mix, false), "lane 2 0.891 0 0");
+        let quiet = TakeMix { level: 0, muted: true, solo: true };
+        // Suppressed while recording: muted, and solo cleared so it cannot silence the song.
+        assert_eq!(lane_command(2, quiet, true), "lane 2 0 1 0");
+        assert_eq!(lane_command(1, TakeMix { solo: true, ..mix }, true), "lane 1 0.891 1 0");
+        // The command accepts the native range 0..=4; the fader never exceeds the maximum.
+        assert!(TakeMix { level: 100, ..mix }.gain() <= 1.);
     }
 }

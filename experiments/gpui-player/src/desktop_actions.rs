@@ -45,6 +45,7 @@ impl Player {
     }
 
     pub(super) fn enter_desktop_catalog(&mut self, cx:&mut Context<Self>) {
+        self.cancel_pending_voice_capture();
         self.restart_cycle.observe_component(false);
         self.transport.update(cx,|transport,cx|transport.set_output_mounted(false,self.master_volume,cx));
         if self.project.is_some() {self.native_command("pause".into(),cx);}
@@ -89,6 +90,7 @@ impl Player {
             || self.drive_projects_open
             || self.library_import_open
             || self.stem_export_open
+            || self.voice_settings_open()
             || self.engine_setup.read(cx).is_open()
             || self.whats_new.read(cx).is_open()
             || self.quick_start.read(cx).is_open()
@@ -108,6 +110,7 @@ impl Player {
         if self.screen == Screen::Settings {
             self.screen = self.previous_screen;
         } else {
+            self.cancel_pending_voice_capture();
             self.settings
                 .update(cx, |settings, cx| settings.on_open(cx));
             self.previous_screen = self.screen;

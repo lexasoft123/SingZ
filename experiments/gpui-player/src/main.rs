@@ -76,6 +76,7 @@ mod build_graph;
 mod audio_devices;
 mod audio_buffer;
 mod voice_monitor_ui;
+mod voice_strip_model;
 mod audio_provider_host;
 mod audio_tags;
 mod diagnostics;
@@ -1220,6 +1221,7 @@ impl Player {
                     this.mic_prefs = prefs.clone();
                     this.mic_prefs_valid = true;
                     this.mic_pref_error = None;
+                    this.voice_inputs_changed();
                     this.settings.update(cx, |settings, cx| {
                         settings.set_input_prefs(prefs.clone(), cx)
                     });
@@ -1287,7 +1289,16 @@ impl Player {
                     }
                 }
                 header::HeaderEvent::Settings => this.toggle_desktop_settings(window,cx),
-                header::HeaderEvent::Training => {if this.screen!=Screen::Training{this.songs_catalog=this.screen==Screen::Library;}this.restart_cycle.observe_component(false);this.transport.update(cx,|transport,cx|transport.set_output_mounted(false,this.master_volume,cx));this.training.update(cx,|training,cx|training.on_open(cx));if let Some(backend)=&this.backend {backend.inventory();}this.screen=Screen::Training;if this.project.is_some()||this.playing{this.native_command("pause".into(),cx);}},
+                header::HeaderEvent::Training => {
+                    this.cancel_pending_voice_capture();
+                    if this.screen != Screen::Training { this.songs_catalog = this.screen == Screen::Library; }
+                    this.restart_cycle.observe_component(false);
+                    this.transport.update(cx, |transport, cx| transport.set_output_mounted(false, this.master_volume, cx));
+                    this.training.update(cx, |training, cx| training.on_open(cx));
+                    if let Some(backend) = &this.backend { backend.inventory(); }
+                    this.screen = Screen::Training;
+                    if this.project.is_some() || this.playing { this.native_command("pause".into(), cx); }
+                },
                 header::HeaderEvent::Log => this.open_diagnostics(cx),
                 header::HeaderEvent::Engine => {
                     if this.engine_status.as_ref().is_some_and(|s|!s.ok&&!s.needs_models){this.open_engine_setup(cx);}
@@ -2853,6 +2864,7 @@ impl Player {
             .with(Layer::ProjectDelete, self.project_delete.read(cx).is_open())
             .with(Layer::LyricsEditor, self.lyrics_editor_open)
             .with(Layer::Downloads, self.downloads.read(cx).is_open())
+            .with(Layer::VoiceSettings, self.voice_settings_open())
             .with(Layer::Page, matches!(self.screen, Screen::Settings | Screen::Log | Screen::Models))
             .with(Layer::LoadingScrim, self.loading && !self.source_split_loading())
             .with(Layer::SourceScrim, self.source_job.is_some() && self.source_split.is_none())
@@ -2878,6 +2890,7 @@ impl Player {
             Some(Layer::ProjectDelete) => self.project_delete.read(cx).focus_inside(window, cx),
             Some(Layer::LyricsEditor) => self.lyrics_editor.read(cx).focus_inside(window, cx),
             Some(Layer::Downloads) => self.downloads.read(cx).focus_inside(window, cx),
+            Some(Layer::VoiceSettings) => self.voice_settings_focus_inside(window, cx),
             Some(Layer::QuickStart) => self.quick_start.read(cx).focus_inside(window, cx),
             Some(Layer::Page) => match self.screen {
                 Screen::Settings => self.settings.read(cx).focus_inside(window, cx),
@@ -2911,6 +2924,7 @@ impl Player {
                 Screen::Log => self.log_panel.update(cx, |d, cx| d.request_default_focus(cx)),
                 _ => return false,
             },
+            Layer::VoiceSettings => self.request_voice_settings_focus(cx),
             Layer::LoadingScrim | Layer::SourceScrim | Layer::LanguageMenu | Layer::Notice => return false,
         }
         true
@@ -3015,6 +3029,7 @@ impl Player {
                         self.mic_prefs = prefs.clone();
                         self.mic_prefs_valid = true;
                         self.mic_pref_error = None;
+                        self.voice_inputs_changed();
                         self.settings
                             .update(cx, |settings, cx| settings.set_input_prefs(prefs, cx));
                     }
@@ -3022,14 +3037,7 @@ impl Player {
                         self.mic_prefs_valid = false;
                         self.mic_pref_error = Some(error.clone());
                         self.settings.update(cx, |settings, cx| {
-                            settings.set_microphone(
-                                microphone::View {
-                                    phase: microphone::Phase::Error,
-                                    error: Some(error),
-                                    ..Default::default()
-                                },
-                                cx,
-                            )
+                            settings.input_pref_error(error, cx)
                         });
                     }
                 },
@@ -3037,6 +3045,7 @@ impl Player {
                     // The helper answered its device query: one input to the
                     // updater's first-launch health gate.
                     if result.is_ok() { updater_host::audio_ready(); }
+                    self.voice_inputs_changed();
                     self.settings.update(cx, |settings, cx| settings.set_inventory(result, cx))
                 }
                 integration::Event::KaraokePref(enabled) => {
@@ -3752,6 +3761,7 @@ impl Player {
     fn open_models(&mut self, origin: models::Origin, cx: &mut Context<Self>) {
         if self.engine_setup.read(cx).is_open(){self.close_engine_setup(cx);}
         if self.screen != Screen::Models {
+            self.cancel_pending_voice_capture();
             self.previous_screen = if matches!(self.screen, Screen::Settings | Screen::Log) {
                 self.previous_screen
             } else {
@@ -3927,17 +3937,19 @@ impl Player {
             }
         }
         let mut view = service.snapshot();
-        if let Some(error) = &self.mic_pref_error {
-            view.phase = microphone::Phase::Error;
-            view.error = Some(error.clone());
-        }
+        let phase = if self.mic_pref_error.is_some() { &microphone::Phase::Error } else { &view.phase };
+        let error = self.mic_pref_error.as_deref().or(view.error.as_deref());
         if view.revision != self.mic_view.revision
-            || view.phase != self.mic_view.phase
-            || view.error != self.mic_view.error
+            || phase != &self.mic_view.phase
+            || error != self.mic_view.error.as_deref()
         {
-            self.mic_view = view.clone();
             self.settings
                 .update(cx, |settings, cx| settings.set_microphone(view.clone(), cx));
+            if let Some(error) = &self.mic_pref_error {
+                view.phase = microphone::Phase::Error;
+                view.error = Some(error.clone());
+            }
+            self.mic_view = view.clone();
             let pitch_view = if self.screen == Screen::Player {
                 view
             } else {
@@ -4695,6 +4707,9 @@ impl Player {
             Split(mode) => self.split_source(mode, cx),
             Play => {
                 let playing=self.transport_flight.native_play.payload().map_or(self.playing,|target|*target);
+                if playing && self.cancel_pending_voice_capture() {
+                    cx.notify();
+                }
                 if !playing {
                     if self.region_busy() {self.region.play_requested=!self.region.play_requested;return;}
                     if let Some((start,end))=self.region_target().selection {
@@ -5753,6 +5768,7 @@ impl Render for Player {
                 }
             }
         }
+        self.serve_voice_settings_focus(topmost == Some(overlay_gate::Layer::VoiceSettings), window, cx);
         // Restoring the control that was focused before a modal can land on a handle that is no longer
         // mounted (a card whose open failed), which leaves nothing focused: no shortcut and no Tab reaches
         // the page. Whenever no modal is open and nothing holds focus, the player root does.
@@ -6174,6 +6190,11 @@ impl Render for Player {
                 if this.backend.is_some()&&this.karaoke&&this.lyrics_sidebar.read(cx).input_focused(window,cx){return;}
                 if this.lyrics_editor_open&&this.lyrics_editor.read(cx).text_input_focused(window,cx){return;}
                 if this.drive_projects_open&&this.drive_projects.read(cx).text_input_focused(window,cx){return;}
+                if this.voice_settings_open() {
+                    // Focus can rest on the root for a frame; the dialog still owns every key.
+                    if event.keystroke.key=="escape" { this.close_voice_settings(window,cx); }
+                    cx.stop_propagation();return;
+                }
                 if this.lyrics_editor_open||this.project_picker_open||this.drive_projects_open||this.library_import_open||this.stem_export_open||this.engine_setup.read(cx).is_open()||this.whats_new.read(cx).is_open() {cx.stop_propagation();return;}
                 if this.carry_open {cx.stop_propagation();return;}
                 if this.metronome_open {
@@ -6237,6 +6258,9 @@ impl Render for Player {
                     return;
                 }
                 if this.backend.is_some() && this.screen==Screen::Player && event.keystroke.key=="escape" {
+                    if this.cancel_pending_voice_capture() {
+                        cx.notify();cx.stop_propagation();return;
+                    }
                     this.region.gesture=None;
                     let target=this.region_target();
                     if target.selection.is_some() {
@@ -6367,6 +6391,7 @@ impl Render for Player {
                     })).child(self.lyrics_editor.clone()))
             })
             .when(self.downloads.read(cx).is_open(), |root| root.child(self.downloads.clone()))
+            .when(self.voice_settings_open(), |root| root.child(self.voice_track_dialog(cx)))
             .when(self.screen == Screen::Settings, |root| {
                 root.child(
                     singz_uikit::modal_scrim()

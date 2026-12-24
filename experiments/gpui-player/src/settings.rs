@@ -61,6 +61,8 @@ pub struct SettingsScreen {
     field_labels: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<&'static str, String>>>,
     input_prefs: crate::microphone::Prefs,
     microphone: crate::microphone::View,
+    /// The Voice strip holds the input (armed, recording or monitoring): the level it reads, shared here.
+    voice_shared: Option<f64>,
     input_pref_error: Option<String>,
     native: bool,
     inventory: Option<crate::audio_devices::Inventory>,
@@ -114,8 +116,19 @@ const INPUTS: &[&str] = &[
     "MacBook Pro microphone",
     "Studio interface · 2 ch",
 ];
-/// Player overlays preference errors on a snapshot (or builds an error View
-/// with the default revision 0), so equality is revision plus phase and error.
+/// What the preview says about a failed input: the typed text for the kinds Electron names, the generic
+/// text with the detail for the rest, never a bare backend message.
+fn mic_error_text(raw: &str) -> String {
+    if raw.trim().is_empty() {
+        return crate::i18n::t("settings.micPreview.failed");
+    }
+    match crate::voice_strip_model::mic_error_key(raw) {
+        Some(key) => crate::i18n::t(key),
+        None => format!("{} ({})", crate::i18n::t("settings.micPreview.unknown"), raw.trim()),
+    }
+}
+
+/// A preview can change its phase or error without changing revision.
 fn microphone_unchanged(old: &crate::microphone::View, new: &crate::microphone::View) -> bool {
     old.revision == new.revision && old.phase == new.phase && old.error == new.error
 }
@@ -142,6 +155,7 @@ impl SettingsScreen {
             field_labels: Default::default(),
             input_prefs: Default::default(),
             microphone: Default::default(),
+            voice_shared: None,
             input_pref_error: None,
             native: !crate::integration::fixture_mode(),
             inventory: None,
@@ -407,6 +421,20 @@ impl SettingsScreen {
         cx.notify();
         cx.emit(SettingsEvent::VoiceChanged);
     }
+    /// The monitor is running; the player's meter and chip follow it.
+    pub fn voice_on(&self) -> bool { self.voice.monitor.on() }
+    /// The Voice strip's input picker: the same preference the Audio section saves.
+    pub fn choose_input(&mut self, uid: String, channel: usize, cx: &mut Context<Self>) {
+        if !self.native { return; }
+        self.input_prefs.input = uid;
+        self.input_prefs.channel = channel;
+        self.channel = channel;
+        // The monitor follows the input the singer hears: probe the new route before the Speaker is used.
+        self.sync_route();
+        self.voice_kick(cx);
+        cx.emit(SettingsEvent::InputPrefs(self.input_prefs.clone()));
+        cx.notify();
+    }
     /// The chip's click: stop the monitor if it is running or starting.
     pub fn voice_stop(&mut self, cx: &mut Context<Self>) {
         if self.voice.monitor.on() || self.voice.monitor.starting() { self.voice_toggle(cx); }
@@ -451,9 +479,15 @@ impl SettingsScreen {
             });
         }).detach();
     }
+    /// The Voice strip's input level while it holds the microphone, `None` when it lets go; the
+    /// preview then shows that level instead of fighting the strip for the device.
+    pub fn set_voice_shared(&mut self, level: Option<f64>, cx: &mut Context<Self>) {
+        let rounded = level.map(|db| db.round());
+        if self.voice_shared.map(f64::round) == rounded { return; }
+        self.voice_shared = level;
+        cx.notify();
+    }
     pub fn set_microphone(&mut self, view: crate::microphone::View, cx: &mut Context<Self>) {
-        // Player overlays preference errors on a snapshot without bumping its
-        // revision, so phase and error are part of what counts as a change.
         if microphone_unchanged(&self.microphone, &view) { return; }
         self.microphone = view;
         cx.notify();
@@ -709,7 +743,7 @@ impl SettingsScreen {
                         (
                             d.uid.clone(),
                             if input {
-                                format!("{} · {} ch", d.label, d.inputs)
+                                format!("{} · {} {}", d.label, d.inputs, crate::i18n::t("settings.mic.channelsUnit"))
                             } else {
                                 d.label.clone()
                             },
@@ -1235,24 +1269,34 @@ impl SettingsScreen {
                 crate::microphone::Phase::Error | crate::microphone::Phase::Permission
             );
         let stereo = self.input_channels() > 1;
-        let live = self.native && self.microphone.fresh();
-        let db = if live && self.microphone.rms > 0. {
-            20. * self.microphone.rms.log10()
+        let shared = self.native.then_some(self.voice_shared).flatten();
+        let live = self.native && (self.microphone.fresh() || shared.is_some());
+        let db = if let Some(db) = shared {
+            db.max(-72.)
+        } else if live && self.microphone.rms > 0. {
+            f64::from(20. * self.microphone.rms.log10())
         } else {
             -72.
         };
-        let peak = if live && self.microphone.peak > 0. {
-            20. * self.microphone.peak.log10()
+        let peak = if shared.is_some() {
+            db
+        } else if live && self.microphone.peak > 0. {
+            f64::from(20. * self.microphone.peak.log10())
         } else {
             -72.
         };
-        let level = ((db + 72.) / 72.).clamp(0., 1.);
-        let peak_level = ((peak + 72.) / 72.).clamp(0., 1.);
-        let status = if self.native {
+        let level = (((db + 72.) / 72.).clamp(0., 1.)) as f32;
+        let peak_level = (((peak + 72.) / 72.).clamp(0., 1.)) as f32;
+        let channel = (self.microphone.channel + 1).to_string();
+        let status = if let Some(shared_db) = shared {
+            crate::i18n::tv("settings.mic.sharedWithVoice", &[("dbfs", format!("{}", shared_db.max(-72.).round()))])
+        } else if self.native {
             match self.microphone.phase {
                 crate::microphone::Phase::Live => {
-                    if live {
-                        format!("{db:.1} dBFS")
+                    if live && db <= -72. {
+                        crate::i18n::tv("settings.mic.noSignal", &[("channel", channel.clone())])
+                    } else if live {
+                        crate::i18n::tv("settings.mic.dbfsOnChannel", &[("dbfs", format!("{}", db.round())), ("channel", channel.clone())])
                     } else {
                         crate::i18n::t("settings.mic.waiting")
                     }
@@ -1260,7 +1304,7 @@ impl SettingsScreen {
                 crate::microphone::Phase::Starting | crate::microphone::Phase::Stopping => {
                     crate::i18n::t("settings.mic.startingPreview").into()
                 }
-                crate::microphone::Phase::Permission => crate::i18n::t("settings.mic.permissionRequired"),
+                crate::microphone::Phase::Permission => crate::i18n::t("settings.micPreview.accessBlockedShort"),
                 crate::microphone::Phase::Error => crate::i18n::t("settings.mic.unavailable"),
                 _ => crate::i18n::t("settings.mic.off"),
             }
@@ -1326,13 +1370,17 @@ impl SettingsScreen {
                     .line_height(px(13.))
                     .child(crate::i18n::t("settings.mic.levelLabel"))
                     .child(
-                        Self::mono(status)
+                        Self::mono(status.clone())
                             .line_height(px(12.))
                             .text_color(rgb(if failed { DANGER } else { FAINT })),
                     ),
             )
             .child(
                 div()
+                    .id("settings-mic-meter")
+                    .role(Role::Meter)
+                    .aria_label(crate::i18n::t("settings.mic.channelLevelAriaLabel"))
+                    .aria_value(status.clone())
                     .relative()
                     .mt(px(7.))
                     .h(px(22.))
@@ -1424,29 +1472,40 @@ impl SettingsScreen {
                     ),
             )
             .child(
-                Self::mono(if self.native {
-                    self.microphone.error.clone().unwrap_or_else(|| {
-                        if self.microphone.label.is_empty() {
-                            crate::i18n::t("settings.mic.previewOff")
-                        } else {
-                            format!(
-                                "{} · IN {}/{}{}",
-                                self.microphone.label,
-                                self.microphone.channel + 1,
-                                self.microphone.channels,
-                                if self.microphone.fixture {
-                                    " · test fixture"
-                                } else {
-                                    ""
-                                }
-                            )
-                        }
-                    })
+                Self::mono(if shared.is_some() {
+                    crate::i18n::t("settings.mic.sharedWithVoiceRoute")
+                } else if self.native {
+                    let blocked = self.microphone.phase == crate::microphone::Phase::Permission;
+                    if blocked {
+                        crate::i18n::t("settings.micPreview.accessBlocked")
+                    } else {
+                        self.microphone.error.as_deref().map(mic_error_text).unwrap_or_else(|| {
+                            if self.microphone.label.is_empty() {
+                                crate::i18n::t("settings.mic.previewOff")
+                            } else {
+                                format!(
+                                    "{}{}",
+                                    crate::i18n::tv(
+                                        "settings.mic.listeningThrough",
+                                        &[
+                                            ("device", self.microphone.label.clone()),
+                                            ("channel", (self.microphone.channel + 1).to_string()),
+                                            ("count", self.microphone.channels.to_string()),
+                                        ],
+                                    ),
+                                    if self.microphone.fixture {
+                                        " · test fixture"
+                                    } else {
+                                        ""
+                                    }
+                                )
+                            }
+                        })
+                    }
                 } else if self.review_fixture {
                     crate::i18n::t("settings.mic.previewOpening").into()
                 } else {
-                    "Native microphone capture unavailable: desktop audio service is not connected."
-                        .into()
+                    crate::i18n::t("settings.mic.captureUnavailable")
                 })
                 .mt(px(6.))
                 .min_h(px(16.)),

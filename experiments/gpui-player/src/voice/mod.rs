@@ -39,10 +39,26 @@ pub(crate) enum Request {
 
 pub(crate) const TAKE_LANE: &str = "voice:take";
 
-#[derive(Clone, Copy, Default)]
+/// The take lane's mix: the strip's mute and solo chips and the Level fader as the lane's gain.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct TakeMix {
     pub muted: bool,
     pub solo: bool,
+    /// The Level fader, 0..=100; 100 is the native maximum (Electron's default).
+    pub level: u32,
+}
+
+impl Default for TakeMix {
+    fn default() -> Self {
+        Self { muted: false, solo: false, level: crate::voice_strip_model::LEVEL_DEFAULT }
+    }
+}
+
+impl TakeMix {
+    /// Linear gain of the lane (the native command accepts 0..=4); mute is a separate flag.
+    pub fn gain(&self) -> f32 {
+        crate::voice_strip_model::take_gain(self.level, false)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
