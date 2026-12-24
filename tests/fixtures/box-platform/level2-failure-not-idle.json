@@ -1,0 +1,41 @@
+{
+  "ok": false,
+  "contract": 2,
+  "code": "not-idle",
+  "error": "The app is busy or has not been idle for long enough.",
+  "snapshot": {
+    "available": true,
+    "capabilities": {
+      "wifi": false,
+      "updates": true,
+      "reboot": false,
+      "reset": false
+    },
+    "connectivity": {
+      "interfaces": [],
+      "internet": "unknown"
+    },
+    "network": {
+      "state": "unavailable"
+    },
+    "update": {
+      "currentVersion": "0.26.1",
+      "channel": "stable",
+      "policy": {
+        "install": "auto",
+        "idleMs": 1800000,
+        "pausedIdleMs": 14400000,
+        "countdownMs": 60000
+      },
+      "state": "staged",
+      "version": "0.27.0",
+      "previous": {
+        "version": "0.26.0",
+        "keepsState": true
+      },
+      "deferred": {
+        "reason": "busy"
+      }
+    }
+  }
+}

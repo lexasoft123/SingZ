@@ -47,7 +47,7 @@ import { registerSource, registerTrack } from './source'
 import { attachRendererLogs, log, logEntries, logSessions, readLogSession, saveLog, startSessionLog } from './log'
 import { clearDirty, dirtyDirs, dirtySeq, dirtyState, isDirty, markProjectDirty, onDirty } from './sync-dirty'
 import { syncLog } from './sync-log'
-import { SyncScheduler } from './sync-scheduler'
+import { effectiveSyncPhase, SyncScheduler } from './sync-scheduler'
 import { logHardwareInfo, readGpuOnce } from './hwinfo'
 import { glassVerdict } from './glass'
 import { installUpdate, startUpdater, updateState } from './updater'
@@ -162,6 +162,8 @@ const scheduler = new SyncScheduler({
     }
     if (s.phase === 'blocked') syncLog('error', `waiting for you: ${s.lastError}`)
     sendGdrive('gdrive:state', s)
+    // A sync starting or ending changes whether an automatic install may go ahead.
+    boxBackend?.updates.syncChanged()
   },
   onProgress: (msg, frac) => sendGdrive('gdrive:progress', { msg, frac }),
   debounceMs: process.env.SINGZ_SYNC_DEBOUNCE_MS ? Number(process.env.SINGZ_SYNC_DEBOUNCE_MS) : undefined
@@ -1118,6 +1120,10 @@ app.whenReady().then(async () => {
     routingRequest: process.env.SINGZ_BOX_AUDIO_SOCKET ? boxRoutingRequest : undefined,
     routingReconcile: process.env.SINGZ_BOX_AUDIO_SOCKET ? boxRoutingReconcile : undefined,
     cecStatus: () => boxCec!.snapshot(),
+    // `ready` needs the Box audio host's answer to a snapshot request, and what it holds counts as playback; without a host
+    // neither applies.
+    audioSnapshot: process.env.SINGZ_BOX_AUDIO_SOCKET ? boxRetainedPlaybackSnapshot : undefined,
+    syncPhase: () => effectiveSyncPhase(scheduler),
     audioInputs: () => captureOwner.devices(),
     audioHost: () => captureOwner.hostDevices(),
     audioDiagnostics: process.env.SINGZ_BOX_AUDIO_SOCKET ? boxAudioDiagnostics : undefined,
@@ -1135,7 +1141,8 @@ app.whenReady().then(async () => {
   if (!process.env.SINGZ_NO_SYNC && !process.env.SINGZ_NO_LAUNCH_SYNC) scheduler.start()
   // Back from sleep: whatever backoff is armed was sized for a network that is
   // probably now fine, and waiting 30 minutes to find out is the wrong answer.
-  powerMonitor.on('resume', () => scheduler.notifyWake())
+  powerMonitor.on('resume', () => { scheduler.notifyWake(); boxBackend?.updates.resumed() })
+  powerMonitor.on('suspend', () => boxBackend?.updates.resumed())
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()

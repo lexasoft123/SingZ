@@ -13,12 +13,15 @@ const ipc = vi.hoisted(() => {
     handle: (channel: string, handler: (event: unknown, ...args: unknown[]) => unknown): void => {
       handlers.set(channel, handler)
     },
-    removeHandler: (channel: string): void => { handlers.delete(channel) }
+    removeHandler: (channel: string): void => { handlers.delete(channel) },
+    // Fire-and-forget reports (`ipcMain.on`) are not exercised here; the update agent has its own tests.
+    on: (): void => undefined,
+    removeAllListeners: (): void => undefined
   }
 })
 vi.mock('electron', async (importOriginal) => {
   const actual = await importOriginal<Record<string, unknown>>()
-  return { ...actual, ipcMain: { handle: ipc.handle, removeHandler: ipc.removeHandler } }
+  return { ...actual, ipcMain: { handle: ipc.handle, removeHandler: ipc.removeHandler, on: ipc.on, removeAllListeners: ipc.removeAllListeners } }
 })
 
 import { registerBoxIpc } from '../../src/main/box/ipc'

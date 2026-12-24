@@ -1,0 +1,32 @@
+{
+  "ok": true,
+  "contract": 2,
+  "snapshot": {
+    "available": true,
+    "capabilities": {
+      "wifi": false,
+      "updates": false,
+      "reboot": false,
+      "reset": false
+    },
+    "connectivity": {
+      "interfaces": [],
+      "internet": "unknown"
+    },
+    "network": {
+      "state": "unavailable"
+    },
+    "update": {
+      "currentVersion": "0.26.1",
+      "channel": "stable",
+      "policy": {
+        "install": "auto",
+        "idleMs": 1800000,
+        "pausedIdleMs": 14400000,
+        "countdownMs": 60000
+      },
+      "state": "unavailable"
+    },
+    "reason": "no-keys"
+  }
+}

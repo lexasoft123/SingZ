@@ -5,7 +5,7 @@ import { moveSpatialFocus } from './focus'
 import { t } from './i18n'
 
 /** Restores verified retained playback when offered, with an explicit Stop fallback. */
-export function RetainedPlayback({ onRestore, onStopped }: { onRestore?: RetainedRestore; onStopped?: () => void }): React.JSX.Element | null {
+export function RetainedPlayback({ onRestore, onStopped, onShown }: { onRestore?: RetainedRestore; onStopped?: () => void; onShown?: (shown: boolean) => void }): React.JSX.Element | null {
   const [controller] = useState(() => new RetainedPlaybackController(window.singz))
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot)
   useEffect(() => {
@@ -17,6 +17,12 @@ export function RetainedPlayback({ onRestore, onStopped }: { onRestore?: Retaine
     controller.setRestoreCallback(onRestore)
     void controller.poll()
   }, [controller, onRestore])
+  // The dialog is a modal the install policy must not interrupt (interface F.1: a dialog on screen); tell the screen while it shows.
+  const shown = state.restoring || Boolean(state.generation) || Boolean(state.error)
+  useEffect(() => {
+    onShown?.(shown)
+    return () => onShown?.(false)
+  }, [shown, onShown])
   const scopeRef = useRef<HTMLDivElement>(null)
   useEffect(() => {
     const scope = scopeRef.current

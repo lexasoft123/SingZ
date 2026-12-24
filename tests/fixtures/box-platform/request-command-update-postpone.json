@@ -1,0 +1,9 @@
+{
+  "contract": 2,
+  "type": "command",
+  "command": {
+    "type": "update-postpone",
+    "requestId": "r-2",
+    "version": "0.27.0"
+  }
+}

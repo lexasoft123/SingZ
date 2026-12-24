@@ -5,7 +5,9 @@ export type SetupStage = 'boot' | 'welcome' | 'remote' | 'network' | 'audio' | '
 export type Confirmation =
   | { kind: 'remove-cache'; dir: string; name: string; bytes: number; requireIdle: boolean }
   | { kind: 'phone-revoke'; sessionId: string; name: string }
-  | { kind: 'phone-stop' | 'drive-signout' | 'update-install' | 'rollback' | 'reboot' | 'factory-reset' | 'wifi-switch' }
+  | { kind: 'update-install'; version: string }
+  | { kind: 'rollback'; version: string; keepsState: boolean }
+  | { kind: 'phone-stop' | 'drive-signout' | 'reboot' | 'factory-reset' | 'wifi-switch' }
 export type PendingConfirmation = Confirmation & { pending: boolean }
 export const confirmationSafeChoice = (confirmation: Confirmation): 'keep' | 'cancel' =>
   confirmation.kind === 'remove-cache' ? 'keep' : 'cancel'
@@ -105,23 +107,35 @@ export function wifiStartNeedsConfirmation(snapshot: BoxPlatformSnapshot | null)
   return snapshot?.network.state === 'connected'
 }
 
-export type SystemCommand = 'update-check' | 'update-stage' | 'update-install' | 'rollback' | 'reboot' | 'reset'
+export type SystemCommand = 'update-check' | 'update-stage' | 'update-install' | 'update-postpone' | 'update-retry' |
+  'rollback' | 'rollback-ack' | 'set-install-policy' | 'reboot' | 'reset'
 export type CommandIssue = 'platform-unavailable' | 'capability-unavailable' | 'playback-active' | 'committed' | 'invalid-state' | null
-export function systemCommandIssue(command: SystemCommand, snapshot: BoxPlatformSnapshot | null, playing: boolean): CommandIssue {
+/** Advisory, for enabling controls; the main process re-checks every command against a fresh host snapshot. */
+export function systemCommandIssue(command: SystemCommand, snapshot: BoxPlatformSnapshot | null, playing: boolean, songLoaded: boolean = playing): CommandIssue {
   if (!snapshot?.available) return 'platform-unavailable'
-  if (snapshot.update.state === 'installing' || snapshot.update.state === 'rollback') return 'committed'
+  const { update } = snapshot
+  if (update.state === 'installing' || update.state === 'rollback') return 'committed'
   if (command === 'reboot' || command === 'reset') {
     if (!(command === 'reboot' ? snapshot.capabilities.reboot : snapshot.capabilities.reset)) return 'capability-unavailable'
     return playing ? 'playback-active' : null
   }
-  if (!snapshot.capabilities.updates) return 'capability-unavailable'
-  if (command === 'update-check') return ['checking', 'staging'].includes(snapshot.update.state) ? 'invalid-state' : null
-  if (command === 'update-stage') return snapshot.update.state === 'available' ? null : 'invalid-state'
-  if (command === 'update-install') {
-    if (snapshot.update.state !== 'staged') return 'invalid-state'
-    return playing ? 'playback-active' : null
+  // A level 1 host is read-only; only an explicit level 1 answer says so.
+  if (!snapshot.capabilities.updates || snapshot.contract === 1) return 'capability-unavailable'
+  switch (command) {
+    case 'update-check': return ['unavailable', 'checking', 'staging', 'trial'].includes(update.state) ? 'invalid-state' : null
+    case 'update-stage': return update.state === 'available' && !update.blocked ? null : 'invalid-state'
+    case 'update-install':
+      if (update.state !== 'staged' || update.blocked) return 'invalid-state'
+      // A manual install is recent input: a paused song still holds the Box, only a stopped one lets it go.
+      return songLoaded ? 'playback-active' : null
+    case 'update-postpone': return update.state === 'staged' ? null : 'invalid-state'
+    case 'update-retry': return update.blocked?.reason === 'failed-version' ? null : 'invalid-state'
+    case 'rollback':
+      if (!['idle', 'available', 'staged', 'error'].includes(update.state) || !update.previous) return 'invalid-state'
+      return songLoaded ? 'playback-active' : null
+    case 'rollback-ack': return update.rollback ? null : 'invalid-state'
+    default: return null
   }
-  return playing ? 'playback-active' : null
 }
 export function cacheRemovalIssue(dir: string, active: string | null, playing: boolean, requireIdle = false): 'active-project' | 'playback-active' | 'invalid-project' | null {
   if (!dir) return 'invalid-project'

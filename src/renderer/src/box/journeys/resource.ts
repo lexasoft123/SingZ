@@ -11,6 +11,8 @@ export type ResourceAction<T> =
   | { type: 'started'; generation: number; background?: boolean }
   | { type: 'succeeded'; generation: number; value: T }
   | { type: 'failed'; generation: number; error: string }
+  /** The host's answer was malformed: what the page offered on the old answer is withdrawn (unless `keep`, a committed lock). */
+  | { type: 'retired'; generation: number; error: string; keep: boolean }
 
 export function initialResource<T>(): Resource<T> {
   return { value: null, loading: false, error: null, generation: 0 }
@@ -41,6 +43,9 @@ export function resourceReducer<T>(state: Resource<T>, action: ResourceAction<T>
         error: action.error,
         generation: state.generation
       }
+    case 'retired':
+      if (action.generation !== state.generation) return state
+      return { value: action.keep ? state.value : null, loading: false, error: action.error, generation: state.generation }
   }
 }
 
@@ -75,6 +80,11 @@ export function useJourneyResource<T>() {
     fail(token: number, error: string): void {
       if (mounted.current && token === generation.current) {
         dispatch({ type: 'failed', generation: token, error })
+      }
+    },
+    retire(token: number, error: string, keep = false): void {
+      if (mounted.current && token === generation.current) {
+        dispatch({ type: 'retired', generation: token, error, keep })
       }
     },
     invalidate(): void {

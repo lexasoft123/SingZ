@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { ReadyBeacon } from '../update-client'
 import { Button } from '@singz/ui'
 import type { BoxPlatformSnapshot, BoxState } from '../../../../shared/box-contract'
 import type { DesktopAudioHostInventoryResult } from '../../../../shared/types'
@@ -59,6 +60,7 @@ export function SetupPage({ stage, box, platform, audio, drive, loading, error, 
     </div>
     <ErrorNotice error={error} />
     <LoadingNotice active={loading && !platform && !audio && stage === 'boot'} />
+    <ReadyBeacon surface="setup" />
     <section className="setup-stage" data-setup-stage={stage}>
       <span className="journey-kicker">{tJourney(stageKey)}</span>
       {stage === 'boot' && <>

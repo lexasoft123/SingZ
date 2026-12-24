@@ -1,0 +1,44 @@
+{
+  "ok": true,
+  "contract": 2,
+  "snapshot": {
+    "available": true,
+    "capabilities": {
+      "wifi": false,
+      "updates": true,
+      "reboot": false,
+      "reset": false
+    },
+    "connectivity": {
+      "interfaces": [],
+      "internet": "unknown"
+    },
+    "network": {
+      "state": "unavailable"
+    },
+    "update": {
+      "currentVersion": "0.26.1",
+      "channel": "stable",
+      "policy": {
+        "install": "auto",
+        "idleMs": 1800000,
+        "pausedIdleMs": 14400000,
+        "countdownMs": 60000
+      },
+      "state": "error",
+      "previous": {
+        "version": "0.26.0",
+        "keepsState": true
+      },
+      "lastCheck": {
+        "at": 1766000000000,
+        "result": "error"
+      },
+      "error": {
+        "code": "archive-hash",
+        "at": 1766000000000,
+        "version": "0.27.0"
+      }
+    }
+  }
+}

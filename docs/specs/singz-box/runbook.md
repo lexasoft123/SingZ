@@ -57,6 +57,114 @@ remain in Desktop SingZ. Microphone monitoring uses the external mixer. Real
 Wi-Fi provisioning and signed automatic system updates/rollback require an
 appliance OS service; those actions are disabled when it is unavailable.
 
+## Version updates and Box environment
+
+The app talks to the host updater over a Unix socket and speaks contract level 2
+(`resources/linux/box-levels.json` sets the range; level 1 answers are still
+accepted and are read-only). The host owns staging, the install, the trial and
+rollback. The app shows the version and progress screens (S23-S25), reports
+`ready`, `alive`, `busy` and `idle`, and in policy `auto` asks for the install
+with a 60 s notice when the Box is idle. `reboot` and `reset` stay unavailable.
+
+The decision to install is made in one place, in the main process: the platform
+service reads the host snapshot, and the install gate judges that very reply (and judges
+again in the step that writes the request, with no await in between) against input time,
+the playback of both the screen and the Box audio host (unknown, restoring or retained
+playback is not idle), pairing, Drive sync (`syncing` and `pending` hold an install;
+`retrying` and `blocked` do not), the notice's own token (Later, any other key, losing
+the screen and a suspend all cancel it) and accepted readiness. All ages and deadlines
+use a monotonic clock. A manual install needs the same readiness and no loaded song
+(the click is itself recent input); only the idle time and the `auto` policy are
+waived. `ready` is retried with a growing pause (2 s up to 30 s) until the updater
+accepts it, and pauses while the host answers only at level 1. A Later the updater did
+not confirm keeps that version quiet locally (24 h, kept across a restart) and offers
+Try again on screen. A version that was staged but whose install failed before anything
+stopped (`update.error` with `low-disk`, `snapshot-too-large`, `internal` or
+`load-failed`) is not installed by itself until a newer successful check.
+
+Round 4 additions to the same rules. Before an install request (automatic or manual)
+the app reads the audio host's playback again, and no background read can start
+until the request is written; a read still outstanding, failed or newer than the
+answer in hand counts as busy at the write. Moving between the notice's buttons
+(direction keys, Tab, a press inside it) is input: the notice stays as a prompt
+(Install now and Later), nothing installs by itself, and it closes after one
+countdown length without input. Later is one operation for the countdown and S23:
+the hold (per version, monotonic clock, kept across a restart) is set before the host
+is asked, a refusal never lifts it (only a snapshot showing another staged version
+does), and delivery is retried with visible feedback. A Drive run that is still in
+flight counts as syncing even after the account was disabled. `ready` is
+acknowledged only by a reply that itself speaks level 2; the loop resumes when a
+level 1 host is upgraded. While the host says installing the app polls every second,
+and the heartbeat is retried every second after a refusal or a lost answer. An
+accepted install that comes back staged with a new `update.error` can be installed
+by hand again and by itself after a newer successful check. A malformed host answer
+keeps the install lock on the screen until a newer valid answer.
+
+Two rules hold over all of the above. An automatic install is possible only when the
+postponements are positively known (the file was read, or it does not exist), no change
+to them is still waiting for the disk, no Later for any version is unconfirmed, and every
+live source is known and calm at the moment of the write. Health and choices never wait
+for the disk: `ready`, the trial state, the heartbeat and delivering a Later go ahead
+while the file is slow, hung or unreadable. A failed save or removal is retried. The
+countdown starts only when the screen says the notice is painted. A notice action
+carries the version it was shown for. Shutdown waits up to 4 s for a queued save and a
+Later in flight.
+
+Round 9 replaced several of the mechanisms above with simpler ones.
+- **Health:** `ready` is sent once per app start and retried until accepted; it is never
+  restated. From the moment it is accepted the renderer sends `alive` about every 9 s in
+  every phase (the updater counts a beat only inside a trial and ignores it otherwise),
+  so the app no longer has to discover that a trial began. The app that is itself the
+  version being installed is not locked by the host's `installing` answer.
+- **Point of no return:** an automatic install opens the socket first; when every other
+  step is done the screen is asked whether anything touched it (the updater gives the
+  client 300 ms from accept; the bound is 150 ms), and on a quiet answer the
+  newest snapshot (refusals carry one too), the newest policy, the input counters and
+  every live veto are read, gated and written with no await in between. Input after the
+  answer is late by design.
+- **Storage fails closed:** a postponement file is valid only in the current or the legacy
+  shape with nothing else in it, versions accepted by the host's own validator,
+  non-negative safe-integer dates and unique versions; a temp file left by a cut write is
+  never parsed and also makes the state unknown. Unknown blocks automatic installs and
+  is cleared only by Install now, a successful Try again, a newly staged version or a
+  successful save of a fresh choice; the next successful save removes stale temp files.
+  There is no background re-read.
+
+| Variable | Meaning |
+| --- | --- |
+| `SINGZ_BOX_PLATFORM_SOCKET` | Path of the host updater socket. Unset: no platform, no polling, nothing is sent |
+| `SINGZ_BOX_AUDIO_SOCKET` | Path of the Box audio host socket. `ready` is only sent once this host answered a snapshot request |
+| `SINGZ_BOX_PHONE_PORT` | Fixed TCP port (1024 to 65535) of the phone controller, for a host firewall that allows one port. Unset or empty: an ephemeral port. An invalid value is logged once and ignored. A port that is already taken makes the phone listener unavailable with a reason; there is no silent fallback to another port |
+
+Run the update driver (fake host updater and fake audio socket; no Drive, no
+library) after `npm run build`:
+
+```bash
+node tests/e2e/box-updates.cjs
+```
+
+It uses a scratch profile and `SINGZ_E2E_HIDDEN=1`, writes captures under
+`build/box-updates/` (never committed) and fails when any check cannot reach its
+assertion. On Linux CI-like runs use `xvfb-run -a node tests/e2e/box-updates.cjs`;
+there it also runs one scenario against the real Box audio host (`startHost` from
+`tests/shared/box-host-client.cjs`, or the packaged host when
+`SINGZ_BOX_AUDIO_HOST_EXECUTABLE` is set), and skips that scenario with a printed
+line on macOS. `--only "<part of a name>|<another>"` runs selected scenarios. If a
+hidden window delivers no animation frames (Xvfb) the frame-interval scenario
+shows the window without activating it.
+
+The frame-interval scenario judges a software-rendered run (Xvfb, CI runners) against
+the same run's own baseline: it fails when the polled worst interval is more than one
+frame above the baseline worst, or the polled median is more than 2 ms above the
+baseline median, and it prints all four numbers. Set `SINGZ_E2E_REAL_GPU=1` on a
+real-GPU run (the Box session) to also enforce the absolute budget: no interval above
+two frames of the 60 Hz display (2 x 16.7 ms) plus 2 ms, whatever the run's own median
+was. The scenario also fails unless it saw several increasing progress values on screen
+while it measured. The fake host's golden snapshots are
+`tests/fixtures/box-platform/`; the updater keeps an identical set, so a fixture is
+changed on both sides together. A unit test fails when a file is added there without a
+parse or wire case.
+
 ## Native policy and shutdown
 
 Desktop native/storage preferences are unchanged. Linux Box uses an in-memory
@@ -139,6 +247,7 @@ npm test
 npm run build
 node tests/e2e/box-smoke.cjs
 node tests/e2e/box-cjm-smoke.cjs
+node tests/e2e/box-updates.cjs
 ```
 
 Run app drivers sequentially. They use isolated userData/library/models/pack

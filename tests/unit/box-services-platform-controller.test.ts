@@ -279,8 +279,8 @@ describe('Box platform adapter', () => {
       const service = new BoxPlatformService({ socketPath: agent.path, currentVersion: 'app', now: () => now })
       expect((await service.snapshot()).ok).toBe(true)
       phase = committedPhase
-      for (const type of ['wifi-start', 'wifi-cancel', 'update-check', 'update-stage'] as const) {
-        expect(await service.command({ type })).toMatchObject({ ok: false, code: 'update-committed' })
+      for (const command of [{ type: 'wifi-start' }, { type: 'wifi-cancel' }, { type: 'update-check' }, { type: 'update-stage', version: '1.3.0' }]) {
+        expect(await service.command(command)).toMatchObject({ ok: false, code: 'update-committed' })
       }
       const current = await service.snapshot()
       expect(current.ok).toBe(true)

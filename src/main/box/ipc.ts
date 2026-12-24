@@ -1,13 +1,16 @@
 import { captureTapRequest, type BoxCaptureTapRequest, type BoxCaptureTapResult } from '../../shared/box-audio-diagnostics'
 import { realpath } from 'node:fs/promises'
-import { ipcMain, type IpcMainInvokeEvent, type WebContents } from 'electron'
+import { ipcMain, type IpcMainEvent, type IpcMainInvokeEvent, type WebContents } from 'electron'
 import { BoxControllerHub } from './controller'
 import { BoxPhoneService } from './phone'
 import { BoxPlatformService } from './platform'
+import { BoxIdleTracker } from './idle'
+import { parsePhonePort } from './phone-port'
+import { BoxUpdateAgent, type SyncPhase } from './update-agent'
 import { BoxRoutingService } from './routing'
 import { BoxStateService } from './state'
 import { BoxStorageService } from './storage'
-import type { BoxPreferences, BoxQueueRef, BoxResult, BoxRetainedPlaybackRestore, BoxRetainedPlaybackSnapshot, BoxCecStatus } from '../../shared/box-contract'
+import type { BoxActivityContext, BoxSessionState, BoxUpdateNoticeAction, BoxPreferences, BoxQueueRef, BoxResult, BoxRetainedPlaybackRestore, BoxRetainedPlaybackSnapshot, BoxCecStatus } from '../../shared/box-contract'
 import type { BoxMicrophoneLevels, BoxMicrophoneSelectionEdit, BoxMicrophoneSelectionResult, BoxMicrophoneSnapshot } from '../../shared/box-audio'
 import { retainedPlaybackSnapshot } from '../../shared/box-retained-playback'
 
@@ -28,6 +31,13 @@ type BoxIpcOptions = {
   restoreRetainedPlayback?: (expected: { epoch: string; generation: string }) => Promise<BoxRetainedPlaybackRestore>
   routingRequest?: (json: string) => Promise<string>
   routingReconcile?: () => Promise<unknown>
+  /**
+   * The Box audio host's own snapshot: `ready` waits for an answer, and a song it still holds after an app restart counts
+   * as playback. Absent without an audio host.
+   */
+  audioSnapshot?: () => Promise<BoxRetainedPlaybackSnapshot>
+  /** The Drive sync scheduler's phase; a running or pending sync holds an automatic install back. */
+  syncPhase?: () => SyncPhase
   log?: (message: string) => void
 }
 type Handler = (event: IpcMainInvokeEvent, args: unknown[]) => unknown | Promise<unknown>
@@ -50,17 +60,63 @@ const retainedCacheRemovalGuard = async (
   }
 }
 
+const NOTICE_ACTIONS: readonly string[] = ['later', 'install-now', 'dismiss', 'seen', 'rollback-shown', 'retry-later']
+
+/** The only shape the main process accepts from the screen's activity report. */
+export function activityContext(value: unknown): BoxActivityContext | null {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return null
+  const raw = value as Record<string, unknown>
+  const keys = Object.keys(raw)
+  if (keys.length !== 3 || !['session', 'screen', 'background'].every(key => keys.includes(key))) return null
+  const session = raw.session
+  if (typeof session !== 'string' || !['none', 'paused', 'playing', 'starting'].includes(session) ||
+    typeof raw.screen !== 'boolean' || typeof raw.background !== 'boolean') return null
+  return { session: session as BoxActivityContext['session'], screen: raw.screen, background: raw.background }
+}
+
 export function registerBoxIpc(options: BoxIpcOptions) {
   if (process.env.SINGZ_SURFACE !== 'box') return null
+  const idle = new BoxIdleTracker()
   const controller = new BoxControllerHub()
   const state = new BoxStateService(options.userDataDir, options.log)
   const storage = new BoxStorageService(options.userDataDir, controller, options.retainedPlaybackSnapshot
     ? (dir) => retainedCacheRemovalGuard(dir, options.retainedPlaybackSnapshot!)
     : undefined)
-  const platform = new BoxPlatformService({ socketPath: options.socketPath, currentVersion: options.appVersion })
+  // The agent exists after the service; the service asks it for the strictest view of playback (screen and audio host).
+  let effectiveSession: () => BoxSessionState | 'unknown' = () => idle.session()
+  const platform = new BoxPlatformService({
+    socketPath: options.socketPath, currentVersion: options.appVersion,
+    session: () => effectiveSession(), idleMs: () => idle.idleMs()
+  })
   const routing = new BoxRoutingService(options.routingRequest, options.routingReconcile)
-  const phone = new BoxPhoneService({ controller })
+  const phone = new BoxPhoneService({ controller, port: parsePhonePort(process.env.SINGZ_BOX_PHONE_PORT, message => options.log?.(message)) })
   let attached: WebContents | null = null
+  let quietId = 0
+  let quietWaiter: { id: number; resolve(quiet: boolean): void } | null = null
+  /**
+   * Activity reports are numbered by the page that sends them: an older one never overrides a newer one. The number counts
+   * only within its page, so a last message from a page being reloaded cannot silence the page that replaces it.
+   */
+  let activitySeq = 0
+  let activityPage: unknown
+  /** Pages that a newer one has taken over from: nothing they send counts again (kept short, oldest first). */
+  const retiredPages: unknown[] = []
+  const updates = new BoxUpdateAgent({
+    platform, idle, appVersion: options.appVersion, userDataDir: options.userDataDir,
+    audioSnapshot: options.audioSnapshot, syncPhase: options.syncPhase,
+    // A list that is not a list is not an empty one.
+    pairingPending: () => { const pending: unknown = phone.state().pending; return !Array.isArray(pending) || pending.length > 0 },
+    localBusy: () => storage.removing(), log: options.log,
+    push: (state) => { if (attached && !attached.isDestroyed()) attached.send('box:update-agent-state', state) },
+    confirmQuiet: (notice) => new Promise<boolean>((resolve) => {
+      // No screen, no answer: the agent's own bound turns silence into "not confirmed".
+      if (!attached || attached.isDestroyed()) return
+      const id = ++quietId
+      quietWaiter = { id, resolve }
+      attached.send('box:update-quiet-check', id, notice)
+    })
+  })
+  effectiveSession = () => updates.effectiveSession()
   let disposed = false
   const normalizeUrl = (raw: string): string | null => {
     try {
@@ -79,10 +135,14 @@ export function registerBoxIpc(options: BoxIpcOptions) {
     ++meterVersion; meterSubscription = ''; stopMeter?.(); stopMeter = undefined
     meterAck?.resolve(); meterAck = undefined
   }
-  const clearSender = (): void => { clearMeter(); controller.setCommandSender(null) }
+  const clearSender = (): void => { clearMeter(); controller.setCommandSender(null); quietWaiter = null; updates.rendererGone() }
   const enableSender = (sender: WebContents): void => {
     controller.setCommandSender((envelope) => {
-      if (attached === sender && !sender.isDestroyed()) sender.send('box:controller-command', envelope)
+      if (attached === sender && !sender.isDestroyed()) {
+        // A phone command is a person using the Box: it resets idle time like a remote key.
+        updates.input()
+        sender.send('box:controller-command', envelope)
+      }
     })
   }
   const attachRenderer = (sender: WebContents): void => {
@@ -167,8 +227,17 @@ export function registerBoxIpc(options: BoxIpcOptions) {
     'box:state-get': () => state.getState(),
     'box:preferences-set': (_event, [value]) => state.setPreferences(value as Partial<BoxPreferences>),
     'box:queue-save': (_event, [value]) => state.saveQueue(value as BoxQueueRef[]),
-    'box:platform-snapshot': () => platform.snapshot(),
-    'box:platform-command': (_event, [value]) => platform.command(value),
+    'box:platform-snapshot': (_event, [value]) => updates.snapshot(Boolean((value as { background?: unknown } | null | undefined)?.background === true)),
+    'box:platform-command': (_event, [value]) => updates.command(value),
+    'box:update-ready': (_event, [surface]) => surface === 'catalog' || surface === 'setup'
+      ? updates.ready(surface) : failure('Invalid first screen.', 'invalid-input'),
+    'box:update-alive': () => updates.alive(),
+    'box:update-state': () => ({ ok: true, value: updates.state() }),
+    // Only a primitive string, compared exactly: an array, an object with a toString or a wrong-case name is no action at all.
+    // The version, when given, is the one the pressed notice showed.
+    'box:update-notice-action': (_event, [action, version]) => typeof action === 'string' && NOTICE_ACTIONS.includes(action) &&
+      (version === undefined || (typeof version === 'string' && version !== '' && version.length <= 128))
+      ? updates.noticeAction(action as BoxUpdateNoticeAction, version) : failure('Invalid notice action.', 'invalid-input'),
     'box:storage-snapshot': () => storage.snapshot(),
     'box:cache-remove': (_event, [value]) => storage.removeCachedProject(value as string),
     'box:capture-tap': (_event, [request]) => options.captureTap
@@ -209,6 +278,37 @@ export function registerBoxIpc(options: BoxIpcOptions) {
       value: typeof id === 'string' ? controller.isCommandActive(id) : false
     })
   }
+  const sends: Record<string, (event: IpcMainEvent, args: unknown[]) => void> = {
+    'box:report-input': (_event, [source]) => updates.input(source === 'notice'),
+    'box:report-activity': (_event, [value, seq, page]) => {
+      if (typeof seq === 'number' && Number.isSafeInteger(seq)) {
+        if (retiredPages.includes(page)) return
+        if (page === activityPage && seq <= activitySeq) return
+        // A replacement has started to report: the page it replaced is over, whatever it still has on its way.
+        if (page !== activityPage && activityPage !== undefined) retiredPages.push(activityPage)
+        if (retiredPages.length > 16) retiredPages.shift()
+        activityPage = page
+        activitySeq = seq
+      }
+      const context = activityContext(value)
+      // A malformed report is no report: whatever calm one came before no longer describes the screen.
+      if (context) updates.context(context)
+      else updates.invalidContext()
+    },
+    'box:update-watch': (_event, [value]) => updates.watch(value === true),
+    'box:update-notice-shown': (_event, [id]) => { if (typeof id === 'number') updates.noticeShown(id) },
+    'box:update-quiet-answer': (_event, [id, quiet]) => {
+      if (!quietWaiter || quietWaiter.id !== id || typeof quiet !== 'boolean') return
+      quietWaiter.resolve(quiet)
+      quietWaiter = null
+    }
+  }
+  for (const [channel, handler] of Object.entries(sends)) {
+    ipcMain.on(channel, (event, ...args) => {
+      if (disposed || !trust(event as unknown as IpcMainInvokeEvent)) return
+      try { handler(event, args) } catch { /* a malformed report changes nothing */ }
+    })
+  }
   for (const [channel, handler] of Object.entries(routes)) {
     ipcMain.handle(channel, async (event, ...args) => {
       if (disposed || !trust(event)) return failure('Box IPC is unavailable for this renderer.', 'unauthorized')
@@ -219,8 +319,11 @@ export function registerBoxIpc(options: BoxIpcOptions) {
       }
     })
   }
+  updates.start()
   return {
     controller,
+    updates,
+    idle,
     state,
     storage,
     platform,
@@ -230,8 +333,11 @@ export function registerBoxIpc(options: BoxIpcOptions) {
       if (disposed) return
       disposed = true
       for (const channel of Object.keys(routes)) ipcMain.removeHandler(channel)
+      for (const channel of Object.keys(sends)) ipcMain.removeAllListeners(channel)
+      // Side by side: a phone server that will not close must not keep a choice from reaching the disk or the host.
+      const drained = updates.dispose()
       clearSender()
-      await phone.stop()
+      await Promise.allSettled([drained, phone.stop()])
       controller.dispose()
     }
   }

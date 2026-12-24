@@ -83,8 +83,10 @@ describe('Box phone queue move with hidden duplicate refs', () => {
     expect(moveQueueRefInView(entries, refs, a, -1)).toBe(refs)
   })
   it('routes the phone queue-move command through the projection helper', () => {
-    const text = source('src/renderer/src/box/App.tsx')
-    expect(text).toContain('moveQueueRefInView(latestPhone.current.entries, refs, ref, command.delta)')
+    // Round 6 moved the phone handler out of App.tsx into phone-actions.ts (so a test can drive it); the same call, same arguments.
+    const text = source('src/renderer/src/box/phone-actions.ts')
+    expect(text).toContain('moveQueueRefInView(deps.entries(), refs, ref, command.delta)')
+    expect(source('src/renderer/src/box/App.tsx')).toContain('entries: () => latestPhone.current.entries')
   })
 })
 

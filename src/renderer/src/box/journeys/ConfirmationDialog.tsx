@@ -10,6 +10,7 @@ function copy(confirmation: PendingConfirmation): {
   name?: string
   size?: string
   cloudNote?: false
+  note?: JourneyKey
 } {
   switch (confirmation.kind) {
     case 'remove-cache': return {
@@ -27,10 +28,12 @@ function copy(confirmation: PendingConfirmation): {
       title: 'journey.dialog.signoutTitle', body: 'journey.dialog.signoutBody', action: 'journey.dialog.confirmSignout'
     }
     case 'update-install': return {
-      title: 'journey.dialog.installTitle', body: 'journey.dialog.installBody', action: 'journey.dialog.confirmInstall'
+      title: 'journey.dialog.installTitle', body: 'journey.dialog.installBody', action: 'journey.dialog.confirmInstall',
+      name: confirmation.version, cloudNote: false
     }
     case 'rollback': return {
-      title: 'journey.dialog.rollbackTitle', body: 'journey.dialog.rollbackBody', action: 'journey.dialog.confirmRollback'
+      title: 'journey.dialog.rollbackTitle', body: 'journey.dialog.rollbackBody', action: 'journey.dialog.confirmRollback',
+      name: confirmation.version, cloudNote: false, ...(confirmation.keepsState ? {} : { note: 'journey.dialog.rollbackLoses' as JourneyKey })
     }
     case 'reboot': return {
       title: 'journey.dialog.rebootTitle', body: 'journey.dialog.rebootBody', action: 'journey.dialog.confirmReboot'
@@ -60,6 +63,7 @@ export function ConfirmationDialog({ confirmation, onCancel, onConfirm }: {
     >
       <h2 id="journey-dialog-title">{tJourney(text.title, { name: text.name ?? '' })}</h2>
       <p>{tJourney(text.body, { size: text.size ?? '' })}</p>
+      {text.note && <p className="journey-note">{tJourney(text.note)}</p>}
       {text.cloudNote !== false && <p className="journey-note">{tJourney('journey.cloudSafe')}</p>}
       <div className="journey-actions">
         <Button

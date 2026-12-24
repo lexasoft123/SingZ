@@ -30,7 +30,40 @@ export type BoxState = {
   queue: BoxQueueRef[]
 }
 
+export type BoxUpdateState =
+  | 'unavailable' | 'idle' | 'checking' | 'available' | 'staging' | 'staged' | 'installing' | 'trial' | 'rollback' | 'error'
+export type BoxUpdateStep = 'download' | 'verify' | 'load' | 'stop' | 'switch' | 'start' | 'health' | 'restore'
+export type BoxUpdateInstallPolicy = 'auto' | 'confirm'
+export type BoxUpdateRollback = {
+  failedVersion: string
+  restoredVersion: string
+  reason: string
+  at: number
+  automatic: boolean
+  stateRestored: boolean
+  acknowledged: boolean
+}
+/** The `update` block of a contract level 2 snapshot; level 1 answers carry only state, currentVersion and the optional legacy fields. */
+export type BoxUpdateInfo = {
+  state: BoxUpdateState
+  currentVersion: string
+  version?: string
+  channel?: 'stable' | 'test'
+  policy?: { install: BoxUpdateInstallPolicy; idleMs: number; pausedIdleMs: number; countdownMs: number }
+  previous?: { version: string; keepsState: boolean }
+  progress?: { step: BoxUpdateStep; doneBytes?: number; totalBytes?: number }
+  deferred?: { reason: 'postponed' | 'confirm' | 'busy' | 'window'; until?: number }
+  blocked?: { version: string; reason: 'failed-version' | 'host-level' | 'contract-level' }
+  lastCheck?: { at: number; result: 'update' | 'none' | 'error' }
+  /** Level 2: the updater's staging error code. A level 1 failure arrives as code `unknown`; its text is never kept. */
+  error?: { code: string; at?: number; version?: string }
+  trial?: { version: string; readyBy: number; stableBy?: number; ready: boolean }
+  rollback?: BoxUpdateRollback
+}
+
 export type BoxPlatformSnapshot = {
+  /** Contract level the answer was parsed at; absent on the app's own unavailable snapshot. */
+  contract?: number
   available: boolean
   capabilities: { wifi: boolean; updates: boolean; reboot: boolean; reset: boolean }
   connectivity: {
@@ -43,18 +76,58 @@ export type BoxPlatformSnapshot = {
     error?: string
     handoff?: { url: string; code: string; expiresAt: number }
   }
-  update: {
-    state: 'unavailable' | 'idle' | 'checking' | 'available' | 'staging' | 'staged' | 'installing' | 'rollback' | 'error'
-    currentVersion: string
-    version?: string
-    error?: string
-  }
+  update: BoxUpdateInfo
   reason?: string
 }
 
+export type BoxPlatformCommandType =
+  | 'wifi-start' | 'wifi-cancel' | 'update-check' | 'update-stage' | 'update-install' | 'update-postpone'
+  | 'update-retry' | 'rollback' | 'rollback-ack' | 'set-install-policy' | 'reboot' | 'reset'
+/** What the renderer may ask for. The main process adds `source`, `idleMs` and the wire `requestId`. */
 export type BoxPlatformCommand = {
-  type: 'wifi-start' | 'wifi-cancel' | 'update-check' | 'update-stage' | 'update-install' | 'rollback' | 'reboot' | 'reset'
+  type: BoxPlatformCommandType
   requestId?: string
+  /** update-stage, update-install, update-postpone, update-retry and rollback: the version the screen shows. */
+  version?: string
+  /** rollback-ack */
+  failedVersion?: string
+  /** set-install-policy */
+  policy?: BoxUpdateInstallPolicy
+}
+
+/** What the renderer tells the main process about the screen; the main process owns input time and the idle decision. */
+export type BoxSessionState = 'none' | 'paused' | 'playing' | 'starting'
+export type BoxActivityContext = {
+  session: BoxSessionState
+  /** A dialog, first setup, a Wi-Fi flow or the account flow is open. */
+  screen: boolean
+  /** A Drive download, sync or cache removal is running. */
+  background: boolean
+}
+export type BoxUpdateNotice =
+  /**
+   * `engaged`: the person moved between the buttons, so this is now a prompt, not a countdown: nothing installs by itself,
+   * Install now and Later stay, and it closes on its own after one countdown length without input.
+   */
+  | { kind: 'countdown'; id: number; version: string; endsAt: number; countdownMs: number; engaged?: boolean }
+  | { kind: 'updated'; version: string }
+export type BoxUpdateNoticeAction = 'later' | 'install-now' | 'dismiss' | 'seen' | 'rollback-shown' | 'retry-later'
+export type BoxUpdateAgentState = {
+  /** Counts up with every change: the screen ignores an answer older than what it already shows. */
+  seq: number
+  /** The updater accepted this app's `ready`: the renderer sends `alive` about every 9 s (`ALIVE_INTERVAL_MS`, nominally 10 s), in every phase (outside a trial the updater ignores it). */
+  trial: boolean
+  notice: BoxUpdateNotice | null
+  /** An unacknowledged rollback the TV has not shown yet: S25 opens at the next input. */
+  rollbackAttention: BoxUpdateRollback | null
+  /** The host is installing or rolling back: nothing on the TV may start another action (global interaction guard). */
+  committed: 'installing' | 'rollback' | null
+  /** The last host answer was malformed: no update action is offered until a valid answer returns. */
+  viewRetired: boolean
+  /** The host did not confirm a Later; the version stays inhibited locally and the screen offers a retry. */
+  postponeError: { version: string } | null
+  /** Whether main would accept a manual Install now (readiness, protected playback), with the reason when it would not. */
+  manualInstall: { ok: true } | { ok: false; code: string }
 }
 
 export type BoxStorageSnapshot = {
@@ -152,8 +225,26 @@ export type BoxAPI = {
   getState(): Promise<BoxResult<BoxState>>
   setPreferences(preferences: Partial<BoxPreferences>): Promise<BoxResult<BoxState>>
   saveQueue(queue: BoxQueueRef[]): Promise<BoxResult<BoxState>>
-  platformSnapshot(): Promise<BoxResult<BoxPlatformSnapshot>>
+  /** `background` reads may be served from the main process's last answer (at most one socket request per second, one per 30 s when no update screen is visible). */
+  platformSnapshot(options?: { background?: boolean }): Promise<BoxResult<BoxPlatformSnapshot>>
   platformCommand(command: BoxPlatformCommand): Promise<BoxResult<BoxPlatformSnapshot>>
+  /** Update client (main process): input, screen state, first-screen and heartbeat reports, notice actions. */
+  /** `notice`: the key or press only moved inside the install notice; main keeps the notice but turns off its automatic install. */
+  reportInput(source?: 'notice'): void
+  reportActivity(context: BoxActivityContext): void
+  reportReady(surface: 'catalog' | 'setup'): Promise<BoxResult<{ accepted: boolean }>>
+  reportAlive(): Promise<BoxResult<null>>
+  /** The System/update page is visible: poll once per second instead of every 30 s. */
+  updateWatch(active: boolean): void
+  updateAgentState(): Promise<BoxResult<BoxUpdateAgentState>>
+  /** `version`: the one the pressed notice showed; main ignores a choice about a version it no longer holds. */
+  updateNoticeAction(action: BoxUpdateNoticeAction, version?: string): Promise<BoxResult<null>>
+  /** The countdown notice is painted: the countdown starts now. */
+  noticeShown(id: number): void
+  /** Main asks, at the end of a countdown, whether anything touched the screen since the notice appeared. */
+  onQuietCheck(callback: (request: number, notice: number) => void): () => void
+  answerQuietCheck(request: number, quiet: boolean): void
+  onUpdateAgentState(callback: (state: BoxUpdateAgentState) => void): () => void
   storageSnapshot(): Promise<BoxResult<BoxStorageSnapshot>>
   removeCachedProject(dir: string): Promise<BoxResult<null>>
   diagnostics(): Promise<BoxResult<BoxDiagnostics>>

@@ -59,7 +59,7 @@ OS service or a physical hardware route.
 | S18–S19 / A04 | Real interface/link snapshots, fresh Wi-Fi capability checks, unavailable/offline/Ethernet states and retry; Internet is never inferred from a link | Wi-Fi provisioning, phone credential handoff and recovery network require the OS service |
 | S21 / A11, A18 | Real cache/storage/free-space state; Keep-first confirmation; active-cache protection; completed eviction refreshes the library | Storage and interrupted-download failure injection on supported devices |
 | S22 / A19 | Scoped diagnostics and audio/setup recovery; opt-in persistent Linux Box read-only reattach to the same host epoch/generation restores the actual project, synchronized lyrics and current native controls, with explicit Refresh/Stop fallback; approved audio/routing summary fields only, no raw object/log/secret serialization | Retained-recovery E2E qualification, device-loss recovery and hardware qualification |
-| S23–S25 / A20–A21 | Platform versions/capabilities, update/reboot/rollback commands, command-time guards and committed-operation locks; unavailable firmware version is labeled Application version | Signed images, staging, boot health and A/B rollback require the OS service |
+| S23–S25 / A20–A21a | Contract level 2 with the host updater (level 1 answers still accepted), version/update summary, progress, recovery and install policy in EN/RU/ZH; command-time capability, state and playback guards; `ready`, `alive`, `busy` and `idle` reports; idle policy and the 60 s install notice; committed-operation locks; `reboot` and `reset` stay unavailable; unavailable updater version is labeled Application version | Signed versions, staging, the trial and rollback run in the host updater; real Box qualification (M3). A21b boot rollback is deferred |
 | S26 / A22 | Real Drive sign-out, phone-session revocation and scoped cache removal; safe confirmation; capability-gated factory reset | Factory reset remains unavailable without a qualified OS service |
 | Navigation / NAV-01/04/05 | Parent-only input, stable focus markers, confirmation isolation, Back/return context and valid focus restoration | Physical CEC/HID behavior and couch readability |
 | Localization / A03 | Shared locale lookup, EN/RU/zh-CN dictionaries, key/placeholder parity; Box preferences remain separate | Long translations and Russian/CJK viewing-distance checks |
@@ -88,6 +88,24 @@ the production component and CSS in a headless browser.
   separate default profiles, keyboard navigation and persisted preferences.
 - `tests/e2e/box-cec-input-smoke.cjs`: synthetic CEC keyboard mapping and repeats
   in an Electron window; no physical adapter is used.
+- `tests/e2e/box-updates.cjs`: a fake host updater on the platform socket (golden
+  snapshots for every update state, scripted transitions, every request
+  recorded) and a fake audio socket. Covers `ready` (once, after the first screen
+  and an audio answer; nothing when the renderer is held before first paint),
+  `alive` in every phase once `ready` was accepted, `busy`/`idle` around a song session, the F.1 idle
+  rows, the 60 s notice (Later, any key, auto install), S23-S25 including
+  rollback recovery, the updater's real shapes (a blocked version found by a check,
+  `unavailable` with a root reason in EN/RU/ZH, `rollback` without a version, and a
+  post-rollback staged version that is never installed by itself with policy auto),
+  remote-only reachability, the review's cases (a song the audio host still plays
+  after a restart, a key racing the final host read, a Drive sync starting during the
+  countdown, a refused first `ready`, a refused Later, a malformed host answer, the
+  input lock while the host installs, direction keys inside the notice, Later on S23
+  with a refusing updater, an early accepted ready with a late trial, and a refused
+  heartbeat), a ZH 4K capture and
+  `requestAnimationFrame` frame intervals while the snapshot is polled. Also
+  checks the phone URL port with `SINGZ_BOX_PHONE_PORT`. On Linux one scenario
+  runs against the real Box audio host instead of the fake one.
 - `tests/e2e/box-audio-host-smoke.cjs`: independent headless native host/socket
   controls, reconnect identity and shutdown. Alone it does not cover renderer
   close/restore.

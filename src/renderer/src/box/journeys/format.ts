@@ -35,7 +35,6 @@ export function networkStateKey(state: BoxPlatformSnapshot['network']['state']):
 }
 
 export function updateStateKey(state: BoxPlatformSnapshot['update']['state']): JourneyKey {
-  if (state === 'unavailable' || state === 'error') return 'journey.unavailable'
   return `journey.system.${state}` as JourneyKey
 }
 
@@ -44,7 +43,6 @@ export function networkStateLabel(state: BoxPlatformSnapshot['network']['state']
 }
 
 export function updateStateLabel(state: BoxPlatformSnapshot['update']['state']): string {
-  if (state === 'error') return tJourney('journey.network.error')
   return tJourney(updateStateKey(state))
 }
 

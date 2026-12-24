@@ -1,0 +1,23 @@
+{
+  "ok": true,
+  "snapshot": {
+    "available": true,
+    "capabilities": {
+      "wifi": false,
+      "updates": false,
+      "reboot": false,
+      "reset": false
+    },
+    "connectivity": {
+      "interfaces": [],
+      "internet": "unknown"
+    },
+    "network": {
+      "state": "unavailable"
+    },
+    "update": {
+      "state": "idle",
+      "currentVersion": "0.26.1"
+    }
+  }
+}

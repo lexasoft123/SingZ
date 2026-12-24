@@ -32,6 +32,7 @@ const record = (value: unknown): value is Record<string, unknown> =>
 export class BoxStorageService {
   readonly cacheRoot: string
   private removalsInFlight = 0
+  private removalRequests = 0
 
   constructor(
     readonly userDataDir: string,
@@ -68,7 +69,21 @@ export class BoxStorageService {
     }
   }
 
+  /** A removal is being checked or done. */
+  removing(): boolean {
+    return this.removalRequests > 0 || this.removalsInFlight > 0
+  }
+
   async removeCachedProject(rawDir: string): Promise<BoxResult<null>> {
+    this.removalRequests++
+    try {
+      return await this.removeProject(rawDir)
+    } finally {
+      this.removalRequests--
+    }
+  }
+
+  private async removeProject(rawDir: string): Promise<BoxResult<null>> {
     if (
       typeof rawDir !== 'string' || !isAbsolute(rawDir) || rawDir.includes('\0') ||
       rawDir.split(/[\\/]/).some((part) => part === '..')

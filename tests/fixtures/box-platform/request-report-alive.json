@@ -1,0 +1,10 @@
+{
+  "contract": 2,
+  "type": "report",
+  "report": {
+    "event": "alive",
+    "instance": "5b0f6a4e-4d7e-4c5e-9d0b-3a4b1d2c0e11",
+    "version": "0.27.0",
+    "seq": 1
+  }
+}

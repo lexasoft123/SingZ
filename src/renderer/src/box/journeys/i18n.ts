@@ -1,7 +1,8 @@
 import { lookup, register } from '../../../../shared/i18n/core'
 import type { Vars } from '../../../../shared/i18n/rules'
+import { updateEn, updateRu, updateZh } from './update-i18n'
 
-const en = {
+const baseEn = {
   'journey.phones.count_one': '{n} phone', 'journey.phones.count_other': '{n} phones', 'journey.phones.none': 'None paired', 'journey.storage.none': 'Nothing saved',
   'journey.settings': 'Settings',
   'journey.subtitle': 'Set up, recover and look after this Box',
@@ -164,24 +165,24 @@ const en = {
   'journey.diagnostics.noResume': 'Refreshing reads diagnostics only. It does not restart a service, replay remote input or resume playback.',
   'journey.system.title': 'System & updates',
   'journey.system.subtitle': 'Keep your Box up to date and recover safely',
-  'journey.system.current': 'Current system version', 'journey.system.applicationVersion': 'Application version',
-  'journey.system.target': 'Update version',
+  'journey.system.current': 'Current version', 'journey.system.applicationVersion': 'Application version',
+  'journey.system.target': 'New version',
   'journey.system.status': 'Update state',
-  'journey.system.idle': 'Idle',
-  'journey.system.checking': 'Checking for updates',
-  'journey.system.available': 'Update available',
-  'journey.system.staging': 'Staging update',
-  'journey.system.staged': 'Update staged',
-  'journey.system.installing': 'Installing update',
-  'journey.system.rollback': 'Restoring previous system',
-  'journey.system.check': 'Check for updates',
-  'journey.system.stage': 'Stage update',
+  'journey.system.idle': 'Up to date',
+  'journey.system.checking': 'Checking for a new version',
+  'journey.system.available': 'New version available',
+  'journey.system.staging': 'Preparing the new version',
+  'journey.system.staged': 'New version ready',
+  'journey.system.installing': 'Installing the new version',
+  'journey.system.rollback': 'Restoring previous version',
+  'journey.system.check': 'Check for a new version',
+  'journey.system.stage': 'Prepare the new version',
   'journey.system.install': 'Install and restart',
-  'journey.system.rollbackAction': 'Roll back system',
+  'journey.system.rollbackAction': 'Go back to previous version',
   'journey.system.reboot': 'Restart Box',
-  'journey.system.unsupported': 'System updates and recovery are unavailable on this device.',
-  'journey.system.playbackGuard': 'Stop playback before installing, restoring or restarting.',
-  'journey.system.committed': 'The system is being changed. Wait until the operation finishes.',
+  'journey.system.unsupported': 'Version updates and recovery are unavailable on this device.',
+  'journey.system.playbackGuard': 'Stop playback before installing a version or going back.',
+  'journey.system.committed': 'The version is being changed. Wait until it finishes.',
   'journey.system.globalGuard': 'Playback and navigation stay locked until this finishes.',
   'journey.privacy.title': 'Ownership & privacy',
   'journey.privacy.subtitle': 'Choose the smallest change; account, phones and cache are independent',
@@ -202,10 +203,10 @@ const en = {
   'journey.dialog.stopBody': 'Disconnect all phones and stop new pairing. Drive and downloaded songs stay unchanged.',
   'journey.dialog.signoutTitle': 'Sign out of Google Drive?',
   'journey.dialog.signoutBody': 'Remove Drive authorization on this Box only. Downloaded songs and paired phones remain.',
-  'journey.dialog.installTitle': 'Install the staged update and restart?',
-  'journey.dialog.installBody': 'Stop playback first. Installation may restart the Box; controls stay locked until it finishes.',
-  'journey.dialog.rollbackTitle': 'Roll back the system?',
-  'journey.dialog.rollbackBody': 'Restore the previous system when recovery is available. Stop playback first; the Box may restart.',
+  'journey.dialog.installTitle': 'Install version {name} and restart?',
+  'journey.dialog.installBody': 'Stop playback first. The Box restarts and the screen goes dark for about a minute; controls stay locked until it finishes.',
+  'journey.dialog.rollbackTitle': 'Go back to version {name}?',
+  'journey.dialog.rollbackBody': 'The Box returns to the previous version and restarts. Stop playback first.',
   'journey.dialog.rebootTitle': 'Restart this Box?',
   'journey.dialog.rebootBody': 'Restart this Box after stopping playback.',
   'journey.dialog.resetTitle': 'Factory reset this Box?',
@@ -217,14 +218,15 @@ const en = {
   'journey.dialog.confirmStop': 'Disconnect phones',
   'journey.dialog.confirmSignout': 'Sign out',
   'journey.dialog.confirmInstall': 'Install and restart',
-  'journey.dialog.confirmRollback': 'Roll back',
+  'journey.dialog.confirmRollback': 'Go back',
   'journey.dialog.confirmReboot': 'Restart',
   'journey.dialog.confirmReset': 'Reset Box',
   'journey.dialog.confirmWifi': 'Set up new Wi-Fi'
 } as const
+const en = { ...baseEn, ...updateEn } as const
 
 type RussianPlural = `journey.${'audio.outputs' | 'audio.inputs' | 'phones.count'}_${'few' | 'many'}`
-const ru: Record<keyof typeof en | RussianPlural, string> = {
+const ruBase: Record<keyof typeof baseEn | RussianPlural, string> = {
   'journey.phones.count_one': '{n} телефон', 'journey.phones.count_few': '{n} телефона', 'journey.phones.count_many': '{n} телефонов', 'journey.phones.count_other': '{n} телефона', 'journey.phones.none': 'Нет подключённых', 'journey.storage.none': 'Ничего не сохранено',
   'journey.settings': 'Настройки', 'journey.subtitle': 'Настройка, восстановление и обслуживание Box',
   'journey.back': 'Назад', 'journey.backSettings': 'Назад к настройкам', 'journey.move': 'Переход', 'journey.select': 'Выбрать', 'journey.key.ok': 'OK', 'journey.key.back': 'Назад',
@@ -288,23 +290,24 @@ const ru: Record<keyof typeof en | RussianPlural, string> = {
   'journey.diagnostics.audio': 'Диагностика звука', 'journey.diagnostics.noAudio': 'Сведения о звуке не предоставлены.', 'journey.diagnostics.redacted': 'Сведения о звуке скрыты: их структура не входит в разрешённую.', 'journey.diagnostics.safeAudio': 'Только разрешённые поля звука и маршрутов; журналы, секреты и произвольные объекты не показываются.',
   'journey.diagnostics.ready': 'Звук готов: {value}', 'journey.diagnostics.playing': 'Воспроизведение: {value}', 'journey.diagnostics.yes': 'Да', 'journey.diagnostics.no': 'Нет', 'journey.diagnostics.openAudio': 'Открыть «Звук и микрофоны»',
   'journey.diagnostics.noResume': 'Обновление только читает диагностику. Оно не перезапускает службу, не повторяет команды пульта и не возобновляет песню.',
-  'journey.system.title': 'Система и обновления', 'journey.system.subtitle': 'Обновляйте Box и восстанавливайте его при необходимости', 'journey.system.current': 'Текущая версия системы', 'journey.system.applicationVersion': 'Версия приложения', 'journey.system.target': 'Версия обновления', 'journey.system.status': 'Состояние обновления',
-  'journey.system.idle': 'Ожидание', 'journey.system.checking': 'Проверка обновлений', 'journey.system.available': 'Доступно обновление', 'journey.system.staging': 'Подготовка обновления', 'journey.system.staged': 'Обновление подготовлено', 'journey.system.installing': 'Установка обновления', 'journey.system.rollback': 'Восстановление прежней системы',
-  'journey.system.check': 'Проверить обновления', 'journey.system.stage': 'Подготовить обновление', 'journey.system.install': 'Установить и перезапустить', 'journey.system.rollbackAction': 'Откатить систему', 'journey.system.reboot': 'Перезапустить Box',
-  'journey.system.unsupported': 'Обновления и восстановление системы недоступны на этом устройстве.', 'journey.system.playbackGuard': 'Остановите воспроизведение перед установкой, восстановлением или перезапуском.',
-  'journey.system.committed': 'Система изменяется. Дождитесь завершения операции.', 'journey.system.globalGuard': 'Воспроизведение и навигация заблокированы до завершения.',
+  'journey.system.title': 'Система и обновления', 'journey.system.subtitle': 'Обновляйте Box и восстанавливайте его при необходимости', 'journey.system.current': 'Текущая версия', 'journey.system.applicationVersion': 'Версия приложения', 'journey.system.target': 'Версия обновления', 'journey.system.status': 'Состояние обновления',
+  'journey.system.idle': 'Обновлений нет', 'journey.system.checking': 'Поиск новой версии', 'journey.system.available': 'Доступна новая версия', 'journey.system.staging': 'Подготовка новой версии', 'journey.system.staged': 'Новая версия готова', 'journey.system.installing': 'Установка новой версии', 'journey.system.rollback': 'Возврат к прежней версии',
+  'journey.system.check': 'Проверить новую версию', 'journey.system.stage': 'Подготовить новую версию', 'journey.system.install': 'Установить и перезапустить', 'journey.system.rollbackAction': 'Вернуться к прежней версии', 'journey.system.reboot': 'Перезапустить Box',
+  'journey.system.unsupported': 'Обновление версий и возврат к прежней недоступны на этом устройстве.', 'journey.system.playbackGuard': 'Остановите воспроизведение перед установкой версии или возвратом.',
+  'journey.system.committed': 'Версия меняется. Дождитесь завершения.', 'journey.system.globalGuard': 'Воспроизведение и навигация заблокированы до завершения.',
   'journey.privacy.title': 'Владение и конфиденциальность', 'journey.privacy.subtitle': 'Выберите минимальное действие: аккаунт, телефоны и кэш независимы', 'journey.privacy.signout': 'Выйти из Google Drive', 'journey.privacy.signoutHelp': 'Сохранить загруженные песни и телефоны',
   'journey.privacy.stopPhones': 'Отключить телефоны и остановить подключение', 'journey.privacy.stopPhonesHelp': 'Отключите все телефоны, сохранив аккаунт Drive и песни', 'journey.privacy.cache': 'Удалить песню из кэша', 'journey.privacy.cacheHelp': 'Выберите загруженную песню для удаления; текущая песня защищена',
   'journey.privacy.reset': 'Сброс до заводских настроек', 'journey.privacy.resetHelp': 'Возможности сброса зависят от устройства', 'journey.privacy.connect': 'Подключить Google Drive',
   'journey.dialog.removeTitle': 'Удалить «{name}» с этого Box?', 'journey.dialog.removeBody': 'Освободит {size} на этом Box: загруженная копия будет удалена. Облачная песня и другие устройства не изменятся.', 'journey.dialog.revokeTitle': 'Отозвать доступ «{name}»?', 'journey.dialog.revokeBody': 'Этот телефон потеряет управление Box. Аккаунт Google Drive останется подключённым.',
   'journey.dialog.stopTitle': 'Отключить телефоны-пульты?', 'journey.dialog.stopBody': 'Отключите все телефоны и остановите новые подключения. Drive и загруженные песни не изменятся.', 'journey.dialog.signoutTitle': 'Выйти из Google Drive?', 'journey.dialog.signoutBody': 'Авторизация Drive удаляется только на этом Box. Загруженные песни и телефоны сохранятся.',
-  'journey.dialog.installTitle': 'Установить обновление и перезапустить?', 'journey.dialog.installBody': 'Сначала остановите воспроизведение. Установка может перезапустить Box; управление заблокировано до завершения.', 'journey.dialog.rollbackTitle': 'Откатить систему?', 'journey.dialog.rollbackBody': 'Восстановите предыдущую систему, если восстановление доступно. Сначала остановите воспроизведение; Box может перезапуститься.',
+  'journey.dialog.installTitle': 'Установить версию {name} и перезапустить?', 'journey.dialog.installBody': 'Сначала остановите воспроизведение. Box перезапустится, экран погаснет примерно на минуту; управление заблокировано до завершения.', 'journey.dialog.rollbackTitle': 'Вернуться к версии {name}?', 'journey.dialog.rollbackBody': 'Box вернётся к прежней версии и перезапустится. Сначала остановите воспроизведение.',
   'journey.dialog.rebootTitle': 'Перезапустить Box?', 'journey.dialog.rebootBody': 'Перезапустите Box после остановки воспроизведения.', 'journey.dialog.resetTitle': 'Сбросить Box до заводских настроек?', 'journey.dialog.resetBody': 'Будут стёрты настройки этого Box и все загруженные песни. Установленное ПО не изменится, облачные песни не удаляются.',
   'journey.dialog.wifiTitle': 'Сменить Wi-Fi?', 'journey.dialog.wifiBody': 'Этот Box сейчас подключён. Текущее подключение сохранится, пока новый Wi-Fi не заработает; затем загрузкам и телефонам может понадобиться переподключение. Загруженные песни продолжат играть.',
-  'journey.dialog.confirmRemove': 'Удалить локальную копию', 'journey.dialog.confirmRevoke': 'Отозвать доступ телефона', 'journey.dialog.confirmStop': 'Отключить телефоны', 'journey.dialog.confirmSignout': 'Выйти', 'journey.dialog.confirmInstall': 'Установить и перезапустить', 'journey.dialog.confirmRollback': 'Откатить', 'journey.dialog.confirmReboot': 'Перезапустить', 'journey.dialog.confirmReset': 'Сбросить Box', 'journey.dialog.confirmWifi': 'Настроить новый Wi-Fi'
+  'journey.dialog.confirmRemove': 'Удалить локальную копию', 'journey.dialog.confirmRevoke': 'Отозвать доступ телефона', 'journey.dialog.confirmStop': 'Отключить телефоны', 'journey.dialog.confirmSignout': 'Выйти', 'journey.dialog.confirmInstall': 'Установить и перезапустить', 'journey.dialog.confirmRollback': 'Вернуться', 'journey.dialog.confirmReboot': 'Перезапустить', 'journey.dialog.confirmReset': 'Сбросить Box', 'journey.dialog.confirmWifi': 'Настроить новый Wi-Fi'
 }
+const ru: Record<keyof typeof en | RussianPlural, string> = { ...ruBase, ...updateRu }
 
-const zh: Record<keyof typeof en, string> = {
+const zhBase: Record<keyof typeof baseEn, string> = {
   'journey.phones.count_one': '{n}部手机', 'journey.phones.count_other': '{n}部手机', 'journey.phones.none': '没有已配对手机', 'journey.storage.none': '尚未保存',
   'journey.settings': '设置', 'journey.subtitle': '设置、恢复并管理此 Box', 'journey.back': '返回', 'journey.backSettings': '返回设置', 'journey.move': '移动', 'journey.select': '选择', 'journey.key.ok': '确定', 'journey.key.back': '返回',
   'journey.refresh': '刷新', 'journey.retry': '重试', 'journey.cancel': '取消', 'journey.keep': '保留', 'journey.continue': '继续', 'journey.continueOffline': '离线继续', 'journey.done': '完成',
@@ -342,18 +345,19 @@ const zh: Record<keyof typeof en, string> = {
   'journey.diagnostics.audio': '音频诊断',
   'journey.diagnostics.noAudio': '未报告音频诊断详情。', 'journey.diagnostics.redacted': '音频详情未显示，因为其结构未经批准。', 'journey.diagnostics.safeAudio': '仅显示批准的音频和路由字段，不显示日志、机密或任意对象。', 'journey.diagnostics.ready': '音频就绪：{value}', 'journey.diagnostics.playing': '正在播放：{value}',
   'journey.diagnostics.yes': '是', 'journey.diagnostics.no': '否', 'journey.diagnostics.openAudio': '打开“音频和麦克风”', 'journey.diagnostics.noResume': '刷新仅读取诊断，不重启服务、不重放遥控输入，也不恢复播放。',
-  'journey.system.title': '系统和更新', 'journey.system.subtitle': '更新 Box，并安全恢复系统', 'journey.system.current': '当前系统版本', 'journey.system.applicationVersion': '应用版本', 'journey.system.target': '更新版本', 'journey.system.status': '更新状态',
-  'journey.system.idle': '空闲', 'journey.system.checking': '正在检查更新', 'journey.system.available': '有可用更新', 'journey.system.staging': '正在暂存更新', 'journey.system.staged': '更新已暂存', 'journey.system.installing': '正在安装更新', 'journey.system.rollback': '正在恢复先前系统',
-  'journey.system.check': '检查更新', 'journey.system.stage': '暂存更新', 'journey.system.install': '安装并重启', 'journey.system.rollbackAction': '回滚系统', 'journey.system.reboot': '重启 Box', 'journey.system.unsupported': '此设备暂不支持系统更新和恢复。',
-  'journey.system.playbackGuard': '安装、恢复或重启前请停止播放。', 'journey.system.committed': '系统正在更改，请等待操作完成。', 'journey.system.globalGuard': '完成前播放和导航将保持锁定。',
+  'journey.system.title': '系统和更新', 'journey.system.subtitle': '更新 Box，并安全返回上一版本', 'journey.system.current': '当前版本', 'journey.system.applicationVersion': '应用版本', 'journey.system.target': '新版本', 'journey.system.status': '更新状态',
+  'journey.system.idle': '已是最新', 'journey.system.checking': '正在查找新版本', 'journey.system.available': '有可用的新版本', 'journey.system.staging': '正在准备新版本', 'journey.system.staged': '新版本已就绪', 'journey.system.installing': '正在安装新版本', 'journey.system.rollback': '正在恢复上一版本',
+  'journey.system.check': '检查新版本', 'journey.system.stage': '准备新版本', 'journey.system.install': '安装并重启', 'journey.system.rollbackAction': '返回上一版本', 'journey.system.reboot': '重启 Box', 'journey.system.unsupported': '此设备暂不支持版本更新和返回上一版本。',
+  'journey.system.playbackGuard': '安装版本或返回上一版本前请停止播放。', 'journey.system.committed': '正在更换版本，请等待完成。', 'journey.system.globalGuard': '完成前播放和导航将保持锁定。',
   'journey.privacy.title': '所有权和隐私', 'journey.privacy.subtitle': '选择最小改动；账户、手机和缓存相互独立', 'journey.privacy.signout': '退出 Google Drive', 'journey.privacy.signoutHelp': '保留已下载歌曲和已配对手机', 'journey.privacy.stopPhones': '撤销手机并停止配对', 'journey.privacy.stopPhonesHelp': '断开所有手机，保留 Drive 账户和歌曲',
   'journey.privacy.cache': '移除缓存歌曲', 'journey.privacy.cacheHelp': '选择要移除的已下载歌曲，当前歌曲会受到保护', 'journey.privacy.reset': '恢复出厂设置', 'journey.privacy.resetHelp': '重置选项取决于此设备', 'journey.privacy.connect': '连接 Google Drive',
   'journey.dialog.removeTitle': '从此 Box 移除“{name}”？', 'journey.dialog.removeBody': '移除已下载副本，将在此 Box 上释放 {size}。云端歌曲和其他设备不变。', 'journey.dialog.revokeTitle': '撤销“{name}”？', 'journey.dialog.revokeBody': '此手机将无法控制 Box，Google Drive 会保持登录。', 'journey.dialog.stopTitle': '断开手机控制器？', 'journey.dialog.stopBody': '断开所有手机并停止新配对，Drive 和已下载歌曲不变。',
-  'journey.dialog.signoutTitle': '退出 Google Drive？', 'journey.dialog.signoutBody': '仅移除此 Box 上的 Drive 授权，已下载歌曲和已配对手机保留。', 'journey.dialog.installTitle': '安装已暂存的更新并重启？', 'journey.dialog.installBody': '请先停止播放。安装可能重启 Box，完成前控制将保持锁定。',
-  'journey.dialog.rollbackTitle': '回滚系统？', 'journey.dialog.rollbackBody': '恢复可用时可还原到先前系统。请先停止播放，Box 可能会重启。', 'journey.dialog.rebootTitle': '重启此 Box？', 'journey.dialog.rebootBody': '停止播放后重启此 Box。', 'journey.dialog.resetTitle': '将此 Box 恢复出厂设置？', 'journey.dialog.resetBody': '将清除此 Box 的偏好设置和所有已下载歌曲。已安装的软件保持不变，云端歌曲不会被删除。',
+  'journey.dialog.signoutTitle': '退出 Google Drive？', 'journey.dialog.signoutBody': '仅移除此 Box 上的 Drive 授权，已下载歌曲和已配对手机保留。', 'journey.dialog.installTitle': '安装版本 {name} 并重启？', 'journey.dialog.installBody': '请先停止播放。Box 将重启，屏幕会变黑约一分钟，完成前控制保持锁定。',
+  'journey.dialog.rollbackTitle': '返回版本 {name}？', 'journey.dialog.rollbackBody': 'Box 将返回上一版本并重启。请先停止播放。', 'journey.dialog.rebootTitle': '重启此 Box？', 'journey.dialog.rebootBody': '停止播放后重启此 Box。', 'journey.dialog.resetTitle': '将此 Box 恢复出厂设置？', 'journey.dialog.resetBody': '将清除此 Box 的偏好设置和所有已下载歌曲。已安装的软件保持不变，云端歌曲不会被删除。',
   'journey.dialog.wifiTitle': '切换 Wi-Fi？', 'journey.dialog.wifiBody': '此 Box 当前已连接。新 Wi-Fi 可用前会保留当前连接，之后下载和手机可能需要重新连接。已下载歌曲会继续播放。',
-  'journey.dialog.confirmRemove': '移除本地副本', 'journey.dialog.confirmRevoke': '撤销手机', 'journey.dialog.confirmStop': '断开手机', 'journey.dialog.confirmSignout': '退出', 'journey.dialog.confirmInstall': '安装并重启', 'journey.dialog.confirmRollback': '回滚', 'journey.dialog.confirmReboot': '重启', 'journey.dialog.confirmReset': '重置 Box', 'journey.dialog.confirmWifi': '设置新 Wi-Fi'
+  'journey.dialog.confirmRemove': '移除本地副本', 'journey.dialog.confirmRevoke': '撤销手机', 'journey.dialog.confirmStop': '断开手机', 'journey.dialog.confirmSignout': '退出', 'journey.dialog.confirmInstall': '安装并重启', 'journey.dialog.confirmRollback': '返回', 'journey.dialog.confirmReboot': '重启', 'journey.dialog.confirmReset': '重置 Box', 'journey.dialog.confirmWifi': '设置新 Wi-Fi'
 }
+const zh: Record<keyof typeof en, string> = { ...zhBase, ...updateZh }
 
 register('en', en)
 register('ru', ru)

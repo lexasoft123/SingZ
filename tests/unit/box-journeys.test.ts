@@ -108,7 +108,7 @@ describe('JourneyHub destructive command policy', () => {
   })
 
   it('rechecks playback for install, rollback, reboot and reset', () => {
-    const staged = platform({ update: { state: 'staged', currentVersion: '1.2.3', version: '1.3.0' } })
+    const staged = platform({ update: { state: 'staged', currentVersion: '1.2.3', version: '1.3.0', previous: { version: '1.2.0', keepsState: true } } })
     for (const command of ['update-install', 'rollback', 'reboot', 'reset'] as const) {
       expect(systemCommandIssue(command, staged, true)).toBe('playback-active')
       expect(systemCommandIssue(command, staged, false)).toBeNull()
@@ -128,7 +128,7 @@ describe('JourneyHub destructive command policy', () => {
 
   it('makes Keep/Cancel the safe initial choice', () => {
     expect(confirmationSafeChoice(removeConfirmation)).toBe('keep')
-    expect(confirmationSafeChoice({ kind: 'update-install' })).toBe('cancel')
+    expect(confirmationSafeChoice({ kind: 'update-install', version: '1.3.0' })).toBe('cancel')
     expect(confirmationSafeChoice({ kind: 'factory-reset' })).toBe('cancel')
   })
 
@@ -246,7 +246,7 @@ describe('JourneyHub review regressions', () => {
   })
 
   it('clears a settled confirmation during installation without unlocking the committed operation', () => {
-    let state = journeyReducer(atPage('system'), { type: 'confirm', confirmation: { kind: 'update-install' } })
+    let state = journeyReducer(atPage('system'), { type: 'confirm', confirmation: { kind: 'update-install', version: '1.3.0' } })
     state = journeyReducer(state, { type: 'confirm-start' })
     state = journeyReducer(state, { type: 'platform', snapshot: platform({ update: { state: 'installing', currentVersion: '1.2.3' } }) })
     state = journeyReducer(state, { type: 'confirm-finish' })
@@ -343,8 +343,8 @@ describe('JourneyHub review regressions', () => {
     }))
     const unavailable = render(platform({ available: false }))
     expect(unavailable).toContain('Application version')
-    expect(unavailable).not.toContain('Current system version')
-    expect(render(platform())).toContain('Current system version')
+    expect(unavailable).not.toContain('Current version')
+    expect(render(platform())).toContain('Current version')
   })
 })
 
@@ -405,7 +405,7 @@ describe('JourneyHub committed network operations', () => {
     }
     const receive = vi.fn()
     for (const command of ['wifi-start', 'wifi-cancel', 'update-check', 'update-stage', 'update-install', 'rollback', 'reboot', 'reset'] as const) {
-      expect(await requestPlatformCommand(api, command, () => false, receive)).toMatchObject({ ok: false, code: 'committed' })
+      expect(await requestPlatformCommand(api, { type: command }, () => false, receive)).toMatchObject({ ok: false, code: 'committed' })
     }
     expect(api.platformCommand).not.toHaveBeenCalled()
     expect(receive).toHaveBeenLastCalledWith(fresh)
@@ -417,9 +417,9 @@ describe('JourneyHub committed network operations', () => {
       platformSnapshot: vi.fn(async () => ({ ok: true as const, value: snapshot })),
       platformCommand: vi.fn(async () => ({ ok: true as const, value: snapshot }))
     }
-    expect((await requestPlatformCommand(api, 'wifi-start', () => false, vi.fn())).ok).toBe(true)
+    expect((await requestPlatformCommand(api, { type: 'wifi-start' }, () => false, vi.fn())).ok).toBe(true)
     snapshot = platform({ update: { state: 'installing', currentVersion: '1.2.3' } })
-    expect((await requestPlatformCommand(api, 'wifi-start', () => false, vi.fn())).ok).toBe(false)
+    expect((await requestPlatformCommand(api, { type: 'wifi-start' }, () => false, vi.fn())).ok).toBe(false)
     expect(api.platformCommand).toHaveBeenCalledTimes(1)
   })
 
