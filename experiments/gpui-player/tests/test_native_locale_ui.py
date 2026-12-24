@@ -22,7 +22,12 @@ parser = argparse.ArgumentParser()
 parser.add_argument('app', type=Path)
 parser.add_argument('out', type=Path)
 parser.add_argument('--voice-takes-helper', type=Path, help='Run the 15-locale Voice takes fit leg with a fake host.')
+parser.add_argument('--record-tour', action='store_true', help='Run the 15-locale Record tour fit leg with a fake host.')
 args = parser.parse_args()
+if args.record_tour:
+    subprocess.run([sys.executable, str(Path(__file__).with_name('test_native_quick_start.py')),
+                    str(args.app), str(args.out), '--record-locales'], check=True, timeout=120)
+    raise SystemExit(0)
 if args.voice_takes_helper:
     subprocess.run([sys.executable, str(Path(__file__).with_name('test_native_voice_takes_ui.py')),
                     str(args.app), str(args.voice_takes_helper), str(args.out), '--locales-only'],
@@ -177,12 +182,18 @@ with tempfile.TemporaryDirectory(prefix='singz-locale-ui-') as temporary:
         (card/'project.json').write_text(json.dumps({'version': 2, 'settings': {'nativeEmptyTracks': True, 'custom': []}}))
     (project/'foreign.txt').write_text('Locale selection must never rewrite project files.')
     initial = inventory(project)
+    assert set(initial) == {'project.json', 'foreign.txt', 'stems/vocals.wav', 'stems/bass.wav'}
+    assert len(list(project.parent.iterdir())) == 7
+    for stem in ('vocals', 'bass'):
+        with wave.open(str(project/'stems'/f'{stem}.wav'), 'rb') as fixture:
+            assert fixture.getframerate() == 16000 and fixture.getnframes() == 120 * 16000
     preferences = root/'prefs'
     preferences.mkdir()
+    (root/'home').mkdir()
     (preferences/'language.json').write_text(json.dumps({'version': 1, 'language': 'en', 'foreign': {'preserve': 23}}))
     environment = {key: value for key, value in os.environ.items()
         if not key.startswith('SINGZ_GPUI_') and key not in ('SINGZ_LANG', 'SINGZ_PACK_DIR', 'SINGZ_MODELS_DIR', 'SINGZ_DEMUCS')}
-    environment.update(SINGZ_MUTE='1', SINGZ_NO_SYNC='1', SINGZ_NO_SYSTEM_ENGINES='1',
+    environment.update(HOME=str(root/'home'), SINGZ_MUTE='1', SINGZ_NO_SYNC='1', SINGZ_NO_SYSTEM_ENGINES='1',
         SINGZ_GPUI_BACKGROUND='1', SINGZ_GPUI_TEST_NO_CAPTURE='1',
         SINGZ_GPUI_CONFIG_DIR=str(preferences), SINGZ_GPUI_PROJECTS_ROOT=str(root/'library'),
         SINGZ_GPUI_TEST_PROJECT=str(project), SINGZ_PACK_DIR=str(root/'missing-pack'), SINGZ_MODELS_DIR=str(root/'missing-models'),

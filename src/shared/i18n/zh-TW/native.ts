@@ -75,6 +75,8 @@ export const native: Translation<typeof en> = {
   "quickStart.step.lyrics.body": "同步歌詞會隨歌曲播放而醒目顯示。選擇某一行即可跳到那裡。在桌面版，你可以尋找、編輯並對齊歌曲的歌詞。",
   "quickStart.step.practice.title": "練習一小段",
   "quickStart.step.practice.body": "選取一個區域來循環播放難唱的段落。學習時放慢歌曲速度，或把歌曲移到更舒適的調。",
+  "quickStart.step.record.title": "錄下你的歌聲",
+  "quickStart.step.record.body": "按下「{record}」並跟著歌曲演唱。在「{voice}」中，每次錄音各占一列。選取一段錄音即可試聽和比較。",
   "quickStart.step.training.title": "鍛鍊你的嗓音",
   "quickStart.step.training.body": "開啟「聲樂訓練」進行引導式練習。選擇舒適的音域，並跟隨音高顯示練習。只有在使用麥克風練習時才需要麥克風權限。",
   "quickStart.step.sync.title": "讓歌曲隨身攜帶",

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { en } from '../../src/shared/i18n/en'
 import { native as enNative } from '../../src/shared/i18n/en/native'
+import { voice as enVoice } from '../../src/shared/i18n/en/voice'
 import { readFileSync, readdirSync } from 'node:fs'
 import { resolve } from 'node:path'
 
@@ -16,9 +17,8 @@ const NON_KEY_LITERALS = new Set([
 
 describe('native-only strings', () => {
   it('resolves every translation-key literal used by the GPUI Rust sources', () => {
-    // This is the English dictionary build_i18n.rs extracts: eager index parts
-    // plus native.ts, without the type-only Box/Voice/Torrent intersections.
-    const dictionary: Record<string, string> = { ...en, ...enNative }
+    // build_i18n.rs includes the eager parts, the lazy Voice namespace, and native.ts.
+    const dictionary: Record<string, string> = { ...en, ...enVoice, ...enNative }
     const namespaces = new Set(Object.keys(dictionary).map(key => key.split('.')[0]))
     const root = resolve(__dirname, '../../experiments/gpui-player/src')
     const missing = new Set<string>()

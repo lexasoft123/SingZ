@@ -75,6 +75,8 @@ export const native: Translation<typeof en> = {
   "quickStart.step.lyrics.body": "同期した歌詞は曲の再生に合わせてハイライトされます。行を選ぶとそこへジャンプします。デスクトップでは、曲の歌詞を検索、編集、整列できます。",
   "quickStart.step.practice.title": "短い区間を練習する",
   "quickStart.step.practice.body": "難しい箇所を繰り返すには、範囲を選択します。覚えるあいだは曲をゆっくりにしたり、歌いやすいキーに移調したりできます。",
+  "quickStart.step.record.title": "自分の歌声を録音する",
+  "quickStart.step.record.body": "「{record}」を押して曲に合わせて歌いましょう。「{voice}」ではテイクが1行ずつ並びます。テイクを選んで聴き比べられます。",
   "quickStart.step.training.title": "歌声を育てる",
   "quickStart.step.training.body": "「ボーカルトレーニング」を開くとガイド付きの練習ができます。歌いやすい音域を選び、ピッチ表示に合わせて歌いましょう。マイクのアクセスが必要なのは、マイクを使って練習するときだけです。",
   "quickStart.step.sync.title": "曲をいつでも持ち歩く",

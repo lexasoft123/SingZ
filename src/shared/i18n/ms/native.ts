@@ -75,6 +75,8 @@ export const native: Translation<typeof en> = {
   "quickStart.step.lyrics.body": "Lirik yang disegerakkan diserlahkan semasa lagu dimainkan. Pilih satu baris untuk melompat ke sana. Pada desktop, anda boleh mencari, mengedit dan menjajarkan lirik lagu anda.",
   "quickStart.step.practice.title": "Latih bahagian kecil",
   "quickStart.step.practice.body": "Pilih satu kawasan untuk mengulang petikan yang sukar. Perlahankan lagu semasa anda mempelajarinya, atau alihkan ke kunci yang selesa.",
+  "quickStart.step.record.title": "Rakam suara anda",
+  "quickStart.step.record.body": "Tekan {record} dan nyanyi bersama lagu. Dalam {voice}, setiap take ada barisnya sendiri. Pilih satu take untuk mendengar dan membandingkannya.",
   "quickStart.step.training.title": "Bina suara anda",
   "quickStart.step.training.body": "Buka Latihan vokal untuk latihan berpandu. Pilih julat yang selesa dan ikuti paparan pic. Akses mikrofon hanya diperlukan apabila anda berlatih menggunakannya.",
   "quickStart.step.sync.title": "Bawa lagu anda bersama",

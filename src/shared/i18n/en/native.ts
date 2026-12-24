@@ -73,6 +73,8 @@ export const native = {
   "quickStart.step.lyrics.body": "Synced lyrics highlight as the song plays. Select a line to jump to it. On desktop, you can find, edit and align lyrics for your songs.",
   "quickStart.step.practice.title": "Practise a small section",
   "quickStart.step.practice.body": "Select a region to loop a tricky passage. Slow the song down while you learn it, or transpose it into a comfortable key.",
+  "quickStart.step.record.title": "Record yourself",
+  "quickStart.step.record.body": "Press {record} and sing along. In {voice}, each take has its own row. Select a take to listen and compare.",
   "quickStart.step.training.title": "Build your voice",
   "quickStart.step.training.body": "Open Vocal training for guided exercises. Choose a comfortable range and follow the pitch display. Microphone access is only needed when you practise with it.",
   "quickStart.step.sync.title": "Keep your songs with you",

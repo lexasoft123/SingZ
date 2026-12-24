@@ -851,6 +851,10 @@ impl Player {
                             this.library.read(cx).reveal_guide(bounds);
                         } else if *id == "stems" {
                             this.stem_scroll_handle.set_offset(point(px(0.), px(0.)));
+                        } else if *id == "record" {
+                            if let Some(project) = &this.project {
+                                this.stem_scroll_handle.scroll_to_top_of_item(project.lanes.len());
+                            }
                         }
                     }
                 }
@@ -1834,7 +1838,11 @@ impl Player {
                 if self.source_split.is_none() {
                     ids.push("karaoke");
                 }
-                ids.extend(["loop", "tempo", "training", "settings"]);
+                ids.extend(["loop", "tempo"]);
+                if self.can_guide_voice_record(cx) {
+                    ids.push("record");
+                }
+                ids.extend(["training", "settings"]);
                 ids
             }
             _ => vec!["training", "settings"],

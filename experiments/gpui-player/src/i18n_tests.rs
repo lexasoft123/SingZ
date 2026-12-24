@@ -328,6 +328,8 @@ const NATIVE_ONLY_KEYS: &[&str] = &[
     "quickStart.step.lyrics.body",
     "quickStart.step.practice.title",
     "quickStart.step.practice.body",
+    "quickStart.step.record.title",
+    "quickStart.step.record.body",
     "quickStart.step.training.title",
     "quickStart.step.training.body",
     "quickStart.step.sync.title",
