@@ -69,9 +69,9 @@ void seed(fs::path const &root, int mebibytes, int kibibytesPerSecond, bool wave
   settings.set_bool(lt::settings_pack::enable_incoming_utp, false);
   settings.set_int(lt::settings_pack::upload_rate_limit, kibibytesPerSecond * 1024);
   lt::session seeder(settings);
-  if (wave && kibibytesPerSecond > 0) {
+  if (kibibytesPerSecond > 0) {
     // The local peer class otherwise bypasses the session-wide limit. Keep
-    // playback fixtures in flight long enough to pause and restart the app.
+    // paced fixtures in flight long enough to observe pause and restart.
     auto local = seeder.get_peer_class(lt::session_handle::local_peer_class_id);
     local.upload_limit = kibibytesPerSecond * 1024;
     seeder.set_peer_class(lt::session_handle::local_peer_class_id, local);
