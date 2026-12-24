@@ -158,6 +158,11 @@ pub struct Client<H> {
     epoch: u64,
     serial: u64,
 }
+impl<H> Client<H> {
+    pub(crate) fn with_helper<T>(self, helper: T) -> Client<T> {
+        Client { helper, epoch: self.epoch, serial: self.serial }
+    }
+}
 impl<H: Helper> Client<H> {
     pub fn new(helper: H, epoch: u64) -> Self {
         Self {

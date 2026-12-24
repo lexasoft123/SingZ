@@ -501,6 +501,7 @@ struct Player {
     /// A poll drained a non-telemetry event; keeps `poll_cadence` fast.
     poll_hot: bool,
     desktop_shutdown_done: bool,
+    desktop_exit: Option<desktop_actions::DesktopExit>,
     desktop_window_state: Option<desktop_window_state::StateStore>,
     practice: Option<training_run::Run>,
     practice_reached: Option<(usize, usize)>,
@@ -543,6 +544,7 @@ struct Player {
     #[cfg(feature="ui-tests")]
     notice_close_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     backend: Option<integration::Backend>,
+    voice: voice::Attachment,
     audio_provider: Option<integration::ProviderSnapshot>,
 
     native_epoch: u64,
@@ -1432,7 +1434,7 @@ impl Player {
             delete_flight: Default::default(),
             diagnostics_flight: Default::default(),
             provider_flight: Default::default(),
-            desktop_shutdown_done:false,desktop_window_state:None,
+            desktop_shutdown_done:false,desktop_exit:None,desktop_window_state:None,
             locale_service:locale_service::Service::new(audio_devices::directory()),locale_revision:0,language_state:None,language_menu,
             drive_service,drive_snapshot:Default::default(),drive_root_waiting:None,
             drive_restore_service,drive_restore_snapshot:Default::default(),drive_projects,drive_projects_open:false,
@@ -1508,6 +1510,7 @@ impl Player {
             focus_player: false,
             native_rate: 1.,
             backend,
+            voice: voice::Attachment::default(),
             audio_provider: None,
 
 
@@ -1767,7 +1770,7 @@ impl Player {
     fn activate_update(&mut self,cx:&mut Context<Self>){
         match self.update_snapshot.as_ref().map(|s|s.view.clone()) {
             Some(updater_host::View::Ready{..})=>match updater_host::begin_install() {
-                Ok(())=>cx.quit(),
+                Ok(())=>self.request_desktop_exit(desktop_actions::DesktopExit::Quit,cx),
                 Err(error)=>diagnostics::event("updater",format!("{error:#}"),diagnostics::Level::Error),
             },
             Some(updater_host::View::Available{url,..})=>cx.open_url(&url),
@@ -2894,6 +2897,7 @@ impl Player {
             let telemetry_before = matches!(event, integration::Event::Status(..) | integration::Event::Playback(..))
                 .then(|| self.telemetry_signature());
             match event {
+                integration::Event::Voice(event) => self.voice.adopt(event),
                 integration::Event::Provider(snapshot)=>self.adopt_audio_provider(snapshot,cx),
                 integration::Event::Training(epoch, generation, result)
                     if epoch == self.native_epoch =>

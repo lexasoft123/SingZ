@@ -121,11 +121,13 @@ for line in sys.stdin:
     let (tx, replies) = mpsc::channel();
     let pipe_closed=Arc::new(AtomicBool::new(false));
     let reader_closed=pipe_closed.clone();
+    let voice_wire=voice_runtime::Wire::new();
+    let reader_wire=voice_wire.clone();
     thread::spawn(move || {
         for line in BufReader::new(output).lines() {
             let result = line
                 .map_err(anyhow::Error::from)
-                .and_then(|line| serde_json::from_str(&line).map_err(Into::into));
+                .and_then(|line| serde_json::from_str(&line).map(|body|reader_wire.received(body)).map_err(Into::into));
             let failed=result.is_err();
             if failed {reader_closed.store(true,Ordering::Release);}
             if tx.send(result).is_err() || failed {
@@ -138,6 +140,11 @@ for line in sys.stdin:
         pipe_closed,
         awaiting_late_reply:None,
         voice: VoiceLeases::default(),
+        voice_wire,
+        voice_service: None,
+        voice_events: None,
+        voice_capable: false,
+        voice_cleanup: None,
         provider: crate::audio_devices::Provider::platform_default(),
         pending_inventory: None,
         carry_revision: 0,
@@ -2258,6 +2265,256 @@ fn voice_completed_take_keeps_its_lease_until_finished() {
 }
 
 #[test]
+fn voice_expired_quarantine_drains_an_already_queued_completion() {
+    let Some(_root) = isolated("voice_expired_quarantine_drains_an_already_queued_completion") else { return; };
+    let cx = gpui_kit::TestAppContext::build(gpui_kit::TestDispatcher::new(482), None);
+    let backend = Backend::new(cx.text_system().clone());
+    backend.epoch.store(1, Ordering::Release);
+    let mut child = fixture_connection_mode(&backend, None, "voice-idle");
+    child.write_unfenced("status").unwrap();
+    let reply = child.replies.recv_timeout(Duration::from_secs(2)).unwrap();
+    let (queued, read) = mpsc::sync_channel(1);
+    queued.send(reply).unwrap();
+    let pipe = std::mem::replace(&mut child.replies, read);
+    let mut quarantine = LateReply::new(1, None);
+    quarantine.started -= VOICE_QUARANTINE_LIMIT;
+    child.awaiting_late_reply = Some(quarantine);
+    let pid = child.helper.id().unwrap();
+    let (events, published) = mpsc::channel();
+    let mut connection = Some(child);
+    assert!(!expire_voice_quarantine(&mut connection, &events, &backend.epoch));
+    let mut child = connection.unwrap();
+    assert!(child.awaiting_late_reply.is_none());
+    assert_eq!(child.helper.id().unwrap(), pid);
+    assert!(published.try_recv().is_err());
+    child.replies = pipe;
+    child.command("status").unwrap();
+    child.retire();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires SINGZ_WP3_NATIVE_AUDIO pointing to the built fake-host-capable helper"]
+fn voice_actor_real_helper_runtime() {
+    use crate::voice::{
+        self, Notice, Request as VoiceRequest, Response, Start,
+        placement::{StopNote, Transport},
+        protocol::Command as VoiceCommand,
+    };
+
+    fn event<T>(backend: &Backend, mut read: impl FnMut(Event) -> Option<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            for value in backend.drain() {
+                if let Event::Voice(Notice::Failed(ref error)) = value { panic!("{error}"); }
+                if let Some(result) = read(value) { return result; }
+            }
+            assert!(Instant::now() < deadline, "Missing real voice actor event");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn voice(backend: &Backend, request: VoiceRequest) -> Response {
+        backend.voice(request).unwrap().recv_timeout(Duration::from_secs(6)).unwrap().unwrap()
+    }
+
+    fn native(backend: &Backend, command: VoiceCommand) -> Value {
+        let Response::Native(value) = voice(backend, VoiceRequest::Native(command)) else { panic!("Missing raw voice reply"); };
+        assert_eq!(value["backendProvider"], "fake");
+        value
+    }
+
+    fn leases(backend: &Backend) -> (u32, u64, u64, bool) {
+        let (send, receive) = mpsc::sync_channel(1);
+        backend.requests.send(Request::ProbeVoiceLeases(send)).unwrap();
+        receive.recv_timeout(Duration::from_secs(2)).unwrap().unwrap()
+    }
+
+    fn song(root: &Path, name: &str) -> PathBuf {
+        let path = root.join(name);
+        fs::create_dir_all(path.join("stems")).unwrap();
+        fs::write(path.join("project.json"), br#"{"version":2,"name":"Voice fixture","settings":{}}"#).unwrap();
+        let frames = 48000 * 3u32;
+        let mut wav = b"RIFF".to_vec();
+        wav.extend_from_slice(&(frames * 2 + 36).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+        wav.extend_from_slice(&48000u32.to_le_bytes());
+        wav.extend_from_slice(&96000u32.to_le_bytes());
+        wav.extend_from_slice(b"\x02\0\x10\0data");
+        wav.extend_from_slice(&(frames * 2).to_le_bytes());
+        wav.resize(44 + frames as usize * 2, 0);
+        fs::write(path.join("stems/vocals.wav"), wav).unwrap();
+        path
+    }
+
+    fn start(backend: &Backend) {
+        assert!(matches!(voice(backend, VoiceRequest::Start(Start {
+            song_title: "Voice fixture".into(), song_artist: String::new(),
+            device_name: "Fake input".into(), channel: 0,
+        })), Response::Done));
+        thread::sleep(Duration::from_millis(75));
+    }
+
+    fn play(backend: &Backend, epoch: u64) {
+        backend.control(epoch, "play-flat".into()).unwrap();
+        event(backend, |event| match event {
+            Event::Status(e, status) if e == epoch && status.transport_state == 2 => Some(()),
+            _ => None,
+        });
+    }
+
+    fn finished(backend: &Backend, note: StopNote) {
+        let take = event(backend, |event| match event {
+            Event::Voice(Notice::Finished(result)) => Some(result),
+            _ => None,
+        });
+        assert_eq!(take.note, Some(note));
+        assert_eq!(take.take.value()["status"], "complete");
+        println!("real helper closed take on {}", note.as_str());
+    }
+
+    let Some(root) = isolated("voice_actor_real_helper_runtime") else { return; };
+    assert!(voice_runtime::real_test_helper().unwrap().is_file());
+    let root = root.canonicalize().unwrap();
+    let a = song(&root, "song-a");
+    let b = song(&root, "song-b");
+    let id = |path: &Path| voice::song_id::stable_song_id(path.to_str().unwrap(), path.to_str());
+    let store = voice::store::Store::new(&root).unwrap();
+    let cx = gpui_kit::TestAppContext::build(gpui_kit::TestDispatcher::new(491), None);
+    let backend = Backend::new(cx.text_system().clone());
+
+    // Real prepared graph, real capture, and deliberately no playing timeline.
+    // The writer is capable of opening here, so no WAV is a readiness result.
+    let local_epoch = Arc::new(AtomicU64::new(1));
+    let project = read_project(&a).unwrap();
+    let (mut child, prepared) = Connection::open(
+        Some(&project), 1, local_epoch, backend.alive.clone(), backend.copy_handoff.clone(), "",
+        crate::audio_devices::Provider::platform_default(), backend.provider_retired.clone(), None,
+    ).unwrap();
+    let (send, _notice) = mpsc::channel();
+    let mut local_voice = voice_runtime::Session::default();
+    let Response::Armed(generation) = local_voice.request(&mut child, &send, VoiceRequest::Arm {
+        uid: String::new(), channel: 0,
+    }).unwrap() else { panic!("No capture"); };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let capture = child.raw_command_for("capture-stats", Duration::from_secs(2)).unwrap();
+        if crate::voice::protocol::counter(&capture, "lastSampleHostNs").unwrap() > 0 { break; }
+        assert!(Instant::now() < deadline, "Fake input did not publish capture samples");
+        thread::sleep(Duration::from_millis(5));
+    }
+    let take_request = voice::StartRequest {
+        song_id: id(&a), song_title: "Voice fixture".into(), song_artist: String::new(),
+        device_name: "Fake input".into(), channel: 0, tempo: 1., transpose_semitones: 0.,
+        playback_generation: prepared["graphGeneration"].as_u64().unwrap(),
+        transport: Transport { state: "playing".into(), seek_count: 0, loop_count: 0 },
+        monitoring: false,
+    };
+    let mut probes = 0;
+    let error = child.with_voice(|service| service.start(take_request, "uncovered", &mut |_| {
+        probes += 1;
+        assert!(!store.root().join(id(&a)).join("uncovered.wav").exists());
+    })).unwrap_err();
+    assert_eq!(probes, 80);
+    assert_eq!(error.to_string(), "Song timeline is not ready to record");
+    assert!(child.voice.take_generation.is_none());
+    let dir = store.song_dir(&id(&a), true).unwrap();
+    let bypass = VoiceCommand::TakeStart { generation, take_id: "control".into(), dir };
+    assert_eq!(child.raw_command_for(&bypass.line().unwrap(), Duration::from_secs(2)).unwrap()["ok"], true);
+    assert!(store.root().join(id(&a)).join("control.wav").exists(), "readiness negative control did not open the writer");
+    assert_eq!(child.raw_command_for(&format!("take-cancel {generation}"), Duration::from_secs(2)).unwrap()["ok"], true);
+    child.retire();
+    println!("real timeline misses exhausted all 80 probes without a writer; direct native start opened it");
+
+    let uid = "singz:fake-duplex";
+    assert_eq!(native(&backend, VoiceCommand::BuffersBegin(1))["ok"], true);
+    assert_eq!(native(&backend, VoiceCommand::BuffersAdd { uid: uid.into(), frames: 128 })["ok"], true);
+    assert_eq!(native(&backend, VoiceCommand::BuffersApply)["preferences"][uid], 128);
+    let Response::Armed(arm) = voice(&backend, VoiceRequest::Arm { uid: String::new(), channel: 0 })
+        else { panic!("No capture"); };
+    let pid = leases(&backend).0;
+    let monitor = voice::next_generation().unwrap();
+    assert_eq!(native(&backend, VoiceCommand::MonitorBegin {
+        generation: monitor, uid: String::new(), channel: 0, gain_db: -12.,
+    })["ok"], true);
+    let ea = backend.open(a.clone()).unwrap();
+    event(&backend, |value| matches!(value, Event::Opened(e, ..) if e == ea).then_some(()));
+    assert_eq!(leases(&backend), (pid, arm, monitor, false));
+    play(&backend, ea);
+    start(&backend);
+    backend.control(ea, "seek 0.6".into()).unwrap();
+    finished(&backend, StopNote::Seek);
+    start(&backend);
+    backend.control(ea, "pause".into()).unwrap();
+    finished(&backend, StopNote::Pause);
+    backend.control(ea, "seek 1.6".into()).unwrap();
+    play(&backend, ea);
+    start(&backend);
+    finished(&backend, StopNote::SongEnd);
+
+    play(&backend, ea);
+    start(&backend);
+    let eb = backend.open(b.clone()).unwrap();
+    let mut switched_take = false;
+    event(&backend, |value| match value {
+        Event::Voice(Notice::Finished(result)) => {
+            assert_eq!(result.take.song_id(), id(&a));
+            assert_eq!(result.take.value()["status"], "complete");
+            switched_take = true;
+            None
+        }
+        Event::Opened(e, ..) if e == eb => Some(()),
+        _ => None,
+    });
+    assert!(switched_take, "new song adopted before publishing old song's take");
+    assert_eq!(leases(&backend), (pid, arm, monitor, false));
+
+    play(&backend, eb);
+    start(&backend);
+    assert!(leases(&backend).3);
+    assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
+    let mut lost = false;
+    let mut interrupted = None;
+    event(&backend, |value| match value {
+        Event::Voice(Notice::Interrupted { song, take }) => {
+            assert_eq!(song, id(&b));
+            interrupted = Some(take);
+            None
+        }
+        Event::Voice(Notice::MonitorLost) => { lost = true; None }
+        Event::HelperExited(e, ..) if e == eb => Some(()),
+        _ => None,
+    });
+    assert!(lost, "helper EOF did not turn monitoring off with an error");
+    let take = interrupted.expect("EOF did not release its recording");
+    let take_path = store.song_dir(&id(&b), false).unwrap().join(format!("{take}.wav"));
+    let before = voice::store::wav_info(&take_path).unwrap();
+    assert!(before.frames > 0 && !before.header_complete);
+    let Response::Recovered(after) = backend.recover_voice_take(id(&b), take).unwrap()
+        .recv_timeout(Duration::from_secs(5)).unwrap().unwrap()
+        else { panic!("Missing header recovery reply"); };
+    assert!(after.header_complete && after.frames == before.frames);
+    assert_eq!(store.list(&id(&b)).unwrap()[0].status, "recovered");
+
+    backend.recover_output(eb, 1, recovery_request(read_project(&b).unwrap()), String::new()).unwrap();
+    let next = event(&backend, |value| match value {
+        Event::Voice(Notice::Rearmed(result)) => Some(result.unwrap()),
+        Event::OutputRecovered(_, _, _, Err(error)) => panic!("{error}"),
+        _ => None,
+    });
+    let (new_pid, capture, monitor, recording) = leases(&backend);
+    assert_ne!(new_pid, pid);
+    assert!(next > arm && capture == next && monitor == 0 && !recording);
+    assert_eq!(native(&backend, VoiceCommand::MonitorStatus)["running"], false);
+    assert_eq!(native(&backend, VoiceCommand::Buffers)["preferences"][uid], 128);
+    play(&backend, eb);
+    start(&backend);
+    drop(backend);
+    assert!(store.list(&id(&b)).unwrap().iter().any(|take| take.status == "complete"));
+    println!("real helper recovered {} frames after EOF; successor re-armed, monitoring off; quit published the next take", after.frames);
+}
+
+#[test]
 fn voice_actor_quarantine_expires_and_preserves_a_recoverable_take() {
     quarantine_expiry_case("voice_actor_quarantine_expires_and_preserves_a_recoverable_take",false);
 }
@@ -2302,6 +2559,8 @@ fn quarantine_expiry_case(name:&str,answers:bool) {
 fn voice_park_refusal_maps_to_a_typed_friendly_error() {
     let value=serde_json::json!({"protocol":1,"ok":false,"errorCode":"voice-active","error":"voice-active"});
     for result in [Status::parse(&value),Status::parse_prepare(&value)] {
-        let error=result.unwrap_err();assert!(error.is::<provider_control::VoiceActive>());assert_ne!(error.to_string(),"voice-active");
+        let error=result.unwrap_err();
+        assert!(error.is::<voice_runtime::ParkVoiceActive>());
+        assert_eq!(error.to_string(), "Release microphone monitoring or recording before parking playback output");
     }
 }

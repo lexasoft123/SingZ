@@ -355,8 +355,13 @@ drive_retirement 300 s, lyrics_live 1200 s, lyrics_real 3900 s, Qwen drivers 900
 | `test_native_transport_legs_ui.py` | <app> <out> | - | hidden | unmeasured |
 | `test_native_transport_timing_ui.py` | <app> <out> | - | hidden | unmeasured |
 | `test_native_updater.py` | sys.argv, see the driver and NATIVE_INTEGRATION.md "Verification" | --binary --audio-helper --runtime-dir --engines-dir --uikit-dir --keep --work-dir --only | visible muted window (desktop session) | unmeasured |
-| `test_native_voice_helper.py` | <helper> <out> | --baseline-helper, --master-only | none (fake host) | 10 s per reply, 750 ms for quit, 5 s per cleanup wait |
+| `test_native_voice_helper.py` | <helper> <out> | --baseline-helper, --master-only, --capture-contract-only, --file-contract-only | none (fake host) | 10 s per reply or file command, 750 ms for quit, 5 s per cleanup wait |
 | `test_native_whats_new.py` | <app> <out> | - | hidden | unmeasured |
+
+For ADR 0019 runtime wiring, also run the ignored Rust case
+`integration::actor_tests::voice_actor_real_helper_runtime` with
+`SINGZ_WP3_NATIVE_AUDIO` set to the absolute path of the built helper. The case
+launches the fake host, uses an isolated profile, and has a 20-second deadline.
 
 Performance and presentation drivers (`tests/perf/`, repo root):
 

@@ -20,6 +20,7 @@
 #include "gpui_playback_graph.h"
 #include "gpui_audio_provider.h"
 #include "gpui_voice.h"
+#include "gpui_voice_files.h"
 #include <cmath>
 #include <algorithm>
 #include <chrono>
@@ -679,6 +680,8 @@ int renderLyricsInput(const char* input,const char* output) {
 int run(int argc, char** argv) {
   using namespace singz;
   std::cout << std::setprecision(17);
+  if(argc>1 && std::string(argv[1])=="--conform")return tools::conformVoiceTake(argc,argv);
+  if(argc>1 && std::string(argv[1])=="--recover-take")return tools::recoverVoiceTake(argc,argv);
   if(argc>1 && std::string(argv[1])=="--export-audio")return exportAudioCommand(argc,argv);
   if(argc>1 && std::string(argv[1])=="--vocal-envelope")return argc==3?vocalEnvelope(argv[2]):2;
   if(argc>1 && std::string(argv[1])=="--render-lyrics-input")return argc==4?renderLyricsInput(argv[2],argv[3]):2;
@@ -935,6 +938,7 @@ int run(int argc, char** argv) {
       << ",\"state\":" << static_cast<unsigned>(s.state)
       << ",\"transportState\":" << static_cast<unsigned>(s.transportState)
       << ",\"transportGeneration\":" << s.transportGeneration
+      << ",\"transportTelemetryQuality\":" << static_cast<unsigned>(s.transportTelemetryQuality)
       << ",\"transportCommandsQueued\":" << s.transportCommandsQueued
       << ",\"transportCommandsApplied\":" << s.transportCommandsApplied
       << ",\"playing\":" << ((s.transportState == NativePlaybackTransportState::Playing || s.transportState == NativePlaybackTransportState::PreRoll)?"true":"false")
@@ -1102,8 +1106,16 @@ int run(int argc, char** argv) {
     if(command=="test-fail-output-swap" && testHost && validEnd()) {
       testFailOutputSwap=true;result.ok=true;reply(result);continue;
     }
+    const bool idleMonitorBegin=command=="monitor-begin" && emptyProject &&
+      service->status().state!=AudioHostState::Running && !cueMixer.active(cueGeneration);
     if(auto members=voice.command(command,input)) {
       parkIdleOutput();
+      // begin() can open output before it discovers that capture cannot join.
+      if(idleMonitorBegin && !voice.monitoring()) {
+        const auto state=service->status().state;
+        if(state!=AudioHostState::Closed && state!=AudioHostState::Stopped && state!=AudioHostState::Unsupported)
+          service->parkOutput();
+      }
       std::cout<<"{\"protocol\":1,\"loadId\":"<<loadId<<",\"graphGeneration\":"<<generation<<",\"voiceCommand\":"<<singz::tools::jsonString(command)<<','<<*members;
       singz::tools::writeGpuiAudioProviderIdentity(std::cout,providerSelection);
       voice.writeStatus(std::cout,command!="capture-stats");
@@ -1111,7 +1123,7 @@ int run(int argc, char** argv) {
       std::cout<<",\"physicalOutputReleased\":"<<((state==AudioHostState::Closed||state==AudioHostState::Stopped||state==AudioHostState::Unsupported)?"true":"false");
       std::cout<<"}\n"<<std::flush;continue;
     }
-    if(command=="project-begin" && voice.taking()) {
+    if((command=="project-begin" || command=="project-unload" || command=="project-cancel") && voice.taking()) {
       result.message="take-recording";reply(result);continue;
     }
     if(command=="park" && voice.active() && (voice.monitoring()||voice.taking()||cueMixer.active(cueGeneration))) {

@@ -92,7 +92,7 @@ impl Presentation {
         if found
             && (optional("songSeconds").is_none()
                 || p.sample_rate <= 0.
-                || !(0.25..=4.).contains(&p.rate))
+                || (!(0.25..=4.).contains(&p.rate) && !(p.paused && p.rate == 0.)))
         {
             return Err(invalid("Invalid presentation mapping"));
         }

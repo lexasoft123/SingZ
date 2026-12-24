@@ -81,9 +81,9 @@ def load(h, epoch, source):
     return h.command('project-apply')
 
 
-def pcm(path):
+def pcm(path, rate=48000):
     with wave.open(str(path), 'rb') as f:
-        assert f.getnchannels() == 1 and f.getsampwidth() == 2 and f.getframerate() == 48000
+        assert f.getnchannels() == 1 and f.getsampwidth() == 2 and f.getframerate() == rate
         frames=f.getnframes(); data=f.readframes(frames)
         assert len(data) == frames*2 and frames > 0
         return frames
@@ -101,12 +101,50 @@ def main():
     parser.add_argument('--baseline-helper', type=Path)
     parser.add_argument('--master-only', action='store_true')
     parser.add_argument('--capture-contract-only', action='store_true')
+    parser.add_argument('--file-contract-only', action='store_true')
     args=parser.parse_args(); args.out=args.out.resolve(); args.out.mkdir(parents=True,exist_ok=True)
     result={}; started=time.monotonic(); source=args.out/'song.wav'; tone(source)
     take_root=args.out/f'takes-{time.time_ns()}'; take_root.mkdir()
     def measure(name, fn):
         at=time.monotonic(); value=fn(); result[name]=dict(seconds=time.monotonic()-at, **value)
         print(json.dumps({name:result[name]}), flush=True)
+    def file_command(*command, accepted=True):
+        run = subprocess.run([str(args.helper.resolve()), *map(str, command)], capture_output=True,
+                             env=dict(os.environ, SINGZ_MUTE='1'), timeout=10)
+        assert len(run.stdout) <= 1024, run.stdout
+        response = json.loads(run.stdout)
+        assert (run.returncode == 0) == accepted and response['ok'] == accepted, response
+        return response
+    def conform():
+        raw = take_root/'raw.wav'
+        with wave.open(str(raw), 'wb') as f:
+            f.setparams((1, 2, 48000, 0, 'NONE', 'uncompressed'))
+            samples = [round(4096*math.sin(2*math.pi*220*i/48000)) for i in range(48000)]
+            f.writeframes(struct.pack(f'<{len(samples)}h', *samples))
+        outputs = []
+        for enabled in (True, False):
+            output = take_root/f'conform-{enabled}.wav'
+            request = {
+                'anchors': [{'takeFrame': 0, 'projectFrame': 0}, {'takeFrame': 48000, 'projectFrame': 48000}],
+                'settings': [{'takeFrame': 0, 'transposeSemitones': 0}],
+                'effects': [{'id': 'pitch-follow', 'enabled': enabled,
+                             'params': {'manualOffsetSemitones': 7, 'preserveFormants': True}}],
+                'outputRate': 44100, 'songDurationProjectFrames': 36000, 'startPositionSec': 0, 'userOffsetSec': 0,
+            }
+            request_file = take_root/f'conform-{enabled}.json'
+            request_file.write_text(json.dumps(request))
+            receipt = file_command('--conform', raw, output, request_file)
+            assert receipt['sampleRate'] == 44100
+            assert pcm(output, 44100) == receipt['durationFrames'] == 36000
+            outputs.append(output.read_bytes())
+        assert outputs[0] != outputs[1], 'pitch-follow bypass did not change conform PCM'
+        bad = take_root/'invalid-conform.json'
+        request['effects'][0]['params']['manualOffsetSemitones'] = '7'
+        bad.write_text(json.dumps(request))
+        refused = take_root/'refused-conform.wav'
+        file_command('--conform', raw, refused, bad, accepted=False)
+        assert not refused.exists()
+        return dict(frames=36000, sampleRate=44100, bypassChangesPcm=True)
     def leases():
         h=Helper(args.helper)
         try:
@@ -132,7 +170,27 @@ def main():
             h.command('monitor-end 201'); h.command('capture-end 101')
             return dict(pid=h.child.pid, captureOpens=s['captureOpens'], pitchHz=s['pitch']['frequency'], frames=receipt['frames'], staleRefusals=5, armOutputOpens=0)
         finally: h.close()
-    if not args.master_only: measure('leases',leases)
+    def presentation_contract():
+        h=Helper(args.helper)
+        try:
+            prepared=load(h, 1, source)
+            miss=h.command('presentation 1')
+            assert not miss['found'] and miss['latestGeneration']==prepared['graphGeneration'], miss
+            h.command('play-flat')
+            deadline=time.monotonic()+2
+            while True:
+                status=h.command('status')
+                hit=h.command(f'presentation {int(status["cueNowHostNs"])-2_000_000}')
+                if hit['found'] and not hit['paused'] and not hit['nonAffine']: break
+                assert time.monotonic()<deadline, hit
+                time.sleep(.01)
+            assert hit['generation']==status['transportGeneration']
+            (args.out/'presentation-miss.json').write_text(json.dumps(miss))
+            (args.out/'presentation-hit.json').write_text(json.dumps(hit))
+            return dict(generation=hit['generation'], transportState=status['transportState'], seekCount=status['seekCount'], loopCount=status['loopCount'])
+        finally: h.close()
+    if not args.master_only and not args.file_contract_only: measure('leases',leases)
+    if not args.master_only and not args.file_contract_only: measure('presentation',presentation_contract)
     if args.capture_contract_only:
         result['seconds']=time.monotonic()-started
         (args.out/'result.json').write_text(json.dumps(result,indent=2)+'\n')
@@ -158,9 +216,13 @@ def main():
             old_song=take_root/'old-song'; old_song.mkdir()
             h.command(f'take-start 301 old-song "{old_song}"'); time.sleep(.1)
             h.command('test-fail-project-cleanup'); retained=h.command('project-unload 6',False)
-            assert retained['takeActive'] and (retained['captureGeneration'],retained['monitorGeneration'])==(301,401)
+            assert retained['error']=='take-recording' and retained['takeActive']
+            assert (retained['captureGeneration'],retained['monitorGeneration'])==(301,401)
+            assert h.command('project-cancel 6',False)['error']=='take-recording'
             refused=h.command('project-begin 7 1 0 0',False); assert refused['error']=='take-recording'
             finished=h.command('take-finish 301'); assert Path(finished['path']).parent==old_song
+            refused=h.command('project-unload 6',False)
+            assert 'cleanup is uncertain' in refused['error'] and (refused['captureGeneration'],refused['monitorGeneration'])==(301,401)
             load(h,7,source); assert h.command('capture-stats')['armUsers']==1
             return dict(pid=h.child.pid, switches=rows, missingDelta=after['missingFrames']-before['missingFrames'], outputReopens=0, captureGeneration=301, monitorGeneration=401, oldSongTakeFrames=finished['frames'])
         finally: h.close()
@@ -178,11 +240,17 @@ def main():
             kill_now(h.child.pid)
             h.child.wait(timeout=5)
         finally: h.close()
-        h=Helper(args.helper)
-        try: recovered=h.command(f'test-take-recover "{take_root / "killed.wav"}"'); assert pcm(take_root/'killed.wav')==recovered['frames']
-        finally: h.close()
+        killed=take_root/'killed.wav'
+        interrupted=killed.read_bytes()
+        assert len(interrupted)>44 and struct.unpack_from('<I', interrupted, 40)[0]==0, 'kill did not leave an interrupted WAV'
+        recovered=file_command('--recover-take', killed)
+        assert pcm(killed)==recovered['frames'] and killed.read_bytes()[44:]==interrupted[44:]
         return dict(quitMs=elapsed, quitFrames=r['lastTake']['frames'], recoveredFrames=recovered['frames'])
     if not args.master_only: measure('shutdown',shutdown)
+    if not args.master_only: measure('conform',conform)
+    if args.file_contract_only:
+        (args.out/'result.json').write_text(json.dumps(result,indent=2)+'\n')
+        return
     def master():
         rows=[]
         for muted in (False,True):
@@ -227,6 +295,15 @@ def main():
                 if armed: assert h.command('capture-stats')['armUsers']==1
                 rows.append(dict(armed=armed,renderedAfterStop=after['testRenderedFrames'],released=True))
             finally: h.close()
+        h=Helper(args.helper)
+        try:
+            h.command('capture-begin 1 - 1')
+            refused=h.command('monitor-begin 1 - 0 -6',False)
+            assert refused['reason']=='error' and refused['captureArmed'], refused
+            assert refused['physicalOutputReleased'], 'Failed monitor-begin left output running'
+            settled=h.command('status')
+            assert settled['testOutputOpens']==1 and settled['physicalOutputReleased'], settled
+        finally: h.close()
         return dict(rows=rows)
     def cue_confirmation():
         h=Helper(args.helper)

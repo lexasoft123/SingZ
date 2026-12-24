@@ -1,5 +1,6 @@
 //! Native window creation is shared by startup and macOS Dock reopen.
 use super::*;
+use desktop_actions::DesktopExit;
 use desktop_window_state::{Bounds as SavedBounds, DisplaySnapshot, StateStore, WindowSnapshot};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -33,7 +34,17 @@ fn desktop_key_bindings(target_os: &str) -> Vec<KeyBinding> {
 
 pub(super) fn install_actions(cx: &mut App) {
     cx.set_global(DesktopWindow::default());
-    cx.on_action(|_: &DesktopQuit, cx| cx.quit());
+    cx.on_action(|_: &DesktopQuit, cx| {
+        if let Some(view) = cx.global::<DesktopWindow>().0.clone() {
+            cx.defer(move |cx| {
+                if view.update(cx, |view, cx| view.request_desktop_exit(DesktopExit::Quit, cx)).is_err() {
+                    cx.quit();
+                }
+            });
+        } else {
+            cx.quit();
+        }
+    });
     cx.on_action(|_: &DesktopSettings, cx| {
         if let Some(view) = cx.global::<DesktopWindow>().0.clone() {
             // Global actions also run inside a window's input dispatch. Reenter
@@ -48,7 +59,9 @@ pub(super) fn install_actions(cx: &mut App) {
     cx.on_action(|_: &DesktopClose, cx| {
         if let Some(view) = cx.global::<DesktopWindow>().0.clone() {
             cx.defer(move |cx| {
-                let _ = view.update_in(cx, |_, window, _| window.remove_window());
+                let _ = view.update_in(cx, |view, window, cx| {
+                    view.request_desktop_exit(DesktopExit::Close(window.window_handle()), cx);
+                });
             });
         }
     });
@@ -174,11 +187,18 @@ pub(super) fn open_player_window(
         cx,
         |window, cx| {
             window.set_layout_precision(LayoutPrecision::CssPixels);
-            cx.new(|cx| {
+            let player = cx.new(|cx| {
                 let mut player = Player::new(window, cx);
                 player.desktop_window_state = Some(store);
                 player
-            })
+            });
+            let view = player.downgrade();
+            window.on_window_should_close(cx, move |window, cx| {
+                view.update(cx, |view, cx| {
+                    view.request_desktop_exit(DesktopExit::Close(window.window_handle()), cx);
+                }).is_err()
+            });
+            player
         },
     )?;
     cx.global_mut::<DesktopWindow>().0 = Some(result.1.downgrade());

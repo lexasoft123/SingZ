@@ -1,6 +1,5 @@
 //! Actor-side voice service. All methods are blocking control/file work and must
-//! run on the integration actor (never GPUI's foreground executor). The helper
-//! adapter and foreground event attachment are WP3 phase 2.
+//! run on the integration actor (never GPUI's foreground executor).
 pub mod conform;
 pub mod placement;
 pub mod protocol;
@@ -13,12 +12,72 @@ use protocol::{Client, Command, Helper, counter, require_ok};
 use serde_json::{Value, json};
 use sidecar::{Anchor, Sidecar};
 use std::{
+    sync::mpsc,
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use store::{Reservation, Store};
 
 pub type Result<T> = anyhow::Result<T>;
+
+/// Foreground callers queue these requests and poll their one-shot receiver.
+pub(crate) enum Request {
+    Arm { uid: String, channel: u32 },
+    Disarm,
+    Start(Start),
+    Stop,
+    Cancel,
+    Native(Command),
+}
+
+pub(crate) struct Start {
+    pub song_title: String,
+    pub song_artist: String,
+    pub device_name: String,
+    pub channel: u32,
+}
+
+pub(crate) enum Response {
+    Armed(u64),
+    Finished(StopResult),
+    Native(Value),
+    Recovered(store::WavInfo),
+    Done,
+}
+
+pub(crate) type ResponseSender = mpsc::SyncSender<std::result::Result<Response, String>>;
+pub(crate) type Responses = mpsc::Receiver<std::result::Result<Response, String>>;
+
+#[derive(Debug)]
+pub(crate) enum Notice {
+    Finished(StopResult),
+    Interrupted { song: String, take: String },
+    MonitorLost,
+    Rearmed(std::result::Result<u64, String>),
+    Failed(String),
+}
+
+/// The foreground attach point used by the voice strip and take lanes.
+#[derive(Default)]
+pub(crate) struct Attachment {
+    pub last_take: Option<StopResult>,
+    pub interrupted: Option<(String, String)>,
+    pub monitor_lost: bool,
+    pub rearmed: Option<std::result::Result<u64, String>>,
+    pub error: Option<String>,
+}
+
+impl Attachment {
+    pub(crate) fn adopt(&mut self, notice: Notice) {
+        match notice {
+            Notice::Finished(take) => self.last_take = Some(take),
+            Notice::Interrupted { song, take } => self.interrupted = Some((song, take)),
+            Notice::MonitorLost => self.monitor_lost = true,
+            Notice::Rearmed(result) => self.rearmed = Some(result),
+            Notice::Failed(error) => self.error = Some(error),
+        }
+    }
+}
 pub(super) fn invalid(message: &str) -> anyhow::Error {
     anyhow::anyhow!("{message}")
 }
@@ -80,7 +139,7 @@ struct Active {
     reservation: Reservation,
     sidecar: Sidecar,
     generation: u64,
-    playback_generation: u64,
+    playback_generations: std::collections::VecDeque<u64>,
     initial: Option<Presentation>,
     latency: Latency,
     transport: Transport,
@@ -93,12 +152,61 @@ struct Active {
     first_host: u64,
     last_anchor_host: u64,
 }
-pub struct Service<H: Helper> {
+pub struct Service<H> {
     client: Client<H>,
     store: Store,
     arm: Option<Arm>,
     active: Option<Active>,
     finalized: Option<StopResult>,
+}
+impl<H> Service<H> {
+    /// Keep take state with the connection while borrowing the actor's pipe
+    /// only for the duration of a service call.
+    pub(crate) fn with_helper<T>(self, helper: T) -> Service<T> {
+        Service {
+            client: self.client.with_helper(helper),
+            store: self.store,
+            arm: self.arm,
+            active: self.active,
+            finalized: self.finalized,
+        }
+    }
+    pub fn recording(&self) -> bool {
+        self.active.is_some()
+    }
+    pub fn capture_generation(&self) -> Option<u64> {
+        self.arm.as_ref().map(|a| a.generation)
+    }
+    pub(crate) fn observe_playback_generation(&mut self, generation: u64) {
+        if let Some(active) = &mut self.active {
+            if generation > 0 && !active.playback_generations.contains(&generation) {
+                // sample() walks at most 64 earlier journal edges on each poll.
+                if active.playback_generations.len() == 65 { active.playback_generations.pop_front(); }
+                active.playback_generations.push_back(generation);
+            }
+        }
+    }
+    pub(crate) fn interrupted_take(&self) -> Option<(String, String)> {
+        let take = &self.active.as_ref()?.sidecar;
+        Some((take.song_id().into(), take.take_id().into()))
+    }
+    /// The native owner is gone. Keep its provisional sidecar and WAV intact.
+    pub fn helper_lost(&mut self) {
+        self.active = None;
+        self.arm = None;
+        self.finalized = None;
+    }
+    /// A transition may already have read the ordered finish reply, including
+    /// when a timed-out finish is drained before another command can be sent.
+    pub(crate) fn accept_finish_receipt(&mut self, receipt: Value) -> Result<()> {
+        if let Some(active) = &mut self.active {
+            if counter(&receipt, "generation")? != active.generation {
+                return Err(invalid("Stale take receipt"));
+            }
+            active.finished = Some(receipt);
+        }
+        Ok(())
+    }
 }
 #[derive(Clone)]
 struct Capture {
@@ -161,19 +269,8 @@ impl<H: Helper> Service<H> {
     pub fn helper_mut(&mut self) -> &mut H {
         self.client.helper_mut()
     }
-    pub fn recording(&self) -> bool {
-        self.active.is_some()
-    }
-    pub fn capture_generation(&self) -> Option<u64> {
-        self.arm.as_ref().map(|a| a.generation)
-    }
-    /// EOF/kill has already ended native ownership. Release the in-process list
-    /// fence without deleting the WAV or provisional recovery sidecar. Construct
-    /// a new Service with the replacement helper's new epoch before re-arming.
-    pub fn helper_lost(&mut self) {
-        self.active = None;
-        self.arm = None;
-        self.finalized = None;
+    pub(crate) fn native(&mut self, command: Command) -> Result<Value> {
+        self.client.call(command)
     }
     pub fn arm(&mut self, uid: &str, channel: u32) -> Result<u64> {
         if let Some(arm) = &self.arm {
@@ -225,6 +322,15 @@ impl<H: Helper> Service<H> {
     }
     fn presentation(&mut self, host: u64, generation: u64) -> Result<Presentation> {
         Presentation::parse(&self.client.call(Command::Presentation(host))?, generation)
+    }
+    fn recorded_presentation(&mut self, host: u64) -> Result<Presentation> {
+        let reply = self.client.call(Command::Presentation(host))?;
+        let key = if reply["found"] == true { "generation" } else { "latestGeneration" };
+        let generation = counter(&reply, key).or_else(|_| counter(&reply, "generation"))?;
+        if !self.active.as_ref().unwrap().playback_generations.contains(&generation) {
+            return Err(invalid("Stale presentation generation"));
+        }
+        Presentation::parse(&reply, generation)
     }
     /// Bounds match Electron: 80 probes at 25ms; no writer before current raw
     /// AND latency-trimmed timeline coverage. Wait is injectable for fake clocks.
@@ -302,7 +408,7 @@ impl<H: Helper> Service<H> {
         {
             return Err(invalid("Invalid recording request"));
         }
-        let (capture, _, latency, estimate) =
+        let (capture, ready_point, latency, estimate) =
             self.ready(generation, request.playback_generation, wait)?;
         let reservation = self.store.reserve(&request.song_id, take_id)?;
         let created = chrono::Utc::now().to_rfc3339();
@@ -319,25 +425,12 @@ impl<H: Helper> Service<H> {
         // Recovery metadata exists before the writer can create any samples.
         reservation.publish(&sidecar)?;
         let dir = reservation.dir()?;
-        let started = self.client.call(Command::TakeStart {
-            generation,
-            take_id: take_id.into(),
-            dir,
-        });
-        if let Err(e) = started.and_then(|v| require_ok(&v)) {
-            // Exclusive-create may have succeeded despite a lost reply. Resolve
-            // ownership with capture-end, retaining WAV/recovery metadata.
-            let _ = self.client.call(Command::CaptureEnd(generation));
-            self.arm = None;
-            return Err(e);
-        }
-        self.finalized = None;
         self.active = Some(Active {
             reservation,
             sidecar,
             generation,
-            playback_generation: request.playback_generation,
-            initial: None,
+            playback_generations: [request.playback_generation].into(),
+            initial: Some(ready_point),
             latency,
             transport: request.transport,
             anchors: vec![],
@@ -349,6 +442,26 @@ impl<H: Helper> Service<H> {
             first_host: 0,
             last_anchor_host: 0,
         });
+        match self.client.call(Command::TakeStart {
+            generation,
+            take_id: take_id.into(),
+            dir,
+        }) {
+            Ok(receipt) => {
+                if let Err(error) = require_ok(&receipt) {
+                    self.active = None;
+                    return Err(error);
+                }
+            }
+            Err(error) => {
+                // A lost start reply can leave an exclusive writer open. Keep
+                // the reservation and finish that writer as soon as the pipe
+                // settles, or release it through helper_lost after EOF.
+                self.active.as_mut().unwrap().fault = true;
+                let _ = self.stop(None);
+                return Err(error);
+            }
+        }
         // Freeze the actual first writer sample, never the readiness sample.
         let placed = (|| -> Result<()> {
             for _ in 0..20 {
@@ -383,6 +496,17 @@ impl<H: Helper> Service<H> {
                     if p.paused || p.non_affine {
                         return Err(invalid("Recording crossed transport boundary"));
                     }
+                    // A fixed capture stamp may fall between two output
+                    // callbacks. Keep its file cursor and let the next verified
+                    // affine point recover the start, as on Electron.
+                    let active = self.active.as_mut().unwrap();
+                    if capture.rate != active.sidecar.sample_rate() as f64 {
+                        return Err(invalid("Capture rate changed"));
+                    }
+                    active.first_host = first;
+                    active.last_anchor_host = first;
+                    active.approximate = true;
+                    return Ok(());
                 }
                 wait(Duration::from_millis(50));
             }
@@ -398,6 +522,9 @@ impl<H: Helper> Service<H> {
     /// Call at 250ms or faster while recording. Only fenced current transport
     /// facts may end a take; a history coverage miss by itself never does.
     pub fn poll(&mut self, transport: Option<&Transport>) -> Result<Option<StopResult>> {
+        if self.active.as_ref().is_some_and(|take| take.fault && take.first_host == 0) {
+            return self.stop(None).map(Some);
+        }
         match self.sample(transport, false) {
             Ok(Some(note)) => self.stop(Some(note)).map(Some),
             Ok(None) => Ok(None),
@@ -422,7 +549,6 @@ impl<H: Helper> Service<H> {
             return Ok(Some(note));
         }
         let generation = active.generation;
-        let playback = active.playback_generation;
         let latency = active.latency;
         let initial = active.initial.clone();
         let lower_host = active.last_anchor_host;
@@ -438,7 +564,7 @@ impl<H: Helper> Service<H> {
         let host = capture.frame_host.unwrap_or(capture.last_host);
         let aligned = latency.aligned_host_ns(host)?;
         let trim = host - aligned;
-        let p = self.presentation(aligned, playback)?;
+        let p = self.recorded_presentation(aligned)?;
         let frame = if let Some(frame) = capture.take_frame {
             frame
         } else {
@@ -462,6 +588,25 @@ impl<H: Helper> Service<H> {
             } else {
                 StopNote::Seek
             }));
+        }
+        if self.active.as_ref().unwrap().anchors.is_empty() {
+            if transport.is_none_or(|current| current != &self.active.as_ref().unwrap().transport)
+                || capture.take_frame.is_none()
+                || p.mapping_start_host_ns.is_none_or(|edge| edge > latency.aligned_host_ns(first_host).unwrap_or(0))
+            {
+                return Ok(None);
+            }
+            let start = p.song_seconds - frame as f64 / capture_rate * p.rate;
+            if !start.is_finite() || start < 0. { return Ok(None); }
+            let active = self.active.as_mut().unwrap();
+            active.anchors.push(Anchor { take_frame: 0, project_frame: (start * capture_rate).round() as u64 });
+            active.approximate = true;
+            active.sidecar = active.sidecar.edit(|v| {
+                v["startPositionSec"] = json!(start);
+                v["anchors"] = json!(active.anchors);
+                v["timelineApproximate"] = true.into();
+            })?;
+            active.reservation.publish(&active.sidecar)?;
         }
         // Walk back over each landed mapping, even several changes between
         // polls. Mapping-start timestamps are in the trimmed output clock.
@@ -498,7 +643,7 @@ impl<H: Helper> Service<H> {
                 epoch.transpose,
             ));
             upper = edge;
-            epoch = self.presentation(latency.aligned_host_ns(edge - 1)?, playback)?;
+            epoch = self.recorded_presentation(latency.aligned_host_ns(edge - 1)?)?;
             if !epoch.found || (transport.is_some() && faulty(&epoch)) {
                 if force {
                     self.active.as_mut().unwrap().approximate = true;
@@ -689,6 +834,7 @@ impl<H: Helper> Service<H> {
             let status = if receipt["deviceLost"] == true {
                 "partial-device-lost"
             } else if receipt["ok"] != true
+                || !wav.header_complete
                 || active.fault
                 || active.anchors.is_empty()
                 || receipt["gapOverflow"] == true
@@ -888,6 +1034,25 @@ mod tests {
                 .iter()
                 .any(|c| matches!(c, Command::TakeStart { .. }))
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn first_sample_history_hole_recovers_only_on_a_steady_affine_clock() {
+        let (mut service, root) = service();
+        service.helper_mut().coverage = [true, true, false].into();
+        service.start(request(), "take", &mut |_| {}).unwrap();
+        assert!(service.active.as_ref().unwrap().anchors.is_empty());
+        let host = 1_985_000_000;
+        service.helper_mut().presentations.insert(host, json!({
+            "found":true, "generation":7, "sampleRate":48000, "songSeconds":1.985, "rate":1,
+            "faultSerial":0, "discontinuitySerial":0, "mappingStartHostNs":"1900000000",
+            "mappingStartSongSeconds":1.9
+        }));
+        assert!(service.poll(Some(&playing())).unwrap().is_none());
+        let take = service.stop(None).unwrap().take;
+        assert_eq!(take.value()["status"], "complete");
+        assert_eq!(take.value()["timelineApproximate"], true);
+        assert_eq!(take.anchors().unwrap().unwrap()[0].project_frame, 95_040);
         fs::remove_dir_all(root).unwrap();
     }
     #[test]

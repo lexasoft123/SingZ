@@ -286,7 +286,8 @@ The helper now passes its real provider id to `SharedAudioService`, which activa
   - `project-cancel <loadId>` and `project-unload <loadId>` share one handler. Both are refused
     unless the id equals the current `loadId`; otherwise they unload the project and, when that
     succeeds, discard the draft.
-  - WP2 adds one refusal: `project-begin` is refused while a take is recording.
+  - `project-begin`, `project-cancel` and `project-unload` are refused while a take owns
+    the writer. The actor reads and publishes the finish receipt before sending them.
 - **Resets on a switch:** graph, lanes and pinned sources, transport, tempo and transpose, loop,
   region, count-in, metronome, carry, the `voice:take` lane and the presentation mapping (new
   generation).
@@ -351,6 +352,11 @@ The helper now passes its real provider id to `SharedAudioService`, which activa
 Every device token is the hex UID form the helper already uses for `output`. The protocol stays
 strictly request and reply; nothing is pushed.
 
+The file-only `--recover-take <wav>` invocation returns a bounded JSON receipt
+with `ok`, `frames` and `sampleRate`. It calls the shared `TakeWriter::recover`
+without opening audio or entering the live command loop. Rust supplies only an
+owned take whose writer has exited and holds the song's store lock during repair.
+
 | Command | Reply carries | Mirrors main |
 |---|---|---|
 | `project-begin`, `project-lane`, `project-graph`, `project-apply`, `project-cancel`, `project-unload` | prepare status, `loadId`, session generation | prepare, unload |
@@ -359,7 +365,8 @@ strictly request and reply; nothing is pushed.
 | `capture-begin <gen> <uid> <channel>` / `capture-end <gen>` | `generation`, rate, period | `beginCapture`, `cancelCapture` |
 | `capture-stats` | state, `ownershipGeneration`, level, `lastSampleHostNs`, input latency and its source and stability, user counts, overruns, latest pitch frame | `captureState`, `captureStats` |
 | `take-start <gen> <takeId> "<dir>"` / `take-finish <gen>` / `take-cancel <gen>` | `TakeWriteResult` fields | `recordTake`, `finishTake`, `cancelTake` |
-| `presentation <hostNs>` | found, project frame, song seconds, rate, latencies, discontinuity and fault serials, mapping start, playback `generation` | `presentationQuery` |
+| `presentation <hostNs>` | found, project frame, song seconds, sample rate, playback rate, key, latencies, discontinuity and fault serials, mapping start, paused and non-affine flags, playback `generation` and `latestGeneration` on misses | `presentationQuery` |
+| `status` | `loadId`, graph and current transport generations, transport telemetry quality, state, seek and loop counts | `playbackStatus`, `transportSnapshot` |
 | `monitor-availability <uid> <channel>` | `available` or `reason`, `detail`, buffer range | `voiceMonitorAvailability` |
 | `monitor-begin <gen> <uid> <channel> <gainDb>` / `monitor-gain <gainDb>` / `monitor-end <gen>` | `ok`, `reason`, latency, warnings, applied gain | `beginVoiceMonitor`, `setVoiceMonitorGain`, `endVoiceMonitor` |
 | `monitor-status` | running, lost, reason, latency, peak, rms, history counters, output route generation | `voiceMonitorStatus` |

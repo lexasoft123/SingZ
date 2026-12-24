@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fs::{self, File, OpenOptions},
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -233,6 +233,25 @@ struct Child {
     registration: crate::process_registry::Registration,
     reaped: bool,
 }
+impl Child {
+    fn adopt(mut child: std::process::Child) -> Result<Self> {
+        let registration = match crate::process_registry::Registration::new(&child) {
+            Ok(registration) => registration,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error.into());
+            }
+        };
+        Ok(Self { child, registration, reaped: false })
+    }
+
+    fn try_wait(&mut self) -> Result<Option<std::process::ExitStatus>> {
+        let status = self.registration.try_wait(&mut self.child)?;
+        self.reaped = status.is_some();
+        Ok(status)
+    }
+}
 impl Drop for Child {
     fn drop(&mut self) {
         if !self.reaped {
@@ -280,7 +299,7 @@ impl OneShot {
             .create_new(true)
             .write(true)
             .open(&receipt_path)?;
-        let mut child = Command::new(&self.executable)
+        let mut child = Child::adopt(Command::new(&self.executable)
             .arg("--conform")
             .arg(raw)
             .arg(temp)
@@ -288,28 +307,14 @@ impl OneShot {
             .stdin(Stdio::null())
             .stdout(stdout)
             .stderr(Stdio::null())
-            .spawn()?;
-        let registration = match crate::process_registry::Registration::new(&child) {
-            Ok(r) => r,
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(e.into());
-            }
-        };
-        let mut child = Child {
-            child,
-            registration,
-            reaped: false,
-        };
+            .spawn()?)?;
         let started = Instant::now();
         loop {
             cancel.check()?;
             if elapsed(started) >= BUDGET {
                 return Err(invalid("timeout"));
             }
-            if let Some(status) = child.registration.try_wait(&mut child.child)? {
-                child.reaped = true;
+            if let Some(status) = child.try_wait()? {
                 if !status.success() {
                     return Err(invalid("conform-error"));
                 }
@@ -327,6 +332,35 @@ impl OneShot {
         super::protocol::require_ok(&receipt)?;
         cancel.check()
     }
+}
+
+/// File-only sister invocation to conform. The store holds the take fence until
+/// this child has exited and the repaired header has been independently read.
+pub(crate) fn recover_header(executable: &Path, path: &Path) -> Result<(u64, u32)> {
+    let mut child = Child::adopt(Command::new(executable)
+        .arg("--recover-take")
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?)?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait()? { break status; }
+        if Instant::now() >= deadline { return Err(invalid("Take header recovery timed out")); }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    if !status.success() { return Err(invalid("Take header recovery failed")); }
+    let mut bytes = vec![];
+    child.child.stdout.take().ok_or_else(|| invalid("Missing take recovery receipt"))?
+        .take(1025).read_to_end(&mut bytes)?;
+    if bytes.len() > 1024 { return Err(invalid("Oversized take recovery receipt")); }
+    let receipt: Value = serde_json::from_slice(&bytes)?;
+    super::protocol::require_ok(&receipt)?;
+    Ok((
+        super::protocol::counter(&receipt, "frames")?,
+        u32::try_from(super::protocol::counter(&receipt, "sampleRate")?)?,
+    ))
 }
 #[derive(Default)]
 struct Jobs {

@@ -673,11 +673,15 @@ if(SINGZ_CORE_TESTS)
 endif()
 
 # GPUI uses the same native playback session as desktop/mobile, out of process.
+add_library(singz_gpui_voice_files STATIC tools/native/gpui_voice_files.cpp)
+target_include_directories(singz_gpui_voice_files SYSTEM PRIVATE "${SINGZ_REPO_ROOT}/third_party/loopz/vendor")
+target_include_directories(singz_gpui_voice_files PRIVATE "${SINGZ_REPO_ROOT}/native/electron")
+target_link_libraries(singz_gpui_voice_files PRIVATE singz_gpui_voice singz_take_conform)
 add_executable(singz-gpui-audio EXCLUDE_FROM_ALL tools/native/singz-gpui-audio.cpp)
 target_compile_features(singz-gpui-audio PRIVATE cxx_std_20)
 target_link_libraries(singz-gpui-audio PRIVATE
   SingZ::native_playback_session SingZ::zcore_device_fake singz_training_renderer SingZ::zcore_legacy
-  SingZ::zcore_audio_export singz_gpui_voice)
+  SingZ::zcore_audio_export singz_gpui_voice singz_gpui_voice_files)
 if(APPLE)
   target_link_options(singz-gpui-audio PRIVATE "LINKER:-sectcreate,__TEXT,__info_plist,${CMAKE_CURRENT_SOURCE_DIR}/tools/native/gpui-audio-info.plist")
 endif()
@@ -692,14 +696,19 @@ if(SINGZ_CORE_TESTS)
   file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/gpui-audio-singleton-negative.cpp" "${_gpui_singleton_mutant}")
   add_executable(gpui_voice_singleton_negative EXCLUDE_FROM_ALL
     "${CMAKE_CURRENT_BINARY_DIR}/gpui-audio-singleton-negative.cpp")
-  target_include_directories(gpui_voice_singleton_negative PRIVATE "${ZCORE_ROOT}")
-  target_link_libraries(gpui_voice_singleton_negative PRIVATE singz_gpui_voice
+  target_include_directories(gpui_voice_singleton_negative PRIVATE "${ZCORE_ROOT}" "${SINGZ_REPO_ROOT}/tools/native")
+  target_link_libraries(gpui_voice_singleton_negative PRIVATE singz_gpui_voice singz_gpui_voice_files
     SingZ::native_playback_session SingZ::zcore_device_fake singz_training_renderer
     SingZ::zcore_legacy SingZ::zcore_audio_export)
   if(APPLE)
     add_test(NAME gpui_voice_singleton_negative COMMAND "${Python3_EXECUTABLE}" -c
       "import re,subprocess,sys; p=subprocess.run([r'${Python3_EXECUTABLE}',r'${SINGZ_REPO_ROOT}/experiments/gpui-player/tests/test_native_voice_helper.py',r'$<TARGET_FILE:gpui_voice_singleton_negative>',r'${CMAKE_CURRENT_BINARY_DIR}/singleton-negative','--master-only'],capture_output=True,text=True,timeout=60); print(p.stdout+p.stderr); sys.exit(0 if p.returncode!=0 and re.search(r'^AssertionError: WP2 singleton: monitor must follow quarter master gain$',p.stderr,re.M) else 1)")
     set_tests_properties(gpui_voice_singleton_negative PROPERTIES TIMEOUT 90)
+    add_test(NAME gpui_voice_file_contract COMMAND "${Python3_EXECUTABLE}"
+      "${SINGZ_REPO_ROOT}/experiments/gpui-player/tests/test_native_voice_helper.py"
+      "$<TARGET_FILE:singz-gpui-audio>" "${CMAKE_CURRENT_BINARY_DIR}/voice-file-contract" --file-contract-only)
+    set_tests_properties(gpui_voice_file_contract PROPERTIES TIMEOUT 90)
+    add_dependencies(gpui_voice_tests singz-gpui-audio)
     find_program(_gpui_contract_python NAMES python3.13 python3.12 python3.11 python3)
     find_program(_gpui_contract_cargo NAMES cargo HINTS "$ENV{HOME}/.rustup/toolchains/stable-aarch64-apple-darwin/bin")
     if(_gpui_contract_python AND _gpui_contract_cargo)
@@ -711,9 +720,9 @@ if(SINGZ_CORE_TESTS)
           "${CMAKE_CURRENT_BINARY_DIR}/capture-contract/parser"
           --helper "$<TARGET_FILE:singz-gpui-audio>"
           --cargo "${_gpui_contract_cargo}"
+          --offline --skip-offline-cache-miss
           --target-dir "${CMAKE_CURRENT_BINARY_DIR}/capture-contract/cargo-target")
-        set_tests_properties(gpui_voice_capture_contract PROPERTIES TIMEOUT 180)
-        add_dependencies(gpui_voice_tests singz-gpui-audio)
+        set_tests_properties(gpui_voice_capture_contract PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
       endif()
     endif()
     add_dependencies(gpui_voice_tests gpui_voice_singleton_negative)
@@ -1832,7 +1841,7 @@ endif()
 
 add_library(singz_take_conform STATIC native/playback/take_conform.cpp)
 target_compile_features(singz_take_conform PUBLIC cxx_std_20)
-target_link_libraries(singz_take_conform PUBLIC SingZ::file_path)
+target_link_libraries(singz_take_conform PUBLIC SingZ::file_path PRIVATE SingZ::zcore_resample)
 set_target_properties(singz_take_conform PROPERTIES POSITION_INDEPENDENT_CODE YES)
 target_include_directories(singz_take_conform SYSTEM PRIVATE "${SINGZ_REPO_ROOT}/third_party/native/signalsmith")
 if(SINGZ_CORE_TESTS)

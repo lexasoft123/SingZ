@@ -309,6 +309,28 @@ impl Store {
         result.sort_by(|a, b| b.created_at.cmp(&a.created_at));
         Ok(result)
     }
+
+    /// Only repair a raw take in the owned store after its reservation is gone.
+    pub(crate) fn recover_header(
+        &self,
+        song: &str,
+        take: &str,
+        repair: impl FnOnce(&Path) -> Result<(u64, u32)>,
+    ) -> Result<WavInfo> {
+        if !valid_id(take) { return Err(invalid("Invalid take id")); }
+        let shared = self.song_lock(song)?;
+        let state = lock(&shared)?;
+        if state.active.contains(take) { return Err(invalid("Take is still recording or finalizing")); }
+        let path = self.song_dir(song, false)?.join(format!("{take}.wav"));
+        let before = wav_info(&path)?;
+        if before.header_complete { return Ok(before); }
+        let (frames, rate) = repair(&path)?;
+        let after = wav_info(&path)?;
+        if !after.header_complete || after.frames != frames || after.rate != rate {
+            return Err(invalid("Invalid take recovery receipt"));
+        }
+        Ok(after)
+    }
     pub fn remove(&self, song: &str, take: &str) -> Result<()> {
         if !valid_id(take) {
             return Err(invalid("Invalid take id"));

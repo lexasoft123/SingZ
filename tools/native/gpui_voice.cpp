@@ -233,7 +233,7 @@ bool GpuiVoice::close() {
   s.armed=false;s.generation=0;s.capture.releasePrepared();return ok;
 }
 std::optional<std::string> GpuiVoice::command(const std::string& action,std::istream& in) {
-  const bool recognized=action=="mic-permission"||action=="inputs"||action.starts_with("capture-")||action.starts_with("take-")||action=="presentation"||action.starts_with("monitor-")||action=="buffers"||action.starts_with("buffers-")||action=="record"||action=="finish"||action=="test-take-recover"||action=="test-voice-constant"||action=="test-monitor-loss";
+  const bool recognized=action=="mic-permission"||action=="inputs"||action.starts_with("capture-")||action.starts_with("take-")||action=="presentation"||action.starts_with("monitor-")||action=="buffers"||action.starts_with("buffers-")||action=="record"||action=="finish"||action=="test-voice-constant"||action=="test-monitor-loss";
   if(!recognized)return std::nullopt;
   const auto invalid=[] {return failure("invalid-command","Invalid voice command");};
   std::ostringstream o;o<<std::setprecision(17);
@@ -252,8 +252,11 @@ std::optional<std::string> GpuiVoice::command(const std::string& action,std::ist
     }
     if(action=="presentation") {
       uint64_t host=0;if(!positive(in,host)||!end(in))return invalid();const auto q=session_.presentationQuery(host);
+      // The first played block may not have reached the journal. Keep the
+      // current prepared identity on that miss so readiness can retry.
+      const auto latest=q.latestGeneration?q.latestGeneration:session_.status().generation;
       o<<"\"ok\":true,\"found\":"<<(q.found?"true":"false")<<",\"projectFrame\":"<<q.projectFrame<<",\"songSeconds\":"<<q.songSeconds
-       <<",\"rate\":"<<q.rate<<",\"sampleRate\":"<<q.sampleRate<<",\"generation\":"<<q.generation<<",\"latestGeneration\":"<<q.latestGeneration
+       <<",\"rate\":"<<q.rate<<",\"sampleRate\":"<<q.sampleRate<<",\"generation\":"<<q.generation<<",\"latestGeneration\":"<<latest
        <<",\"discontinuitySerial\":"<<q.discontinuitySerial<<",\"faultSerial\":"<<q.faultSerial<<",\"mappingStartHostNs\":"<<jsonString(std::to_string(q.mappingStartHostNs))
        <<",\"mappingStartSongSeconds\":"<<q.mappingStartSongSeconds<<",\"transposeSemitones\":"<<q.transposeSemitones
        <<",\"paused\":"<<(q.paused?"true":"false")<<",\"nonAffine\":"<<(q.nonAffine?"true":"false")
@@ -334,9 +337,6 @@ std::optional<std::string> GpuiVoice::command(const std::string& action,std::ist
       uint64_t gen=0;if(!positive(in,gen)||!end(in))return invalid();
       if(!state_||!taking()||gen!=state_->takeGeneration)return failure("stale-generation","No matching take");
       return finishTake(action=="take-cancel");
-    }
-    if(action=="test-take-recover"&&options_.fake) {
-      std::string path;if(!(in>>std::quoted(path))||!end(in))return invalid();takeResult(o,TakeWriter::recover(path));return o.str();
     }
     if(action=="monitor-availability"||action=="monitor-begin") {
       uint64_t gen=0;std::string device;uint32_t channel=0;float gain=0;
