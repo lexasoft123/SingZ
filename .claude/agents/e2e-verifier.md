@@ -267,7 +267,7 @@ drive_retirement 300 s, lyrics_live 1200 s, lyrics_real 3900 s, Qwen drivers 900
 | `test_native_audio.py` | sys.argv, see the driver and NATIVE_INTEGRATION.md "Verification" | - | hidden | unmeasured |
 | `test_native_accessibility_windows.py` | <app> <out> | --step --deadline --self-test | hidden | 900 s |
 | `test_native_audio_provider_ui.py` | <app> <out> | - | hidden | unmeasured |
-| `test_native_audio_recovery.py` | <app> <out> | --publication-fault --live-publication-fault | hidden | unmeasured |
+| `test_native_audio_recovery.py` | <app> <out> | --publication-fault --live-publication-fault --playback-failure-panel | hidden | unmeasured |
 | `test_native_bar_edit_ui.py` | <app> <out> | --sample | hidden | unmeasured |
 | `test_native_beat_detection.py` | <app> <out> | - | hidden | unmeasured |
 | `test_native_carry_line.py` | <helper> | --out | hidden | unmeasured |
@@ -278,6 +278,7 @@ drive_retirement 300 s, lyrics_live 1200 s, lyrics_real 3900 s, Qwen drivers 900
 | `test_native_default_route.py` | <helper> <out> | --check-real-guard | hidden | unmeasured |
 | `test_native_desktop_lifecycle_ui.py` | <app> <out> | - | hidden | unmeasured |
 | `test_native_diagnostics.py` | <app> <out> | - | hidden | unmeasured |
+| `test_native_downloads.py` | <app> <out> --engine <test torrent helper> --site <test site helper> --fixture <gpui_torrent_fixture> --audio <native helper dir> | --timeout --audio-budget --negative-control | hidden, loopback only | 180 s per launch |
 | `test_native_drive_adoption_ui.py` | <app> <out> | - | hidden | unmeasured |
 | `test_native_drive_restore.py` | <app> <out> | --timeout | hidden | 240 s |
 | `test_native_drive_retirement.py` | <app> <out> | --timeout --width | hidden | 300 s |
@@ -293,7 +294,7 @@ drive_retirement 300 s, lyrics_live 1200 s, lyrics_real 3900 s, Qwen drivers 900
 | `test_native_idle_redraw.py` | <app> <out> | --only-models | hidden | unmeasured |
 | `test_native_input.py` | sys.argv, see the driver and NATIVE_INTEGRATION.md "Verification" | - | hidden | unmeasured |
 | `test_native_library_import.py` | <app> <out> | - | hidden | unmeasured |
-| `test_native_locale_ui.py` | <app> <out> | - | hidden; 2x display (existing 2x assertions) | unmeasured |
+| `test_native_locale_ui.py` | <app> <out> | --voice-takes-helper <helper> | hidden; 2x display for the full locale menu, fake host for the take fit leg | 110 s for the take fit leg |
 | `test_native_long_library.py` | <app> <out> | --stages songs,cycles,library,exfat,smb --scratch --smb-root --minutes --burst-seconds --projects | hidden | 2400 s |
 | `test_native_lyric_pitch_paint.py` | <app> <out> | --negative-control | hidden | unmeasured |
 | `test_native_lyrics_align.py` | <app> <out> | - | hidden | unmeasured |
@@ -329,12 +330,15 @@ drive_retirement 300 s, lyrics_live 1200 s, lyrics_real 3900 s, Qwen drivers 900
 | `test_native_settings.py` | sys.argv, see the driver and NATIVE_INTEGRATION.md "Verification" | - | hidden | unmeasured |
 | `test_native_settings_relaunch_ui.py` | <app> <out> | - | hidden | unmeasured |
 | `test_native_shell_parity.py` | <app> <out> | - | hidden | 45 s app wait, plus up to 5 s for cleanup |
+| `test_native_site_helper.py` | --helper <test site helper> --release-helper <release site helper> | - | hidden, loopback only | 10 s per protocol reply and helper exit |
+| `test_native_site_spike.py` | <signed spike helper> | - | visible, requires keyboard focus, loopback only | 25 s per launch, 10 s per signature check |
 | `test_native_source.py` | <app> <out> | --real --phase-parity --fresh-models | hidden | unmeasured |
 | `test_native_space_focus_ui.py` | <app> <out> | --sample | hidden | unmeasured |
 | `test_native_stem_export.py` | <helper> | --out | hidden | unmeasured |
 | `test_native_stem_export_ui.py` | <app> <out> | - | hidden | unmeasured |
 | `test_native_streaming_rss.py` | <app> <helper> <sample> <out> | --label --baseline | hidden | unmeasured |
 | `test_native_title.py` | <app> <out> | - | hidden | unmeasured |
+| `test_native_torrent_helper.py` | --helper <test torrent helper> --fixture <gpui_torrent_fixture> | --release-helper --scratch-dir --measure-copy --slow-copy | no window, loopback only | 10 s per normal reply, up to 120 s for measured copy replies and 300 s for copy start |
 | `test_native_training.py` | sys.argv, see the driver and NATIVE_INTEGRATION.md "Verification" | - | hidden | unmeasured |
 | `test_native_training_capture.py` | sys.argv, see the driver and NATIVE_INTEGRATION.md "Verification" | - | hidden | unmeasured |
 | `test_native_training_feedback.py` | <app> <out> | --timeout | hidden | 300 s |
@@ -357,6 +361,7 @@ drive_retirement 300 s, lyrics_live 1200 s, lyrics_real 3900 s, Qwen drivers 900
 | `test_native_updater.py` | sys.argv, see the driver and NATIVE_INTEGRATION.md "Verification" | --binary --audio-helper --runtime-dir --engines-dir --uikit-dir --keep --work-dir --only | visible muted window (desktop session) | unmeasured |
 | `test_native_voice_helper.py` | <helper> <out> | --baseline-helper, --master-only, --capture-contract-only, --file-contract-only | none (fake host) | 10 s per reply or file command, 750 ms for quit, 5 s per cleanup wait |
 | `test_native_voice_monitor_ui.py` | <app> <out> [run\|platform\|negative\|all] | - | hidden, muted, fake-host helper behind a logging proxy | 150 s per launch, 900 s overall |
+| `test_native_voice_takes_ui.py` | <app> <helper> <out> | --negative placement\|bypass, --locales-only | hidden, muted, fake host | 100 s per launch, 5 s to reap a timed-out launch |
 | `test_native_whats_new.py` | <app> <out> | - | hidden | unmeasured |
 
 For ADR 0019 runtime wiring, also run the ignored Rust case

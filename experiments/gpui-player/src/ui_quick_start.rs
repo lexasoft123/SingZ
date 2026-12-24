@@ -107,6 +107,10 @@ fn capture(
     Ok(())
 }
 pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut App) {
+    if let Ok(stage) = std::env::var("SINGZ_GPUI_GUIDE_RECORD") {
+        run_record(handle, view, out, stage, cx);
+        return;
+    }
     if std::env::var_os("SINGZ_GPUI_GUIDE_NATIVE_DRIVE").is_some() {
         run_native_drive(handle, view, out, cx);
         return;
@@ -152,6 +156,129 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
  }.await;
  match result{Ok(())=>eprintln!("QUICK_START passed"),Err(e)=>eprintln!("QUICK_START failed: {e:#}")};let _=cx.update(|cx|cx.quit());
 }).detach();
+}
+
+fn run_record(
+    handle: AnyWindowHandle,
+    view: Entity<Player>,
+    out: PathBuf,
+    stage: String,
+    cx: &mut App,
+) {
+    cx.spawn(async move |cx| {
+        let result: anyhow::Result<()> = async {
+            let project = std::env::var_os("SINGZ_GPUI_TEST_PROJECT")
+                .map(PathBuf::from)
+                .ok_or_else(|| anyhow::anyhow!("Missing Record tour fixture"))?;
+            let has_input = stage != "absent";
+            let locales = if stage == "locales" {
+                i18n::Locale::ALL.as_slice()
+            } else {
+                &[i18n::Locale::En]
+            };
+            handle.update(cx, |_, _, cx| {
+                view.update(cx, |p, cx| p.open_project(project.clone(), cx))
+            })?;
+            super::ui_training_run::settle_whats_new(handle, &view, cx).await?;
+            let deadline = Instant::now() + Duration::from_secs(12);
+            loop {
+                let ready = handle.update(cx, |_, w, cx| {
+                    draw(w, cx);
+                    let p = view.read(cx);
+                    p.project.as_ref().is_some_and(|p| p.dir == project)
+                        && p.voice_take_status()["fake"] == true
+                        && p.audio_available()
+                        && !p.loading
+                        && !p.source_blocks_except_rate()
+                        && p.settings.read(cx).input_availability().is_some()
+                        && p.quick_start.read(cx).anchors.get("record").is_some()
+                })?;
+                if ready {
+                    break;
+                }
+                anyhow::ensure!(Instant::now() < deadline, "Record tour fixture did not settle");
+                cx.background_executor().timer(Duration::from_millis(20)).await;
+            }
+            let mut cases = Vec::new();
+            for (width, height) in [(940., 600.), (1280., 800.)] {
+                let viewport = size(px(width), px(height));
+                handle.update(cx, |_, w, _| w.resize(viewport))?;
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    if handle.update(cx, |_, w, cx| {
+                        draw(w, cx);
+                        w.viewport_size() == viewport
+                    })? {
+                        break;
+                    }
+                    anyhow::ensure!(Instant::now() < deadline, "Record tour viewport did not settle");
+                    cx.background_executor().timer(Duration::from_millis(20)).await;
+                }
+                for &locale in locales {
+                    handle.update(cx, |_, w, cx| -> anyhow::Result<()> {
+                        i18n::set_current(locale);
+                        draw(w, cx);
+                        let player = view.read(cx);
+                        anyhow::ensure!(
+                            player.settings.read(cx).input_availability() == Some(has_input),
+                            "Unexpected Record tour input inventory"
+                        );
+                        player.header.clone().update(cx, |_, cx| cx.emit(header::HeaderEvent::Help));
+                        Ok(())
+                    })??;
+                    let (training, total) = handle.update(cx, |_, w, cx| -> anyhow::Result<_> {
+                        let state = view.read(cx).quick_start.read(cx).snapshot();
+                        let targets = state["targets"].as_array().unwrap();
+                        let tempo = targets.iter().position(|target| target == "tempo")
+                            .ok_or_else(|| anyhow::anyhow!("Tempo step missing: {state}"))?;
+                        let training = tempo + if has_input { 2 } else { 1 };
+                        anyhow::ensure!(targets.get(training).is_some_and(|target| target == "training"),
+                            "Wrong order around Record: {state}");
+                        anyhow::ensure!(targets.iter().filter(|target| *target == "record").count() == usize::from(has_input),
+                            "Unexpected Record step: {state}");
+                        for _ in 0..=tempo {
+                            press(&view, w, cx, "guide-next")?;
+                        }
+                        Ok((training, targets.len()))
+                    })??;
+                    handle.update(cx, |_, w, cx| -> anyhow::Result<()> {
+                        let guide = view.read(cx).quick_start.clone();
+                        if has_input {
+                            let name = format!("record-{}-{width}", locale.as_str());
+                            capture(&view, w, cx, &out, &name)?;
+                            let g = guide.read(cx);
+                            anyhow::ensure!(g.snapshot()["index"] == training - 1, "Did not reach Record");
+                            anyhow::ensure!(g.copy_fits_for_test(), "Record balloon clips at {width} in {locale:?}");
+                            let target = g.anchors.get("record").unwrap();
+                            let stack = view.read(cx).stem_scroll_handle.bounds();
+                            anyhow::ensure!(target.top() >= stack.top() && target.bottom() <= stack.bottom()
+                                && target.left() >= stack.left() && target.right() <= stack.right(),
+                                "Record control is outside the visible stack: {target:?} in {stack:?}");
+                            cases.push(serde_json::json!({"capture":name,"locale":locale.as_str(),
+                                "viewport":[width,height],"fits":true,"recordLabel":i18n::t("player.voice.record"),
+                                "voiceLabel":i18n::t("player.voice.takesLane")}));
+                            press(&view, w, cx, "guide-next")?;
+                        }
+                        anyhow::ensure!(guide.read(cx).snapshot()["index"] == training, "Did not reach Training");
+                        for _ in training..total {
+                            press(&view, w, cx, "guide-next")?;
+                        }
+                        anyhow::ensure!(!guide.read(cx).is_open(), "Done did not close the Record tour");
+                        Ok(())
+                    })??;
+                }
+            }
+            std::fs::write(out.join("result.json"), serde_json::to_vec_pretty(&serde_json::json!({
+                "record":has_input,"passedTraining":true,"cases":cases
+            }))?)?;
+            Ok(())
+        }.await;
+        match result {
+            Ok(()) => eprintln!("QUICK_START_RECORD passed"),
+            Err(error) => eprintln!("QUICK_START_RECORD failed: {error:#}"),
+        }
+        let _ = cx.update(|cx| cx.quit());
+    }).detach();
 }
 
 /// Real native Library composition with isolated catalog/account snapshots.

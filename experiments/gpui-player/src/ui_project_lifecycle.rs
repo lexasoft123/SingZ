@@ -74,7 +74,9 @@ pub fn run(handle:AnyWindowHandle,view:Entity<Player>,out:PathBuf,cx:&mut App) {
                 settle_whats_new(handle,&view,cx).await?;
                 let failure=handle.update(cx,|_,w,a|->anyhow::Result<_> {
                     draw(w,a);let p=view.read(a);
-                    let notice=p.notice.clone().context("Exhausted recovery did not show its failure notice")?;
+                    let reason=p.playback_failure_reason().context("Exhausted recovery did not show its failure panel")?;
+                    anyhow::ensure!(p.notice.is_none(), "Exhaustion reopened a modal notice over the failure panel");
+                    let notice=Notice::error(format!("{reason} Your project and edits are retained. Retry the output route in Settings."));
                     let (_,_,busy,route_error)=p.settings.read(a).native_snapshot();
                     anyhow::ensure!(!busy&&route_error.as_deref()==Some(notice.as_str())&&notice.contains("retained")&&notice.contains("Settings"),
                         "Exhausted recovery did not show the existing retained-project failure state");
@@ -82,7 +84,6 @@ pub fn run(handle:AnyWindowHandle,view:Entity<Player>,out:PathBuf,cx:&mut App) {
                     Ok(serde_json::json!({"notice":notice,"routeError":route_error,"position":p.playhead.position(),
                         "tracksAudioFailed":p.tracks_audio_failed,"playing":p.playing,"epoch":p.native_epoch}))
                 })??;
-                handle.update(cx,|_,w,a|{w.dispatch_keystroke(Keystroke::parse("escape").unwrap(),a);draw(w,a);})?;
                 handle.update(cx,|_,w,a|header_control(&view,w,a,"settings"))??;
                 wait!(p,a=>p.screen==Screen::Settings);
                 handle.update(cx,|_,w,a|->anyhow::Result<()> {

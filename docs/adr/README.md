@@ -31,5 +31,7 @@ Later decisions:
   The GPUI app monitors, records and analyses the voice in one long-lived audio helper
   through main's shared mixer; its private duplex monitor and input helper retire.
 
+- [0020: Song downloads in the GPUI app](0020-gpui-song-downloads.md) (proposed).
+
 Any incompatible interface or persistence change supersedes the relevant ADR rather
 than silently changing version 1.

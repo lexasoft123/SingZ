@@ -169,9 +169,10 @@ def main():
                 SINGZ_GPUI_CONFIG_DIR=str(root / ('blocked-prefs' if mode == 'blocked' else 'prefs')),
             )
             if mode == 'blocked':
-                attempt['SINGZ_GPUI_INPUT_HELPER'] = str(root / 'missing-input')
+                attempt['SINGZ_GPUI_AUDIO_HELPER'] = str(root / 'missing-audio')
             if mode == 'practice':
-                run_observed(app, artifacts, attempt, 90)
+                # The shared helper supplies PCM replay, verified in the native response UI.
+                run_observed(app, artifacts, attempt, 90, expect_input_helper=False)
             else:
                 run_setup_only(app, artifacts, attempt)
             validate_home(artifacts)

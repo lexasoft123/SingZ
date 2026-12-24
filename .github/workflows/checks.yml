@@ -394,18 +394,27 @@ jobs:
       # drives, with its three failure-mode runs) and shared_audio_service_tests
       # (the service singz-gpui-input shares), plus the cue-plan and contract
       # tests that read the same session. A second, tests-on configure builds
-      # only those targets.
+      # those targets and the real helper for the macOS voice actor test.
       - name: Helper session tests (ctest)
         timeout-minutes: 30
+        env:
+          CARGO_PROFILE_TEST_OPT_LEVEL: ${{ runner.os == 'macOS' && '0' || '2' }}
         run: |
           cmake -S . -B build/native/gpui-session-tests \
             -DSINGZ_BUILD_ELECTRON_CAPTURE=OFF -DSINGZ_ENABLE_FFMPEG_CODECS=OFF \
             -DCMAKE_BUILD_TYPE=Release
-          cmake --build build/native/gpui-session-tests --config Release --parallel 4 \
-            --target native_playback_session_tests shared_audio_service_tests \
-            playback_cue_plan_tests native_playback_contract_tests
-          ctest --test-dir build/native/gpui-session-tests -C Release --output-on-failure \
+          targets=(native_playback_session_tests shared_audio_service_tests
+            playback_cue_plan_tests native_playback_contract_tests)
+          if [[ "${{ runner.os }}" == macOS ]]; then
+            targets+=(singz-gpui-audio)
+          fi
+          cmake --build build/native/gpui-session-tests --config Release --parallel 4 --target "${targets[@]}"
+          ctest --test-dir build/native/gpui-session-tests -C Release --output-on-failure --no-tests=error \
             -R '^(native_playback_|shared_audio_service_tests|playback_cue_plan_tests)'
+          if [[ "${{ runner.os }}" == macOS ]]; then
+            ctest --test-dir build/native/gpui-session-tests -C Release --output-on-failure --no-tests=error \
+              -R '^gpui_voice_actor_real_helper$'
+          fi
 
       # The perf smoke job below needs the audio helper the app talks to; it is
       # built above, once, so the perf job does not repeat a C++ build.

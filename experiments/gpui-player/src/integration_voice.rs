@@ -7,18 +7,6 @@ use crate::voice::{
     protocol::{Command as VoiceCommand, Helper as VoiceHelper, Reply, Ticket},
 };
 
-pub(super) fn helper_path() -> PathBuf {
-    #[cfg(test)]
-    if let Some(path) = real_test_helper() { return path; }
-    gated_env!("SINGZ_GPUI_AUDIO_HELPER").map(PathBuf::from).unwrap_or_else(|| {
-        std::env::current_exe().unwrap_or_default().with_file_name(if cfg!(windows) {
-            "singz-gpui-audio.exe"
-        } else {
-            "singz-gpui-audio"
-        })
-    })
-}
-
 #[cfg(test)]
 pub(super) fn real_test_helper() -> Option<PathBuf> {
     (std::env::var("SINGZ_C17_CASE").as_deref() == Ok("voice_actor_real_helper_runtime"))
@@ -27,7 +15,7 @@ pub(super) fn real_test_helper() -> Option<PathBuf> {
 
 pub(super) fn recover_take(song: &str, take: &str) -> Result<voice::store::WavInfo> {
     let store = voice::store::Store::new(crate::audio_devices::directory())?;
-    store.recover_header(song, take, |path| voice::conform::recover_header(&helper_path(), path))
+    store.recover_header(song, take, |path| voice::conform::recover_header(&audio_helper_path()?, path))
 }
 
 #[derive(Debug)]
@@ -164,6 +152,13 @@ impl Connection {
         let result = run(&mut service);
         let detached = service.with_helper(());
         self.voice_service = Some(detached);
+        if let Some(error) = result.as_ref().err()
+            .and_then(|error| error.downcast_ref::<voice::TakePublicationError>())
+            .filter(|error| !error.retry_pending)
+        {
+            self.voice_notice(voice::Notice::Failed(error.to_string()));
+            self.voice_notice(voice::Notice::Interrupted { song: error.song.clone(), take: error.take.clone() });
+        }
         result
     }
 
@@ -205,8 +200,7 @@ impl Connection {
         self.voice.update(&value)?;
         if self.voice_recording() {
             self.voice_service.as_mut().unwrap().accept_finish_receipt(value)?;
-            let result = self.with_voice(|service| service.stop(None))?;
-            self.voice_notice(voice::Notice::Finished(result));
+            self.finish_stored_voice_take()?;
         } else {
             ensure!(value["ok"] == true, "Take could not be finished: {}", value["error"]);
             self.voice.finished_take = Some(value);
@@ -214,11 +208,38 @@ impl Connection {
         Ok(())
     }
 
+    pub(super) fn finish_stored_voice_take(&mut self) -> Result<()> {
+        match self.with_voice(|service| {
+            let first = service.stop(None);
+            if first.as_ref().is_err_and(|error| error.is::<voice::TakePublicationError>())
+                && service.has_finish_receipt()
+            {
+                return service.stop(None);
+            }
+            first
+        }) {
+            Ok(take) => self.voice_notice(voice::Notice::Finished(take)),
+            Err(error) if error.is::<voice::TakePublicationError>() => (),
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+
     pub(super) fn sample_voice(&mut self) -> Result<()> {
-        if !self.voice_recording() || self.ownership["transportTelemetryQuality"] != 2 { return Ok(()); }
-        let (_, transport) = transport(&self.ownership, self.load_id)?;
-        if let Some(take) = self.with_voice(|service| service.poll(Some(&transport)))? {
-            self.voice_notice(voice::Notice::Finished(take));
+        if !self.voice_recording() { return Ok(()); }
+        let transport = if self.voice_service.as_ref().is_some_and(Service::has_finish_receipt) {
+            // A closed writer needs only a store retry, even without telemetry.
+            None
+        } else if self.ownership["transportTelemetryQuality"] == 2 {
+            Some(transport(&self.ownership, self.load_id)?.1)
+        } else {
+            return Ok(());
+        };
+        match self.with_voice(|service| service.poll(transport.as_ref())) {
+            Ok(Some(take)) => self.voice_notice(voice::Notice::Finished(take)),
+            Ok(None) => (),
+            Err(error) if error.is::<voice::TakePublicationError>() => (),
+            Err(error) => return Err(error),
         }
         Ok(())
     }
@@ -314,6 +335,22 @@ impl Session {
 
     pub(super) fn request(&mut self, child: &mut Connection, events: &mpsc::Sender<Event>, request: voice::Request) -> Result<voice::Response> {
         use voice::{Request, Response};
+        let request = match request {
+            Request::TakeLane { song, source, cancellation, mix } => {
+                let revision = child.lane_revision;
+                let omission = child.set_take_lane(&song, source, &cancellation, mix)?;
+                if child.lane_revision != revision {
+                    let status = Status::parse(&child.ownership).map_err(|error| take_lane::Fault(error.to_string()))?;
+                    let _ = events.send(Event::VoiceLane(child.epoch, status));
+                }
+                return Ok(Response::Lane(omission, child.lane_revision));
+            }
+            Request::TakeMix(mix) => {
+                child.set_take_mix(mix)?;
+                return Ok(Response::Done);
+            }
+            request => request,
+        };
         child.bind_voice(events)?;
         self.restore(child, events);
         match request {
@@ -332,9 +369,29 @@ impl Session {
                 self.armed = None;
                 Ok(Response::Done)
             }
-            Request::Start(take) => child.start_voice(take).map(|()| Response::Done),
-            Request::Stop => child.with_voice(|service| service.stop(None)).map(Response::Finished),
-            Request::Cancel => child.with_voice(|service| service.cancel()).map(|()| Response::Done),
+            Request::Start(take) => {
+                child.apply_take_mix(true)?;
+                if let Err(error) = child.start_voice(take) {
+                    if !child.voice_recording() {
+                        child.apply_take_mix(false)?;
+                    }
+                    return Err(error);
+                }
+                Ok(Response::Done)
+            }
+            Request::Stop => {
+                let result = child.with_voice(|service| service.stop(None));
+                if result.is_err() && !child.voice_recording() {
+                    child.apply_take_mix(false)?;
+                }
+                result.map(Response::Finished)
+            }
+            Request::Cancel => {
+                child.with_voice(|service| service.cancel())?;
+                child.apply_take_mix(false)?;
+                Ok(Response::Done)
+            }
+            Request::TakeLane { .. } | Request::TakeMix(_) => unreachable!(),
             Request::Native(command) => {
                 ensure!(!matches!(command, VoiceCommand::CaptureBegin {..} | VoiceCommand::CaptureEnd(_)
                     | VoiceCommand::TakeStart {..} | VoiceCommand::TakeFinish(_) | VoiceCommand::TakeCancel(_)),

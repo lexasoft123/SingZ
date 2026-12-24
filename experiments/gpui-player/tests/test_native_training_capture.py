@@ -17,9 +17,8 @@ with tempfile.TemporaryDirectory(prefix='singz-training-capture-') as folder:
         audio.setparams((1,2,16000,0,'NONE','not compressed'))
         audio.writeframes(b''.join(struct.pack('<h',int(8000*math.sin(i*math.tau*220/16000))) for i in range(16000)))
     env={k:v for k,v in os.environ.items() if not k.startswith('SINGZ_GPUI_')}
-    # Demo disables the product's unrelated playback/input owners. The adapter
-    # independently opens the real native input helper in PCM-replay mode.
-    env.update(SINGZ_MUTE='1',SINGZ_GPUI_BACKGROUND='1',SINGZ_GPUI_DEMO='1',SINGZ_GPUI_CONFIG_DIR=str(root/'prefs'),SINGZ_GPUI_CAPTURE_FIXTURE=str(fixture),SINGZ_GPUI_TRAINING_CAPTURE_TEST=str(out))
+    # Demo leaves the isolated capture adapter to drive the shared audio actor.
+    env.update(SINGZ_MUTE='1',SINGZ_NO_SYNC='1',SINGZ_NO_SYSTEM_ENGINES='1',SINGZ_GPUI_BACKGROUND='1',SINGZ_GPUI_DEMO='1',SINGZ_GPUI_CONFIG_DIR=str(root/'prefs'),SINGZ_GPUI_PROJECTS_ROOT=str(root/'library'),SINGZ_GPUI_CAPTURE_FIXTURE=str(fixture),SINGZ_GPUI_TRAINING_CAPTURE_TEST=str(out))
     with (out/'capture-score.log').open('w') as log:
         completed=subprocess.run([str(app)],env=env,stdout=log,stderr=subprocess.STDOUT,timeout=45)
     assert completed.returncode==0,(out/'capture-score.log').read_text()

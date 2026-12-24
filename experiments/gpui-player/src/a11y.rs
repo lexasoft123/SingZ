@@ -258,6 +258,7 @@ impl Player {
                 self.notice.as_ref().map(|notice| notice.to_string().into()),
                 self.notice.as_ref().is_some_and(crate::Notice::is_error),
             ))
+            .children(self.playback_failure_reason().map(|reason| live_region("live-playback-failure", Some(reason.into()), true)))
             .child(live_region("live-toast", toast.text.map(|text| announcement_text(&text, toast.sequence)), false))
             .child(live_region("live-status", latest_status(), false))
     }

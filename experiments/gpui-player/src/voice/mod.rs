@@ -27,7 +27,51 @@ pub(crate) enum Request {
     Start(Start),
     Stop,
     Cancel,
+    TakeLane {
+        song: String,
+        source: Option<conform::Conformed>,
+        cancellation: conform::Cancellation,
+        mix: TakeMix,
+    },
+    TakeMix(TakeMix),
     Native(Command),
+}
+
+pub(crate) const TAKE_LANE: &str = "voice:take";
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct TakeMix {
+    pub muted: bool,
+    pub solo: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LaneOmission {
+    GraphIncompatible,
+    LaneLimit,
+    NodeLimit,
+}
+
+impl LaneOmission {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::GraphIncompatible => "graph-incompatible",
+            Self::LaneLimit => "lane-limit",
+            Self::NodeLimit => "node-limit",
+        }
+    }
+
+    pub fn check(explicit: bool, lanes: usize, nodes: u64) -> Option<Self> {
+        if explicit {
+            Some(Self::GraphIncompatible)
+        } else if lanes >= crate::tracks::MAX_ACTIVE_LANES {
+            Some(Self::LaneLimit)
+        } else if nodes.saturating_add(3) > crate::playback_graph::MAX_NODES as u64 {
+            Some(Self::NodeLimit)
+        } else {
+            None
+        }
+    }
 }
 
 pub(crate) struct Start {
@@ -42,6 +86,7 @@ pub(crate) enum Response {
     Finished(StopResult),
     Native(Value),
     Recovered(store::WavInfo),
+    Lane(Option<LaneOmission>, u64),
     Done,
 }
 
@@ -130,6 +175,27 @@ pub struct StopResult {
     pub take: Sidecar,
     pub note: Option<StopNote>,
 }
+
+#[derive(Debug)]
+pub(crate) struct TakePublicationError {
+    pub(crate) song: String,
+    pub(crate) take: String,
+    pub(crate) retry_pending: bool,
+    source: anyhow::Error,
+}
+
+impl std::fmt::Display for TakePublicationError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Could not publish take")
+    }
+}
+
+impl std::error::Error for TakePublicationError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
 struct Arm {
     generation: u64,
     uid: String,
@@ -147,11 +213,23 @@ struct Active {
     last_rate: f64,
     approximate: bool,
     finished: Option<Value>,
+    publication_attempted: bool,
     note: Option<StopNote>,
     fault: bool,
     first_host: u64,
     last_anchor_host: u64,
 }
+
+impl Active {
+    fn accept_finish_receipt(&mut self, receipt: Value) -> Result<()> {
+        if counter(&receipt, "generation")? != self.generation {
+            return Err(invalid("Stale take receipt"));
+        }
+        self.finished = Some(receipt);
+        Ok(())
+    }
+}
+
 pub struct Service<H> {
     client: Client<H>,
     store: Store,
@@ -173,6 +251,9 @@ impl<H> Service<H> {
     }
     pub fn recording(&self) -> bool {
         self.active.is_some()
+    }
+    pub(crate) fn has_finish_receipt(&self) -> bool {
+        self.active.as_ref().is_some_and(|active| active.finished.is_some())
     }
     pub fn capture_generation(&self) -> Option<u64> {
         self.arm.as_ref().map(|a| a.generation)
@@ -200,10 +281,7 @@ impl<H> Service<H> {
     /// when a timed-out finish is drained before another command can be sent.
     pub(crate) fn accept_finish_receipt(&mut self, receipt: Value) -> Result<()> {
         if let Some(active) = &mut self.active {
-            if counter(&receipt, "generation")? != active.generation {
-                return Err(invalid("Stale take receipt"));
-            }
-            active.finished = Some(receipt);
+            active.accept_finish_receipt(receipt)?;
         }
         Ok(())
     }
@@ -323,6 +401,19 @@ impl<H: Helper> Service<H> {
     fn presentation(&mut self, host: u64, generation: u64) -> Result<Presentation> {
         Presentation::parse(&self.client.call(Command::Presentation(host))?, generation)
     }
+    fn readiness_presentation(&mut self, host: u64, generation: u64) -> Result<Option<Presentation>> {
+        let reply = self.client.call(Command::Presentation(host))?;
+        // After a lane/key swap, the latency-trimmed timestamp can still
+        // refer to the retired graph. Wait for current coverage without
+        // accepting that historical point as the first sample.
+        if reply["found"] == true
+            && counter(&reply, "generation")? < generation
+            && counter(&reply, "latestGeneration").ok() == Some(generation)
+        {
+            return Ok(None);
+        }
+        Presentation::parse(&reply, generation).map(Some)
+    }
     fn recorded_presentation(&mut self, host: u64) -> Result<Presentation> {
         let reply = self.client.call(Command::Presentation(host))?;
         let key = if reply["found"] == true { "generation" } else { "latestGeneration" };
@@ -344,8 +435,9 @@ impl<H: Helper> Service<H> {
         for _ in 0..80 {
             covered = None; // Never reuse an earlier covered probe after a miss.
             let capture = self.capture(generation)?;
-            if capture.last_host != 0 {
-                let raw = self.presentation(capture.last_host, playback)?;
+            if capture.last_host != 0
+                && let Some(raw) = self.readiness_presentation(capture.last_host, playback)?
+            {
                 if raw.covered() {
                     let latency = Latency {
                         input_frames: if capture.reported && capture.stable {
@@ -358,9 +450,9 @@ impl<H: Helper> Service<H> {
                         input_rate: capture.rate,
                         output_rate: raw.sample_rate,
                     };
-                    let placed =
-                        self.presentation(latency.aligned_host_ns(capture.last_host)?, playback)?;
-                    if placed.covered() && !placed.fault_since(&raw) {
+                    if let Some(placed) = self.readiness_presentation(
+                        latency.aligned_host_ns(capture.last_host)?, playback
+                    )? && placed.covered() && !placed.fault_since(&raw) {
                         let estimate = if !capture.stable {
                             Some("latency-not-settled")
                         } else if !capture.reported || raw.output_latency.is_none() {
@@ -437,6 +529,7 @@ impl<H: Helper> Service<H> {
             last_rate: request.tempo,
             approximate: false,
             finished: None,
+            publication_attempted: false,
             note: None,
             fault: false,
             first_host: 0,
@@ -522,7 +615,7 @@ impl<H: Helper> Service<H> {
     /// Call at 250ms or faster while recording. Only fenced current transport
     /// facts may end a take; a history coverage miss by itself never does.
     pub fn poll(&mut self, transport: Option<&Transport>) -> Result<Option<StopResult>> {
-        if self.active.as_ref().is_some_and(|take| take.fault && take.first_host == 0) {
+        if self.has_finish_receipt() || self.active.as_ref().is_some_and(|take| take.fault && take.first_host == 0) {
             return self.stop(None).map(Some);
         }
         match self.sample(transport, false) {
@@ -792,16 +885,16 @@ impl<H: Helper> Service<H> {
                 .ok_or_else(|| invalid("No active take"));
         };
         active.note = active.note.or(note);
+        if active.finished.is_none() {
+            let finish = self.client.call(Command::TakeFinish(active.generation))
+                .and_then(|receipt| active.accept_finish_receipt(receipt));
+            if let Err(error) = finish {
+                self.active = Some(active);
+                return Err(error);
+            }
+        }
         let result = (|| -> Result<StopResult> {
-            if active.finished.is_none() {
-                active.finished = Some(self.client.call(Command::TakeFinish(active.generation))?);
-            }
             let receipt = active.finished.as_ref().unwrap();
-            if receipt.get("generation").is_some()
-                && counter(receipt, "generation")? != active.generation
-            {
-                return Err(invalid("Stale take receipt"));
-            }
             let wav = store::wav_info(
                 &active
                     .reservation
@@ -868,10 +961,22 @@ impl<H: Helper> Service<H> {
                 self.finalized = Some(result.clone());
                 Ok(result)
             }
-            Err(e) => {
-                self.active = Some(active);
-                Err(e)
-            } // Retain fence/receipt for a publication retry.
+            Err(source) => {
+                // The writer is closed. Give publication one retry without
+                // another helper command, then release the recovery files.
+                let retry_pending = !active.publication_attempted;
+                let error = TakePublicationError {
+                    song: active.sidecar.song_id().into(),
+                    take: active.sidecar.take_id().into(),
+                    retry_pending,
+                    source,
+                };
+                if retry_pending {
+                    active.publication_attempted = true;
+                    self.active = Some(active);
+                }
+                Err(error.into())
+            }
         }
     }
     pub fn cancel(&mut self) -> Result<()> {
@@ -905,7 +1010,9 @@ mod tests {
         stale: bool,
         fault: u64,
         cursor: Option<(u64, u64)>,
+        omit_take_frame: bool,
         presentations: std::collections::HashMap<u64, Value>,
+        presentation_queue: VecDeque<Value>,
     }
     impl Helper for Fake {
         fn exchange(&mut self, ticket: Ticket, command: &Command) -> Result<Reply> {
@@ -919,10 +1026,10 @@ mod tests {
                     let (host, frame) = self.cursor.unwrap_or((2_005_000_000, 240));
                     json!({"ownershipGeneration":self.generation,"sampleRate":48000,"lastSampleHostNs":"2000000000",
                     "inputLatencyFrames":480,"inputLatencySource":"reported","inputLatencyStable":true,"firstSampleCaptured":self.taking,
-                    "firstSampleHostNs":"2000000000","firstSampleQuality":"hardware","takeFrame":frame,"takeFrameHostNs":host.to_string()})
+                    "firstSampleHostNs":"2000000000","firstSampleQuality":"hardware","takeFrame":(!self.omit_take_frame).then_some(frame),"takeFrameHostNs":host.to_string()})
                 }
                 Command::Presentation(host) => {
-                    self.presentations.get(host).cloned().unwrap_or_else(|| json!({"found":self.coverage.pop_front().unwrap_or(true),"generation":7,"sampleRate":48000,
+                    self.presentation_queue.pop_front().or_else(|| self.presentations.get(host).cloned()).unwrap_or_else(|| json!({"found":self.coverage.pop_front().unwrap_or(true),"generation":7,"sampleRate":48000,
                     "songSeconds":*host as f64 / 1e9,"rate":1,"outputLatencyFrames":self.output_latency,"graphLatencyFrames":0,
                     "discontinuitySerial":self.fault,"faultSerial":self.fault}))
                 }
@@ -1019,6 +1126,21 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
+    fn recording_waits_out_retired_presentation_after_a_lane_or_key_swap() {
+        let (mut service, root) = service();
+        service.helper_mut().presentation_queue.push_back(json!({
+            "found": true, "generation": 6, "latestGeneration": 7,
+            "sampleRate": 48000, "songSeconds": 1.99, "rate": 1
+        }));
+        let mut waits = Vec::new();
+        service.start(request(), "take", &mut |wait| waits.push(wait)).unwrap();
+        assert_eq!(waits, [Duration::from_millis(25)]);
+        let result = service.stop(None).unwrap();
+        assert_eq!(result.take.anchors().unwrap().unwrap()[0].project_frame, 95_040);
+        drop(service);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
     fn readiness_timeout_and_old_coverage_never_open_writer() {
         let (mut service, root) = service();
         service.helper_mut().output_latency = 0.;
@@ -1055,6 +1177,40 @@ mod tests {
         assert_eq!(take.anchors().unwrap().unwrap()[0].project_frame, 95_040);
         fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn first_sample_history_hole_stays_unplaced_without_complete_evidence() {
+        let early_edge = Some("1900000000");
+        let cases = [
+            ("missing live transport", None, false, early_edge, 1.985),
+            ("changed transport", Some(Transport { state: "pre-roll".into(), ..playing() }), false, early_edge, 1.985),
+            ("estimated file cursor", Some(playing()), true, early_edge, 1.985),
+            ("missing mapping edge", Some(playing()), false, None, 1.985),
+            ("mapping starts after first sample", Some(playing()), false, Some("1984000000"), 1.985),
+            ("negative extrapolated placement", Some(playing()), false, early_edge, 0.001),
+        ];
+        let mut rejected_guards = Vec::new();
+        for (case, transport, omit_take_frame, edge, song_seconds) in cases {
+            let (mut service, root) = service();
+            service.helper_mut().coverage = [true, true, false].into();
+            service.start(request(), "take", &mut |_| {}).unwrap();
+            assert!(service.active.as_ref().unwrap().anchors.is_empty());
+            service.helper_mut().omit_take_frame = omit_take_frame;
+            service.helper_mut().presentations.insert(1_985_000_000, json!({
+                "found":true, "generation":7, "sampleRate":48000, "songSeconds":song_seconds, "rate":1,
+                "faultSerial":0, "discontinuitySerial":0, "mappingStartHostNs":edge,
+                "mappingStartSongSeconds":1.9
+            }));
+            let result = service.sample(transport.as_ref(), false);
+            let anchors = &service.active.as_ref().unwrap().anchors;
+            if !matches!(result, Ok(None)) || !anchors.is_empty() {
+                rejected_guards.push(format!("{case}: {result:?}, anchors {anchors:?}"));
+            }
+            service.cancel().unwrap();
+            fs::remove_dir_all(root).unwrap();
+        }
+        assert!(rejected_guards.is_empty(), "History hole was not left unplaced: {rejected_guards:?}");
+    }
+
     #[test]
     fn transport_boundaries_finish_once_with_main_notes() {
         for (state, seek, loops, expected) in [

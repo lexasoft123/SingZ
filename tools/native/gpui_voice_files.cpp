@@ -29,10 +29,11 @@ uint64_t unsignedField(const Json& value, const char* field) {
 TakeConformRequest readRequest(const char* path) {
   std::ifstream file(takeConformFilePath(path), std::ios::binary);
   std::string bytes(requestLimit + 1, '\0');
-  file.read(bytes.data(), bytes.size());
-  if (file.bad() || !file.eof() || file.gcount() > requestLimit)
+  file.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+  const auto count = file.gcount();
+  if (file.bad() || !file.eof() || count > static_cast<std::streamsize>(requestLimit))
     throw std::invalid_argument("Invalid conform request size");
-  bytes.resize(static_cast<size_t>(file.gcount()));
+  bytes.resize(static_cast<size_t>(count));
   const auto json = Json::parse(bytes, [](int depth, auto, auto&) {
     if (depth > 8) throw std::invalid_argument("Invalid conform request depth");
     return true;

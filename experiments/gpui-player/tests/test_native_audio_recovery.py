@@ -36,6 +36,7 @@ parser.add_argument("app", type=Path)
 parser.add_argument("out", type=Path)
 parser.add_argument("--publication-fault", action="store_true", help="Quarantine completed Save metadata and verify retained retry/duplicate-Save/repair")
 parser.add_argument("--live-publication-fault", action="store_true", help="Keep the healthy native helper alive through real publication-read failure and measure its paused state")
+parser.add_argument("--playback-failure-panel", action="store_true", help="Exercise playback failure footer actions and focus after owned helper loss")
 args = parser.parse_args()
 app = args.app.resolve()
 out = args.out.resolve()
@@ -427,6 +428,8 @@ def main():
             )
             if args.publication_fault or args.live_publication_fault:
                 env["SINGZ_GPUI_AUDIO_RECOVERY_PUBLICATION_FAULT"]="1"
+            if phase == "panel":
+                env["SINGZ_LANG"] = "en"
             result, metrics = run_process(phase, env, foreground_before)
             performance[phase] = metrics
             process_ids.append(metrics["pid"])
@@ -434,6 +437,21 @@ def main():
                 phase, result, fixture_hash, binary_hash, helper_hash
             )
             return result
+
+        if args.playback_failure_panel:
+            panel = launch("panel")
+            require_flags(panel, [
+                "backgroundFocusPreserved", "playFailureFocusedRetry", "detailsToggle",
+                "clipboardExactAndPrivate", "settingsOutputFocus", "retryBusyAndDisabled",
+                "retryBlockedByProjectOperation", "editorFocusPreserved", "retryFailureRefocused",
+                "retryRecoveredSameProjectPaused",
+            ])
+            if platform.system() == "Darwin":
+                assert panel["nativeAccessibility"]
+            assert captures["panel"] == 6, captures
+            (out / "result.json").write_text(json.dumps(panel, indent=2) + "\n")
+            print("PASS: native playback failure panel")
+            return
 
         if args.live_publication_fault:
             working = launch("working-live")

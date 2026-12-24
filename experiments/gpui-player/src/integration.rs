@@ -347,6 +347,36 @@ fn read_project_mode_overlay(path:&Path,full:bool,overlay:Option<&OpenCustomOver
 pub fn library_root() -> PathBuf {
     crate::project_library::library_root()
 }
+pub(crate) fn audio_helper_path() -> Result<PathBuf> {
+    #[cfg(test)]
+    if let Some(path) = voice_runtime::real_test_helper() {
+        return Ok(path);
+    }
+    if let Some(path)=gated_env!("SINGZ_GPUI_AUDIO_HELPER") {return Ok(path.into());}
+    Ok(std::env::current_exe()?.with_file_name(if cfg!(windows) {
+        "singz-gpui-audio.exe"
+    } else {
+        "singz-gpui-audio"
+    }))
+}
+#[cfg(all(unix, feature = "ui-tests"))]
+pub(super) fn retain_crash_fixture_helper() -> Result<()> {
+    let path=gated_env!("SINGZ_GPUI_AUDIO_HELPER")
+        .or_else(||gated_env!("SINGZ_GPUI_INPUT_HELPER"))
+        .context("Crash test requires an explicit helper stub")?;
+    let (helper, output)=Helper::spawn(&mut Command::new(path),Arc::new(AtomicU64::new(0)))?;
+    let (send, receive)=mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let mut line=Vec::new();
+        let result=BufReader::new(output).take(65537).read_until(b'\n',&mut line);
+        let _=send.send(result.map(|_|line));
+    });
+    let line=receive.recv_timeout(Duration::from_secs(10))??;
+    let ready:Value=serde_json::from_slice(&line)?;
+    anyhow::ensure!(line.len()<=65536 && ready["ok"]==true,"Crash fixture helper did not start");
+    std::mem::forget(helper);
+    Ok(())
+}
 pub fn fixture_mode() -> bool {
     #[cfg(feature = "ui-tests")]
     { gated_env!("SINGZ_GPUI_DEMO").is_some()
@@ -395,6 +425,8 @@ pub struct Status {
     pub observed_lanes: serde_json::Value,
     #[cfg(feature="ui-tests")]
     pub observed_master_gain: Option<f64>,
+    #[cfg(feature="ui-tests")]
+    pub observed_download_audio: Option<(u64, u64, u64)>,
     #[cfg(feature="ui-tests")]
     pub observed_provider: Option<String>,
     #[cfg(feature="ui-tests")]
@@ -559,6 +591,11 @@ impl Status {
             observed_lanes: v["lanes"].clone(),
             #[cfg(feature="ui-tests")]
             observed_master_gain: v["masterGain"].as_f64(),
+            #[cfg(feature="ui-tests")]
+            observed_download_audio: v["baseCallbacks"].as_u64()
+                .zip(v["baseHostXruns"].as_u64())
+                .zip(v["baseHostDeadlineMisses"].as_u64())
+                .map(|((callbacks, xruns), deadlines)| (callbacks, xruns, deadlines)),
             #[cfg(feature="ui-tests")]
             observed_provider: v["provider"].as_str().map(str::to_owned),
             #[cfg(feature="ui-tests")]
@@ -769,6 +806,7 @@ pub enum RefusedCommand { Seek { target:f64 }, Other }
 pub enum Severity { Fatal, Refused(RefusedCommand) }
 pub enum Event {
     Voice(crate::voice::Notice),
+    VoiceLane(u64, Status),
     Provider(ProviderSnapshot),
     Region(u64,u64,std::result::Result<Status,String>),
     Playback(u64,u64,Status),
@@ -816,7 +854,7 @@ pub enum Event {
     Status(u64, Status),
     Error(u64, String, Severity),
     TransportFailed(u64, String),
-    HelperExited(u64, String, Option<f64>),
+    HelperExited(u64, String, Option<f64>, Option<i32>),
     #[cfg(feature="ui-tests")]
     SourceSeekRestored(u64,Status),
     OutputRecovered(u64, u64, String, std::result::Result<RecoveredAudio, String>),
@@ -847,6 +885,7 @@ pub struct OwnedAudioProbe {
 enum Request {
     Voice(u64, crate::voice::Request, crate::voice::ResponseSender, provider_control::PendingWork),
     RecoverVoiceTake(String, String, crate::voice::ResponseSender),
+    Microphone(capture::Command, SyncSender<Result<capture::Reply>>, Option<provider_control::PendingWork>),
     #[cfg(test)]
     ProbeVoiceLeases(SyncSender<Option<(u32,u64,u64,bool)>>),
     Wake,
@@ -949,12 +988,15 @@ impl Drop for Backend {
 }
 impl Backend {
     pub(crate) fn voice(&self, request: crate::voice::Request) -> Result<crate::voice::Responses> {
+        self.voice_in_epoch(self.current_epoch(), request)
+    }
+    pub(crate) fn voice_in_epoch(&self, epoch: u64, request: crate::voice::Request) -> Result<crate::voice::Responses> {
         let (reply, responses) = mpsc::sync_channel(1);
         let _gate = self.provider_gate.lock().unwrap_or_else(|e| e.into_inner());
         provider_control::owner_admission(&self.provider_reserved)?;
         self.provider_pending.fetch_add(1, Ordering::AcqRel);
         let lease = provider_control::PendingWork(self.provider_pending.clone(), self.requests.transport.clone());
-        self.requests.try_send(Request::Voice(self.current_epoch(), request, reply, lease))
+        self.requests.try_send(Request::Voice(epoch, request, reply, lease))
             .map_err(|_| anyhow::anyhow!("Native command queue is full"))?;
         Ok(responses)
     }
@@ -963,6 +1005,10 @@ impl Backend {
         self.requests.try_send(Request::RecoverVoiceTake(song, take, reply))
             .map_err(|_| anyhow::anyhow!("Native job queue is full"))?;
         Ok(responses)
+    }
+
+    pub(crate) fn microphone_transport(&self) -> capture::Transport {
+        capture::Transport::new(self)
     }
     pub fn current_epoch(&self) -> u64 {
         self.epoch.load(Ordering::Acquire)
@@ -1711,11 +1757,16 @@ fn measure_new_track(path: &Path, cancel: &dyn Fn() -> bool, helper: &Path) -> R
     Ok(source)
 }
 fn hex_utf8(text:&str)->String{use std::fmt::Write;let mut hex=String::with_capacity(text.len()*2);for byte in text.bytes(){let _=write!(&mut hex,"{byte:02x}");}hex}
-fn lane_transaction(candidate:&Project)->Result<Vec<String>> {
-    let sources=native_lane_sources(candidate)?;let mut commands=vec![format!("lanes-begin {}",sources.len())];
+#[cfg(test)]
+fn lane_transaction(candidate: &Project) -> Result<Vec<String>> {
+    runtime_lane_transaction(&native_lane_sources(candidate)?)
+}
+fn runtime_lane_transaction(sources: &[(String, PathBuf)]) -> Result<Vec<String>> {
+    anyhow::ensure!(sources.len() <= crate::tracks::MAX_ACTIVE_LANES, "Too many native lanes");
+    let mut commands=vec![format!("lanes-begin {}",sources.len())];
     for(id,path)in sources{let path=path.to_str().context("Track path must be UTF-8")?;
         anyhow::ensure!(path.len()<=1800&&!path.chars().any(char::is_control)&&!id.chars().any(char::is_control),"Track source exceeds native command limits");
-        commands.push(format!("lanes-add {} {}",hex_utf8(&id),hex_utf8(path)));
+        commands.push(format!("lanes-add {} {}",hex_utf8(id),hex_utf8(path)));
     }Ok(commands)
 }
 fn lane_ids_from(value:&Value)->Result<Vec<String>>{
@@ -1885,7 +1936,8 @@ fn transport_failure_event(epoch:u64,error:&anyhow::Error,position:Option<f64>)-
     if error.is::<HelperEof>() || error.downcast_ref::<std::io::Error>().is_some_and(|e|e.kind()==std::io::ErrorKind::BrokenPipe) {
         // The notice is user copy; the OS detail (for example a broken pipe) goes to diagnostics only.
         crate::diagnostics::event("audio",format!("Audio helper exited: {error:#}"),crate::diagnostics::Level::Warn);
-        Event::HelperExited(epoch,HelperEof.to_string(),position)
+        let os_error = error.downcast_ref::<std::io::Error>().and_then(std::io::Error::raw_os_error);
+        Event::HelperExited(epoch,HelperEof.to_string(),position,os_error)
     }else {Event::TransportFailed(epoch,error.to_string())}
 }
 fn last_native_position(connection:&Option<Connection>)->Option<f64> {
@@ -2013,13 +2065,27 @@ const VOICE_QUARANTINE_LIMIT:Duration=Duration::from_secs(2);
 struct LateReply {
     load_id:u64,
     take_generation:Option<u64>,
+    capture_command:Option<&'static str>,
     started:Instant,
     failure_reported:bool,
     voice_ticket:Option<crate::voice::protocol::Ticket>,
     voice_cleanup:Option<crate::voice::protocol::Command>,
 }
 impl LateReply {
-    fn new(load_id:u64,take_generation:Option<u64>)->Self {Self{load_id,take_generation,started:Instant::now(),failure_reported:false,voice_ticket:None,voice_cleanup:None}}
+    fn new(load_id: u64, take_generation: Option<u64>) -> Self {
+        Self {
+            load_id,
+            take_generation,
+            capture_command: None,
+            started: Instant::now(),
+            failure_reported: false,
+            voice_ticket: None,
+            voice_cleanup: None,
+        }
+    }
+    fn capture(load_id:u64,command:&'static str)->Self {
+        Self{capture_command:Some(command),..Self::new(load_id,None)}
+    }
 }
 fn publish_connection_failure(connection:&mut Option<Connection>,events:&mpsc::Sender<Event>,event:Event) {
     let first=connection.as_mut().and_then(|c|c.awaiting_late_reply.as_mut()).is_none_or(|q|!std::mem::replace(&mut q.failure_reported,true));
@@ -2039,7 +2105,7 @@ fn expire_voice_quarantine(connection:&mut Option<Connection>,events:&mpsc::Send
         Ok(None)=>return false,
         Err(error)=>{crate::diagnostics::event("audio",format!("Quarantine retirement failed: {error:#}"),crate::diagnostics::Level::Warn);return false;},
     }
-    if latest.load(Ordering::Acquire)==epoch {let _=events.send(Event::HelperExited(epoch,HelperEof.to_string(),position));}
+    if latest.load(Ordering::Acquire)==epoch {let _=events.send(Event::HelperExited(epoch,HelperEof.to_string(),position,None));}
     true
 }
 struct Connection {
@@ -2053,6 +2119,7 @@ struct Connection {
     voice_events: Option<mpsc::Sender<Event>>,
     voice_capable: bool,
     voice_cleanup: Option<crate::voice::protocol::Command>,
+    take_lane: Option<take_lane::Installed>,
     provider:crate::audio_devices::Provider,
     pending_inventory: Option<PendingInventory>,
     carry_revision:u64,
@@ -2082,12 +2149,16 @@ impl Connection {
         graph_manifest:Option<jobs::Manifest>,
     ) -> Result<(Self, Value)> {
         crate::audio_devices::validate_output_uid(provider,output_uid,cfg!(windows))?;
-        let helper = voice_runtime::helper_path();
-        let mut command = Command::new(helper);
+        let mut command = Command::new(audio_helper_path()?);
         #[cfg(test)]
         if voice_runtime::real_test_helper().is_some() { command.arg("--test-fake-host"); }
         anyhow::ensure!(project.is_some_and(|p|p.graph.is_some())==graph_manifest.is_some(),"Native graph admission differs from the saved project request");
         if cfg!(windows){command.arg("--provider").arg(provider.as_str());}
+        #[cfg(feature = "ui-tests")]
+        if let Some(path)=std::env::var_os("SINGZ_GPUI_CAPTURE_FIXTURE") {
+            anyhow::ensure!(std::env::var("SINGZ_MUTE").as_deref()==Ok("1"),"Capture fixtures must be silent");
+            command.arg("--test-capture-fixture").arg(path);
+        }
         command.arg("--output").arg(output_uid);
         #[cfg(windows)]
         {
@@ -2133,6 +2204,7 @@ impl Connection {
             voice_events:None,
             voice_capable:false,
             voice_cleanup:None,
+            take_lane:None,
             provider,
             pending_inventory:None,
             carry_revision:0,
@@ -2176,6 +2248,7 @@ impl Connection {
             Status::parse(&receipt)?;
         }
         self.project_dir=None;self.loaded_lanes.clear();self.loaded_stamps.clear();
+        self.take_lane = None;
         Ok(())
     }
     fn load_project(&mut self,project:&Project,epoch:u64,manifest:Option<jobs::Manifest>)->Result<Value> {
@@ -2212,6 +2285,7 @@ impl Connection {
         anyhow::ensure!(lane_ids_match(&expected,&status.lane_ids),"Native prepared lane IDs differ from the requested project");
         anyhow::ensure!(!status.training_only && status.empty_project==project.empty_tracks,"Native audio session role differs from its request");
         anyhow::ensure!(status.explicit_graph==project.graph.is_some() && (!status.explicit_graph || (status.graph_nodes>0&&status.graph_nodes<=128&&status.graph_connections<=256)),"Native graph admission differs from the saved project request");
+        self.take_lane = None;
         self.lane_revision=status.lane_revision;self.carry_revision=status.carry_revision;
         Ok(value)
     }
@@ -2239,9 +2313,12 @@ impl Connection {
     }
     fn finish_take_before_transition(&mut self)->Result<()> {
         if self.voice_recording() {
-            let take=self.with_voice(|service|service.stop(None))?;
-            self.voice_notice(crate::voice::Notice::Finished(take));
-            return Ok(());
+            // Draining may itself finalize an acknowledged take. Recheck the
+            // reservation before issuing another finish or reporting failure.
+            self.drain_late_reply()?;
+            if self.voice_recording() {
+                return self.finish_stored_voice_take();
+            }
         }
         self.finish_take_for(Duration::from_secs(10),false)
     }
@@ -2354,7 +2431,13 @@ impl Connection {
         Ok(status)
     }
     fn replace_lanes(&mut self,candidate:&Project)->std::result::Result<(Status,Vec<Vec<f32>>,Option<f64>),LaneReplaceFailure> {
-        let commands=lane_transaction(candidate).map_err(|e|LaneReplaceFailure::Refused(e.to_string()))?;
+        let sources = native_lane_sources(candidate).map_err(|e| LaneReplaceFailure::Refused(e.to_string()))?;
+        let reply = self.replace_runtime_lanes(&sources, candidate.empty_tracks, || Ok(()))?;
+        self.take_lane = None;
+        Ok(reply)
+    }
+    fn replace_runtime_lanes(&mut self,sources:&[(String,PathBuf)],empty:bool, check: impl Fn() -> Result<()>)->std::result::Result<(Status,Vec<Vec<f32>>,Option<f64>),LaneReplaceFailure> {
+        let commands=runtime_lane_transaction(sources).map_err(|e|LaneReplaceFailure::Refused(e.to_string()))?;
         for command in commands {
             let packet=self.raw_command_for(&command,Duration::from_secs(10));
             match packet.map_err(|e|LaneReplaceFailure::Disconnected(format!("Native playback connection failed before applying tracks: {e:#}"))).and_then(lane_stage_reply) {
@@ -2363,11 +2446,15 @@ impl Connection {
                 Err(other)=>return Err(other),
             }
         }
+        if let Err(error) = check() {
+            self.command("lanes-cancel").map_err(|e| LaneReplaceFailure::Disconnected(e.to_string()))?;
+            return Err(LaneReplaceFailure::Refused(error.to_string()));
+        }
         if let Err(error)=self.write_command("lanes-apply"){
             return Err(LaneReplaceFailure::Committed(format!("Could not confirm track replacement: {error}. Playback was stopped; requested tracks were retained. Save and reopen.")));
         }
         match self.read(Duration::from_secs(55)) {
-            Ok(value)=>{let reply=replacement_reply(value,&candidate.lanes.iter().map(|(slot,_)|candidate.lane_id(*slot).unwrap().to_owned()).collect::<Vec<_>>())?;if reply.0.empty_project!=candidate.empty_tracks{return Err(LaneReplaceFailure::Committed("Native empty intent differs from requested tracks".into()));}admit_lane_revision(&mut self.lane_revision,&reply.0).map_err(|e|LaneReplaceFailure::Committed(e.to_string()))?;admit_carry_revision(&mut self.carry_revision,&reply.0).map_err(|e|LaneReplaceFailure::Committed(e.to_string()))?;Ok(reply)},
+            Ok(value)=>{let reply=replacement_reply(value,&sources.iter().map(|(id,_)|id.clone()).collect::<Vec<_>>())?;if reply.0.empty_project!=empty{return Err(LaneReplaceFailure::Committed("Native empty intent differs from requested tracks".into()));}admit_lane_revision(&mut self.lane_revision,&reply.0).map_err(|e|LaneReplaceFailure::Committed(e.to_string()))?;admit_carry_revision(&mut self.carry_revision,&reply.0).map_err(|e|LaneReplaceFailure::Committed(e.to_string()))?;Ok(reply)},
             Err(error)=>Err(LaneReplaceFailure::Committed(format!("Could not confirm track replacement: {error:#}. Playback was stopped; requested tracks were retained. Save and reopen."))),
         }
     }
@@ -2432,6 +2519,7 @@ impl Connection {
             for _ in 0..4 {match self.replies.try_recv() {
                 Ok(Ok(value))=>{
                     if value["loadId"].as_u64()==Some(fence.load_id)
+                        && fence.capture_command.is_none_or(|action|value["voiceCommand"]==action)
                         && fence.voice_ticket.is_none_or(|ticket|value.ticket==Some(ticket))
                         && (fence.voice_ticket.is_some() || fence.take_generation.is_none_or(|generation|
                             value["voiceCommand"]=="take-finish" && value["generation"].as_u64()==Some(generation))) {
@@ -2598,10 +2686,14 @@ fn flush_metronome_adoptions(
 
 #[path="integration_jobs.rs"]
 mod jobs;
+#[path="integration_capture.rs"]
+pub(crate) mod capture;
 #[path="integration_transport.rs"]
 mod transport_actor;
 #[path="integration_voice.rs"]
 mod voice_runtime;
+#[path="integration_take_lane.rs"]
+mod take_lane;
 
 // Unwinding an actor revokes admission and wakes its peer. The global C-22
 // hook owns the blocking internal-error notice; retain existing event text.

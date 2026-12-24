@@ -43,6 +43,7 @@ pub struct SettingsScreen {
     focus_order: RefCell<Vec<&'static str>>,
     control_bounds: Rc<RefCell<HashMap<&'static str, Bounds<Pixels>>>>,
     pending_focus: bool,
+    pending_output_focus: bool,
     menu_index: Option<usize>,
     menu_scroll: ScrollHandle,
     typeahead: String,
@@ -140,6 +141,7 @@ impl SettingsScreen {
             update: None,
             scope: cx.focus_handle(), controls: Default::default(), focus_order: Default::default(),
             control_bounds: Default::default(), pending_focus: false, menu_index: None,
+            pending_output_focus: false,
             menu_scroll: ScrollHandle::new(), typeahead: String::new(), typeahead_at: None,
             #[cfg(feature = "ui-tests")]
             inventory_revision: 0,
@@ -572,6 +574,11 @@ impl SettingsScreen {
         self.route_busy = false;
         cx.notify();
     }
+    pub fn input_availability(&self) -> Option<bool> {
+        self.inventory.as_ref().map(|inventory| {
+            inventory.devices.iter().any(|device| device.inputs > 0)
+        })
+    }
     pub fn set_inventory(
         &mut self,
         result: Result<crate::audio_devices::Inventory, String>,
@@ -822,8 +829,13 @@ impl SettingsScreen {
         self.menu_index = None;
         self.typeahead.clear();
         self.pending_focus = true;
+        self.pending_output_focus = false;
         self.scroll.set_offset(point(px(0.), px(0.)));
         self.graph_scroll.set_offset(point(px(0.), px(0.)));
+        cx.notify();
+    }
+    pub fn request_output_focus(&mut self, cx: &mut Context<Self>) {
+        self.pending_output_focus = true;
         cx.notify();
     }
     pub fn dismiss_popup(&mut self, cx: &mut Context<Self>) -> bool {
@@ -2398,6 +2410,12 @@ impl Render for SettingsScreen {
         // remove its channel picker. Recover before its old focus node leaves
         // the tree, so the modal keeps receiving Tab and Escape. This is local
         // to the current render and cannot override a later user focus choice.
+        if self.pending_output_focus && !crate::overlay_gate::owns_input() {
+            self.pending_output_focus = false;
+            if self.focus_order.borrow().contains(&"settings-output") {
+                self.focus_control("settings-output", window, cx);
+            }
+        }
         let lost_control = self.controls.borrow().iter().any(|(id, focus)| {
             focus.is_focused(window) && !self.focus_order.borrow().contains(id)
         });

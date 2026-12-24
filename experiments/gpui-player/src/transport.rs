@@ -306,6 +306,11 @@ impl Transport {
         w.prevent_default();cx.stop_propagation();cx.notify();
     }
     pub fn focused_control(&self,w:&Window)->Option<String>{self.control_focus.iter().find(|(_,focus)|focus.is_focused(w)).map(|(id,_)|(*id).to_owned())}
+    pub(super) fn contains_keyboard_focus(&self, window: &Window, cx: &App) -> bool {
+        self.footer_scope.contains_focused(window, cx)
+            || self.split_scope.contains_focused(window, cx)
+            || self.output_focus.contains_focused(window, cx)
+    }
     pub fn split_focused(&self,w:&Window,cx:&App)->bool{self.split_open&&self.split_scope.contains_focused(w,cx)}
     pub fn split_open(&self)->bool{self.split_open}
     pub fn take_focus_player(&mut self,w:&Window)->bool{

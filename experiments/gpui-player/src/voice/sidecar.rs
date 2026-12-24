@@ -3,10 +3,43 @@
 use super::{Result, invalid};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::{fs, io, path::Path};
+#[cfg(any(windows, test))]
+use std::time::Duration;
 
 pub const ANCHORS_MAX: usize = 20_000;
 pub const EFFECTS_MAX: usize = 16;
 pub const SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+
+/// Publish a synced file from the same directory in one atomic replacement.
+pub(super) fn replace(temp: &Path, dest: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    return retry_windows_replace(|| fs::rename(temp, dest), std::thread::sleep);
+    #[cfg(not(windows))]
+    fs::rename(temp, dest)
+}
+
+#[cfg(any(windows, test))]
+fn retry_windows_replace(
+    mut replace: impl FnMut() -> io::Result<()>,
+    mut wait: impl FnMut(Duration),
+) -> io::Result<()> {
+    // Scanners may deny replacement while holding the existing sidecar. Keep
+    // that recovery record in place and retry the same rename for up to 385 ms.
+    let mut backoff = [10, 25, 50, 100, 200].into_iter();
+    loop {
+        match replace() {
+            // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION.
+            Err(error) if matches!(error.raw_os_error(), Some(5 | 32 | 33)) => {
+                let Some(ms) = backoff.next() else {
+                    return Err(error);
+                };
+                wait(Duration::from_millis(ms));
+            }
+            result => return result,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -310,6 +343,53 @@ impl Sidecar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sharing_violations_retry_the_same_atomic_replace() {
+        let root = super::super::store::tests::scratch();
+        let dest = root.join("take.json");
+        let temp = root.join("publish.tmp");
+        fs::write(&dest, b"recovery").unwrap();
+        fs::write(&temp, b"finished").unwrap();
+        let mut errors = [32, 5, 33, 32, 32].into_iter();
+        let mut waits = Vec::new();
+        retry_windows_replace(
+            || match errors.next() {
+                Some(code) => Err(io::Error::from_raw_os_error(code)),
+                None => fs::rename(&temp, &dest),
+            },
+            |delay| {
+                assert_eq!(fs::read(&dest).unwrap(), b"recovery");
+                assert_eq!(fs::read(&temp).unwrap(), b"finished");
+                waits.push(delay.as_millis());
+            },
+        )
+        .unwrap();
+        assert_eq!(waits, [10, 25, 50, 100, 200]);
+        assert_eq!(fs::read(&dest).unwrap(), b"finished");
+        assert!(!temp.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn replace_stops_on_permanent_error_or_exhausted_backoff() {
+        for (code, expected_attempts, expected_wait_ms) in [(3, 1, 0), (32, 6, 385)] {
+            let mut attempts = 0;
+            let mut wait_ms = 0;
+            let error = retry_windows_replace(
+                || {
+                    attempts += 1;
+                    Err(io::Error::from_raw_os_error(code))
+                },
+                |delay| wait_ms += delay.as_millis(),
+            )
+            .unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(code));
+            assert_eq!(attempts, expected_attempts);
+            assert_eq!(wait_ms, expected_wait_ms);
+        }
+    }
+
     #[test]
     fn gpui_fixture_matches_rust_sidecar_writer() {
         let output = Sidecar::recovered("song-gpui", "gpui-take", 48000, 48000, 96044, "2026-12-17T00:00:00.000Z").unwrap().edit(|v| {

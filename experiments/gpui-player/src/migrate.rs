@@ -4,6 +4,11 @@
 mod plan;
 #[path = "migrate_source.rs"]
 mod source;
+#[path = "migrate_voice.rs"]
+mod voice_takes;
+#[cfg(target_os = "macos")]
+#[path = "migrate_downloads.rs"]
+mod downloads;
 use anyhow::{Context, Result, ensure};
 use plan::{Entry, Outcome};
 use serde::{Deserialize, Serialize};
@@ -21,6 +26,11 @@ use std::{
 static SUMMARY: AtomicUsize = AtomicUsize::new(0);
 static DEFERRED_AUDIO: OnceLock<(PathBuf, Vec<PathBuf>)> = OnceLock::new();
 static AUDIO_STARTED: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "macos")]
+static DOWNLOADS_STARTED: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "macos")]
+static DOWNLOADS_HANDOVER: (std::sync::Mutex<Option<bool>>, std::sync::Condvar) =
+    (std::sync::Mutex::new(None), std::sync::Condvar::new());
 static SERIAL: AtomicU64 = AtomicU64::new(0);
 const ITEMS: &[&str] = &[
     "library",
@@ -46,6 +56,8 @@ struct Record {
     qwen_offer_dismissed: Option<bool>,
     #[serde(default, skip_serializing_if = "is_zero")]
     library_attempts: u8,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    voice_attempts: u8,
 }
 fn is_zero(value: &u8) -> bool {
     *value == 0
@@ -62,10 +74,18 @@ impl Record {
             items: BTreeMap::new(),
             qwen_offer_dismissed: None,
             library_attempts: 0,
+            voice_attempts: 0,
         }
     }
 }
 fn publish(path: &Path, raw: &impl Serialize) -> Result<()> {
+    publish_observed(path, raw, &|_, _| Ok(()))
+}
+fn publish_observed(
+    path: &Path,
+    raw: &impl Serialize,
+    observe: &voice_takes::Observe<'_>,
+) -> Result<()> {
     let directory = path.parent().context("Missing native config directory")?;
     let temp = directory.join(format!(
         ".migration-{}-{}.part",
@@ -81,12 +101,19 @@ fn publish(path: &Path, raw: &impl Serialize) -> Result<()> {
             options.mode(0o600);
         }
         let mut file = options.open(&temp)?;
+        observe("create-file", &temp)?;
         file.write_all(&serde_json::to_vec_pretty(raw)?)?;
+        observe("write-receipt", &temp)?;
         file.sync_all()?;
+        observe("sync-file", &temp)?;
         drop(file);
         crate::project_store::replace(&temp, path)?;
+        observe("replace-receipt", path)?;
         #[cfg(unix)]
-        File::open(directory)?.sync_all()?;
+        {
+            File::open(directory)?.sync_all()?;
+            observe("sync-dir", directory)?;
+        }
         Ok(())
     })();
     let _ = fs::remove_file(temp);
@@ -238,7 +265,7 @@ fn run_fresh(
         fs::create_dir_all(config)?;
         source::ordinary_path(config)?;
         let mut record = Record::new(Path::new(""));
-        for &key in ITEMS {
+        for key in ITEMS.iter().copied().chain(["voice-takes"]) {
             record.items.insert(
                 key.into(),
                 Entry::new(Outcome::SkipInvalid, "desktop-profile-absent"),
@@ -785,30 +812,64 @@ fn import_library(
     };
     record.items.insert("library".into(), outcome);
 }
-/// Called by the window's first-frame callback. Native helper work is never
-/// awaited by the UI thread; timeout remains a retryable per-item outcome.
+/// Called by the window's first-frame callback. Deferred migration work stays
+/// off the UI thread.
 pub(crate) fn after_first_frame() {
-    let Some((config, profiles)) = DEFERRED_AUDIO.get().cloned() else {
-        return;
-    };
+    #[cfg(target_os = "macos")]
+    if !DOWNLOADS_STARTED.swap(true, Ordering::AcqRel) {
+        if let Some((config, profiles)) = DEFERRED_AUDIO.get().cloned() {
+            if std::thread::Builder::new().name("migration-downloads".into()).spawn(move || {
+                let mut result = DownloadHandoverResult(false);
+                let success = downloads::run(&config, &profiles).is_ok();
+                result.0 = success;
+                if !success { log::warn!("Downloads handover did not complete"); }
+            }).is_err() { complete_download_handover(false); }
+        } else {
+            complete_download_handover(true);
+        }
+    }
+    let Some((config, profiles)) = DEFERRED_AUDIO.get().cloned() else { return; };
     if AUDIO_STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
     let _ = std::thread::Builder::new()
-        .name("migration-audio".into())
+        .name("migration-audio-and-takes".into())
         .spawn(move || {
             if let Ok(count) = finish_audio(&config, &profiles, &|| {
                 crate::audio_devices::inventory(&std::sync::Arc::new(AtomicBool::new(true)))
             }) {
                 SUMMARY.fetch_add(count, Ordering::AcqRel);
             }
+            match finish_voice(&config, &profiles, &voice_takes::available_space, &|_, _| Ok(())) {
+                Ok(count) => { SUMMARY.fetch_add(count, Ordering::AcqRel); }
+                Err(_) => log::warn!("Voice take handover did not complete"),
+            }
         });
 }
-fn finish_audio(
-    config: &Path,
-    profiles: &[PathBuf],
-    inventory: &impl Fn() -> Result<crate::audio_devices::Inventory>,
-) -> Result<usize> {
+
+#[cfg(target_os = "macos")]
+struct DownloadHandoverResult(bool);
+
+#[cfg(target_os = "macos")]
+impl Drop for DownloadHandoverResult {
+    fn drop(&mut self) {
+        complete_download_handover(self.0);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn complete_download_handover(success: bool) {
+    *DOWNLOADS_HANDOVER.0.lock().unwrap() = Some(success);
+    DOWNLOADS_HANDOVER.1.notify_all();
+}
+
+/// Only the downloads worker calls this, before opening either helper root.
+#[cfg(target_os = "macos")]
+pub(crate) fn await_download_handover() -> bool {
+    let result = DOWNLOADS_HANDOVER.0.lock().unwrap();
+    *DOWNLOADS_HANDOVER.1.wait_while(result, |value| value.is_none()).unwrap() == Some(true)
+}
+fn deferred_lease(config: &Path, profiles: &[PathBuf]) -> Result<crate::file_lease::Lease> {
     safe_destination(config, profiles)?;
     source::ordinary_path(config)?;
     let path = config.join(".migration.lock");
@@ -820,7 +881,120 @@ fn finish_audio(
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW);
     }
-    let _lease = crate::file_lease::Lease::acquire(options.open(path)?)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x00200000);
+    }
+    Ok(crate::file_lease::Lease::acquire(options.open(path)?)?)
+}
+
+fn finish_voice(
+    config: &Path,
+    profiles: &[PathBuf],
+    space: &impl Fn(&Path) -> Result<u64>,
+    observe: &voice_takes::Observe<'_>,
+) -> Result<usize> {
+    use crate::voice::store::Store;
+    use plan::VoiceCounts;
+
+    let _lease = deferred_lease(config, profiles)?;
+    let record_path = config.join("migration.json");
+    let Some(raw) = source::read(&record_path, 4 * 1024 * 1024)? else {
+        return Ok(0);
+    };
+    let previous: Record = serde_json::from_value(raw)?;
+    ensure!(previous.version == 1, "Unknown migration version");
+    if previous.profile.is_empty() {
+        return Ok(0);
+    }
+    if previous
+        .items
+        .get("voice-takes")
+        .is_some_and(Entry::terminal)
+        && !native_exists(&config.join("voice-takes"), ".import")
+        && !native_exists(
+            &config.join("voice-takes"),
+            crate::voice::store::IMPORT_JOURNAL,
+        )
+    {
+        return Ok(0);
+    }
+    let mut record = previous.clone();
+    let mut counts = previous
+        .items
+        .get("voice-takes")
+        .and_then(|e| e.voice_counts)
+        .unwrap_or_default();
+    let work = (|| -> Result<_> {
+        let store = Store::new(config)?;
+        let receipts = voice_takes::recover(&store, observe)?;
+        if previous
+            .items
+            .get("voice-takes")
+            .is_some_and(Entry::terminal)
+        {
+            // The previous process may have replaced the receipt just before
+            // it could sync the parent. Make it durable before dropping progress.
+            #[cfg(unix)]
+            {
+                File::open(config)?.sync_all()?;
+                observe("sync-dir", config)?;
+            }
+            voice_takes::clean(&store, observe)?;
+            return Ok(None);
+        }
+        counts = VoiceCounts::default();
+        for receipt in receipts.values() {
+            counts.add(*receipt);
+        }
+        let profile = profiles.iter().find(|p| {
+            p.file_name()
+                .is_some_and(|n| n == previous.profile.as_str())
+        });
+        let Some(profile) = profile else {
+            return Ok(Some((store, counts, Some("source-profile-unavailable"))));
+        };
+        let (counts, retry) = voice_takes::run(&store, profile, &receipts, space, observe)?;
+        Ok(Some((store, counts, retry)))
+    })();
+    let (store, counts, retry) = match work {
+        Ok(None) => return Ok(0),
+        Ok(Some((store, counts, retry))) => (Some(store), counts, retry),
+        #[cfg(test)]
+        Err(e) if e.is::<tests::VoiceImportStop>() => return Err(e),
+        Err(e) => {
+            if previous
+                .items
+                .get("voice-takes")
+                .is_some_and(Entry::terminal)
+            {
+                return Err(e);
+            }
+            (None, counts, Some("voice-store-or-source-unavailable"))
+        }
+    };
+    record.voice_attempts = record.voice_attempts.saturating_add(1);
+    let entry = counts.entry(retry, record.voice_attempts);
+    let terminal = entry.terminal();
+    record.items.insert("voice-takes".into(), entry);
+    publish_observed(&record_path, &record, observe)?;
+    if terminal {
+        // A failed pass can still have local recovery work. Leave its journal
+        // for the next launch even after the source retry budget is exhausted.
+        if let Some(store) = store {
+            voice_takes::clean(&store, observe)?;
+        }
+    }
+    Ok(new_imports(Some(&previous), &record))
+}
+
+fn finish_audio(
+    config: &Path,
+    profiles: &[PathBuf],
+    inventory: &impl Fn() -> Result<crate::audio_devices::Inventory>,
+) -> Result<usize> {
+    let _lease = deferred_lease(config, profiles)?;
     let Some(raw) = source::read(&config.join("migration.json"), 4 * 1024 * 1024)? else {
         return Ok(0);
     };

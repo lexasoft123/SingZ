@@ -419,6 +419,18 @@ impl Conformer {
         options: &Options,
         runner: &impl Runner,
     ) -> Result<Conformed> {
+        self.conform_cancellable(song, take, options, runner, Cancellation::default())
+    }
+
+    pub(crate) fn conform_cancellable(
+        &self,
+        song: &str,
+        take: &str,
+        options: &Options,
+        runner: &impl Runner,
+        token: Cancellation,
+    ) -> Result<Conformed> {
+        token.check()?;
         let sidecar = self.store.read(song, take)?;
         let dir = self.store.song_dir(song, false)?;
         let raw = dir.join(format!("{take}.wav"));
@@ -429,9 +441,9 @@ impl Conformer {
         }
         let request = prepare(&sidecar, wav.frames, options)?;
         let key = cache_key(song, take, &before, &request)?;
-        let token = Cancellation::default();
         let serial = {
             let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            token.check()?;
             if !jobs.latest.contains_key(song) && jobs.latest.len() >= 4 {
                 return Err(invalid("Conform queue full"));
             }
@@ -826,6 +838,19 @@ mod tests {
         );
         fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn pre_cancelled_take_does_not_stage_a_conform() {
+        let root = super::super::store::tests::scratch();
+        let store = Store::new(&root).unwrap();
+        let take = stored_fixture(&store);
+        let conformer = Conformer::new(store.clone());
+        let token = Cancellation::default();
+        token.cancel();
+        assert!(conformer.conform_cancellable(take.song_id(), take.take_id(), &options(), &Fake, token).is_err());
+        assert!(!store.song_dir(take.song_id(), false).unwrap().join(".conform").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn publishes_bounded_cache_with_pinned_lease_and_cleans_staging() {
         let root = super::super::store::tests::scratch();
