@@ -69,21 +69,6 @@ pub(super) fn install_actions(cx: &mut App) {
     install_menus(cx);
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{DesktopSettings, KeyBinding, desktop_key_bindings};
-
-    #[test]
-    fn settings_is_in_each_desktop_platform_keymap() {
-        for (os, shortcut) in [("macos", "cmd-,"), ("windows", "ctrl-,"), ("linux", "ctrl-,")] {
-            let bindings = desktop_key_bindings(os);
-            let binding = bindings.iter().find(|binding| binding.action().as_any().is::<DesktopSettings>());
-            let expected = KeyBinding::new(shortcut, DesktopSettings, None);
-            assert_eq!(binding.map(KeyBinding::keystrokes), Some(expected.keystrokes()), "{os}");
-        }
-    }
-}
-
 #[cfg(not(target_os = "macos"))]
 pub(super) fn install_menus(_: &mut App) {}
 
@@ -214,6 +199,21 @@ pub(super) fn reopen(cx: &mut App) {
                 format!("Could not reopen window: {error}"),
                 diagnostics::Level::Error,
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DesktopSettings, KeyBinding, desktop_key_bindings};
+
+    #[test]
+    fn settings_is_in_each_desktop_platform_keymap() {
+        for (os, shortcut) in [("macos", "cmd-,"), ("windows", "ctrl-,"), ("linux", "ctrl-,")] {
+            let bindings = desktop_key_bindings(os);
+            let binding = bindings.iter().find(|binding| binding.action().as_any().is::<DesktopSettings>());
+            let expected = KeyBinding::new(shortcut, DesktopSettings, None);
+            assert_eq!(binding.map(KeyBinding::keystrokes), Some(expected.keystrokes()), "{os}");
         }
     }
 }
