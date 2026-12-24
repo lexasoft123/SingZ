@@ -153,6 +153,10 @@ impl Render for LanguageMenu {
             let tag=match row.value {Language::System=>None,Language::Locale(locale)=>Some(locale.as_str())};
             let d=ui::language_menu_row(id.clone(),tag,row.label.clone(),row.hint.clone(),row.value==self.language,
                 self.keyboard.get()&&focus.is_focused(window),window)
+                .when(row.value == Language::System, |row| {
+                    row.child(div().flex_none().text_size(px(11.)).text_color(rgb(ui::tokens::DIM))
+                        .child(i18n::t("lang.auto")))
+                })
                 .track_focus(&focus)
                 .role(gpui_kit::accesskit::Role::MenuItemRadio).accessibility_id(id.clone()).aria_label(row.label.clone());
             let d=crate::a11y::chosen(d,row.value==self.language)

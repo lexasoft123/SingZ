@@ -274,7 +274,11 @@ impl Transport {
             "transport-tempo-reset" => crate::a11y::ButtonSurface::a11y_button(element, crate::i18n::t("player.transport.resetSpeed")),
             "transport-bpm-down" | "transport-bpm-up" => element.aria_label(format!("{} {}",crate::i18n::t("player.bpm.setTitle"),if id.ends_with("down") {"−1"} else {"+1"})),
             "transport-output" => element.aria_label(crate::i18n::tv("player.transport.volumeAt",&[("db",song_gain_label(self.volume))])).aria_expanded(self.output_open),
-            "split-cancel" => element.aria_label(crate::i18n::t("player.transport.cancelSplit")),
+            "split-cancel" => {
+                let title = crate::i18n::t("player.transport.cancel");
+                element.aria_label(crate::i18n::t("player.transport.cancelSplit"))
+                    .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(title.clone()).build(window, cx))
+            }
             "transport-karaoke" => crate::a11y::hint(element.aria_label(crate::i18n::t("player.transport.karaoke")), crate::i18n::t("player.transport.karaokeTitle"))
                 .aria_toggled(if self.karaoke { gpui_kit::accesskit::Toggled::True } else { gpui_kit::accesskit::Toggled::False }),
             _ => element,

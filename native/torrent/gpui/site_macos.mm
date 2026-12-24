@@ -367,10 +367,12 @@ bool temporaryLibrary(NSURL *root) {
   NSURL *url = nil;
   if ([op isEqualToString:@"search"]) {
     uint64_t offset = 0;
-    NSString *query = [request[@"query"] isKindOfClass:NSString.class] ?
-        singz::site::encodedQuery(request[@"query"]) : nil;
-    if (!query || !unsignedNumber(request[@"offset"], offset) || offset > 10000)
+    if (![request[@"query"] isKindOfClass:NSString.class] ||
+        !unsignedNumber(request[@"offset"], offset) || offset > 10000)
       return emitReply(identifier, nil, @"invalid-request", @"Use a valid Latin or Cyrillic search and result offset");
+    NSString *query = singz::site::encodedQuery(request[@"query"]);
+    if (!query)
+      return emitReply(identifier, nil, @"invalid-search-chars", @"Use a valid Latin or Cyrillic search");
     url = [NSURL URLWithString:[NSString stringWithFormat:@"%@/forum/tracker.php?nm=%@&o=10&s=2&start=%llu",
                                 self.origin.absoluteString, query, static_cast<unsigned long long>(offset)]];
   } else if ([op isEqualToString:@"metadata"]) {
@@ -417,8 +419,12 @@ bool temporaryLibrary(NSURL *root) {
       singz::site::navigationAllowed(action.request.URL, self.origin, self.challenge,
                                      action.targetFrame != nil, action.targetFrame.isMainFrame);
   handler(allowed ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel);
-  if (!allowed && action.targetFrame.isMainFrame && self.pending)
-    [self fail:@"blocked-origin" message:@"The site redirected to a blocked destination"];
+  if (!allowed && action.targetFrame.isMainFrame && self.pending) {
+    if (singz::site::exactOrigin(action.request.URL, self.origin))
+      [self fail:@"blocked-response" message:@"The site response was blocked"];
+    else
+      [self fail:@"blocked-origin" message:@"The site redirected to a blocked destination"];
+  }
 }
 
 - (void)webView:(WKWebView *)view decidePolicyForNavigationResponse:(WKNavigationResponse *)response
@@ -431,8 +437,12 @@ bool temporaryLibrary(NSURL *root) {
       singz::site::navigationAllowed(response.response.URL, self.origin, self.challenge,
                                      true, response.isForMainFrame);
   handler(allowed ? WKNavigationResponsePolicyAllow : WKNavigationResponsePolicyCancel);
-  if (!allowed && response.isForMainFrame && self.pending)
-    [self fail:@"blocked-origin" message:@"The site response was blocked"];
+  if (!allowed && response.isForMainFrame && self.pending) {
+    if (singz::site::exactOrigin(response.response.URL, self.origin))
+      [self fail:@"blocked-response" message:@"The site response was blocked"];
+    else
+      [self fail:@"blocked-origin" message:@"The site redirected to a blocked destination"];
+  }
 }
 
 - (void)webView:(WKWebView *)view didFailProvisionalNavigation:(WKNavigation *)navigation

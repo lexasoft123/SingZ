@@ -460,8 +460,12 @@ impl Render for PitchStrip {
             note,
             fit,
             microphone,
-            if self.total > 30 && self.microphone.phase == crate::microphone::Phase::Live {
-                Some(format!("{}% match", self.hits * 100 / self.total))
+            if self.microphone.phase == crate::microphone::Phase::Live {
+                Some(if self.total > 30 {
+                    crate::i18n::tv("player.pitch.matchPercent", &[("percent", (self.hits * 100 / self.total).to_string())])
+                } else {
+                    t("player.pitch.sing")
+                })
             } else {
                 None
             },

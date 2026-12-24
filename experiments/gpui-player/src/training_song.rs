@@ -73,7 +73,7 @@ impl TrainingScreen {
                             ),
                             (
                                 "intervals",
-                                t("training.exercise.interval.label"),
+                                t("training.home.songPrep.choice.intervals"),
                             ),
                             (
                                 "chords",

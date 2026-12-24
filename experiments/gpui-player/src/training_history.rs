@@ -159,11 +159,11 @@ fn weaknesses(map: &BTreeMap<String, Counter>) -> String {
 }
 fn readable(value: &str) -> String {
     match value {
-        "note" => t("training.exercise.note.label"),
+        "note" => t("training.kind.note"),
         "scale-degree" => t("training.kind.scaleDegree"),
-        "interval" => t("training.exercise.interval.label"),
+        "interval" => t("training.kind.interval"),
         "chord-tone" => t("training.kind.chordTone"),
-        "arpeggio" => t("training.exercise.arpeggio.label"),
+        "arpeggio" => t("training.kind.arpeggio"),
         "scale" => t("training.program.scaleLabel"),
         "melody" => t("training.exercise.melody.label"),
         "mixed" => t("training.exercise.mixed.label"),

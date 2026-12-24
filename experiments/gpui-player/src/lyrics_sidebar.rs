@@ -388,7 +388,14 @@ impl Sidebar {
         cx.notify();
     }
     fn link(&self,id:&str,label:impl Into<SharedString>,cx:&mut Context<Self>)->Stateful<Div> {
-        self.control(id,ui::lyrics_sidebar_link(id.to_owned(),label,true),true,cx)
+        let link = self.control(id,ui::lyrics_sidebar_link(id.to_owned(),label,true),true,cx);
+        let key = match id {
+            "lyrics-align" => "lyrics.panel.checkAlign.title",
+            "lyrics-precise" => "lyrics.panel.precise.title",
+            "lyrics-edit" => "lyrics.panel.edit.title",
+            _ => return link,
+        };
+        crate::a11y::hint(link, t(key))
     }
     fn button(&self,id:&str,label:impl Into<SharedString>,primary:bool,small:bool,enabled:bool,cx:&mut Context<Self>)->Stateful<Div> {
         self.control(id,ui::lyrics_sidebar_button(id.to_owned(),label,primary,small,enabled),enabled,cx)

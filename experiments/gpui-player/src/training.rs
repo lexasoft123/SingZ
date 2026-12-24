@@ -435,7 +435,8 @@ impl TrainingScreen {
     }
     fn history_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
         self.history.error().map(|error| {
-            let message = if self.history.load_error.as_deref() == Some(error) {
+            let unavailable = self.history.load_error.as_deref() == Some(error);
+            let message = if unavailable {
                 format!("{error} {}", t("app.training.unavailableBody"))
             } else {
                 tv("app.training.saveError", &[("error", error.to_owned())])
@@ -446,7 +447,9 @@ impl TrainingScreen {
                 .flex()
                 .items_center()
                 .gap(px(12.))
-                .child(Self::text(message.clone(), 14., DIM).flex_1())
+                .child(div().flex_1()
+                    .when(unavailable, |body| body.child(Self::label(t("app.training.unavailable"))))
+                    .child(Self::text(message.clone(), 14., DIM)))
                 .child(crate::a11y::live_region(
                     "live-training-save-error",
                     Some(message.into()),
@@ -1155,7 +1158,7 @@ impl TrainingScreen {
                                             colored_icon(TransportIcon::TrainingProgress, TEXT)
                                                 .with_size(22),
                                         )
-                                        .child(t("training.progress.heading")),
+                                        .child(t("training.home.progressEntry.label")),
                                 )
                                 .child(Self::text(
                                     if self.history.aggregate.sessions == 0 {
@@ -1292,8 +1295,16 @@ impl TrainingScreen {
         labels: &[String],
         selected: usize,
         cx: &mut Context<Self>,
-    ) -> Div {
-        training_segment().children(labels.iter().enumerate().map(|(i, label)| {
+    ) -> Stateful<Div> {
+        training_segment().id(id)
+            .when(id == "training-task" || id == "training-direction", |group| {
+                group.role(gpui_kit::accesskit::Role::Group).aria_label(t(if id == "training-task" {
+                    "training.setup.ariaLabel.taskMode"
+                } else {
+                    "training.setup.ariaLabel.direction"
+                }))
+            })
+            .children(labels.iter().enumerate().map(|(i, label)| {
             let disabled = id == "training-task" && !self.task_enabled(i);
             self.probe(
                 format!("{id}-{i}"),
@@ -1801,7 +1812,9 @@ impl TrainingScreen {
                         Self::text(format!("±{}¢", [5, 10, 15, 20][self.tolerance]), 25., TEXT)
                             .font_family("SingZ Mono 720"),
                     )
-                    .child(div().flex().gap(px(8.)).mt(px(12.)).children(
+                    .child(div().id("training-pitch-tolerance").flex().gap(px(8.)).mt(px(12.))
+                        .role(gpui_kit::accesskit::Role::Group)
+                        .aria_label(t("training.setup.ariaLabel.pitchTolerance")).children(
                         [5, 10, 15, 20].into_iter().enumerate().map(|(i, n)| {
                             training_choice(
                                 ("training-tolerance", i),

@@ -8,6 +8,12 @@ actions!(singz_lyrics_editor,[NextFocus,PreviousFocus]);
 pub fn copy(key: &str) -> String {
     crate::i18n::t(&format!("lyrics.editor.{key}"))
 }
+
+fn row_tip(button: Stateful<Div>, label: String) -> Stateful<Div> {
+    button.aria_label(label.clone()).tooltip(move |window, cx| {
+        gpui_kit::component::tooltip::Tooltip::new(label.clone()).build(window, cx)
+    })
+}
 #[derive(Clone, Debug)]
 pub enum Event {
     Save(Vec<Line>,u64), Align(bool, bool), CancelAlign, Close, Play,
@@ -396,7 +402,10 @@ impl Editor {
                 self.order.borrow_mut().push(id.clone());
                 let width=((word.e-word.s)/span).max(0.012) as f32;let row=win.id;let initial=words[i].s;
                 let label=w.text_system().shape_line(word.w.clone().into(),px(11.),&[TextRun{len:word.w.len(),font:Font{family:DISPLAY_600.into(),..Default::default()},color:rgb(TEXT).into(),background_color:None,underline:None,strikethrough:None}],None);
-                self.probe_positioned(&id,ui::lyrics_editor_word(id.clone(),word.w.clone(),i%2==1,self.drag.is_some_and(|d|d.index==i),focused)
+                self.probe_positioned(&id,crate::a11y::hint(
+                    ui::lyrics_editor_word(id.clone(),word.w.clone(),i%2==1,self.drag.is_some_and(|d|d.index==i),focused)
+                        .role(gpui_kit::accesskit::Role::Button).aria_label(word.w.clone()),
+                    copy("wordstrip.title"))
                     .track_focus(&focus).left(relative(((word.s-win.t0)/span) as f32)).w(relative(width)).min_w(label.width+px(10.))
                     .on_mouse_down(MouseButton::Left,cx.listener(move|s,e:&MouseDownEvent,w,cx|{
                         focus.focus(w,cx);if e.click_count==2 {let words=edit::move_word_start(&s.words(row),i,s.position,win.lo,win.hi);s.change_words(row,words,cx);s.drag=None;}
@@ -457,13 +466,20 @@ impl Render for Editor {
                 let group:SharedString=format!("lyed-row-{id}").into();
                 let add_focused=self.focus_controls.borrow().get(&add).is_some_and(|f|f.is_focused(w));
                 let remove_focused=self.focus_controls.borrow().get(&remove).is_some_and(|f|f.is_focused(w));
+                let stamp_tip = if row.start.is_some() {
+                    copy("row.stampTitleTimed")
+                } else {
+                    crate::i18n::tv("lyrics.editor.row.stampTitleUntimed", &[("mod", if cfg!(target_os="macos") {"⌘Enter".into()} else {"Ctrl+Enter".into()})])
+                };
+                let print_tip = copy(if row.start.is_some() { "row.printTitleTimed" } else { "row.printTitleUntimed" });
+                let stamp_button = self.button(stamp.clone(),ui::lyrics_editor_stamp(stamp,edit::fmt_stamp(row.start),false,true),true,true,cx);
+                let print_button = self.button(print_id,print,row.start.is_some(),false,cx);
                 let line=ui::lyrics_editor_row(format!("lyed-row-{id}"),current==Some(i)).group(group.clone())
-                    .child(self.button(stamp.clone(),ui::lyrics_editor_stamp(stamp,edit::fmt_stamp(row.start),false,true).when(row.start.is_none(), |d|
-                        crate::a11y::hint(d, crate::i18n::tv("lyrics.editor.row.stampTitleUntimed", &[("mod", if cfg!(target_os="macos") {"⌘Enter".into()} else {"Ctrl+Enter".into()})]))),true,true,cx))
-                    .child(self.button(print_id,print.when(row.start.is_none(), |d| crate::a11y::hint(d, copy("row.printTitleUntimed"))),row.start.is_some(),false,cx))
+                    .child(row_tip(stamp_button, stamp_tip))
+                    .child(row_tip(print_button, print_tip))
                     .child(ui::lyrics_editor_row_input(&input,focused,silent.contains(&id)).accessibility_id(format!("lyed-input-{id}")).aria_label(copy("row.placeholder")))
-                    .child(self.button(add.clone(),ui::lyrics_editor_row_action(add,false,false,add_focused,true).group_hover(group.clone(),|s|s.opacity(1.)),true,false,cx))
-                    .child(self.button(remove.clone(),ui::lyrics_editor_row_action(remove,true,false,remove_focused,true).group_hover(group.clone(),|s|s.opacity(1.)),true,false,cx));
+                    .child(row_tip(self.button(add.clone(),ui::lyrics_editor_row_action(add,false,false,add_focused,true).group_hover(group.clone(),|s|s.opacity(1.)),true,false,cx),copy("row.addTitle")))
+                    .child(row_tip(self.button(remove.clone(),ui::lyrics_editor_row_action(remove,true,false,remove_focused,true).group_hover(group.clone(),|s|s.opacity(1.)),true,false,cx),copy("row.removeTitle")));
                 self.order.borrow_mut().push(format!("input-{id}"));list=list.child(self.probe(&format!("lyed-row-{id}"),line));
                 if let Some(win)=self.strip.as_ref().filter(|s|s.id==id){list=list.child(self.word_strip(*win,w,cx));}
             }

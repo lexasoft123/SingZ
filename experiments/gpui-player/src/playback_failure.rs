@@ -13,6 +13,7 @@ const DETAILS: &str = "playback-details";
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Diagnostic {
     Transport,
+    Native(integration::NativeFailureKind),
     HelperExit(Option<i32>),
     OutputRetry,
     OutputUnavailable,
@@ -33,6 +34,7 @@ impl Diagnostic {
     fn code(self) -> &'static str {
         match self {
             Self::Transport => "prepare-failed",
+            Self::Native(kind) => kind.code,
             Self::HelperExit(_) => "provider-failure",
             Self::OutputRetry => "route-rejected",
             Self::OutputUnavailable => "no-device",
@@ -42,6 +44,7 @@ impl Diagnostic {
     pub(super) fn reason(self) -> String {
         i18n::t(match self {
             Self::Transport => "player.failure.prepare",
+            Self::Native(kind) => kind.key,
             Self::HelperExit(_) => "player.failure.providerFailure",
             Self::OutputRetry => "player.failure.route",
             Self::OutputUnavailable => "player.failure.noDevice",
@@ -53,6 +56,8 @@ impl Diagnostic {
         // chains may include commands, full paths, or device configuration.
         let detail = match self {
             Self::Transport => "Native transport lost its playback connection.".into(),
+            Self::Native(kind) if kind.code == "device-lost" => "The native host reported a disconnected output device.".into(),
+            Self::Native(_) => "Native playback reported a terminal failure.".into(),
             Self::HelperExit(Some(code)) => format!("Audio helper exited (OS error {code})."),
             Self::HelperExit(None) => "Audio helper exited.".into(),
             Self::OutputRetry => {

@@ -125,7 +125,8 @@ pub(super) fn prepare(
     if child.ownership["parked"]==true {child.command("unpark")?;}
     if !restore_saved_output {
         child.output_route(uid).map_err(|error|anyhow::anyhow!("{}",match error {
-            LaneReplaceFailure::Refused(e)|LaneReplaceFailure::Disconnected(e)|LaneReplaceFailure::Committed(e)=>e}))?;
+            OutputRouteFailure::Refused { detail, .. } | OutputRouteFailure::Disconnected(detail) => detail,
+        }))?;
     }
     child.command(&format!("master {}",project.master))?;
     let receipt=if child.load_id==epoch {

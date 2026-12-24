@@ -3046,6 +3046,9 @@ impl Player {
                 integration::Event::SourceSeekRestored(epoch,status) if epoch==self.native_epoch => { self.source_seek_receipt=Some(status); },
                 integration::Event::Region(epoch,serial,result) => self.region_applied(epoch,serial,result,cx),
                 integration::Event::TransportFailed(epoch,error) => self.transport_failed(epoch,error,cx),
+                integration::Event::NativeTransportFailed(epoch,error,kind) => {
+                    self.transport_failed_with_diagnostic(epoch,error,playback_failure::Diagnostic::Native(kind),cx);
+                },
                 integration::Event::HelperExited(epoch,error,position,os_error) if epoch==self.native_epoch => {
                     self.transport_failed_with_diagnostic(epoch,error,playback_failure::Diagnostic::HelperExit(os_error),cx);
                     if self.mic_intent.as_ref().is_some_and(|intent| {
@@ -3416,6 +3419,7 @@ impl Player {
                                 target.dir = dir.clone();
                             }
                         }
+                        let renamed_dir = warning.is_none().then(|| dir.display().to_string());
                         let path = if pending.working {
                             pending.active_dir
                         } else {
@@ -3437,6 +3441,10 @@ impl Player {
                             cx,
                         );
                         self.notice = warning.map(Notice::information);
+                        if let Some(dir) = renamed_dir {
+                            let message = i18n::tv("app.project.renamed", &[("dir", dir)]);
+                            self.success_toast.update(cx, |toast, cx| toast.show(message, cx));
+                        }
                         if let Some(backend) = &self.backend {
                             backend.catalog();
                         }
@@ -4044,7 +4052,7 @@ impl Player {
             self.training.update(cx, |screen, cx| {
                 screen.test_state(
                     false,
-                    Some("Saved training settings are still loading. Try Start again.".into()),
+                    Some(i18n::t("app.training.loading")),
                     cx,
                 )
             });
@@ -5409,7 +5417,7 @@ impl Player {
                             .when(editing,|row|row.child(singz_uikit::track_name_input(&self.track_name_input,color).accessibility_id("track-name").aria_label(i18n::tv("player.lane.nameOf", &[("track", lane_name.clone())]))))
                             .when(!editing,|row|row.child(
                                 singz_uikit::track_name_label(("lane-name",i),label,if fade>0.5{TEXT}else{FAINT})
-                                    .when(custom,|d|d.cursor_text().on_click(cx.listener(move|this,event:&ClickEvent,w,cx|{
+                                    .when(custom,|d|a11y::hint(d,i18n::t("player.lane.renameTitle")).cursor_text().on_click(cx.listener(move|this,event:&ClickEvent,w,cx|{
                                         if event.click_count()==2{this.begin_track_name(i,w,cx);}
                                     }))),
                             ))

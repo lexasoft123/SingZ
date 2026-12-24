@@ -453,6 +453,7 @@ pub struct Status {
     pub sampled_at: Instant,
     pub output_uid: String,
     pub output_label: String,
+    pub output_buffer_frames: Option<u64>,
     pub rate: f32,
     pub transpose: i32,
     pub seek_count: u64,
@@ -541,6 +542,12 @@ impl Status {
                     v["state"],v["baseHostState"],v["baseHostTerminalReason"],v["baseHostXruns"],v["baseHostRenderFailures"]),
                 crate::diagnostics::Level::Error,
             );
+            if v["outputDeviceLost"] == true {
+                return Err(NativeFailure::for_reply(&serde_json::json!({
+                    "errorCode": "device-lost",
+                    "error": "Native output device was disconnected",
+                }), "Native output stopped unexpectedly").into());
+            }
             bail!("Native output stopped unexpectedly")
         }
         let position = seconds(v.get("position"), 0., 0., 86400. * 365.)?;
@@ -625,6 +632,7 @@ impl Status {
             sampled_at: Instant::now(),
             output_uid: v["outputUid"].as_str().unwrap_or("").into(),
             output_label: v["outputLabel"].as_str().unwrap_or("").into(),
+            output_buffer_frames: v["outputBufferFrames"].as_u64().filter(|frames| *frames > 0),
             rate: number(v.get("playbackRate"), 1., 0.25, 4.)?,
             transpose: number(v.get("transpose"), 0., -24., 24.)? as i32,
             seek_count: v["seekCount"].as_u64().unwrap_or(0),
@@ -888,6 +896,7 @@ pub enum Event {
     Status(u64, Status),
     Error(u64, String, Severity),
     TransportFailed(u64, String),
+    NativeTransportFailed(u64, String, NativeFailureKind),
     HelperExited(u64, String, Option<f64>, Option<i32>),
     #[cfg(feature="ui-tests")]
     SourceSeekRestored(u64,Status),
@@ -1853,6 +1862,36 @@ fn parse_peak_row(row:&Value)->Vec<f32>{
     row.as_array().map(|values|values.iter().map(|n|n.as_f64().unwrap_or(0.) as f32).collect()).unwrap_or_default()
 }
 enum LaneReplaceFailure {Refused(String),Disconnected(String),Committed(String)}
+
+enum OutputRouteFailure {
+    Refused { detail: String, retained_device: bool },
+    Disconnected(String),
+}
+fn output_switch_failure(detail: String, retained_device: bool) -> String {
+    crate::diagnostics::event("audio", detail.clone(), crate::diagnostics::Level::Warn);
+    if retained_device {
+        crate::i18n::t("app.output.switchFailed")
+    } else {
+        format!("{} {detail}", crate::i18n::t("player.failure.routeRefused"))
+    }
+}
+fn retained_switch_device(uid: &str, before: &Value, retained: &Status) -> bool {
+    !retained.physical_output_released
+        && !retained.output_uid.is_empty()
+        && uid != retained.output_uid
+        && before["selectedOutput"].as_str() != Some(uid)
+}
+#[cfg(test)]
+#[test]
+fn rejected_output_switch_claims_retention_only_after_the_device_is_confirmed() {
+    let detail = "Native route did not accept the device".to_owned();
+    assert_eq!(
+        output_switch_failure(detail.clone(), true),
+        crate::i18n::t("app.output.switchFailed"),
+    );
+    assert!(output_switch_failure(detail.clone(), false).contains(&detail));
+    assert!(!output_switch_failure(detail, false).contains(&crate::i18n::t("app.output.switchFailed")));
+}
 fn lane_stage_reply(value:Value)->std::result::Result<(),LaneReplaceFailure> {
     if value["protocol"]==1&&value["ok"]==false&&!matches!(value["state"].as_u64(),Some(6|7)) {
         return Err(LaneReplaceFailure::Refused(value["error"].as_str().filter(|s|!s.is_empty()).unwrap_or("Native track staging was refused").into()));
@@ -1940,8 +1979,127 @@ enum CommandOutcome {
 }
 fn native_reply_error(value:&Value)->anyhow::Error {
     if value["errorCode"]=="voice-active" {return voice_runtime::ParkVoiceActive.into();}
-    anyhow::anyhow!("{}",value["error"].as_str().unwrap_or("Native audio failed"))
+    NativeFailure::for_reply(value, "Native audio failed").into()
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct NativeFailureKind {
+    pub code: &'static str,
+    pub key: &'static str,
+}
+
+const PLAYBACK_FAILURE_COPY: &[(&str, &str)] = &[
+    ("addon-unavailable", "player.failure.addon"),
+    ("provider-unavailable", "player.failure.provider"),
+    ("not-compiled", "player.failure.provider"),
+    ("runtime-unavailable", "player.failure.provider"),
+    ("no-device", "player.failure.noDevice"),
+    ("device-unavailable", "player.failure.noDevice"),
+    ("device-lost", "player.failure.deviceLost"),
+    ("route-rejected", "player.failure.route"),
+    ("provider-device-mismatch", "player.failure.route"),
+    ("graph-rejected", "player.failure.graph"),
+    ("recovery-required", "player.failure.recovery"),
+    ("invalid-generation", "player.failure.generation"),
+    ("generation-rejected", "player.failure.generation"),
+    ("invalid-state", "player.failure.state"),
+    ("invalid-configuration", "player.failure.configuration"),
+    ("invalid-argument", "player.failure.argument"),
+    ("invalid-arguments", "player.failure.argument"),
+    ("invalid-provider", "player.failure.argument"),
+    ("cancelled", "player.failure.cancelled"),
+    ("decode-failure", "player.failure.decode"),
+    ("malformed-data", "player.failure.decode"),
+    ("limit-exceeded", "player.failure.limit"),
+    ("resource-exhausted", "player.failure.resources"),
+    ("graph-failure", "player.failure.graphFailure"),
+    ("host-failure", "player.failure.host"),
+    ("provider-failure", "player.failure.providerFailure"),
+    ("queue-full", "player.failure.queue"),
+    ("teardown-uncertain", "player.failure.teardown"),
+    ("unsupported-playback-rate", "player.failure.rate"),
+    ("native-audio-busy", "player.failure.busy"),
+    ("platform-not-ready", "player.failure.platform"),
+    ("wrong-platform", "player.failure.platform"),
+    ("unauthorized-path", "player.failure.path"),
+    ("path-too-long", "player.failure.pathLength"),
+    ("prepare-failed", "player.failure.prepare"),
+    ("unknown", "player.failure.prepare"),
+    ("permission", "player.failure.permission"),
+    ("route-refused", "player.failure.routeRefused"),
+    ("format-unreadable", "player.failure.format"),
+    ("io-error", "player.failure.format"),
+    ("unsupported-format", "player.failure.format"),
+];
+
+#[derive(Debug)]
+struct NativeFailure {
+    kind: Option<NativeFailureKind>,
+    detail: String,
+    lane: Option<(String, String)>,
+}
+
+impl NativeFailure {
+    fn for_reply(value: &Value, fallback: &str) -> Self {
+        let detail = value["error"].as_str().filter(|s| !s.is_empty());
+        // The helper also sends "invalid-state" for every refusal that sets
+        // only a message, so there the message is the actual reason.
+        let code = value["errorCode"].as_str()
+            .filter(|code| *code != "invalid-state" || detail.is_none());
+        let kind = code.and_then(|wire_code| {
+            PLAYBACK_FAILURE_COPY.iter()
+                .find(|(code, _)| *code == wire_code)
+                .map(|&(code, key)| NativeFailureKind { code, key })
+        });
+        Self {
+            kind,
+            detail: detail.unwrap_or(fallback).into(),
+            lane: None,
+        }
+    }
+
+    fn attach_lane(&mut self, value: &Value, lanes: &[crate::tracks::Lane]) {
+        let Some(id) = value["failedLaneId"].as_str() else { return };
+        let Some(lane) = lanes.iter().find(|lane| lane.id == id) else { return };
+        let name = match lane.id.as_str() {
+            "vocals" | "drums" | "bass" | "guitar" | "piano" | "other" => {
+                crate::i18n::t(&format!("stem.{}", lane.id))
+            }
+            _ => lane.label.clone(),
+        };
+        let format = lane.file.extension().and_then(|ext| ext.to_str())
+            .filter(|ext| !ext.is_empty() && ext.len() <= 8 && ext.bytes().all(|b| b.is_ascii_alphanumeric()))
+            .map_or_else(|| "—".into(), str::to_ascii_uppercase);
+        self.lane = Some((name, format));
+    }
+
+    fn report(error: &anyhow::Error) -> String {
+        let failure = error.downcast_ref::<Self>()
+            .or_else(|| error.downcast_ref::<ProjectLoadRefused>().map(|failure| &failure.0));
+        if let Some(failure) = failure
+            && let Some(kind) = failure.kind
+        {
+            crate::diagnostics::event("audio", format!("{}: {error:#}", kind.code), crate::diagnostics::Level::Warn);
+            let mut message = crate::i18n::t(kind.key);
+            if let Some((lane, format)) = &failure.lane {
+                message.push('\n');
+                message.push_str(&crate::i18n::tv("player.failure.lane", &[
+                    ("lane", lane.clone()), ("format", format.clone()),
+                ]));
+            }
+            message
+        } else {
+            format!("{error:#}")
+        }
+    }
+}
+
+impl std::fmt::Display for NativeFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+impl std::error::Error for NativeFailure {}
 #[derive(Debug)]
 struct ReadCancelled;
 #[derive(Debug)]
@@ -1959,33 +2117,15 @@ impl std::fmt::Display for NativeReplyPending {
 }
 impl std::error::Error for NativeReplyPending {}
 #[derive(Debug)]
-struct ProjectLoadRefused {
-    reason: Option<&'static str>,
-    detail: String,
-}
+struct ProjectLoadRefused(NativeFailure);
 
 impl ProjectLoadRefused {
     fn for_reply(value: &Value) -> Self {
-        Self {
-            reason: match value["errorCode"].as_str() {
-                Some("invalid-configuration" | "invalid-argument") => Some("player.failure.argument"),
-                Some("decode-failure" | "malformed-data") => Some("player.failure.decode"),
-                Some("graph-failure") => Some("player.failure.graphFailure"),
-                Some("resource-exhausted") => Some("player.failure.resources"),
-                Some("limit-exceeded") => Some("player.failure.limit"),
-                Some("teardown-uncertain") => Some("player.failure.teardown"),
-                _ => None,
-            },
-            detail: value["error"].as_str().unwrap_or("Project preparation refused").into(),
-        }
-    }
-
-    fn reason_copy(&self) -> Option<String> {
-        self.reason.map(crate::i18n::t)
+        Self(NativeFailure::for_reply(value, "Project preparation refused"))
     }
 }
 impl std::fmt::Display for ProjectLoadRefused {
-    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {f.write_str(&self.detail)}
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {self.0.fmt(f)}
 }
 impl std::error::Error for ProjectLoadRefused {}
 
@@ -1993,24 +2133,85 @@ impl std::error::Error for ProjectLoadRefused {}
 #[test]
 fn project_failure_copy_uses_the_wire_reason_and_retains_diagnostic_detail() {
     for (code, key) in [
-        ("invalid-configuration", "player.failure.argument"),
+        ("invalid-configuration", "player.failure.configuration"),
+        ("invalid-generation", "player.failure.generation"),
+        ("cancelled", "player.failure.cancelled"),
         ("decode-failure", "player.failure.decode"),
         ("graph-failure", "player.failure.graphFailure"),
         ("resource-exhausted", "player.failure.resources"),
+        ("host-failure", "player.failure.host"),
+        ("queue-full", "player.failure.queue"),
+        ("unsupported-playback-rate", "player.failure.rate"),
         ("teardown-uncertain", "player.failure.teardown"),
     ] {
         let failure = ProjectLoadRefused::for_reply(&serde_json::json!({"errorCode":code, "error":"driver detail"}));
-        assert_eq!(failure.reason_copy(), Some(crate::i18n::t(key)));
+        let failure = anyhow::Error::from(failure);
         assert_eq!(failure.to_string(), "driver detail");
+        assert_eq!(NativeFailure::report(&failure), crate::i18n::t(key));
     }
     let old_helper = ProjectLoadRefused::for_reply(&serde_json::json!({"error":"driver detail"}));
-    assert_eq!(old_helper.reason_copy(), None);
+    assert_eq!(NativeFailure::report(&old_helper.into()), "driver detail");
 }
 
-fn project_reply(value:&Value)->Result<Status> {
+#[cfg(test)]
+#[test]
+fn default_error_code_keeps_the_helpers_own_reason() {
+    let missing = "Selected native output device is unavailable";
+    let reply = serde_json::json!({"errorCode": "invalid-state", "error": missing});
+    for error in [anyhow::Error::from(ProjectLoadRefused::for_reply(&reply)), native_reply_error(&reply)] {
+        let shown = NativeFailure::report(&error);
+        assert_eq!(shown, missing);
+        assert!(crate::playback_failure::Diagnostic::recovery(&shown)
+            == crate::playback_failure::Diagnostic::OutputUnavailable);
+    }
+    let bare = native_reply_error(&serde_json::json!({"errorCode": "invalid-state", "error": ""}));
+    assert_eq!(NativeFailure::report(&bare), crate::i18n::t("player.failure.state"));
+}
+
+#[cfg(test)]
+#[test]
+fn terminal_device_loss_reaches_the_playback_failure_panel() {
+    let status = |lost| serde_json::json!({
+        "protocol": 1, "ok": true, "state": 6, "outputDeviceLost": lost,
+    });
+    let lost = Status::parse(&status(true)).unwrap_err();
+    assert!(matches!(
+        transport_failure_event(7, &lost, None),
+        Event::NativeTransportFailed(7, _, NativeFailureKind { code: "device-lost", key: "player.failure.deviceLost" })
+    ));
+    let unrelated = Status::parse(&status(false)).unwrap_err();
+    assert!(matches!(
+        transport_failure_event(7, &unrelated, None),
+        Event::TransportFailed(7, _)
+    ));
+}
+
+#[cfg(test)]
+#[test]
+fn project_decode_refusal_names_only_a_lane_from_the_owned_project() {
+    let lane = crate::tracks::Lane::builtin(0, PathBuf::from("fixture.flac")).unwrap();
+    let packet = |id: &str| serde_json::json!({
+        "errorCode": "decode-failure", "error": "Native decoder rejected the file",
+        "failedLaneId": id,
+    });
+    let reason = crate::i18n::t("player.failure.decode");
+    let line = crate::i18n::tv("player.failure.lane", &[
+        ("lane", crate::i18n::t("stem.vocals")), ("format", "FLAC".into()),
+    ]);
+    for (reply, expected) in [(packet(&lane.id), format!("{reason}\n{line}")),
+                              (packet("foreign-lane"), reason)] {
+        let mut failure = ProjectLoadRefused::for_reply(&reply);
+        failure.0.attach_lane(&reply, std::slice::from_ref(&lane));
+        assert_eq!(NativeFailure::report(&failure.into()), expected);
+    }
+}
+
+fn project_reply(value:&Value, project:&Project)->Result<Status> {
     if value["ok"]==false {
         Status::reported(value)?;
-        return Err(ProjectLoadRefused::for_reply(value).into());
+        let mut failure = ProjectLoadRefused::for_reply(value);
+        failure.0.attach_lane(value, &project.lane_specs);
+        return Err(failure.into());
     }
     Status::parse(value)
 }
@@ -2024,6 +2225,8 @@ fn transport_failure_event(epoch:u64,error:&anyhow::Error,position:Option<f64>)-
         crate::diagnostics::event("audio",format!("Audio helper exited: {error:#}"),crate::diagnostics::Level::Warn);
         let os_error = error.downcast_ref::<std::io::Error>().and_then(std::io::Error::raw_os_error);
         Event::HelperExited(epoch,HelperEof.to_string(),position,os_error)
+    }else if let Some(kind) = error.downcast_ref::<NativeFailure>().and_then(|failure| failure.kind) {
+        Event::NativeTransportFailed(epoch, NativeFailure::report(error), kind)
     }else {Event::TransportFailed(epoch,error.to_string())}
 }
 fn last_native_position(connection:&Option<Connection>)->Option<f64> {
@@ -2177,7 +2380,7 @@ fn publish_connection_failure(connection:&mut Option<Connection>,events:&mpsc::S
     let first=connection.as_mut().and_then(|c|c.awaiting_late_reply.as_mut()).is_none_or(|q|!std::mem::replace(&mut q.failure_reported,true));
     // Keep operation-specific acknowledgements so UI requests always settle.
     // Periodic transport notices and logs occur only once per quarantine.
-    if first || !matches!(&event,Event::TransportFailed(..)) {let _=events.send(event);}
+    if first || !matches!(&event,Event::TransportFailed(..) | Event::NativeTransportFailed(..)) {let _=events.send(event);}
 }
 fn expire_voice_quarantine(connection:&mut Option<Connection>,events:&mpsc::Sender<Event>,latest:&AtomicU64)->bool {
     let Some(child)=connection.as_mut() else {return false;};
@@ -2350,24 +2553,24 @@ impl Connection {
         self.epoch=epoch;self.load_id=epoch;self.pending_inventory=None;
         self.lane_revision=0;self.carry_revision=0;self.ownership=Value::Null;
         self.raw_command_for(&format!("project-begin {epoch} {} {} {}",project.tempo,project.transpose,sources.len()),Duration::from_secs(120))
-            .and_then(|v|{project_reply(&v)?;Ok(v)})?;
+            .and_then(|v|{project_reply(&v,project)?;Ok(v)})?;
         for (id,path) in sources {
             let command=format!("project-lane {} {}",hex_utf8(&id),hex_utf8(path.to_str().context("Non-UTF-8 native lane path")?));
             if command.len() > 4096 || path.as_os_str().as_encoded_bytes().len() > 1800 {
-                return Err(ProjectLoadRefused {
-                    reason: Some("player.failure.pathLength"),
-                    detail: "Project lane path exceeds the native command bound".into(),
-                }.into());
+                return Err(ProjectLoadRefused::for_reply(&serde_json::json!({
+                    "errorCode": "path-too-long",
+                    "error": "Project lane path exceeds the native command bound",
+                })).into());
             }
-            let v=self.raw_command_for(&command,Duration::from_secs(10))?;project_reply(&v)?;
+            let v=self.raw_command_for(&command,Duration::from_secs(10))?;project_reply(&v,project)?;
         }
         if let Some(manifest)=manifest {
             let command=format!("project-graph {}",hex_utf8(manifest.path().to_str().context("Non-UTF-8 graph path")?));
             anyhow::ensure!(command.len()<=4096,"Project graph command exceeds native bound");
-            let v=self.raw_command_for(&command,Duration::from_secs(10))?;project_reply(&v)?;
+            let v=self.raw_command_for(&command,Duration::from_secs(10))?;project_reply(&v,project)?;
         }
         let value=self.raw_command_for("project-apply",Duration::from_secs(120))?;
-        project_reply(&value)?;
+        project_reply(&value,project)?;
         let status=Status::parse_prepare(&value)?;
         self.loaded_lanes=project.lanes.iter().filter_map(|(slot,_)|project.lane_specs.iter().find(|lane|lane.slot==*slot).cloned()).collect();
         self.loaded_stamps=project.lane_stamps.clone();self.project_dir=Some(project.dir.clone());
@@ -2468,7 +2671,7 @@ impl Connection {
             Ok((retained,reply,true))
         })();
         match result {
-            Ok((retained,reply,true)) => CommandOutcome::Refused {error:native_reply_error(&reply).to_string(),retained},
+            Ok((retained,reply,true)) => CommandOutcome::Refused {error:NativeFailure::report(&native_reply_error(&reply)),retained},
             Ok((status,_reply,false)) => CommandOutcome::Applied(status),
             Err(error) => CommandOutcome::Fault(error),
         }
@@ -2502,22 +2705,27 @@ impl Connection {
         let status=Status::parse(&value)?;
         admit_lane_revision(&mut self.lane_revision,&status)?;admit_carry_revision(&mut self.carry_revision,&status)?;Ok(status)
     }
-    fn output_route(&mut self,uid:&str)->std::result::Result<Status,LaneReplaceFailure> {
-        crate::audio_devices::validate_output_uid(self.provider,uid,cfg!(windows)).map_err(|e|LaneReplaceFailure::Refused(e.to_string()))?;
+    fn output_route(&mut self,uid:&str)->std::result::Result<Status,OutputRouteFailure> {
+        crate::audio_devices::validate_output_uid(self.provider,uid,cfg!(windows)).map_err(|e|OutputRouteFailure::Refused {
+            detail: e.to_string(), retained_device: false,
+        })?;
         let before=self.raw_command_for("status",Duration::from_secs(10))
-            .map_err(|e|LaneReplaceFailure::Disconnected(e.to_string()))?;
-        Status::parse(&before).map_err(|e|LaneReplaceFailure::Disconnected(e.to_string()))?;
+            .map_err(|e|OutputRouteFailure::Disconnected(e.to_string()))?;
+        Status::parse(&before).map_err(|e|OutputRouteFailure::Disconnected(e.to_string()))?;
         let reply=self.raw_command_for(&format!("output {}",crate::audio_devices::encode_uid(uid)),Duration::from_secs(120))
-            .map_err(|e|LaneReplaceFailure::Disconnected(e.to_string()))?;
+            .map_err(|e|OutputRouteFailure::Disconnected(e.to_string()))?;
         if reply["ok"]==false {
             let after=self.raw_command_for("status",Duration::from_secs(10))
-                .map_err(|e|LaneReplaceFailure::Disconnected(e.to_string()))?;
-            retained_output(&before,&reply,&after).map_err(|e|LaneReplaceFailure::Disconnected(e.to_string()))?;
-            return Err(LaneReplaceFailure::Refused(reply["error"].as_str().unwrap_or("Native output route was refused").into()));
+                .map_err(|e|OutputRouteFailure::Disconnected(e.to_string()))?;
+            let retained = retained_output(&before,&reply,&after).map_err(|e|OutputRouteFailure::Disconnected(e.to_string()))?;
+            return Err(OutputRouteFailure::Refused {
+                detail: reply["error"].as_str().unwrap_or("Native output route was refused").into(),
+                retained_device: retained_switch_device(uid, &before, &retained),
+            });
         }
-        let status=accepted_output(&before,&reply,uid).map_err(|e|LaneReplaceFailure::Disconnected(e.to_string()))?;
-        admit_lane_revision(&mut self.lane_revision,&status).map_err(|e|LaneReplaceFailure::Disconnected(e.to_string()))?;
-        admit_carry_revision(&mut self.carry_revision,&status).map_err(|e|LaneReplaceFailure::Disconnected(e.to_string()))?;
+        let status=accepted_output(&before,&reply,uid).map_err(|e|OutputRouteFailure::Disconnected(e.to_string()))?;
+        admit_lane_revision(&mut self.lane_revision,&status).map_err(|e|OutputRouteFailure::Disconnected(e.to_string()))?;
+        admit_carry_revision(&mut self.carry_revision,&status).map_err(|e|OutputRouteFailure::Disconnected(e.to_string()))?;
         Ok(status)
     }
     fn replace_lanes(&mut self,candidate:&Project)->std::result::Result<(Status,Vec<Vec<f32>>,Option<f64>),LaneReplaceFailure> {
@@ -2594,7 +2802,8 @@ impl Connection {
         if reply["protocol"]!=1||reply["ok"]!=false||!reply["state"].as_u64().is_some_and(|n|n<=5)||Status::reported(&reply).is_err(){return Err(RateFailure::Transport("Native output failed while changing tempo or transpose".into()));}
         let after=self.raw_command("status").map_err(|e|RateFailure::Transport(e.to_string()))?;
         retained_rate(&before,&after).map_err(|e|RateFailure::Transport(format!("The rejected tempo update did not retain verified playback: {e:#}")))?;
-        Err(RateFailure::Refused(reply["error"].as_str().unwrap_or("Tempo or transpose was refused").to_owned()))
+        let failure = NativeFailure::for_reply(&reply, "Tempo or transpose was refused");
+        Err(RateFailure::Refused(NativeFailure::report(&failure.into())))
     }
     fn raw_command(&mut self,command:&str)->Result<Value>{self.raw_command_for(command,Duration::from_secs(55))}
     fn raw_command_for(&mut self,command:&str,timeout:Duration)->Result<Value>{self.write_command(command)?;self.read(timeout)}
@@ -3213,6 +3422,25 @@ mod tests {
         assert!(verify_restored_output(&reply, "saved", "default").is_err());
         reply["outputFallback"] = false.into();
         assert!(verify_restored_output(&reply, "saved", "saved").is_ok());
+    }
+    #[test]
+    fn route_refusal_copy_checks_the_retained_active_device_and_requested_selection() {
+        let mut before = captured_lane_reply();
+        before["outputUid"] = "previous".into();
+        before["selectedOutput"] = "previous".into();
+        before["physicalOutputReleased"] = false.into();
+        let mut rejected = before.clone();
+        rejected["ok"] = false.into();
+        let active = retained_output(&before, &rejected, &before).unwrap();
+        assert!(retained_switch_device("requested", &before, &active));
+        assert!(!retained_switch_device("previous", &before, &active));
+        let mut idle = before.clone();
+        idle["physicalOutputReleased"] = true.into();
+        rejected["physicalOutputReleased"] = true.into();
+        let released = retained_output(&idle, &rejected, &idle).unwrap();
+        assert!(!retained_switch_device("requested", &idle, &released));
+        before["selectedOutput"] = "".into();
+        assert!(!retained_switch_device("", &before, &active));
     }
     #[test]
     fn accepted_output_requires_the_requested_route_and_retained_audio_controls() {

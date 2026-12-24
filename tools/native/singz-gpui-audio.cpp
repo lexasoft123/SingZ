@@ -907,7 +907,8 @@ int run(int argc, char** argv) {
     if(monitorHeld&&!monitoring&&emptyProject&&!cueMixer.active(cueGeneration))service->parkOutput();
     monitorHeld=monitoring;
   };
-  auto reply = [&](const NativePlaybackResult& receipt, bool peaks=false, bool closing=false) {
+  auto reply = [&](const NativePlaybackResult& receipt, bool peaks=false, bool closing=false,
+                   const std::string& failedLane={}) {
     parkIdleOutput();
     auto s = parked?parkedStatus:engine.status();
     const auto baseHost=service->status();
@@ -950,6 +951,9 @@ int run(int argc, char** argv) {
     }
     const bool countingIn=secondsToLanding.has_value();
     std::cout << "{\"protocol\":1,\"ok\":" << (receipt.ok?"true":"false");
+    if (!receipt.ok && !failedLane.empty()) {
+      std::cout << ",\"failedLaneId\":" << singz::tools::jsonString(failedLane);
+    }
     const bool outputFallback=!selectedOutput.empty() && !outputUid.empty() && outputUid!=selectedOutput;
     voice.outputPreference(outputFallback?"":selectedOutput);
     voice.writeStatus(std::cout);
@@ -986,6 +990,9 @@ int run(int argc, char** argv) {
       << ",\"cueActive\":" << (cueMixer.active(cueGeneration)?"true":"false")
       << ",\"cueNowHostNs\":\"" << cueClockNs() << '"'
       << ",\"baseHostState\":" << static_cast<unsigned>(baseHost.state)
+      << ",\"outputDeviceLost\":" << ((baseHost.state==AudioHostState::DeviceLost ||
+          baseHost.terminalReason==AudioHostTerminalReason::DeviceLost) ? "true" : "false")
+      << ",\"outputBufferFrames\":" << (physicalReleased ? 0 : baseHost.format.nominalBufferFrames)
       << ",\"baseCallbacks\":" << baseHost.callbacks
       << ",\"baseHostTerminalReason\":" << static_cast<unsigned>(baseHost.terminalReason)
       << ",\"baseHostXruns\":" << baseHost.xruns
@@ -1640,6 +1647,7 @@ int run(int argc, char** argv) {
       std::vector<NativePlaybackLaneSource> candidateSources;
       std::vector<std::string> candidateIds,candidateKeys;
       std::vector<double> candidateDurations;
+      std::string failedLane;
       int64_t durationFrames=0;result.ok=true;
       for(const auto& entry:draft->sources){
         auto file=openManifestSource(entry.second);
@@ -1655,7 +1663,10 @@ int run(int argc, char** argv) {
           const auto decoded=prepareDecodedAudio(OwnedFileDescriptor(duplicateSource(file.get())),options,cancellation);
           if(decoded.ok() && decoded.audio && decoded.audio->sampleRate())seconds=static_cast<double>(decoded.audio->frameCount())/decoded.audio->sampleRate();
         }
-        if(!std::isfinite(seconds) || seconds<=0 || seconds>3600 || rate<=0){result.ok=false;result.error=NativePlaybackError::DecodeFailure;result.message="Cannot decode bounded replacement audio source";break;}
+        if(!std::isfinite(seconds) || seconds<=0 || seconds>3600 || rate<=0){
+          result.ok=false;result.error=NativePlaybackError::DecodeFailure;result.message="Cannot decode bounded replacement audio source";
+          failedLane=entry.first;break;
+        }
         candidateDurations.push_back(seconds);
         durationFrames=std::max(durationFrames,static_cast<int64_t>(std::floor(seconds*rate+0.5)));
         NativePlaybackLaneSource lane;lane.id=entry.first;lane.descriptor=OwnedFileDescriptor(duplicateSource(file.get()));
@@ -1676,7 +1687,7 @@ int run(int argc, char** argv) {
         for(const auto& control:before.lanes)if(control.id==lane.id){lane.gain=control.gain;lane.muted=control.muted;lane.solo=control.solo;break;}
         candidateIds.push_back(lane.id);candidateKeys.push_back(lane.sourceKey);candidateSources.push_back(std::move(lane));candidatePinned.push_back(std::move(file));
       }
-      if(!result.ok){reply(result);continue;}
+      if(!result.ok){reply(result,false,false,failedLane);continue;}
       auto replacement=baseConfig;replacement.playbackRate=emptyProject?config.playbackRate:before.playbackRate;replacement.transposeSemitones=emptyProject?config.transposeSemitones:before.transposeSemitones;
       if(target) setConfigOutput(replacement,*target);
       replacement.masterGain=muted?0.F:(emptyProject?config.masterGain:before.masterGain);

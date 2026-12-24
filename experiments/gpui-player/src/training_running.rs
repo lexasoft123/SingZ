@@ -179,6 +179,7 @@ impl TrainingScreen {
                     self.probe(
                         "training-run-replay",
                         training_session_transport_action("training-run-replay", compact)
+                            .aria_label(t("training.transport.aria.replay"))
                             .child(
                                 div()
                                     .size(px(34.))
@@ -221,6 +222,7 @@ impl TrainingScreen {
                     self.probe(
                         "training-run-skip",
                         training_session_transport_action("training-run-skip", compact)
+                            .aria_label(t("training.transport.aria.skip"))
                             .child(
                                 div()
                                     .size(px(34.))
@@ -625,7 +627,7 @@ impl TrainingScreen {
                                                     }
                                                 )
                                             })
-                                            .unwrap_or_default(),
+                                            .unwrap_or_else(|| t("training.session.pitch.listening")),
                                         DISPLAY_650,
                                         22.,
                                         TEXT,
@@ -944,7 +946,7 @@ impl TrainingScreen {
                                             "training-run-song",
                                             ghost_pill(
                                                 "training-run-song",
-                                                t("training.session.aria.backToSong"),
+                                                t("training.summary.backToSong"),
                                             )
                                             .when(true,|d|self.run_control("training-run-song",d,TrainingEvent::BackToSong,cx)),
                                         ),

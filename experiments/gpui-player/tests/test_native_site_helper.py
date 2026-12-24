@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 from queue import Queue
 import subprocess
+import sys
 import tempfile
 import threading
 from urllib.parse import parse_qs, urlsplit
@@ -153,6 +154,8 @@ class Site:
             command.append("--test-no-runtime")
         if visible_window:
             command.append("--test-show-window")
+        if sys.platform == "darwin":
+            command.append("--test-background")
         self.child = subprocess.Popen(
             command,
             env={**os.environ, "CFFIXED_USER_HOME": str(home), "SINGZ_SITE_TEST_HOME": str(home)},
@@ -255,7 +258,7 @@ def verify(helper, *, protocol_only=False, visible_window=False):
             site.error("unknown-operation", "download")
             site.error("invalid-request", "metadata", release="../1001")
             site.error("invalid-request", "search", query="x", offset=10001)
-            site.error("invalid-request", "search", query="🎶", offset=0)
+            site.error("invalid-search-chars", "search", query="🎶", offset=0)
             site.error("invalid-request", "account", title="sentinel")
             if protocol_only:
                 site.shutdown()
@@ -274,9 +277,9 @@ def verify(helper, *, protocol_only=False, visible_window=False):
             site.error("search-failed", "search", query="unknown", offset=0)
             assert site.ok("search", query="popup", offset=0)["releases"] == []
             assert not sites.escaped.is_set(), "the site opened a popup"
-            site.error("blocked-origin", "search", query="download", offset=0)
-            redirect = site.request("search", query="redirect", offset=0)
-            assert redirect["ok"] is False and not sites.escaped.is_set(), redirect
+            site.error("blocked-response", "search", query="download", offset=0)
+            site.error("blocked-origin", "search", query="redirect", offset=0)
+            assert not sites.escaped.is_set(), "the site followed a cross-origin redirect"
             result = site.ok("metadata", release="1001")
             assert base64.b64decode(result["metadata"]) == b"d1:ae"
             site.error("metadata-failed", "metadata", release="1003")

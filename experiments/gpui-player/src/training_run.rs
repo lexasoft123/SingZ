@@ -440,7 +440,7 @@ impl Run {
                 || mic.phase != microphone::Phase::Live
                 || !mic.fresh())
         {
-            let error = mic.error.clone().unwrap_or_else(|| {
+            let error = mic.training_error().unwrap_or_else(|| {
                 if mic.generation != self.capture_generation
                     || mic.owner != training_capture::TRAINING_OWNER
                     || mic.phase != microphone::Phase::Live
@@ -460,8 +460,7 @@ impl Run {
                     microphone::Phase::Error | microphone::Phase::Permission
                 ) {
                     self.fail(
-                        mic.error
-                            .clone()
+                        mic.training_error()
                             .unwrap_or_else(|| "The microphone is unavailable.".into()),
                     );
                     return Ok(None);

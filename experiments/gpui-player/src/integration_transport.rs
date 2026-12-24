@@ -1002,12 +1002,7 @@ pub(super) fn run(
                         if connection.as_ref().is_some_and(Connection::voice_busy) {
                             publish_connection_failure(&mut connection,&events,Event::TransportFailed(epoch,error.clone()));
                         }
-                        let message = e.downcast_ref::<ProjectLoadRefused>()
-                            .and_then(ProjectLoadRefused::reason_copy)
-                            .map_or_else(|| error.clone(), |reason| {
-                                crate::diagnostics::event("audio", error.clone(), crate::diagnostics::Level::Warn);
-                                reason
-                            });
+                        let message = NativeFailure::report(&e);
                         let _ = events.send(Event::Error(epoch, message, Severity::Fatal));
                     }
                 }
@@ -1382,14 +1377,10 @@ pub(super) fn run(
                         let routed = child.output_route(&uid);
                         let status = match routed {
                             Ok(status) => status,
-                            Err(LaneReplaceFailure::Refused(error)) => {
-                                crate::diagnostics::event("audio", error.clone(), crate::diagnostics::Level::Warn);
-                                bail!("{} {error}", crate::i18n::t("player.failure.routeRefused"));
+                            Err(OutputRouteFailure::Refused { detail, retained_device }) => {
+                                bail!("{}", output_switch_failure(detail, retained_device));
                             }
-                            Err(
-                                LaneReplaceFailure::Disconnected(error)
-                                | LaneReplaceFailure::Committed(error),
-                            ) => {
+                            Err(OutputRouteFailure::Disconnected(error)) => {
                                 discard_connection(&mut connection,ConnectionEnd::CommandFailure);
                                 *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
                                 publish_connection_failure(&mut connection,&events,Event::TransportFailed(epoch, error.clone()));
@@ -1485,11 +1476,10 @@ pub(super) fn run(
                         let routed = connection.as_mut().unwrap().output_route(&uid);
                         let status = match routed {
                             Ok(status) => status,
-                            Err(LaneReplaceFailure::Refused(error)) => bail!("{error}"),
-                            Err(
-                                LaneReplaceFailure::Disconnected(error)
-                                | LaneReplaceFailure::Committed(error),
-                            ) => {
+                            Err(OutputRouteFailure::Refused { detail, retained_device }) => {
+                                bail!("{}", output_switch_failure(detail, retained_device));
+                            }
+                            Err(OutputRouteFailure::Disconnected(error)) => {
                                 discard_connection(&mut connection,ConnectionEnd::CommandFailure);
                                 *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
                                 bail!("{error}");
@@ -1544,7 +1534,7 @@ pub(super) fn run(
                         prepared_child,
                     ))
                 })()
-                .map_err(|e| format!("{e:#}"));
+                .map_err(|e| NativeFailure::report(&e));
                 if result.is_err()
                     && connection.is_none()
                     && epoch == latest.load(Ordering::Acquire)

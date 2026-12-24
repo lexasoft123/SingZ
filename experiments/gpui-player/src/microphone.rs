@@ -52,6 +52,40 @@ pub enum Phase {
     Permission,
     Error,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StartFailure {
+    PermissionBlocked,
+    CaptureOwned,
+}
+
+impl StartFailure {
+    fn from_reply(reply: &Value) -> Option<Self> {
+        match reply["permission"].as_str() {
+            Some("denied" | "restricted") => Some(Self::PermissionBlocked),
+            _ if reply["reason"] == "busy" => Some(Self::CaptureOwned),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn training_distinguishes_denied_permission_from_an_in_app_capture_owner() {
+    for (reply, expected) in [
+        (json!({"permission": "denied"}), crate::i18n::t("training.error.mic.blocked")),
+        (json!({"permission": "restricted"}), crate::i18n::t("training.error.mic.blocked")),
+        (json!({"permission": "timeout"}), "helper detail".into()),
+        (json!({"reason": "busy"}), "helper detail".into()),
+    ] {
+        let view = View {
+            start_failure: StartFailure::from_reply(&reply),
+            error: Some("helper detail".into()),
+            ..View::default()
+        };
+        assert_eq!(view.training_error(), Some(expected));
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct View {
     pub capture_host_ns: u64,
@@ -62,6 +96,7 @@ pub struct View {
     pub revision: u64,
     pub phase: Phase,
     pub error: Option<String>,
+    pub(crate) start_failure: Option<StartFailure>,
     pub label: String,
     pub device: String,
     pub channel: usize,
@@ -87,6 +122,7 @@ impl Default for View {
             revision: 0,
             phase: Phase::Off,
             error: None,
+            start_failure: None,
             label: String::new(),
             device: String::new(),
             channel: 0,
@@ -218,6 +254,15 @@ impl View {
         self.phase == Phase::Live
             && self.sequence > 0
             && self.sampled_at.elapsed() + self.frame_age < Duration::from_millis(500)
+    }
+
+    pub fn training_error(&self) -> Option<String> {
+        match self.start_failure {
+            Some(StartFailure::PermissionBlocked) => Some(crate::i18n::t("training.error.mic.blocked")),
+            // The helper reports its own lease. It cannot say which app owns
+            // the OS device, so keep its actual reason.
+            Some(StartFailure::CaptureOwned) | None => self.error.clone(),
+        }
     }
 }
 fn native_capture_error(value: &Value) -> String {
@@ -755,18 +800,16 @@ impl<'a> Session<'a> {
             }
             thread::sleep(Duration::from_millis(100));
         };
-        if reply.packet["permission"].is_string() && reply.packet["permission"] != "granted" {
-            let view = View::parse(&json!({
+        if reply.packet["ok"] != true
+            || (reply.packet["permission"].is_string() && reply.packet["permission"] != "granted")
+        {
+            let mut view = View::parse(&json!({
                 "protocol": 1, "ok": false, "permission": reply.packet["permission"],
                 "error": native_capture_error(&reply.packet),
             }))?;
+            view.start_failure = StartFailure::from_reply(&reply.packet);
             return Ok((None, view));
         }
-        ensure!(
-            reply.packet["ok"] == true,
-            "{}",
-            native_capture_error(&reply.packet)
-        );
         let session = Self {
             transport,
             generation,

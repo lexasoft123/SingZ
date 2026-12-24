@@ -66,6 +66,7 @@ fn status(seconds: f64, total: usize, per_bar: usize, pre: f64) -> Status {
         sampled_at: std::time::Instant::now(),
         output_uid: "fake".into(),
         output_label: "Fake".into(),
+        output_buffer_frames: None,
         rate: 1.,
         transpose: 0,
         seek_count: 0,

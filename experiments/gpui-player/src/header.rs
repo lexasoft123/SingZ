@@ -66,6 +66,7 @@ pub struct Header {
     import_available: bool,
     downloads: crate::downloads_view::Badge,
     engine_ready: bool,
+    engine_checked: bool,
     engine_command: Option<String>,
     editing: bool,
     rename_enabled: bool,
@@ -112,6 +113,7 @@ impl Header {
             import_available: false,
             downloads: Default::default(),
             engine_ready: false,
+            engine_checked: false,
             engine_command: None,
             editing: false,
             rename_enabled: true,
@@ -233,7 +235,8 @@ impl Header {
         }
     }
     pub fn set_engine_status(&mut self, ready: bool, command: Option<String>, cx: &mut Context<Self>) {
-        if self.engine_ready != ready || self.engine_command != command {
+        if !self.engine_checked || self.engine_ready != ready || self.engine_command != command {
+            self.engine_checked = true;
             self.engine_ready = ready;
             self.engine_command = command;
             cx.notify();
@@ -619,6 +622,14 @@ impl Render for Header {
             });
         let tight = window.viewport_size().width <= px(1000.);
         let catalog = self.catalog;
+        let engine_ready = crate::integration::fixture_mode() || self.engine_ready;
+        let engine_label = t(if engine_ready {
+            "app.engine.ready"
+        } else if self.engine_checked {
+            "app.engine.setup"
+        } else {
+            "app.engine.checking"
+        });
         // Blink rounds this bundled face's hhea ascent/descent (930/-270,
         // UPEM1000) in device-scaled layout units before normal line spacing.
         // Align the two actual font baselines rather than custom box bottoms.
@@ -912,7 +923,7 @@ impl Render for Header {
                     ), t("app.titlebar.logTooltip")).when(true,|d|self.guides.track_box(d,"log",[1.;4])))
                     .child(
                         status_chip("header-engine", "")
-                            .aria_label(t(if crate::integration::fixture_mode() || self.engine_ready { "app.engine.ready" } else { "app.engine.setup" }))
+                            .aria_label(engine_label.clone())
                             .when(true, |d| self.guides.track_box(d,"engine",[1.;4]))
                             .when(compact, |chip| chip.min_w_0().flex_shrink_1())
                             .when_some(self.engine_command.as_ref().filter(|_| self.engine_ready), |chip, command| {
@@ -923,15 +934,9 @@ impl Render for Header {
                                     .size(px(7.))
                                     .flex_none()
                                     .rounded_full()
-                                    .bg(rgb(
-                                        if crate::integration::fixture_mode() || self.engine_ready {
-                                            0x58d68a
-                                        } else {
-                                            FAINT
-                                        },
-                                    ))
+                                    .bg(rgb(if engine_ready { 0x58d68a } else { FAINT }))
                                     .shadow(
-                                        if crate::integration::fixture_mode() || self.engine_ready {
+                                        if engine_ready {
                                             vec![glow(0x58d68a, 0.7, 8.)]
                                         } else {
                                             vec![]
@@ -941,13 +946,7 @@ impl Render for Header {
                             .when(!compact, |d| {
                                 d.child(
                                     div().child(singz_uikit::tracked_label(
-                                            if crate::integration::fixture_mode()
-                                                || self.engine_ready
-                                            {
-                                                t("app.engine.ready")
-                                            } else {
-                                                t("app.engine.setup")
-                                            },
+                                            engine_label,
                                             0.02,
                                         )),
                                 )

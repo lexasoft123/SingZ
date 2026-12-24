@@ -41,7 +41,8 @@ struct Failure {
 constexpr Failure unavailable{"unavailable", "Could not start the site browser"};
 constexpr Failure noRuntime{"webview2-missing", "Install Microsoft Edge WebView2 Runtime to use song downloads"};
 constexpr Failure cancelled{"cancelled", "The site request was cancelled"};
-constexpr Failure blocked{"blocked-origin", "The site redirected to a blocked destination"};
+constexpr Failure blocked{"blocked-response", "The site response was blocked"};
+constexpr Failure blockedOrigin{"blocked-origin", "The site redirected to a blocked destination"};
 constexpr Failure loadFailed{"load-failed", "Could not load the site"};
 constexpr Failure scriptFailed{"script-failed", "Could not read the site page"};
 constexpr Failure loginRequired{"login-required", "Sign in to the site again"};
@@ -417,10 +418,13 @@ class Site {
 
     Pending task{id, std::string(op), {}, {}};
     if (op == "search") {
-      auto query = encodedQuery(string(request->if_contains("query")));
+      const auto rawQuery = string(request->if_contains("query"));
       uint64_t offset = 0;
-      if (query.empty() || !unsignedNumber(request->if_contains("offset"), offset) || offset > 10000)
+      if (rawQuery.empty() || !unsignedNumber(request->if_contains("offset"), offset) || offset > 10000)
         return reply(id, {}, Failure{"invalid-request", "Use a valid Latin or Cyrillic search and result offset"});
+      auto query = encodedQuery(rawQuery);
+      if (query.empty())
+        return reply(id, {}, Failure{"invalid-search-chars", "Use a valid Latin or Cyrillic search"});
       task.url = origin_ + "/forum/tracker.php?nm=" + query + "&o=10&s=2&start=" + std::to_string(offset);
     } else if (op == "metadata") {
       auto release = string(request->if_contains("release"));
@@ -591,7 +595,7 @@ class Site {
       const bool logout = pending_->op == "logout";
       if (logout ? address != "about:blank" : !sameOrigin(address)) {
         args->put_Cancel(TRUE);
-        fail(blocked);
+        fail(logout ? blocked : blockedOrigin);
         return S_OK;
       }
       UINT64 id = 0;
@@ -860,13 +864,15 @@ class Site {
       return logout(generation);
     }
     if (!sameOrigin(address))
-      return fail(blocked);
+      return fail(blockedOrigin);
 
     devTools(generation, navigation, L"Page.getFrameTree", {}, scriptFailed,
              [this, generation, navigation](const json::object &tree) {
       const auto *frame = mainFrame(tree);
-      if (!frame || !sameOrigin(string(frame->if_contains("url"))))
+      if (!frame)
         return fail(blocked);
+      if (!sameOrigin(string(frame->if_contains("url"))))
+        return fail(blockedOrigin);
       const auto id = string(frame->if_contains("id"));
       if (id.empty())
         return fail(scriptFailed);

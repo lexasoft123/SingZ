@@ -3,7 +3,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::{cell::{Cell, RefCell}, collections::HashMap, rc::Rc, time::{Duration, Instant}};
 actions!(singz_settings, [NextFocus, PreviousFocus]);
-use singz_uikit::tokens::{ACCENT, DANGER, DIM, FAINT, LINE, LINE_STRONG, PANEL, PANEL_DEEP, TEXT};
+use singz_uikit::tokens::{ACCENT, DANGER, DIM, DISPLAY_650, FAINT, LINE, LINE_STRONG, PANEL, PANEL_DEEP, TEXT};
 use singz_uikit::{
     checkbox, ghost_pill, modal_card, nav_tab,
     production_scrollbar, scrolling_select_popup, select_field, select_option,
@@ -72,6 +72,7 @@ pub struct SettingsScreen {
     route_retrying: bool,
     route_retry_failed: bool,
     route_unloaded: bool,
+    route_buffer_frames: Option<u64>,
     provider: Option<crate::integration::ProviderSnapshot>,
     provider_renderer_revision: u64,
     provider_renderer_busy: bool,
@@ -152,6 +153,7 @@ impl SettingsScreen {
             route_retrying: false,
             route_retry_failed: false,
             route_unloaded: true,
+            route_buffer_frames: None,
             provider: None,
             provider_renderer_revision: 0,
             provider_renderer_busy: true,
@@ -219,8 +221,11 @@ impl SettingsScreen {
     pub fn set_playback_status(&mut self, status: Option<&crate::integration::Status>, cx: &mut Context<Self>) {
         self.set_effective_output(status.map(|status| status.output_uid.as_str()), cx);
         let unloaded = status.is_none_or(|s| s.training_only || s.state == 0);
-        if self.route_unloaded != unloaded {
+        let buffer_frames = status.filter(|s| !unloaded && !s.physical_output_released)
+            .and_then(|s| s.output_buffer_frames);
+        if self.route_unloaded != unloaded || self.route_buffer_frames != buffer_frames {
             self.route_unloaded = unloaded;
+            self.route_buffer_frames = buffer_frames;
             cx.notify();
         }
         let next = status.filter(|s| !s.training_only && !s.empty_project && s.graph_generation != 0 && s.state != 0)
@@ -1535,7 +1540,16 @@ impl SettingsScreen {
         }
     }
     fn retry_route(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        self.control("settings-retry", ghost_pill("settings-retry", crate::i18n::t("settings.output.retryRoute")), !self.route_busy, cx)
+        let label = crate::i18n::t(if self.route_retrying {
+            "settings.output.retrying"
+        } else {
+            "settings.output.retryRoute"
+        });
+        self.control("settings-retry", ghost_pill("settings-retry", label.clone()), !self.route_busy, cx)
+            .aria_label(label)
+            .when(self.route_retrying, |button| {
+                button.a11y_synthetic_children(|builder| builder.parent_node().set_busy())
+            })
     }
     /// A line of typed status text under a control: a labelled region, so a reader finds it, and a
     /// bounds probe for the drivers.
@@ -1650,8 +1664,13 @@ impl SettingsScreen {
         }).detach();
     }
     fn audio(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        div().w_full().child(Self::label(crate::i18n::t("settings.output.label")).mt(px(2.)))
+        div().w_full()
+            .child(div().text_size(px(15.)).font_family(DISPLAY_650).child(crate::i18n::t("settings.route.title")))
+            .child(Self::label(crate::i18n::t("settings.output.label")).mt(px(2.)))
             .child(self.field("settings-output",OUTPUTS,self.output,cx))
+            .when_some(self.route_buffer_frames, |view, frames| {
+                view.child(Self::hint(crate::i18n::tv("settings.route.buffer", &[("frames", frames.to_string())])))
+            })
             .when(self.native && self.route_unloaded, |view| {
                 let status = crate::i18n::t("settings.route.notOpen");
                 view.child(Self::hint(status.clone()).id("settings-output-unloaded")

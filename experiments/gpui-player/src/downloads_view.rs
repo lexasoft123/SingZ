@@ -1778,6 +1778,31 @@ mod tests {
     }
 
     #[test]
+    fn download_error_copy_distinguishes_invalid_search_input_from_protocol_errors() {
+        use super::{Issue, error_text, t, tv};
+
+        let reply = |code: &str, detail: &str| Issue::from_error(downloads_core::Error::Helper {
+            code: code.into(),
+            message: detail.into(),
+        });
+        for (code, detail, key) in [
+            ("invalid-search-chars", "Native detail can change", "unsupportedChars"),
+            ("invalid-request", "Invalid release identifier", "unknown"),
+            ("metadata-failed", "The site did not return valid torrent metadata", "unknown"),
+            ("login-required", "", "sessionExpired"),
+            ("blocked-origin", "", "redirected"),
+            ("blocked-response", "", "unknown"),
+        ] {
+            let issue = reply(code, detail);
+            assert_eq!(issue.key, key);
+            assert_eq!(error_text(&issue), t(&format!("downloads.error.{key}")));
+        }
+        let generic = reply("engine", "Torrent returned an unfamiliar error\n");
+        assert_eq!(generic.key, "generic");
+        assert_eq!(error_text(&generic), tv("downloads.error.generic", &[("error", "Torrent returned an unfamiliar error".into())]));
+    }
+
+    #[test]
     fn all_shipped_catalogs_include_downloads_and_interpolate_finishing() {
         for locale in i18n::Locale::ALL {
             for key in [

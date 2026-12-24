@@ -44,7 +44,7 @@ impl Service {
                 let id=request.serial;
                 if id!=current.load(Ordering::Acquire) {continue;}
                 if matches!(request.kind,Kind::Cancel) {
-                    publish(&shared,id,|s|{s.busy=false;s.message=crate::i18n::t("library.drive.downloadCancelled");s.completed=None;});
+                    publish(&shared,id,|s|{s.busy=false;s.message=crate::i18n::t("library.drive.cancelled");s.completed=None;});
                     continue;
                 }
                 let cancelled=||!live.load(Ordering::Acquire)||current.load(Ordering::Acquire)!=id;
@@ -93,7 +93,12 @@ impl Service {
             let mut state=self.snapshot.lock().unwrap_or_else(|e|e.into_inner());
             state.request=id;state.revision=state.revision.wrapping_add(1);state.completed=None;
             if !matches!(kind,Kind::Cancel) {
-                state.busy=matches!(kind,Kind::Download(_));state.message.clear();state.progress=0.;
+                state.busy=matches!(kind,Kind::Download(_));state.progress=0.;
+                state.message = if state.busy {
+                    crate::i18n::t("library.drive.downloading")
+                } else {
+                    String::new()
+                };
                 if matches!(kind,Kind::List) {state.rows=None;}
             }
         }
