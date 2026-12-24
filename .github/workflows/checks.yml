@@ -362,6 +362,12 @@ jobs:
         timeout-minutes: 40
         run: node ../../scripts/with-native-build-lock.mjs --owner ci-gpui-test -- cargo test --locked
 
+      # A path dependency outside the app's workspace, so the step above skips it.
+      - name: Test downloads-core
+        working-directory: ${{ env.G }}
+        timeout-minutes: 15
+        run: node ../../scripts/with-native-build-lock.mjs --owner ci-gpui-downloads-core -- cargo test --locked --manifest-path crates/downloads-core/Cargo.toml
+
       # REPORTED, NOT YET BLOCKING. `cargo clippy --locked -- -D warnings` is
       # red today on all platforms checked (382 warnings in the bin plus the
       # build script's own; mostly collapsible_if, dead code and too_many_arguments),
