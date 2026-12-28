@@ -586,7 +586,7 @@ pub(super) fn run(
                     }
                 }));
             }
-            Request::DetectBeats(epoch, serial, project) => {
+            Request::DetectBeats(epoch, serial, project, explicit) => {
                 if latest.load(Ordering::Acquire) != epoch
                     || beat_intent.load(Ordering::Acquire) != serial
                 {
@@ -659,13 +659,14 @@ pub(super) fn run(
                         )?;
                         input.verify_loaded(&project.lanes, &project.lane_stamps)?;
                         let output =
-                            crate::beat_analysis::run_with_progress(&input, &cancel, &|p| {
+                            crate::beat_analysis::run_with_progress(&input, explicit, &cancel, &|p| {
                                 let _ = events.send(Event::BeatsProgress(epoch, serial, p));
                             })?;
                         input.verify_loaded(&project.lanes, &project.lane_stamps)?;
                         Ok(output)
                     })()
-                    .map_err(|e| format!("{e:#}"));
+                    .map_err(|error| crate::i18n::presented(&error)
+                        .unwrap_or_else(|| format!("{error:#}")));
                     if !cancel() {
                         let _ = events.send(Event::BeatsDetected(epoch, serial, result));
                     }

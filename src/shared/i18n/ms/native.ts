@@ -155,4 +155,7 @@ export const native: Translation<typeof en> = {
   "downloads.error.handover": "Muat turun sedia ada tidak dapat disalin. Mulakan semula SingZ untuk mencuba lagi.",
   "downloads.error.unsupported": "Muat turun lagu tidak disokong pada platform ini.",
   "downloads.error.openSuperseded": "Lagu dalam pemain berubah sebelum muat turun dibuka. Cuba buka semula.",
+  "models.splitter.inUse": "Pemisah trek sedang digunakan. Cuba lagi selepas tugas semasa selesai.",
+  "models.splitter.waitingForJob": "Menunggu tugas semasa selesai…",
+  "models.splitter.moveFolder": "Namakan semula atau pindahkan folder “{folder}”, kemudian tekan “{button}”.",
 }

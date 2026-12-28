@@ -318,6 +318,37 @@ fn pack_available(config: &Config) -> bool {
         }
 }
 
+fn beat_pack(
+    config: &Config,
+    explicit: bool,
+    cancel: &impl Fn() -> bool,
+) -> Result<Option<crate::file_lease::Lease>> {
+    let mut waiting = false;
+    loop {
+        ensure!(!cancel(), "Beat analysis superseded");
+        match crate::model_install::use_pack(config) {
+            Ok(lease) => return Ok(pack_available(config).then_some(lease)),
+            Err(error) if crate::model_install::is_pack_busy(&error) => {
+                if explicit {
+                    return Err(error);
+                }
+                if !waiting {
+                    crate::diagnostics::info("beats", "Automatic beat detection waiting for splitter publication");
+                    waiting = true;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(error) => {
+                if pack_available(config) {
+                    crate::diagnostics::failure("beats", crate::diagnostics::Level::Warn,
+                        "Could not lock the splitter for beat detection, using the built-in detector", &error);
+                }
+                return Ok(None);
+            }
+        }
+    }
+}
+
 static TEMP_SERIAL: AtomicU64 = AtomicU64::new(0);
 struct Scratch(PathBuf);
 impl Scratch {
@@ -601,10 +632,11 @@ fn ml_tokens(raw: &Value, duration: f64) -> Result<Vec<u8>> {
 }
 
 pub fn run(inputs: &Inputs, cancel: &impl Fn() -> bool) -> Result<Output> {
-    run_with_progress(inputs, cancel, &|_| {})
+    run_with_progress(inputs, true, cancel, &|_| {})
 }
 pub fn run_with_progress(
     inputs: &Inputs,
+    explicit: bool,
     cancel: &impl Fn() -> bool,
     progress: &impl Fn(f32),
 ) -> Result<Output> {
@@ -649,7 +681,9 @@ pub fn run_with_progress(
     }
     let mut warnings = vec![];
     let mut lattice = None;
-    if pack_available(&config) {
+    let pack_lease = beat_pack(&config, explicit, cancel)?;
+    inputs.check(cancel)?;
+    if let Some(_pack_lease) = pack_lease {
         let ml = (|| -> Result<Vec<u8>> {
             let mix = scratch.0.join("mix.f32");
             let mut cmd = Command::new(&exe);
@@ -772,6 +806,76 @@ pub fn run_with_progress(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pack_being_replaced(scratch: &Scratch) -> (Config, crate::file_lease::Lease) {
+        let mut config = Config::source();
+        config.pack = scratch.0.join("splitter");
+        config.flavor = Flavor::IntelMac;
+        drop(crate::model_install::use_pack(&config).unwrap());
+        let lock = std::fs::OpenOptions::new().read(true).write(true)
+            .open(scratch.0.join(".splitter.gpui-use.lock")).unwrap();
+        let writer = crate::file_lease::Lease::acquire(lock).unwrap();
+        assert!(!config.pack.exists());
+        (config, writer)
+    }
+
+    #[test]
+    fn explicit_beat_detection_reports_replacement_even_while_the_pack_is_absent() {
+        let scratch = Scratch::new().unwrap();
+        let (config, writer) = pack_being_replaced(&scratch);
+        let blocked = beat_pack(&config, true, &|| false).err().expect("Re-detect silently fell back during the swap");
+        assert_eq!(crate::i18n::presented(&blocked), Some(crate::i18n::t("models.splitter.inUse")));
+        drop(writer);
+        assert!(beat_pack(&config, true, &|| false).unwrap().is_none());
+    }
+
+    #[test]
+    fn automatic_beat_detection_retries_until_the_new_pack_is_published() {
+        let scratch = Scratch::new().unwrap();
+        let (config, writer) = pack_being_replaced(&scratch);
+        let writer = std::cell::RefCell::new(Some(writer));
+        let first = std::cell::Cell::new(true);
+        let retry = || {
+            if !first.replace(false) && writer.borrow().is_some() {
+                for (path, contents) in [
+                    ("python/pack.json", r#"{"formatVersion":4}"#),
+                    ("python/bin/python3", "fixture"),
+                    ("python/beat_runner.py", "fixture"),
+                    ("python/models/beat_this/beat_this.onnx", "fixture"),
+                    ("python/models/beat_this/logmel.onnx", "fixture"),
+                ] {
+                    let path = config.pack.join(path);
+                    fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    fs::write(path, contents).unwrap();
+                }
+                writer.borrow_mut().take();
+            }
+            false
+        };
+        assert!(beat_pack(&config, false, &retry).unwrap().is_some());
+        assert!(writer.borrow().is_none());
+    }
+
+    #[test]
+    fn automatic_beat_detection_stops_waiting_for_a_superseded_song() {
+        let scratch = Scratch::new().unwrap();
+        let (config, _writer) = pack_being_replaced(&scratch);
+        let first = std::cell::Cell::new(true);
+        let error = beat_pack(&config, false, &|| !first.replace(false)).err().unwrap();
+        assert_eq!(error.to_string(), "Beat analysis superseded");
+    }
+
+    #[test]
+    fn no_pack_and_an_unusable_lock_path_still_allow_native_beat_detection() {
+        let scratch = Scratch::new().unwrap();
+        let mut config = Config::source();
+        config.pack = scratch.0.join("splitter");
+        fs::create_dir(scratch.0.join(".splitter.gpui-use.lock")).unwrap();
+        assert!(!pack_available(&config));
+        assert!(crate::model_install::use_pack(&config).is_err());
+        assert!(beat_pack(&config, true, &|| false).unwrap().is_none());
+    }
+
     use serde_json::json;
     #[test]
     fn stale_and_future_stamps_follow_source_contract() {
@@ -1016,7 +1120,7 @@ mod tests {
             serde_json::to_vec_pretty(&manifest)?,
         )?;
         let progress = Mutex::new(Vec::<f32>::new());
-        let result = run_with_progress(&inputs, &|| false, &|p| progress.lock().unwrap().push(p));
+        let result = run_with_progress(&inputs, true, &|| false, &|p| progress.lock().unwrap().push(p));
         if let Err(error) = &result {
             fs::write(out.join("failure.txt"), format!("{error:#}\n"))?;
         }

@@ -155,4 +155,7 @@ export const native: Translation<typeof en> = {
   "downloads.error.handover": "無法複製現有下載。請重新啟動 SingZ 後再試。",
   "downloads.error.unsupported": "此平台不支援歌曲下載。",
   "downloads.error.openSuperseded": "下載開啟前播放器已切換歌曲。請重新開啟該下載。",
+  "models.splitter.inUse": "音軌分離引擎正在使用中。請等目前的工作完成後再試。",
+  "models.splitter.waitingForJob": "正在等待目前的工作完成…",
+  "models.splitter.moveFolder": "請重新命名或移動資料夾「{folder}」，然後點選「{button}」。",
 }

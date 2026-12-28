@@ -155,4 +155,7 @@ export const native: Translation<typeof en> = {
   "downloads.error.handover": "मौजूदा डाउनलोड कॉपी नहीं हो सके। SingZ फिर से शुरू करके कोशिश करें।",
   "downloads.error.unsupported": "इस प्लेटफ़ॉर्म पर गाने डाउनलोड नहीं किए जा सकते।",
   "downloads.error.openSuperseded": "डाउनलोड खुलने से पहले प्लेयर में गाना बदल गया। इसे फिर से खोलें।",
+  "models.splitter.inUse": "स्टेम स्प्लिटर इस्तेमाल में है। मौजूदा काम पूरा होने पर फिर कोशिश करें।",
+  "models.splitter.waitingForJob": "मौजूदा काम पूरा होने का इंतज़ार है…",
+  "models.splitter.moveFolder": "“{folder}” फ़ोल्डर का नाम बदलें या उसे दूसरी जगह ले जाएँ, फिर “{button}” बटन दबाएँ।",
 }

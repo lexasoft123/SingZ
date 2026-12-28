@@ -155,4 +155,7 @@ export const native: Translation<typeof en> = {
   "downloads.error.handover": "Unduhan yang ada tidak dapat disalin. Mulai ulang SingZ untuk mencoba lagi.",
   "downloads.error.unsupported": "Unduhan lagu tidak didukung di platform ini.",
   "downloads.error.openSuperseded": "Lagu di pemutar berubah sebelum unduhan bisa dibuka. Coba buka kembali.",
+  "models.splitter.inUse": "Pemisah track sedang digunakan. Coba lagi setelah tugas yang sedang berjalan selesai.",
+  "models.splitter.waitingForJob": "Menunggu tugas yang sedang berjalan selesai…",
+  "models.splitter.moveFolder": "Ganti nama atau pindahkan folder “{folder}”, lalu tekan “{button}”.",
 }

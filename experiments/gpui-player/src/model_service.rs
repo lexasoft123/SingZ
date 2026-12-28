@@ -33,6 +33,7 @@ pub struct Snapshot {
     pub old_speech_model: bool,
     pub running: Vec<String>,
     pub progress: BTreeMap<String, f32>,
+    pub waiting_for_pack: bool,
     pub error: Option<String>,
 }
 impl Snapshot {
@@ -131,15 +132,23 @@ impl Service {
                                     entry,
                                     &generation,
                                     id,
-                                    |percent| {
+                                    |update| {
                                         let mode_changed = apply_mode(&config, &modes, &mut state);
-                                        let percent = percent.clamp(0., 100.);
-                                        let previous = state.progress.insert(entry.id.clone(), percent);
+                                        let waiting = update == model_install::InstallProgress::WaitingForPack;
+                                        let waiting_changed = waiting != state.waiting_for_pack;
+                                        state.waiting_for_pack = waiting;
                                         // The installer polls the transfer every few
                                         // milliseconds; the screen shows whole percents, so
                                         // only a change in that text is worth a revision (and
                                         // a redraw).
-                                        if mode_changed || displayed_progress_changed(previous, percent) {
+                                        let progress_changed = if let model_install::InstallProgress::Percent(percent) = update {
+                                            let percent = percent.clamp(0., 100.);
+                                            let previous = state.progress.insert(entry.id.clone(), percent);
+                                            displayed_progress_changed(previous, percent)
+                                        } else {
+                                            false
+                                        };
+                                        if mode_changed || waiting_changed || progress_changed {
                                             publish(&mut state, &output);
                                         }
                                     },
@@ -151,6 +160,7 @@ impl Service {
                             Ok(())
                         });
                         state.busy = false;
+                        state.waiting_for_pack = false;
                         state.running.clear();
                         refresh(&config, &mut state);
                         if let Err(error) = result {
@@ -242,7 +252,8 @@ fn refresh(config: &Config, state: &mut Snapshot) {
             match model_install::recover_entry(config, entry) {
                 Ok(present) if entry.id == "qwen-asr" => speech = Some(present),
                 Ok(_) => {}
-                Err(error) => state.error = Some(error.to_string()),
+                Err(error) => state.error = Some(crate::i18n::presented(&error)
+                    .unwrap_or_else(|| error.to_string())),
             }
             Row {
                 entry: entry.clone(),

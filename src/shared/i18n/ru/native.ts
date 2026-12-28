@@ -156,4 +156,7 @@ export const native: Translation<typeof en> = {
   "downloads.error.handover": "Не удалось скопировать существующие загрузки. Перезапустите SingZ и попробуйте снова.",
   "downloads.error.unsupported": "Загрузка песен на этой платформе не поддерживается.",
   "downloads.error.openSuperseded": "Песня в плеере сменилась до открытия загрузки. Попробуйте открыть её снова.",
+  "models.splitter.inUse": "Модуль разделения дорожек сейчас занят. Дождитесь окончания текущей задачи и попробуйте снова.",
+  "models.splitter.waitingForJob": "Ожидание завершения текущей задачи…",
+  "models.splitter.moveFolder": "Переименуйте или переместите папку «{folder}», затем нажмите «{button}».",
 }

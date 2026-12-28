@@ -75,6 +75,39 @@ impl Drop for Fixture {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn running_pack_python_blocks_reinstall_until_the_child_exits() {
+    let fixture = Fixture::new();
+    let config = fixture.config(Flavor::AppleSilicon);
+    let environment = fixture.environment();
+    fixture.pack(&config, r#"
+        : > "${0%/*}/probe-ready"
+        while [ ! -f "${0%/*}/probe-finish" ]; do /bin/sleep .01; done
+    "#);
+    let bin = pack_python(&config).parent().unwrap().to_path_buf();
+    let serial = AtomicU64::new(1);
+    let mut entry = config.entries.iter().find(|entry| entry.archive).unwrap().clone();
+    entry.parts[0].url = "http://127.0.0.1:0/unused-while-probing".into();
+
+    thread::scope(|scope| {
+        let job = scope.spawn(|| discover_in(&config, &environment, &serial, 1));
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !bin.join("probe-ready").is_file() {
+            assert!(!job.is_finished() && Instant::now() < deadline, "Pack Python did not start");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let admission = crate::model_install::install(&config, &entry, &serial, 1, |_| {});
+        fs::write(bin.join("probe-finish"), b"finish fixture").unwrap();
+        assert!(job.join().unwrap().unwrap().ok);
+        let blocked = admission.unwrap_err();
+        assert_eq!(
+            blocked.downcast_ref::<crate::i18n::UserError>().unwrap().diagnostic_key(),
+            "models.splitter.inUse"
+        );
+    });
+}
 fn args(commands: Vec<Vec<OsString>>) -> Vec<Vec<String>> {
     commands
         .into_iter()

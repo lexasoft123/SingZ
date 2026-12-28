@@ -1899,6 +1899,7 @@ fn precise_ctc(
     cancel: &impl Fn() -> bool,
     progress: &impl Fn(Progress),
 ) -> Result<domain::Outcome> {
+    let _pack_lease = crate::model_install::use_pack(&input.config)?;
     let flat: Vec<_> = input
         .draft
         .iter()

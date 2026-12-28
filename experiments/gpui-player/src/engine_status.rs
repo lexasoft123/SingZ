@@ -402,6 +402,8 @@ fn discover_in(
     }
     cancelled(serial, id)?;
     if validated_pack(config) {
+        let _pack_lease = crate::model_install::use_pack(config)?;
+        ensure!(validated_pack(config), "The splitter pack changed before it could be probed");
         let onnx = onnx_pack(config);
         let mut command = pack_command(config);
         if onnx {

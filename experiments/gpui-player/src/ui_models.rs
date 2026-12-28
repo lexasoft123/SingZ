@@ -139,12 +139,28 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
             handle.update(cx,|_,_,cx|view.update(cx,|p,cx|p.open_models(models::Origin::Manual,cx)))?;
             cx.background_executor().timer(Duration::from_millis(100)).await;
             // An obsolete pack is refused without replacing the working format-10 pack.
+            let config = PathBuf::from(std::env::var_os("SINGZ_GPUI_CONFIG_DIR").unwrap());
+            let manifest = config.join("gpu-splitter/python/pack.json");
+            let vocal_model = config.join("gpu-splitter/python/models/uvr/UVR_MDXNET_KARA_2.onnx");
+            let working_pack = std::fs::read(&manifest)?;
             std::fs::write(&control,"old")?;press!("model-get-gpu-splitter");
             wait!(|s:&model_service::Snapshot|!s.busy&&s.error.is_some());
             capture!("failed-reinstall-1280.png");
             wait!(|s:&model_service::Snapshot|s.rows[0].present);
-            std::fs::write(&control,"good")?;press!("model-retry");
+            anyhow::ensure!(std::fs::read(&manifest)? == working_pack, "Obsolete reinstall replaced the working splitter manifest");
+            std::fs::write(&control,"replacement")?;press!("model-retry");
             wait!(|s:&model_service::Snapshot|!s.busy&&s.error.is_none()&&s.rows[0].present);
+            let replacement = std::fs::read(&manifest)?;
+            let copy: serde_json::Value = serde_json::from_slice(&replacement)?;
+            anyhow::ensure!(replacement != working_pack && copy["fixtureRevision"] == "replacement",
+                "Successful splitter Retry did not publish the replacement manifest");
+            std::fs::remove_file(&vocal_model)?;
+            handle.update(cx, |_, _, cx| view.read(cx).model_service.as_ref().unwrap().refresh())?;
+            wait!(|s:&model_service::Snapshot|!s.busy&&!s.rows[0].present);
+            std::fs::write(&control, "good")?;press!("model-get-gpu-splitter");
+            wait!(|s:&model_service::Snapshot|!s.busy&&(s.rows[0].present||s.error.is_some()));
+            anyhow::ensure!(std::fs::read(&manifest)? == working_pack && std::fs::read(&vocal_model)? == b"fixture",
+                "Download did not repair the missing vocal model in the current-format splitter");
             // Qwen has one cached part; download the other two and change CPU mode while busy.
             std::fs::write(&control,"slow")?;press!("model-get-qwen-asr");
             wait!(|s:&model_service::Snapshot|s.busy);press!("model-mode-CPU");
@@ -178,7 +194,12 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
                     handle.update(cx,|_,w,cx|->anyhow::Result<()>{let state=keyboard_state(&view,w,cx,"busy-Get-disabled")?;anyhow::ensure!(state["keyboard"]["focusedControl"].is_null()&&!state["keyboard"]["focusOrder"].as_array().unwrap().iter().any(|id|id.as_str().is_some_and(|id|id.starts_with("model-get-"))),"Busy Get retained focus or disabled Get stayed in Tab order");key(w,cx,"tab");draw(w,cx);anyhow::ensure!(view.read(cx).models.read(cx).focused_control(w,cx).as_deref()==Some("model-mode-GPU"),"Busy Tab did not skip all disabled Get buttons");key(w,cx,"shift-tab");draw(w,cx);anyhow::ensure!(view.read(cx).models.read(cx).focused_control(w,cx).as_deref()==Some("model-close"),"Busy ShiftTab did not wrap enabled controls");Ok(())})??;
                     wait!(|s:&model_service::Snapshot|!s.busy&&s.error.is_some());
                     handle.update(cx,|_,w,cx|->anyhow::Result<()>{tab_to(&view,w,cx,"model-retry")?;keyboard_capture(&view,w,cx,&out,&format!("keyboard-error-{}",width as u32))?;Ok(())})??;
-                    std::fs::write(&control,"good")?;press!("model-retry");wait!(|s:&model_service::Snapshot|!s.busy&&s.error.is_none()&&s.rows[0].present);
+                    let before_retry = std::fs::read(&manifest)?;
+                    std::fs::write(&control,"replacement")?;press!("model-retry");wait!(|s:&model_service::Snapshot|!s.busy&&s.error.is_none()&&s.rows[0].present);
+                    let after_retry = std::fs::read(&manifest)?;
+                    let replaced: serde_json::Value = serde_json::from_slice(&after_retry)?;
+                    anyhow::ensure!(after_retry != before_retry && replaced["fixtureRevision"] == "replacement",
+                        "Keyboard Retry did not publish the replacement splitter at {width}");
                     press!("model-get-aligner");wait!(|s:&model_service::Snapshot|!s.busy&&s.rows[2].present);
                     let config=PathBuf::from(std::env::var_os("SINGZ_GPUI_CONFIG_DIR").unwrap());let manifest=config.join("gpu-splitter/python/pack.json");let working=std::fs::read(&manifest)?;
                     std::fs::write(&control,"slow")?;press!("model-get-gpu-splitter");wait!(|s:&model_service::Snapshot|s.busy);press!("model-close");wait!(|s:&model_service::Snapshot|!s.busy);
@@ -186,6 +207,7 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
                     // Explicit private-fixture preparation makes the required pack
                     // obsolete, so the real Auto service has work at both sizes.
                     std::fs::write(&manifest,b"{\"formatVersion\":9}")?;
+                    std::fs::remove_file(&vocal_model)?;
                     handle.update(cx,|_,_,cx|view.read(cx).model_service.as_ref().unwrap().refresh())?;
                     wait!(|s:&model_service::Snapshot|!s.busy&&!s.rows[0].present);
                     std::fs::write(&control,"hold")?;
@@ -196,6 +218,8 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
                     std::fs::write(&control,"good")?;
                     wait!(|s:&model_service::Snapshot|!s.busy&&s.rows[0].present&&!s.cpu_only);
                     let restored:serde_json::Value=serde_json::from_slice(&std::fs::read(&manifest)?)?;anyhow::ensure!(restored["formatVersion"]==10,"Auto Skip worker did not restore valid pack");
+                    anyhow::ensure!(restored["fixtureRevision"] == "original" && std::fs::read(&vocal_model)? == b"fixture",
+                        "Auto Skip worker did not replace the old pack and restore its missing model");
                     keyboard_steps.push(handle.update(cx,|_,w,cx|keyboard_state(&view,w,cx,"automatic-Skip-worker-completed"))??);
                     // Successful pack installation intentionally resets GPU mode.
                     // Reapply CPU through actual keys for the restart check.

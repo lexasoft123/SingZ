@@ -105,18 +105,18 @@ with tempfile.TemporaryDirectory(prefix='singz-models-') as folder:
     root=Path(folder).resolve();prefs=root/'prefs';(prefs/'models').mkdir(parents=True)
     for name in ('library','tmp','cache'):(root/name).mkdir()
     control=root/'control';control.write_text('good');requests=[]
-    def archive(version):
+    def archive(version, revision):
         stream=io.BytesIO()
         with tarfile.open(fileobj=stream,mode='w:gz') as tar:
-            for name,data in {'python/python.exe':b'fixture-only-not-executable','python/pack.json':json.dumps({'formatVersion':version}).encode(),'python/models/uvr/UVR_MDXNET_KARA_2.onnx':b'fixture','python/model-cache/models--StemSplitio--htdemucs-6s-onnx/snapshots/test/htdemucs_6s_fp16weights.onnx':b'fixture'}.items():
+            for name,data in {'python/python.exe':b'fixture-only-not-executable','python/pack.json':json.dumps({'formatVersion':version,'fixtureRevision':revision}).encode(),'python/models/uvr/UVR_MDXNET_KARA_2.onnx':b'fixture','python/model-cache/models--StemSplitio--htdemucs-6s-onnx/snapshots/test/htdemucs_6s_fp16weights.onnx':b'fixture'}.items():
                 info=tarfile.TarInfo(name);info.size=len(data);tar.addfile(info,io.BytesIO(data))
         return stream.getvalue()
-    packs={True:archive(10),False:archive(9)}
+    packs={'good':archive(10,'original'),'replacement':archive(10,'replacement'),'old':archive(9,'obsolete')}
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self,*args):pass
         def do_GET(self):
             mode=control.read_text();requests.append({'path':self.path,'mode':mode})
-            data=packs[mode!='old'] if self.path=='/pack' else (b'GGUF'+(b'NEW' if mode=='truncated' else b'data')*32000)
+            data=packs.get(mode,packs['good']) if self.path=='/pack' else (b'GGUF'+(b'NEW' if mode=='truncated' else b'data')*32000)
             self.send_response(200);self.send_header('Content-Length',str(len(data)));self.end_headers()
             try:
                 if mode=='truncated' and self.path=='/two':
@@ -187,5 +187,8 @@ with tempfile.TemporaryDirectory(prefix='singz-models-') as folder:
         assert len(requests)==request_count,'Restart unexpectedly downloaded installed models'
         assert hashlib.sha256(app.read_bytes()).hexdigest()==app_sha,'Application changed during qualification'
         (out/'fixture.json').write_text(json.dumps({'appSha256':app_sha,'catalog':fixture,'requests':requests,'isolated':True,'realCurlTar':True,'inferenceTested':False,'keyboard':keyboard,'initialObservation':initial_observation,'restartObservation':restart_observation,'liveFps':'unmeasured','platform':'host with simulated Windows catalog','shutdownCleanup':True},indent=2))
-    finally:server.shutdown();server.server_close()
+    finally:
+        server.shutdown()
+        server.server_close()
+        (out/'requests.json').write_text(json.dumps(requests, indent=2))
 print('PASS: native model wizard, curl/tar install, cancellation, Skip, invalid pack preservation, multipart truncation rollback, retry, CPU mode and shutdown cleanup; keyboard='+str(keyboard))

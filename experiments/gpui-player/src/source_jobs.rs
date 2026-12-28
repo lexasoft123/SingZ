@@ -251,12 +251,14 @@ impl Service {
                             }
                             Err(error) if cancelled(&generation, id).is_ok() => {
                                 state.ready = false;
+                                let message = crate::i18n::presented(&error)
+                                    .unwrap_or_else(|| format!("{error:#}"));
                                 state.engine_status = crate::engine_status::EngineStatus {
                                     needs_models: false,
-                                    message: Some(format!("{error:#}")),
+                                    message: Some(message.clone()),
                                     ..Default::default()
                                 };
-                                state.error = Some(format!("{error:#}"));
+                                state.error = Some(message);
                                 state.engine_probe_started = Some(started);
                                 state.engine_revision += 1;
                                 publish(&mut state, &output);
@@ -2093,6 +2095,7 @@ fn execute_with_engine(
             require_vocals,
             mut target,
         } => {
+            let _pack_lease = crate::model_install::use_pack(config)?;
             progress(&crate::i18n::t("library.splitWorkflow.checkingSplitter"), 0.);
             let started = Instant::now();
             let discovered = crate::engine_status::discover(config, serial, id);
@@ -2104,7 +2107,8 @@ fn execute_with_engine(
                 Err(error) => {
                     *engine_status = crate::engine_status::EngineStatus {
                         needs_models: false,
-                        message: Some(format!("{error:#}")),
+                        message: Some(crate::i18n::presented(&error)
+                            .unwrap_or_else(|| format!("{error:#}"))),
                         ..Default::default()
                     };
                     engine_changed(engine_status, *engine_revision, *engine_probe_started);

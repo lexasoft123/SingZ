@@ -155,4 +155,7 @@ export const native: Translation<typeof en> = {
   "downloads.error.handover": "기존 다운로드를 복사하지 못했습니다. SingZ를 다시 시작한 뒤 시도하세요.",
   "downloads.error.unsupported": "이 플랫폼은 곡 다운로드를 지원하지 않습니다.",
   "downloads.error.openSuperseded": "다운로드를 열기 전에 플레이어의 곡이 바뀌었습니다. 다시 열어 보세요.",
+  "models.splitter.inUse": "스템 분리기가 사용 중입니다. 현재 작업이 끝나면 다시 시도하세요.",
+  "models.splitter.waitingForJob": "현재 작업이 끝나기를 기다리는 중…",
+  "models.splitter.moveFolder": "“{folder}” 폴더의 이름을 바꾸거나 다른 위치로 옮긴 다음 “{button}” 버튼을 누르세요.",
 }

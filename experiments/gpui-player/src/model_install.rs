@@ -78,33 +78,41 @@ pub fn valid_part(path: &Path, part: &Part) -> bool {
     }
 }
 pub fn pack_format_compatible(config: &Config, root: &Path) -> bool {
-    let raw = read_pack_manifest(root);
+    pack_version(config, root).is_some_and(|version| version >= config.flavor.pack_format())
+}
+fn pack_version(config: &Config, root: &Path) -> Option<u64> {
+    let raw = read_pack_manifest(root)?;
     if config.flavor == Flavor::Linux {
-        let arch = if cfg!(target_arch = "aarch64") { "arm64" } else if cfg!(target_arch = "x86_64") { "x64" } else { return false; };
-        let expected = format!("linux-{arch}");
-        if raw.as_ref().and_then(|value| value["target"].as_str()) != Some(expected.as_str()) {
-            return false;
+        let expected = if cfg!(target_arch = "aarch64") { "linux-arm64" } else if cfg!(target_arch = "x86_64") { "linux-x64" } else { return None; };
+        if raw["target"].as_str() != Some(expected) {
+            return None;
         }
     }
-    raw.as_ref()
-        .and_then(|v| v["formatVersion"].as_u64())
-        .unwrap_or(0)
-        >= config.flavor.pack_format()
+    raw["formatVersion"].as_u64()
 }
 fn read_pack_manifest(root: &Path) -> Option<serde_json::Value> {
-    fs::read(root.join("python/pack.json")).ok().filter(|bytes| bytes.len() <= 65536)
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+    let path = root.join("python/pack.json");
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > 65536 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    File::open(path).ok()?.take(65537).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > 65536 {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
 }
 pub fn pack_complete(config: &Config, root: &Path) -> bool {
+    pack_format_compatible(config, root) && pack_layout_complete(config, root)
+}
+fn pack_layout_complete(config: &Config, root: &Path) -> bool {
     let python = if config.flavor == Flavor::Windows {
         root.join("python/python.exe")
     } else {
         root.join("python/bin/python3")
     };
     if !regular(&python, 1) || !regular(&root.join("python/models/uvr/UVR_MDXNET_KARA_2.onnx"), 1) {
-        return false;
-    }
-    if !pack_format_compatible(config, root) {
         return false;
     }
     if config.flavor == Flavor::AppleSilicon {
@@ -845,6 +853,14 @@ fn fetch_part(
             error
         }
     });
+    // Some curl builds report a short transfer on stderr but still exit
+    // successfully. Compare the saved bytes to the final response length
+    // before checking the file signature or publishing the download.
+    let mut response_headers = String::new();
+    let expected_size = File::open(&headers)
+        .and_then(|file| file.take(64 * 1024).read_to_string(&mut response_headers))
+        .ok()
+        .and_then(|_| declared_length(&response_headers));
     let _ = remove(&headers);
     let result = result?;
     ensure!(
@@ -857,6 +873,20 @@ fn fetch_part(
             _ => anyhow::anyhow!("Unexpected HTTP response while downloading model"),
         }
     );
+    if let Some(expected_size) = expected_size {
+        let actual_size = fs::metadata(destination)?.len();
+        if actual_size != expected_size {
+            let (key, fallback) = if actual_size < expected_size {
+                ("main.error.downloadStoppedShort", "Model download ended before its declared length")
+            } else {
+                ("main.error.downloadOverran", "Model download exceeded its declared length")
+            };
+            anyhow::bail!(crate::i18n::UserError::new(key, fallback).with_vars(vec![
+                ("got", format!("{:.1}", actual_size as f64 / 1e6)),
+                ("total", format!("{:.1}", expected_size as f64 / 1e6)),
+            ]));
+        }
+    }
     ensure!(
         valid_part(destination, part),
         "Downloaded model is incomplete or has an incompatible format"
@@ -984,6 +1014,9 @@ fn publish_journal(path: &Path, journal: &Journal) -> Result<()> {
     result
 }
 fn finish(config: &Config, entry: &Entry, journal: &Journal) -> Result<()> {
+    if entry.archive {
+        return finish_pack(config, entry, journal);
+    }
     for change in &journal.changes {
         let dest = location(config, entry, &change.file);
         let previous = sibling(&dest, &journal.id, "previous");
@@ -1003,13 +1036,114 @@ fn finish(config: &Config, entry: &Entry, journal: &Journal) -> Result<()> {
     remove(&journal_path(config, entry))?;
     sync_dir(journal_path(config, entry).parent().unwrap())
 }
+
+fn path_present(path: &Path) -> std::io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn finish_pack(config: &Config, entry: &Entry, journal: &Journal) -> Result<()> {
+    let dest = &config.pack;
+    let previous = sibling(dest, &journal.id, "previous");
+    let incoming = sibling(dest, &journal.id, "incoming");
+    let old = journal.changes[0].old;
+    if !(owned_pack(config, dest) && pack_complete(config, dest)) {
+        let destination_present = path_present(dest)?;
+        let previous_present = path_present(&previous)?;
+        let incoming_present = path_present(&incoming)?;
+        if !destination_present {
+            if previous_present {
+                move_pack(&previous, dest)?;
+            }
+        } else {
+            // Before the first rename, discarding staging cannot affect the
+            // old pack. In any ambiguous state retain both recovery copies.
+            ensure!(
+                !journal.committed && !previous_present && old && incoming_present,
+                pack_folder_error(config, "The interrupted splitter swap could not be settled safely")
+            );
+        }
+    }
+    remove(&previous)?;
+    sync_dir(dest.parent().unwrap())?;
+    remove(&journal_path(config, entry))?;
+    // At this point any remaining staging is an orphan the next cache owner
+    // can sweep. This also makes rollback to a damaged old pack restartable.
+    sync_dir(dest.parent().unwrap())?;
+    discard_pack_staging(&incoming, remove);
+    Ok(())
+}
+
+fn pack_transaction_id(id: &str) -> bool {
+    let mut pieces = id.split('-');
+    let number = |piece: &str| {
+        piece.bytes().all(|byte| byte.is_ascii_digit())
+            && (piece == "0" || !piece.starts_with('0'))
+            && piece.parse::<u64>().is_ok()
+    };
+    pieces.next().is_some_and(|pid| number(pid) && pid.parse::<u32>().is_ok_and(|pid| pid != 0))
+        && pieces.next().is_some_and(number)
+        && pieces.next().is_some_and(number)
+        && pieces.next().is_none()
+}
+
+/// Run only after recovery succeeded under the installer cache lock. No
+/// active transaction can own these paths, and an unsettled journal blocks
+/// the sweep. Previous copies may still be useful and are never swept.
+fn sweep_pack_staging(config: &Config) {
+    sweep_pack_staging_with(config, remove);
+}
+
+fn discard_pack_staging(path: &Path, remove_orphan: impl FnOnce(&Path) -> Result<()>) {
+    if let Err(error) = remove_orphan(path) {
+        crate::diagnostics::failure("models", crate::diagnostics::Level::Warn,
+            "could not discard abandoned splitter staging", &error);
+    }
+}
+
+fn sweep_pack_staging_with(config: &Config, remove_orphan: impl Fn(&Path) -> Result<()>) {
+    let prefix = format!(".{}.gpui-", config.pack.file_name().unwrap().to_string_lossy());
+    let read = fs::read_dir(config.pack.parent().unwrap());
+    let scan_error = |error: std::io::Error| {
+        crate::diagnostics::failure("models", crate::diagnostics::Level::Warn,
+            "could not scan abandoned splitter staging", &error.into());
+    };
+    let entries = match read {
+        Ok(entries) => entries,
+        Err(error) => { scan_error(error); return; }
+    };
+    for candidate in entries {
+        let candidate = match candidate {
+            Ok(candidate) => candidate,
+            Err(error) => { scan_error(error); continue; }
+        };
+        let name = candidate.file_name();
+        let Some(suffix) = name.to_str().and_then(|name| name.strip_prefix(&prefix)) else { continue };
+        let Some((id, kind)) = suffix.split_once('.') else { continue };
+        if !pack_transaction_id(id) {
+            continue;
+        }
+        let file_type = match candidate.file_type() {
+            Ok(file_type) => file_type,
+            Err(error) => { scan_error(error); continue; }
+        };
+        if (kind == "incoming" && file_type.is_dir()) || (kind == "tar.gz" && file_type.is_file()) {
+            discard_pack_staging(&candidate.path(), &remove_orphan);
+        }
+    }
+}
 fn recover(config: &Config, entry: &Entry) -> Result<()> {
     let path = journal_path(config, entry);
-    let file = match File::open(&path) {
-        Ok(f) => f,
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e.into()),
     };
+    ensure!(meta.is_file(), "Invalid model transaction journal file");
+    let file = File::open(&path)?;
     let mut bytes = vec![];
     file.take(16385).read_to_end(&mut bytes)?;
     ensure!(bytes.len() <= 16384, "Invalid model transaction journal");
@@ -1020,7 +1154,8 @@ fn recover(config: &Config, entry: &Entry) -> Result<()> {
             && journal.id.len() < 80
             && journal.id.bytes().all(|b| b.is_ascii_digit() || b == b'-')
             && !journal.changes.is_empty()
-            && journal.changes.len() <= 3,
+            && journal.changes.len() <= 3
+            && (!entry.archive || journal.changes.len() == 1 && pack_transaction_id(&journal.id)),
         "Invalid model transaction identity"
     );
     let mut files = std::collections::BTreeSet::new();
@@ -1055,26 +1190,99 @@ pub fn cache_lock(config: &Config, entry: &Entry) -> Result<crate::file_lease::L
     crate::file_lease::Lease::acquire(file)
         .context("Another SingZ instance is installing this model")
 }
+fn pack_use_file(config: &Config) -> Result<File> {
+    let parent = config.pack.parent().context("Invalid splitter directory")?;
+    fs::create_dir_all(parent)?;
+    let mut name = std::ffi::OsString::from(".");
+    name.push(config.pack.file_name().context("Invalid splitter directory")?);
+    name.push(".gpui-use.lock");
+    Ok(OpenOptions::new().read(true).write(true).create(true).truncate(false).open(parent.join(name))?)
+}
+
+/// The lease stays live until the process using the pack has exited or been
+/// retired. It is separate from the installer's staging/cache ownership.
+pub(crate) fn use_pack(config: &Config) -> Result<crate::file_lease::Lease> {
+    crate::file_lease::Lease::shared(pack_use_file(config)?).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::WouldBlock {
+            pack_busy("The splitter pack is being replaced").into()
+        } else {
+            error.into()
+        }
+    })
+}
+
+pub(crate) fn is_pack_busy(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<crate::i18n::UserError>()
+        .is_some_and(|error| error.diagnostic_key() == PACK_BUSY_KEY)
+}
+
+fn replace_pack_lease(config: &Config) -> Result<crate::file_lease::Lease> {
+    try_replace_pack(config)?.ok_or_else(|| pack_busy("The splitter pack is in use").into())
+}
+
+fn try_replace_pack(config: &Config) -> Result<Option<crate::file_lease::Lease>> {
+    match crate::file_lease::Lease::acquire(pack_use_file(config)?) {
+        Ok(lease) => Ok(Some(lease)),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn wait_for_pack(
+    config: &Config,
+    serial: &AtomicU64,
+    generation: u64,
+    progress: &mut impl FnMut(InstallProgress),
+) -> Result<crate::file_lease::Lease> {
+    loop {
+        cancelled(serial, generation)?;
+        if let Some(lease) = try_replace_pack(config)? {
+            cancelled(serial, generation)?;
+            progress(InstallProgress::PublishingPack);
+            return Ok(lease);
+        }
+        progress(InstallProgress::WaitingForPack);
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+const PACK_BUSY_KEY: &str = "models.splitter.inUse";
+
+fn pack_busy(detail: &'static str) -> crate::i18n::UserError {
+    crate::i18n::UserError::new(PACK_BUSY_KEY, detail)
+}
+
+fn pack_folder_error(config: &Config, detail: &'static str) -> crate::i18n::UserError {
+    crate::i18n::UserError::new("models.splitter.moveFolder", detail).with_vars(vec![
+        ("folder", config.pack.to_string_lossy().into_owned()),
+        ("button", crate::i18n::t("settings.wizard.tryAgainButton")),
+    ])
+}
+
 /// Settles an interrupted install and says whether the entry is installed. An
 /// error means an install is running or unsettled: its files prove nothing yet.
 pub fn recover_entry(config: &Config, entry: &Entry) -> Result<bool> {
     let _lock = cache_lock(config, entry)?;
+    let _pack_lease = (entry.archive && path_present(&journal_path(config, entry))?)
+        .then(|| replace_pack_lease(config)).transpose()?;
     recover(config, entry)?;
+    if entry.archive {
+        sweep_pack_staging(config);
+    }
     Ok(present(config, entry))
 }
-fn publish_pack(config: &Config, staging: &Path) -> Result<()> {
-    if pack_complete(config, &config.pack) {
-        remove(staging)?;
-        return Ok(());
+fn owned_pack(config: &Config, root: &Path) -> bool {
+    fs::symlink_metadata(root).is_ok_and(|meta| meta.is_dir())
+        && fs::symlink_metadata(root.join("python")).is_ok_and(|meta| meta.is_dir())
+        && pack_version(config, root).is_some_and(|version| version > 0)
+}
+
+fn existing_pack(config: &Config) -> Result<bool> {
+    let present = path_present(&config.pack)?;
+    if present {
+        ensure!(owned_pack(config, &config.pack), pack_folder_error(config, "The splitter pack could not be identified"));
     }
-    ensure!(
-        !fs::symlink_metadata(&config.pack)
-            .is_ok_and(|meta| meta.is_dir() || meta.file_type().is_symlink()),
-        "An incomplete splitter pack already exists; it was left untouched"
-    );
-    ensure!(pack_complete(config, staging), crate::i18n::UserError::new("main.error.splitterPackIncompatible", "Downloaded splitter pack is incompatible with this build"));
-    fs::rename(staging, &config.pack).context("Could not publish the verified splitter pack")?;
-    sync_dir(config.pack.parent().unwrap())
+    Ok(present)
 }
 
 pub(crate) fn report_pack_refusal(config: &Config, root: &Path) {
@@ -1097,39 +1305,11 @@ pub(crate) fn report_pack_refusal(config: &Config, root: &Path) {
     }
 }
 
-fn install_pack(
-    config: &Config,
-    part: &Part,
-    serial: &AtomicU64,
-    generation: u64,
-    progress: &mut impl FnMut(f32),
-) -> Result<()> {
-    if pack_complete(config, &config.pack) { return Ok(()); }
-    ensure!(
-        !fs::symlink_metadata(&config.pack)
-            .is_ok_and(|meta| meta.is_dir() || meta.file_type().is_symlink()),
-        "An incomplete splitter pack already exists; it was left untouched"
-    );
-    let id = token();
-    let archive = sibling(&config.pack, &id, "tar.gz");
-    let staging = sibling(&config.pack, &id, "incoming");
-    // Reserve this exact unique sibling before any cleanup can own it.
-    fs::create_dir(&staging)?;
-    let result = (|| {
-        fetch(part, &archive, config.fixture, serial, generation, |p| progress(p * 0.9))?;
-        progress(92.);
-        extract(&archive, &staging, serial, generation, progress)?;
-        if !pack_complete(config, &staging) {
-            report_pack_refusal(config, &staging);
-            anyhow::bail!(crate::i18n::UserError::new("main.error.splitterPackIncompatible", "Downloaded splitter pack is incompatible with this build"));
-        }
-        cancelled(serial, generation)?;
-        publish_pack(config, &staging)?;
-        Ok(())
-    })();
-    let _ = remove(&archive);
-    if result.is_err() { let _ = remove(&staging); }
-    result
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum InstallProgress {
+    Percent(f32),
+    WaitingForPack,
+    PublishingPack,
 }
 
 pub fn install(
@@ -1137,7 +1317,7 @@ pub fn install(
     entry: &Entry,
     serial: &AtomicU64,
     generation: u64,
-    mut progress: impl FnMut(f32),
+    mut progress: impl FnMut(InstallProgress),
 ) -> Result<()> {
     install_entry(config, entry, serial, generation, &mut progress).inspect_err(|error| {
         if cancelled(serial, generation).is_ok() {
@@ -1147,17 +1327,20 @@ pub fn install(
 }
 fn install_entry(
     config: &Config, entry: &Entry, serial: &AtomicU64, generation: u64,
-    mut progress: impl FnMut(f32),
+    mut progress: impl FnMut(InstallProgress),
 ) -> Result<()> {
     let _lock = cache_lock(config, entry)?;
-    recover(config, entry)?;
+    {
+        // Refuse immediately if a job already uses the pack. Once recovery
+        // is done, readers may run while the new archive downloads.
+        let _pack_lease = entry.archive.then(|| replace_pack_lease(config)).transpose()?;
+        recover(config, entry)?;
+    }
     cancelled(serial, generation)?;
     if entry.archive {
-        let part = entry.parts.first().context("Splitter pack has no archive")?;
-        install_pack(config, part, serial, generation, &mut progress)?;
-        crate::diagnostics::info("models", format!("{} installed", entry.id));
-        progress(100.);
-        return Ok(());
+        sweep_pack_staging(config);
+        ensure!(entry.parts.len() == 1, "Splitter pack requires one archive");
+        existing_pack(config)?;
     }
     let id = token();
     let was_present = present(config, entry);
@@ -1175,12 +1358,16 @@ fn install_entry(
     };
     let mut completed = 0u64;
     let mut archive_file = None;
+    let mut pack_swap = None;
     let result = (|| {
         for part in wanted {
             cancelled(serial, generation)?;
             let dest = location(config, entry, &part.file);
             fs::create_dir_all(dest.parent().unwrap())?;
             let incoming = sibling(&dest, &journal.id, "incoming");
+            if entry.archive {
+                fs::create_dir(&incoming)?;
+            }
             journal.changes.push(Change {
                 file: part.file.clone(),
                 old: dest.exists(),
@@ -1189,20 +1376,22 @@ fn install_entry(
                 let archive = sibling(&dest, &journal.id, "tar.gz");
                 archive_file = Some(archive.clone());
                 fetch(part, &archive, config.fixture, serial, generation, |p| {
-                    progress(p * 0.9)
+                    progress(InstallProgress::Percent(p * 0.9))
                 })?;
-                progress(92.);
-                extract(&archive, &incoming, serial, generation, &mut progress)?;
-                ensure!(
-                    pack_complete(config, &incoming),
-                    "Downloaded splitter pack is incompatible with this build"
-                );
+                progress(InstallProgress::Percent(92.));
+                extract(&archive, &incoming, serial, generation, &mut |p| {
+                    progress(InstallProgress::Percent(p));
+                })?;
+                if !pack_complete(config, &incoming) {
+                    report_pack_refusal(config, &incoming);
+                    anyhow::bail!(crate::i18n::UserError::new("main.error.splitterPackIncompatible", "Downloaded splitter pack is incompatible with this build"));
+                }
             } else {
                 fetch(part, &incoming, config.fixture, serial, generation, |p| {
-                    progress(
+                    progress(InstallProgress::Percent(
                         ((completed as f64 + part.mb as f64 * p as f64 / 100.) / total as f64 * 99.)
                             as f32,
-                    )
+                    ))
                 })?;
                 completed += part.mb;
             }
@@ -1211,18 +1400,10 @@ fn install_entry(
         if journal.changes.is_empty() {
             return Ok(());
         }
-        publish_journal(&journal_path(config, entry), &journal)?;
-        for change in &journal.changes {
-            let dest = location(config, entry, &change.file);
-            if change.old {
-                fs::rename(&dest, sibling(&dest, &journal.id, "previous"))?;
-            }
-            fs::rename(sibling(&dest, &journal.id, "incoming"), &dest)?;
-            sync_dir(dest.parent().unwrap())?;
+        if entry.archive {
+            pack_swap = Some(wait_for_pack(config, serial, generation, &mut progress)?);
         }
-        journal.committed = true;
-        publish_journal(&journal_path(config, entry), &journal)?;
-        Ok(())
+        commit_install(config, entry, &mut journal)
     })();
     // Only transaction-owned files are ever removed. A pre-publication error
     // leaves existing destinations intact; a published partial group rolls back.
@@ -1241,6 +1422,7 @@ fn install_entry(
     if let Some(archive) = archive_file {
         let _ = remove(&archive);
     }
+    drop(pack_swap);
     result?;
     cleanup?;
     for change in &journal.changes {
@@ -1249,8 +1431,71 @@ fn install_entry(
     if journal.committed {
         crate::diagnostics::info("models", format!("{} installed", entry.id));
     }
-    progress(100.);
+    progress(InstallProgress::Percent(100.));
     Ok(())
+}
+
+fn commit_install(config: &Config, entry: &Entry, journal: &mut Journal) -> Result<()> {
+    if entry.archive {
+        journal.changes[0].old = existing_pack(config)?;
+    }
+    let move_into_place = |from: &Path, to: &Path| {
+        if entry.archive {
+            move_pack(from, to)
+        } else {
+            fs::rename(from, to)
+        }
+    };
+    let path = journal_path(config, entry);
+    publish_journal(&path, journal)?;
+    for change in &journal.changes {
+        let dest = location(config, entry, &change.file);
+        if change.old {
+            move_into_place(&dest, &sibling(&dest, &journal.id, "previous"))?;
+        }
+        move_into_place(&sibling(&dest, &journal.id, "incoming"), &dest)?;
+        sync_dir(dest.parent().unwrap())?;
+    }
+    journal.committed = true;
+    publish_journal(&path, journal)
+}
+
+fn move_pack(from: &Path, to: &Path) -> std::io::Result<()> {
+    move_pack_with(from, to, crate::project_rename::exclusive_move)
+}
+
+fn move_pack_with(
+    from: &Path,
+    to: &Path,
+    exclusive: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    match exclusive(from, to) {
+        Err(error) if exclusive_rename_unsupported(&error) => {
+            if path_present(to)? {
+                return Err(std::io::ErrorKind::AlreadyExists.into());
+            }
+            // Both native installer and pack-use leases are still held.
+            fs::rename(from, to)
+        }
+        result => result,
+    }
+}
+
+fn exclusive_rename_unsupported(error: &std::io::Error) -> bool {
+    let raw = error.raw_os_error();
+    #[cfg(target_os = "macos")]
+    if raw == Some(libc::ENOTSUP) {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    if matches!(raw, Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(raw, Some(1 | 50)) { // ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED
+        return true;
+    }
+    error.kind() == std::io::ErrorKind::Unsupported
 }
 
 #[cfg(test)]
@@ -1259,7 +1504,10 @@ mod tests {
     struct Fixture(Config, Entry);
     impl Fixture {
         fn new() -> Self {
-            let root = std::env::temp_dir().join(format!(
+            Self::new_in(&std::env::temp_dir())
+        }
+        fn new_in(parent: &Path) -> Self {
+            let root = parent.join(format!(
                 "singz-model-install-{}-{}",
                 std::process::id(),
                 SERIAL.fetch_add(1, Ordering::Relaxed)
@@ -1308,11 +1556,471 @@ mod tests {
                     .collect(),
             }
         }
+        fn archive_transaction(&self) -> (Entry, Journal) {
+            let mut entry = self.1.clone();
+            entry.id = "gpu-splitter".into();
+            entry.archive = true;
+            entry.parts.truncate(1);
+            let mut journal = self.journal("2-3-4");
+            journal.changes.truncate(1);
+            (entry, journal)
+        }
     }
     impl Drop for Fixture {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(self.0.models.parent().unwrap());
         }
+    }
+    fn write_pack(path: &Path, version: u64, label: &str, with_vocals: bool) {
+        let python = path.join("python");
+        fs::create_dir_all(python.join("bin")).unwrap();
+        fs::write(python.join("bin/python3"), b"fixture").unwrap();
+        fs::write(
+            python.join("pack.json"),
+            serde_json::to_vec(&serde_json::json!({"formatVersion": version, "fixture": label})).unwrap(),
+        ).unwrap();
+        if with_vocals {
+            let models = python.join("models/uvr");
+            fs::create_dir_all(&models).unwrap();
+            fs::write(models.join("UVR_MDXNET_KARA_2.onnx"), b"fixture vocals").unwrap();
+        }
+    }
+
+    struct ArchiveServer {
+        url: String,
+        requests: std::sync::Arc<AtomicU64>,
+        done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        worker: Option<thread::JoinHandle<()>>,
+    }
+
+    impl ArchiveServer {
+        fn new() -> Self {
+            use std::{io::{BufRead, BufReader}, net::TcpListener, sync::{Arc, atomic::AtomicBool}};
+            let f = Fixture::new();
+            let staging = f.0.pack.join("source");
+            write_pack(&staging, Flavor::AppleSilicon.pack_format(), "replacement", true);
+            let archive = f.0.models.join("fixture.tar.gz");
+            assert!(Command::new("tar").arg("-czf").arg(&archive).arg("-C").arg(&staging)
+                .arg("python").status().unwrap().success());
+            let bytes = fs::read(&archive).unwrap();
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let url = format!("http://{}/pack", listener.local_addr().unwrap());
+            listener.set_nonblocking(true).unwrap();
+            let requests = Arc::new(AtomicU64::new(0));
+            let done = Arc::new(AtomicBool::new(false));
+            let count = requests.clone();
+            let stop = done.clone();
+            let worker = thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    let mut stream = match listener.accept() {
+                        Ok((stream, _)) => stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                            continue;
+                        }
+                        Err(error) => panic!("Fixture listener failed: {error}"),
+                    };
+                    stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                    stream.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+                    let mut reader = BufReader::new(&stream);
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
+                        line.clear();
+                    }
+                    count.fetch_add(1, Ordering::Release);
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len()).unwrap();
+                    stream.write_all(&bytes).unwrap();
+                }
+            });
+            Self { url, requests, done, worker: Some(worker) }
+        }
+
+        fn entry(&self, fixture: &Fixture) -> Entry {
+            let (mut entry, _) = fixture.archive_transaction();
+            entry.parts[0].url.clone_from(&self.url);
+            entry.parts[0].kind = FileKind::Archive;
+            entry
+        }
+
+        fn request_count(&self) -> u64 {
+            self.requests.load(Ordering::Acquire)
+        }
+    }
+
+    impl Drop for ArchiveServer {
+        fn drop(&mut self) {
+            self.done.store(true, Ordering::Release);
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+        }
+    }
+
+    fn wait_at_publication(cancel: bool) {
+        use std::sync::mpsc;
+        let server = ArchiveServer::new();
+        let f = Fixture::new();
+        let entry = server.entry(&f);
+        write_pack(&f.0.pack, Flavor::AppleSilicon.pack_format(), "original", true);
+        let serial = AtomicU64::new(1);
+        let (reader_tx, reader_rx) = mpsc::channel();
+        let (waiting_tx, waiting_rx) = mpsc::channel();
+        let (publishing_tx, publishing_rx) = mpsc::channel();
+        let (finished_tx, finished_rx) = mpsc::channel();
+        let config = &f.0;
+        let serial_ref = &serial;
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                let mut reader_tx = Some(reader_tx);
+                let mut waiting_tx = Some(waiting_tx);
+                let result = install(config, &entry, serial_ref, 1, |progress| match progress {
+                    InstallProgress::Percent(percent) if percent >= 92. => {
+                        if let Some(sender) = reader_tx.take() {
+                            sender.send(use_pack(config).unwrap()).unwrap();
+                        }
+                    }
+                    InstallProgress::WaitingForPack => {
+                        if let Some(sender) = waiting_tx.take() {
+                            sender.send(()).unwrap();
+                        }
+                    }
+                    InstallProgress::PublishingPack => {
+                        assert!(is_pack_busy(&use_pack(config).err().expect("Publication did not own the lease")));
+                        assert_eq!(read_pack_manifest(&config.pack).unwrap()["fixture"], "original");
+                        publishing_tx.send(()).unwrap();
+                    }
+                    _ => {}
+                });
+                let _ = finished_tx.send(result);
+            });
+            let reader = reader_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            waiting_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert!(publishing_rx.try_recv().is_err(), "Publication began with a live reader");
+            assert_eq!(server.request_count(), 1);
+            assert_eq!(read_pack_manifest(&config.pack).unwrap()["fixture"], "original");
+            assert!(fs::read_dir(config.pack.parent().unwrap()).unwrap()
+                .map(|entry| entry.unwrap().path())
+                .any(|path| path.extension().is_some_and(|ext| ext == "incoming")
+                    && pack_complete(config, &path)));
+            if cancel {
+                serial.fetch_add(1, Ordering::AcqRel);
+                let result = finished_rx.recv_timeout(Duration::from_secs(5));
+                drop(reader);
+                assert!(result.unwrap().is_err(), "A cancelled waiter published its archive");
+            } else {
+                drop(reader);
+                finished_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+            }
+        });
+        assert_eq!(publishing_rx.try_iter().count(), usize::from(!cancel));
+        assert_eq!(server.request_count(), 1);
+        let expected = if cancel { "original" } else { "replacement" };
+        assert_eq!(read_pack_manifest(&config.pack).unwrap()["fixture"], expected);
+        assert!(!fs::read_dir(config.pack.parent().unwrap()).unwrap().any(|entry| {
+            let name = entry.unwrap().file_name();
+            let name = name.to_string_lossy();
+            name.ends_with(".incoming") || name.ends_with(".tar.gz") || name.ends_with(".transaction.json")
+        }));
+    }
+
+    #[test]
+    fn verified_pack_waits_for_a_reader_and_installs_with_one_download() {
+        wait_at_publication(false);
+    }
+
+    #[test]
+    fn superseding_a_pack_wait_cancels_and_cleans_staging() {
+        wait_at_publication(true);
+    }
+
+    #[test]
+    fn pack_recovery_settles_absent_destinations_with_or_without_a_backup() {
+        for committed in [false, true] {
+            for has_previous in [false, true] {
+                let f = Fixture::new();
+                let (archive, mut journal) = f.archive_transaction();
+                journal.committed = committed;
+                let incoming = sibling(&f.0.pack, &journal.id, "incoming");
+                let previous = sibling(&f.0.pack, &journal.id, "previous");
+                write_pack(&incoming, Flavor::AppleSilicon.pack_format(), "staged", true);
+                if has_previous {
+                    write_pack(&previous, Flavor::AppleSilicon.pack_format(), "previous", true);
+                }
+                let path = journal_path(&f.0, &archive);
+                publish_journal(&path, &journal).unwrap();
+                assert_eq!(recover_entry(&f.0, &archive).unwrap(), has_previous);
+                assert!(!path.exists() && !incoming.exists() && !previous.exists());
+                if has_previous {
+                    assert_eq!(read_pack_manifest(&f.0.pack).unwrap()["fixture"], "previous");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn protected_and_unsettled_packs_present_the_folder_remedy() {
+        let f = Fixture::new();
+        let (entry, journal) = f.archive_transaction();
+        fs::create_dir(&f.0.pack).unwrap();
+        let protected = existing_pack(&f.0).unwrap_err();
+        let previous = sibling(&f.0.pack, &journal.id, "previous");
+        fs::create_dir(previous).unwrap();
+        publish_journal(&journal_path(&f.0, &entry), &journal).unwrap();
+        let unsettled = recover_entry(&f.0, &entry).unwrap_err();
+        for error in [protected, unsettled] {
+            assert_eq!(error.downcast_ref::<crate::i18n::UserError>().unwrap().diagnostic_key(),
+                "models.splitter.moveFolder");
+            let copy = crate::i18n::presented(&error).unwrap();
+            assert!(copy.contains(f.0.pack.to_str().unwrap()) && !copy.contains("{folder}"));
+            assert!(copy.contains(&crate::i18n::t("settings.wizard.tryAgainButton")) && !copy.contains("{button}"));
+        }
+    }
+
+    #[test]
+    fn unremovable_orphan_does_not_stop_the_sweep() {
+        let f = Fixture::new();
+        let refused = sibling(&f.0.pack, "7-8-9", "incoming");
+        let removable = sibling(&f.0.pack, "7-8-10", "incoming");
+        fs::create_dir(&refused).unwrap();
+        fs::create_dir(&removable).unwrap();
+        sweep_pack_staging_with(&f.0, |path| {
+            if path == refused {
+                return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into());
+            }
+            remove(path)
+        });
+        assert!(refused.exists() && !removable.exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn fresh_pack_install_and_collision_on_mounted_exfat() -> Result<()> {
+        let Some(mount) = std::env::var_os("SINGZ_R5_EXFAT_DIR") else { return Ok(()) };
+        let mount = PathBuf::from(mount);
+        let f = Fixture::new_in(&mount);
+        let server = ArchiveServer::new();
+        let entry = server.entry(&f);
+        let probe = f.0.pack.with_extension("probe-source");
+        let probe_dest = f.0.pack.with_extension("probe-destination");
+        fs::create_dir(&probe)?;
+        let raw = crate::project_rename::exclusive_move(&probe, &probe_dest);
+        let raw_error = raw.as_ref().err().and_then(std::io::Error::raw_os_error);
+        if let Err(error) = &raw {
+            ensure!(exclusive_rename_unsupported(error), "Unexpected exFAT exclusive rename error: {error}");
+        }
+        install(&f.0, &entry, &AtomicU64::new(1), 1, |_| {})?;
+        assert!(present(&f.0, &entry));
+        assert_eq!(server.request_count(), 1);
+        let from = f.0.pack.with_extension("collision-source");
+        let collision = f.0.pack.with_extension("collision-destination");
+        fs::create_dir(&from)?;
+        fs::create_dir(&collision)?;
+        assert_eq!(move_pack(&from, &collision).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(from.is_dir() && collision.is_dir());
+        fs::write(mount.join("round5-result.json"), serde_json::to_vec_pretty(&serde_json::json!({
+            "filesystem": "exFAT", "exclusiveRenameSucceeded": raw.is_ok(), "rawError": raw_error,
+            "freshInstall": true, "oneDownload": true, "emptyDestinationCollisionPreserved": true
+        }))?)?;
+        Ok(())
+    }
+
+    #[test]
+    fn pack_identity_allows_old_or_damaged_runtime_to_be_replaced() {
+        let required = Flavor::AppleSilicon.pack_format();
+        for version in [required - 1, required] {
+            let f = Fixture::new();
+            let (archive, mut journal) = f.archive_transaction();
+            let before = &f.0.pack;
+            write_pack(before, version, "old", false);
+            assert!(!pack_complete(&f.0, before));
+            let incoming = sibling(before, &journal.id, "incoming");
+            write_pack(&incoming, required, "replacement", true);
+            assert!(pack_complete(&f.0, &incoming));
+            let expected = fs::read(incoming.join("python/pack.json")).unwrap();
+            commit_install(&f.0, &archive, &mut journal).unwrap();
+            assert!(recover_entry(&f.0, &archive).unwrap());
+            assert_eq!(fs::read(before.join("python/pack.json")).unwrap(), expected);
+            assert!(!sibling(before, &journal.id, "previous").exists());
+        }
+    }
+
+    #[test]
+    fn unreadable_manifest_and_symlink_are_not_pack_identity() {
+        let f = Fixture::new();
+        write_pack(&f.0.pack, Flavor::AppleSilicon.pack_format(), "old", true);
+        let manifest = f.0.pack.join("python/pack.json");
+        fs::write(&manifest, b"{ corrupt manifest").unwrap();
+        assert!(existing_pack(&f.0).is_err());
+        assert_eq!(fs::read(&manifest).unwrap(), b"{ corrupt manifest");
+        #[cfg(unix)]
+        {
+            let real = f.0.pack.with_extension("real");
+            write_pack(&real, Flavor::AppleSilicon.pack_format(), "real", true);
+            fs::remove_dir_all(&f.0.pack).unwrap();
+            std::os::unix::fs::symlink(&real, &f.0.pack).unwrap();
+            assert!(existing_pack(&f.0).is_err());
+            assert!(pack_complete(&f.0, &real));
+        }
+    }
+
+    #[test]
+    fn pack_recovery_accepts_the_verified_destination_at_each_completed_state() {
+        for (old, committed, incoming_present) in [
+            (true, false, true), // Electron completed an install between the native renames.
+            (true, false, false), // Both native renames happened before the commit record.
+            (true, true, false), // Committed replacement awaiting cleanup.
+            (false, false, false), // Fresh install before the commit record.
+            (false, true, false), // Fresh install after the commit record.
+        ] {
+            let f = Fixture::new();
+            let (archive, mut journal) = f.archive_transaction();
+            journal.changes[0].old = old;
+            journal.committed = committed;
+            let previous = sibling(&f.0.pack, &journal.id, "previous");
+            let incoming = sibling(&f.0.pack, &journal.id, "incoming");
+            if old {
+                write_pack(&previous, 9, "old", false);
+            }
+            if incoming_present {
+                write_pack(&incoming, Flavor::AppleSilicon.pack_format(), "staged", true);
+            }
+            write_pack(&f.0.pack, Flavor::AppleSilicon.pack_format(), "installed", true);
+            let path = journal_path(&f.0, &archive);
+            publish_journal(&path, &journal).unwrap();
+            assert!(recover_entry(&f.0, &archive).unwrap(), "old={old} committed={committed} incoming={incoming_present}");
+            assert_eq!(read_pack_manifest(&f.0.pack).unwrap()["fixture"], "installed");
+            assert!(!previous.exists() && !incoming.exists() && !path.exists());
+        }
+    }
+
+    #[test]
+    fn pack_recovery_preserves_backups_beside_an_incomplete_destination() {
+        for committed in [false, true] {
+            let f = Fixture::new();
+            let (archive, mut journal) = f.archive_transaction();
+            journal.committed = committed;
+            let previous = sibling(&f.0.pack, &journal.id, "previous");
+            let incoming = sibling(&f.0.pack, &journal.id, "incoming");
+            write_pack(&previous, 9, "previous", true);
+            write_pack(&incoming, Flavor::AppleSilicon.pack_format(), "staged", true);
+            write_pack(&f.0.pack, Flavor::AppleSilicon.pack_format(), "incomplete", false);
+            let path = journal_path(&f.0, &archive);
+            publish_journal(&path, &journal).unwrap();
+            assert!(recover_entry(&f.0, &archive).is_err());
+            assert_eq!(read_pack_manifest(&f.0.pack).unwrap()["fixture"], "incomplete");
+            assert!(previous.exists() && incoming.exists() && path.exists());
+        }
+    }
+
+    #[test]
+    fn pack_recovery_handles_a_journal_before_the_first_rename() {
+        for old in [false, true] {
+            let f = Fixture::new();
+            let (archive, mut journal) = f.archive_transaction();
+            journal.changes[0].old = old;
+            if old {
+                write_pack(&f.0.pack, 9, "old", false);
+            }
+            let incoming = sibling(&f.0.pack, &journal.id, "incoming");
+            write_pack(&incoming, Flavor::AppleSilicon.pack_format(), "staged", true);
+            let path = journal_path(&f.0, &archive);
+            publish_journal(&path, &journal).unwrap();
+            assert!(!recover_entry(&f.0, &archive).unwrap());
+            assert_eq!(f.0.pack.exists(), old);
+            assert!(!incoming.exists() && !path.exists());
+            if old {
+                assert_eq!(read_pack_manifest(&f.0.pack).unwrap()["fixture"], "old");
+            }
+        }
+    }
+
+    #[test]
+    fn pack_sweep_removes_only_unjournaled_archives_and_staging_directories() {
+        let f = Fixture::new();
+        let (archive, journal) = f.archive_transaction();
+        let dest = &f.0.pack;
+        let orphan_archive = sibling(dest, "7-8-9", "tar.gz");
+        let orphan_incoming = sibling(dest, "7-8-9", "incoming");
+        let foreign = sibling(dest, "7-8-extra-9", "tar.gz");
+        let wrong_type = sibling(dest, "9-8-7", "incoming");
+        let previous = sibling(dest, "7-8-9", "previous");
+        for path in [&orphan_archive, &foreign, &wrong_type] {
+            fs::write(path, b"fixture").unwrap();
+        }
+        for path in [&orphan_incoming, &previous] {
+            fs::create_dir(path).unwrap();
+        }
+        #[cfg(unix)]
+        let link = {
+            let link = sibling(dest, "8-7-6", "incoming");
+            std::os::unix::fs::symlink(&previous, &link).unwrap();
+            link
+        };
+        let journaled = sibling(dest, &journal.id, "incoming");
+        let backup = sibling(dest, &journal.id, "previous");
+        fs::create_dir(&journaled).unwrap();
+        fs::create_dir(&backup).unwrap();
+        fs::create_dir(dest).unwrap();
+        let path = journal_path(&f.0, &archive);
+        publish_journal(&path, &journal).unwrap();
+        assert!(recover_entry(&f.0, &archive).is_err());
+        assert!(journaled.exists() && orphan_archive.exists() && orphan_incoming.exists());
+
+        fs::remove_dir(dest).unwrap();
+        recover_entry(&f.0, &archive).unwrap();
+        assert!(!orphan_archive.exists() && !orphan_incoming.exists());
+        assert!(foreign.exists() && wrong_type.exists() && previous.exists());
+        #[cfg(unix)]
+        assert!(fs::symlink_metadata(link).unwrap().file_type().is_symlink());
+    }
+
+    #[test]
+    fn pack_install_falls_back_only_when_exclusive_rename_is_unsupported() {
+        use std::io::{Error, ErrorKind};
+        let f = Fixture::new();
+        let dest = &f.0.pack;
+        let incoming = sibling(dest, "2-3-4", "incoming");
+        fs::create_dir(&incoming).unwrap();
+        fs::create_dir(dest).unwrap();
+        #[cfg(target_os = "macos")]
+        let raw_unsupported = [libc::ENOTSUP];
+        #[cfg(target_os = "linux")]
+        let raw_unsupported = [libc::EINVAL, libc::ENOSYS, libc::EOPNOTSUPP];
+        #[cfg(windows)]
+        let raw_unsupported = [1, 50];
+        for raw in raw_unsupported {
+            assert!(exclusive_rename_unsupported(&Error::from_raw_os_error(raw)));
+        }
+        let unsupported = |_: &Path, _: &Path| Err(Error::from_raw_os_error(raw_unsupported[0]));
+        assert_eq!(move_pack_with(&incoming, dest, unsupported).unwrap_err().kind(), ErrorKind::AlreadyExists);
+        fs::remove_dir(dest).unwrap();
+        let denied = |_: &Path, _: &Path| Err(Error::from(ErrorKind::PermissionDenied));
+        assert_eq!(move_pack_with(&incoming, dest, denied).unwrap_err().kind(), ErrorKind::PermissionDenied);
+        assert!(incoming.exists() && !dest.exists());
+        move_pack_with(&incoming, dest, unsupported).unwrap();
+        assert!(!incoming.exists() && dest.is_dir());
+    }
+
+    #[test]
+    fn running_pack_jobs_exclude_the_installer_and_new_jobs_wait_for_install() {
+        let f = Fixture::new();
+        let (mut archive, _) = f.archive_transaction();
+        archive.parts[0].url = "http://127.0.0.1:0/unused-while-pack-in-use".into();
+        let first = use_pack(&f.0).unwrap();
+        let second = use_pack(&f.0).unwrap();
+        drop(first);
+        let stopped = install(&f.0, &archive, &AtomicU64::new(1), 1, |_| {}).unwrap_err();
+        assert_eq!(stopped.downcast_ref::<crate::i18n::UserError>().unwrap().diagnostic_key(),
+            "models.splitter.inUse");
+        assert!(!journal_path(&f.0, &archive).exists());
+        drop(second);
+
+        let install = replace_pack_lease(&f.0).unwrap();
+        let stopped = use_pack(&f.0).err().unwrap();
+        assert_eq!(stopped.downcast_ref::<crate::i18n::UserError>().unwrap().diagnostic_key(),
+            "models.splitter.inUse");
+        drop(install);
+        use_pack(&f.0).unwrap();
     }
     #[test]
     fn interrupted_multipart_publication_restores_the_entire_working_set() {
@@ -1397,9 +2105,34 @@ mod tests {
         fs::write(foreign.join("marker"), b"foreign partial install").unwrap();
         let staging = sibling(&f.0.pack, "2-3-4", "incoming");
         fs::create_dir_all(&staging).unwrap();
-        assert!(publish_pack(&f.0, &staging).is_err());
+        let (archive, mut journal) = f.archive_transaction();
+        assert!(commit_install(&f.0, &archive, &mut journal).is_err());
         assert_eq!(fs::read(foreign.join("marker")).unwrap(), b"foreign partial install");
         assert!(staging.exists());
+    }
+    #[test]
+    fn interrupted_pack_swap_recovers_without_overwriting_a_competing_directory() {
+        let f = Fixture::new();
+        let (archive, journal) = f.archive_transaction();
+        let previous = sibling(&f.0.pack, &journal.id, "previous");
+        let incoming = sibling(&f.0.pack, &journal.id, "incoming");
+        fs::create_dir(&previous).unwrap();
+        fs::write(previous.join("marker"), b"working pack").unwrap();
+        fs::create_dir(&incoming).unwrap();
+        fs::write(incoming.join("marker"), b"verified replacement").unwrap();
+        fs::create_dir(&f.0.pack).unwrap();
+        fs::write(f.0.pack.join("marker"), b"competing directory").unwrap();
+        let path = journal_path(&f.0, &archive);
+        publish_journal(&path, &journal).unwrap();
+
+        assert!(recover(&f.0, &archive).is_err());
+        assert_eq!(fs::read(f.0.pack.join("marker")).unwrap(), b"competing directory");
+        assert!(previous.exists() && incoming.exists() && path.exists());
+
+        fs::remove_dir_all(&f.0.pack).unwrap();
+        recover(&f.0, &archive).unwrap();
+        assert_eq!(fs::read(f.0.pack.join("marker")).unwrap(), b"working pack");
+        assert!(!previous.exists() && !incoming.exists() && !path.exists());
     }
     #[test]
     fn cache_lock_is_live_os_ownership_and_is_released_on_drop() {

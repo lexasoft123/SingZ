@@ -155,4 +155,7 @@ export const native: Translation<typeof en> = {
   "downloads.error.handover": "คัดลอกรายการดาวน์โหลดที่มีอยู่ไม่ได้ เริ่ม SingZ ใหม่เพื่อลองอีกครั้ง",
   "downloads.error.unsupported": "แพลตฟอร์มนี้ไม่รองรับการดาวน์โหลดเพลง",
   "downloads.error.openSuperseded": "เครื่องเล่นเปลี่ยนเพลงก่อนเปิดรายการดาวน์โหลด ลองเปิดอีกครั้ง",
+  "models.splitter.inUse": "กำลังใช้งานตัวแยกแทร็กอยู่ โปรดลองอีกครั้งเมื่องานปัจจุบันเสร็จสิ้น",
+  "models.splitter.waitingForJob": "กำลังรอให้งานปัจจุบันเสร็จสิ้น…",
+  "models.splitter.moveFolder": "เปลี่ยนชื่อหรือย้ายโฟลเดอร์ “{folder}” แล้วกด “{button}”",
 }

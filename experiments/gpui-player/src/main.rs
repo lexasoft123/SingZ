@@ -4673,7 +4673,7 @@ impl Player {
         if let Some(backend) = &self.backend {
             self.beat_job_serial += 1;
             let serial = self.beat_job_serial;
-            match backend.detect_beats(self.native_epoch, serial, project) {
+            match backend.detect_beats(self.native_epoch, serial, project, explicit) {
                 Ok(()) => {self.beat_job = Some((serial, self.beat_mutation, explicit));self.beat_result = None;self.beat_progress = 0.02;}
                 Err(e) => self.notice = Some(Notice::error(format!("Cannot start beat detection: {e}"))),
             }

@@ -155,4 +155,7 @@ export const native: Translation<typeof en> = {
   "downloads.error.handover": "Hindi nakopya ang mga kasalukuyang download. I-restart ang SingZ para subukan ulit.",
   "downloads.error.unsupported": "Hindi suportado ang pag-download ng kanta sa platform na ito.",
   "downloads.error.openSuperseded": "Nagpalit ng kanta ang player bago nabuksan ang download. Subukang buksan ito ulit.",
+  "models.splitter.inUse": "Ginagamit ang panghiwalay ng mga track. Subukan ulit kapag tapos na ang kasalukuyang gawain.",
+  "models.splitter.waitingForJob": "Hinihintay na matapos ang kasalukuyang gawain…",
+  "models.splitter.moveFolder": "Palitan ang pangalan o ilipat ang folder na “{folder}”, saka pindutin ang “{button}”.",
 }

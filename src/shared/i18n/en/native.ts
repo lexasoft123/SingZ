@@ -155,4 +155,7 @@ export const native = {
   "downloads.error.handover": "Existing downloads could not be copied. Restart SingZ to try again.",
   "downloads.error.unsupported": "Song downloads are not supported on this platform.",
   "downloads.error.openSuperseded": "The player changed songs before the download could open. Try opening it again.",
+  "models.splitter.inUse": "The stem splitter is in use. Try again when the current job finishes.",
+  "models.splitter.waitingForJob": "Waiting for the current job to finish…",
+  "models.splitter.moveFolder": "Rename or move the folder “{folder}”, then press “{button}”.",
 }

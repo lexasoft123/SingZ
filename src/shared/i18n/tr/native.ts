@@ -155,4 +155,7 @@ export const native: Translation<typeof en> = {
   "downloads.error.handover": "Mevcut indirmeler kopyalanamadı. Tekrar denemek için SingZ’yi yeniden başlatın.",
   "downloads.error.unsupported": "Bu platformda şarkı indirme desteklenmiyor.",
   "downloads.error.openSuperseded": "İndirme açılmadan önce oynatıcıdaki şarkı değişti. Tekrar açmayı deneyin.",
+  "models.splitter.inUse": "Ses ayırıcı kullanımda. Geçerli işlem tamamlandığında tekrar deneyin.",
+  "models.splitter.waitingForJob": "Geçerli işlemin tamamlanması bekleniyor…",
+  "models.splitter.moveFolder": "“{folder}” klasörünü yeniden adlandırın veya taşıyın, ardından “{button}” düğmesine basın.",
 }

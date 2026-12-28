@@ -1,5 +1,5 @@
-//! Windows leases mirror Unix advisory ownership. Data readers are not locked
-//! out; every cooperating writer still acquires the same exclusive lease.
+//! Windows leases mirror Unix advisory ownership. Cooperating readers and
+//! writers lock the same exact range with shared or exclusive access.
 use std::{ffi::c_void, fs::File, io, os::windows::io::AsRawHandle, sync::mpsc, thread};
 #[repr(C)]
 struct Overlapped {
@@ -61,8 +61,14 @@ pub enum Lease {
 }
 impl Lease {
     pub fn acquire(file: File) -> io::Result<Self> {
+        Self::acquire_range(file, 3) // FAIL_IMMEDIATELY | EXCLUSIVE_LOCK
+    }
+    pub fn shared(file: File) -> io::Result<Self> {
+        Self::acquire_range(file, 1) // FAIL_IMMEDIATELY
+    }
+    fn acquire_range(file: File, flags: u32) -> io::Result<Self> {
         let mut overlap = range();
-        if unsafe { LockFileEx(file.as_raw_handle(), 3, 0, 1, 0, &mut overlap) } == 0 {
+        if unsafe { LockFileEx(file.as_raw_handle(), flags, 0, 1, 0, &mut overlap) } == 0 {
             let error = io::Error::last_os_error();
             return Err(if error.raw_os_error() == Some(33) {
                 io::ErrorKind::WouldBlock.into()

@@ -155,4 +155,7 @@ export const native: Translation<typeof en> = {
   "downloads.error.handover": "Không thể sao chép các mục đã tải. Hãy khởi động lại SingZ để thử lại.",
   "downloads.error.unsupported": "Nền tảng này không hỗ trợ tải bài hát.",
   "downloads.error.openSuperseded": "Trình phát đã đổi bài trước khi mở mục tải xuống. Hãy thử mở lại.",
+  "models.splitter.inUse": "Bộ tách âm đang được sử dụng. Hãy thử lại khi tác vụ hiện tại hoàn tất.",
+  "models.splitter.waitingForJob": "Đang chờ tác vụ hiện tại hoàn tất…",
+  "models.splitter.moveFolder": "Đổi tên hoặc di chuyển thư mục “{folder}”, rồi nhấn “{button}”.",
 }

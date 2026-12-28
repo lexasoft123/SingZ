@@ -12,6 +12,17 @@ pub struct Lease {
     inner: windows::Lease,
 }
 impl Lease {
+    pub fn shared(file: File) -> std::io::Result<Self> {
+        #[cfg(not(windows))]
+        {
+            file.try_lock_shared()?;
+            Ok(Self { file })
+        }
+        #[cfg(windows)]
+        {
+            windows::Lease::shared(file).map(|inner| Self { inner })
+        }
+    }
     pub fn acquire(file: File) -> std::io::Result<Self> {
         #[cfg(not(windows))]
         {

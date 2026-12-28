@@ -155,4 +155,7 @@ export const native: Translation<typeof en> = {
   "downloads.error.handover": "既存のダウンロードをコピーできませんでした。SingZ を再起動して再試行してください。",
   "downloads.error.unsupported": "このプラットフォームでは曲のダウンロードに対応していません。",
   "downloads.error.openSuperseded": "ダウンロードを開く前に再生する曲が変わりました。もう一度開いてください。",
+  "models.splitter.inUse": "ステム分離エンジンは使用中です。現在の処理が終わってからもう一度お試しください。",
+  "models.splitter.waitingForJob": "現在の処理が終わるのを待っています…",
+  "models.splitter.moveFolder": "フォルダー「{folder}」の名前を変更するか別の場所に移動してから、「{button}」を押してください。",
 }

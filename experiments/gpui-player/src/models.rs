@@ -322,6 +322,11 @@ impl Render for ModelsScreen {
                     Self::text(model_description(&row.entry, state.windows), 11.5, FAINT)
                         .mb(px(6.)),
                 )
+                .when(running && row.entry.archive && state.waiting_for_pack, |row| {
+                    let waiting = t("models.splitter.waitingForJob");
+                    row.child(Self::text(waiting.clone(), 11.5, TEXT).mb(px(6.)))
+                        .child(crate::a11y::live_region("splitter-waiting-for-job", Some(waiting.into()), false))
+                })
                 .when(running || (!row.present && !row.entry.optional), |d| {
                     d.child(model_progress(if running { painted } else if row.present { 100. } else { percent }))
                 })

@@ -1044,7 +1044,7 @@ enum Request {
     SearchLyrics(u64,u64,String,f64),
     LyricsEnvelope(u64,u64,Project),
     SaveLyrics(u64, u64, PathBuf, Option<String>, Value, Option<String>),
-    DetectBeats(u64, u64, Project),
+    DetectBeats(u64, u64, Project, bool),
     AdoptMetronomePreferences(u64, crate::beat::Metronome),
     Metronome(u64, u64, crate::beat::Metronome, Option<crate::beat::Beats>),
     Training(u64, crate::training_audio::Phrase),
@@ -1456,9 +1456,9 @@ impl Backend {
             .try_send(Request::Metronome(epoch, serial, met, beat))
             .map_err(|_|anyhow::anyhow!("Native command queue is full"))
     }
-    pub fn detect_beats(&self, epoch: u64, serial: u64, project: &Project) -> Result<()> {
+    pub fn detect_beats(&self, epoch: u64, serial: u64, project: &Project, explicit: bool) -> Result<()> {
         let old = self.beat_intent.swap(serial, Ordering::AcqRel);
-        if self.requests.try_send(Request::DetectBeats(epoch, serial, project.clone())).is_err() {
+        if self.requests.try_send(Request::DetectBeats(epoch, serial, project.clone(), explicit)).is_err() {
             self.beat_intent.store(old, Ordering::Release);
             bail!("Native command queue is full");
         }

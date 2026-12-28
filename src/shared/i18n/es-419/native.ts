@@ -155,4 +155,7 @@ export const native: Translation<typeof en> = {
   "downloads.error.handover": "No se pudieron copiar las descargas existentes. Reinicia SingZ para volver a intentarlo.",
   "downloads.error.unsupported": "La descarga de canciones no está disponible en esta plataforma.",
   "downloads.error.openSuperseded": "El reproductor cambió de canción antes de abrir la descarga. Intenta abrirla de nuevo.",
+  "models.splitter.inUse": "El separador de pistas está en uso. Vuelve a intentarlo cuando termine la tarea en curso.",
+  "models.splitter.waitingForJob": "Esperando a que termine la tarea en curso…",
+  "models.splitter.moveFolder": "Cambia el nombre de la carpeta «{folder}» o muévela y pulsa «{button}».",
 }
