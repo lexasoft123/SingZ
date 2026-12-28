@@ -17,6 +17,7 @@ pub(crate) enum Source {
     CountIn = 1 << 9,
     CatalogEqualizer = 1 << 10,
     CatalogEntry = 1 << 11,
+    Voice = 1 << 12,
 }
 
 impl FrameDemand {

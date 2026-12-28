@@ -844,14 +844,19 @@ impl Render for Header {
                         },
                     )
                     .when_some(self.voice_monitor.clone(), |right, (label, delay)| {
-                        let icon = crate::voice_monitor_ui::speaker_icon(true, true);
-                        let pill = small_ghost_pill_enabled("header-voice-monitor", delay.clone().unwrap_or_default(), true)
-                            .line_height(px(14.)).flex_shrink_0().gap(px(5.)).px(px(10.)).child(icon)
-                            .a11y_button(match &delay { Some(delay) => format!("{label}. {delay}"), None => label.clone() });
-                        let tip: SharedString = label.into();
+                        let color: Hsla = rgb(0x5be3b0).into();
+                        let name = match &delay { Some(delay) => format!("{label}. {delay}"), None => label.clone() };
+                        let pill = div().id("header-voice-monitor").h(px(26.)).flex_shrink_0().flex().gap(px(6.))
+                            .items_center().px(px(10.)).rounded_full().border_1().border_color(color.alpha(0.55))
+                            .bg(color.alpha(0.12)).hover(|s| s.bg(color.alpha(0.22))).text_color(color)
+                            .child(crate::voice_takes_ui::lane_ui::icon("voice-speaker", color).size(px(14.)))
+                            .children(delay.map(|delay| div().font_family("SingZ Mono 600").text_size(px(11.)).child(delay)))
+                            .a11y_button(name);
                         right.child(self.guides.track(
-                            self.action_control("header-voice-monitor", pill, HeaderEvent::StopVoiceMonitor, cx)
-                                .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx)),
+                            crate::voice_takes_ui::lane_ui::hint(
+                                self.action_control("header-voice-monitor", pill, HeaderEvent::StopVoiceMonitor, cx),
+                                label,
+                            ),
                             "voice-monitor",
                         ))
                     })

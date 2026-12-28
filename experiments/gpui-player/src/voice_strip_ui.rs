@@ -2,12 +2,13 @@
 //! Voice track settings dialog (VoiceStrip.tsx, VoiceTrackSettings.tsx). State, scales and wording
 //! are in `voice_strip_model`; the capture requests go through the same voice queue as the takes.
 use super::*;
+use super::lane_ui::{glint, hint, hint_for_focus, icon, icon_button};
 use crate::voice_strip_model::{self as model, CaptureIntent, Failure, InputOption, Meter, Perm, RecordBlock, Text};
 use gpui_kit::accesskit::Role;
 
 actions!(singz_voice_settings, [NextFocus, PreviousFocus]);
 
-const METER_EVERY: Duration = Duration::from_millis(100);
+const METER_EVERY: Duration = Duration::from_millis(50);
 /// Electron waits 150 ms after the last effect change before it conforms again (scheduleLaneConform).
 const EFFECTS_QUIET: Duration = Duration::from_millis(150);
 
@@ -33,8 +34,10 @@ pub(super) struct Strip {
     picker_active: usize,
     picker_focus: FocusHandle,
     meter: Meter,
+    meter_display: Meter,
     meter_rx: Option<voice::Responses>,
     meter_at: Option<Instant>,
+    meter_draw_at: Option<Instant>,
     level_focus: FocusHandle,
     pub(super) settings_open: bool,
     settings_focus: FocusHandle,
@@ -45,6 +48,8 @@ pub(super) struct Strip {
     offset_focus: FocusHandle,
     formants_focus: FocusHandle,
     done_focus: FocusHandle,
+    dialog_speaker_focus: FocusHandle,
+    empty_effects: Vec<Effect>,
     /// The dialog's own sliders: the strip's are drawn at the same time, behind the dialog.
     dialog_monitor_focus: FocusHandle,
     dialog_level_focus: FocusHandle,
@@ -79,8 +84,10 @@ impl Strip {
             picker_active: 0,
             picker_focus: cx.focus_handle().tab_stop(true),
             meter: Meter::default(),
+            meter_display: Meter::default(),
             meter_rx: None,
             meter_at: None,
+            meter_draw_at: None,
             level_focus: cx.focus_handle().tab_stop(true),
             settings_open: false,
             settings_focus: cx.focus_handle(),
@@ -90,6 +97,8 @@ impl Strip {
             offset_focus: cx.focus_handle().tab_stop(true),
             formants_focus: cx.focus_handle().tab_stop(true),
             done_focus: cx.focus_handle().tab_stop(true),
+            dialog_speaker_focus: cx.focus_handle().tab_stop(true),
+            empty_effects: default_effects(),
             dialog_monitor_focus: cx.focus_handle().tab_stop(true),
             dialog_level_focus: cx.focus_handle().tab_stop(true),
             effects_due: None,
@@ -117,13 +126,14 @@ impl Strip {
         self.effects_due = None;
         self.record_failed = false;
         self.discard_announce = false;
+        self.empty_effects = default_effects();
     }
 
     fn inputs_missing(&self) -> bool {
         self.inputs.as_ref().is_some_and(Vec::is_empty)
     }
 
-    fn move_settings_focus(&self, backwards: bool, effects_enabled: bool, follow_on: bool, w: &mut Window, cx: &mut App) {
+    fn move_settings_focus(&self, backwards: bool, effects_enabled: bool, follow_on: bool, speaker_enabled: bool, w: &mut Window, cx: &mut App) {
         let mut order = vec![&self.dialog_monitor_focus, &self.dialog_level_focus];
         if effects_enabled {
             order.push(&self.follow_focus);
@@ -132,6 +142,7 @@ impl Strip {
             }
         }
         order.push(&self.done_focus);
+        if speaker_enabled { order.push(&self.dialog_speaker_focus); }
         let current = order.iter().position(|focus| focus.is_focused(w));
         let next = match current {
             Some(i) if backwards => (i + order.len() - 1) % order.len(),
@@ -251,7 +262,7 @@ impl Player {
                 changed = true;
             }
         }
-        changed |= self.poll_voice_meter();
+        changed |= self.poll_voice_meter(cx.reduce_motion());
         // While the strip holds the input, Settings' preview shows the strip's level instead of
         // opening the microphone a second time.
         let shared = (self.screen == Screen::Settings && self.strip_live()).then_some(self.voice_takes.strip.meter.db);
@@ -260,7 +271,7 @@ impl Player {
         changed
     }
 
-    fn poll_voice_meter(&mut self) -> bool {
+    fn poll_voice_meter(&mut self, reduce_motion: bool) -> bool {
         let live = self.strip_live();
         let strip = &mut self.voice_takes.strip;
         let mut changed = false;
@@ -273,10 +284,11 @@ impl Player {
                 Ok(Response::Native(reply)) => reply["peakDb"].as_f64(),
                 _ => None,
             };
-            // Redraw only when something the meter shows changed, not 10 times a second on silence.
-            let before = model::meter_look(&strip.meter, live);
+            if let Some(wave) = &mut self.voice_takes.live {
+                wave.sample(reading);
+                changed = true;
+            }
             strip.meter.feed(reading, dt);
-            changed = before != model::meter_look(&strip.meter, live);
         }
         if !live {
             let dark = Meter { clipped: strip.meter.clipped, ..Meter::default() };
@@ -285,7 +297,18 @@ impl Player {
                 changed = true;
             }
             strip.meter_at = None;
+            if strip.meter_display != strip.meter {
+                strip.meter_display = strip.meter;
+                changed = true;
+            }
             return changed;
+        }
+        let refresh_display = !reduce_motion
+            || strip.meter_draw_at.is_none_or(|at| at.elapsed() >= Duration::from_millis(250));
+        if refresh_display && model::meter_look(&strip.meter_display, live) != model::meter_look(&strip.meter, live) {
+            strip.meter_display = strip.meter;
+            strip.meter_draw_at = Some(Instant::now());
+            changed = true;
         }
         let due = strip.meter_at.is_none_or(|at| at.elapsed() >= METER_EVERY);
         if strip.meter_rx.is_none() && due {
@@ -383,8 +406,8 @@ impl Player {
     pub(super) fn voice_status(&self, cx: &App) -> Option<StatusLine> {
         let takes = &self.voice_takes;
         let strip = &takes.strip;
-        if let Some(key) = takes.error {
-            let time = clock(strip.kept_sec);
+        if let Some(key) = takes.error.filter(|_| strip.record_failed || takes.lane != LaneState::Error) {
+            let time = super::lane_ui::tenths(strip.kept_sec);
             let action = strip.record_failed.then_some(StatusAction::Retry);
             let tone = if strip.record_failed { Tone::Error } else { Tone::Plain };
             return Some(StatusLine { id: "take-status", tone, text: i18n::tv(key, &[("time", time)]), action });
@@ -419,8 +442,8 @@ impl Player {
 
     pub(super) fn voice_status_row(&self, line: StatusLine, cx: &mut Context<Self>) -> Div {
         let color = match line.tone {
-            Tone::Error => rgb(0xef695a),
-            Tone::Warn => rgb(TAKE_COLORS[4]),
+            Tone::Error => rgb(0xff7a5c),
+            Tone::Warn => rgb(ACCENT),
             Tone::Plain => rgb(DIM),
         };
         let button = line.action.map(|action| {
@@ -430,7 +453,7 @@ impl Player {
                 StatusAction::CheckAgain => ("take-check-inputs", "player.voice.inputBtn"),
             };
             let label = i18n::t(key);
-            self.take_button(id, label.clone(), label, false, false).on_click(cx.listener(move |this, _, _, cx| {
+            self.take_button(id, label.clone(), label, false).on_click(cx.listener(move |this, _, _, cx| {
                 match action {
                     StatusAction::Retry => {
                         a11y::announce(i18n::t("player.voice.announceRetried"));
@@ -449,10 +472,10 @@ impl Player {
             .flex()
             .items_center()
             .gap(px(8.))
-            .px(px(12.))
+            .min_w_0()
             .child(
                 a11y::text_region(line.id, line.text.clone())
-                    .text_size(px(11.))
+                    .min_w_0().truncate().text_size(px(11.))
                     .text_color(color)
                     .child(line.text),
             )
@@ -464,8 +487,8 @@ impl Player {
         let options = strip.inputs.as_deref().unwrap_or(&[]);
         let selected = model::selected_input(options, &self.mic_prefs.input, self.mic_prefs.channel, strip.default_input.as_deref());
         match selected {
+            _ if strip.perm == Perm::Denied => (i18n::t("player.voice.inputPerm"), false),
             Some(option) => (text(&option.text), true),
-            None if strip.perm == Perm::Denied => (i18n::t("player.voice.inputPerm"), false),
             None => (i18n::t("player.voice.inputNone"), false),
         }
     }
@@ -479,21 +502,17 @@ impl Player {
         let name = format!("{}: {label}", i18n::t("player.voice.input"));
         let button = self.track_probe(
             "take-input".into(),
-            a11y::button(
-                // A long device name ends in an ellipsis; centred text lost its start.
-                pill("take-input", "", strip.picker_open)
-                    .min_h(px(24.))
-                    .h_auto()
-                    .px(px(7.))
-                    .py(px(2.))
-                    .max_w(px(230.))
-                    .text_size(px(11.))
-                    .child(div().min_w_0().truncate().child(label.clone())),
+            self.voice_lane_focus("take-input", hint(a11y::button(
+                div().id("take-input").h(px(22.)).w_full().flex().items_center()
+                    .justify_between().gap(px(5.)).pl(px(8.)).pr(px(8.))
+                    .bg(rgb(0x1b1814)).border_1().border_color(rgba(0xfff0d614))
+                    .rounded(px(6.)).text_size(px(11.)).text_color(rgb(TEXT))
+                    .when(usable, |d| d.cursor(CursorStyle::PointingHand).hover(|s| s.border_color(rgba(0xfff0d633))))
+                    .child(div().min_w_0().truncate().child(label.clone()))
+                    .child(div().flex_none().text_size(px(10.)).text_color(rgb(DIM)).child("▾")),
                 name,
-            )
-            .aria_expanded(strip.picker_open)
-            .when(!usable, |d| d.opacity(0.45))
-            .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(label.clone()).build(w, cx))
+            ).aria_expanded(strip.picker_open).when(!usable, |d| d.a11y_synthetic_children(|b| b.parent_node().set_disabled()))
+                .when(!usable, |d| d.opacity(0.5)), label), usable)
             .on_click(cx.listener(move |this, _, w, cx| {
                 if !usable && !this.voice_takes.strip.picker_open {
                     // No input listed (or the first request failed): the click asks again.
@@ -604,86 +623,75 @@ impl Player {
     pub(super) fn voice_meter(&self, cx: &mut Context<Self>) -> Div {
         let strip = &self.voice_takes.strip;
         let live = self.strip_live();
-        let (lit, peak) = strip.meter.segments(live);
-        let tip = text(&model::meter_tip(&strip.meter, live));
-        let value = if strip.meter.silent(live) { i18n::t("player.voice.meterNoSignal") } else { tip.clone() };
-        let segments = (0..model::SEGMENTS).map(|index| {
-            let zone = if index >= model::RED_FROM {
-                0xef695a
+        let (lit, peak) = strip.meter_display.segments(live);
+        let tip = text(&model::meter_tip(&strip.meter_display, live));
+        let value = if strip.meter_display.silent(live) { i18n::t("player.voice.meterNoSignal") } else { tip.clone() };
+        let segments = (0..model::SEGMENTS).rev().map(|index| {
+            let (on, off) = if index >= model::RED_FROM {
+                (0xff4a2e, 0xff4a2e33)
             } else if index >= model::HOT_FROM {
-                0xffd75e
+                (0xffbe58, 0xffbe5829)
             } else {
-                0x5be3b0
+                (0x4fd98a, 0x6fdc9c29)
             };
-            let on = index < lit || peak == Some(index);
-            div().w(px(3.)).h(px(10.)).rounded(px(1.)).bg(rgb(zone).alpha(if on { 1. } else { 0.16 }))
+            let color: Hsla = if peak == Some(index) { rgb(TEXT).into() }
+                else if index < lit { rgb(on).into() } else { rgba(off).into() };
+            div().flex_1().min_h_0().w_full().rounded(px(1.)).bg(color)
         });
-        let clipped = strip.meter.clipped;
+        let clipped = strip.meter_display.clipped;
         let clip_text = i18n::t(if clipped { "player.voice.clipOn" } else { "player.voice.clipOff" });
-        let clip_tip = clip_text.clone();
-        let led = self.track_probe(
-            "take-clip-led".into(),
-            a11y::button(
-                div()
-                    .id("take-clip-led")
-                    .flex_none()
-                    .w(px(10.))
-                    .h(px(10.))
-                    .rounded_full()
-                    .cursor(CursorStyle::PointingHand)
-                    .bg(if clipped { rgb(0xef695a) } else { rgba(0xffffff26) }),
-                clip_text,
-            )
-            .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(clip_tip.clone()).build(w, cx))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.voice_takes.strip.meter.reset_clip();
-                a11y::announce(i18n::t("player.voice.announceClipReset"));
-                cx.notify();
-            })),
-        );
-        let meter = self.track_probe(
-            "take-meter".into(),
-            div()
-                .id("take-meter")
-                .role(Role::Meter)
-                .aria_label(i18n::t("player.voice.meter"))
-                .aria_value(value)
-                .flex()
-                .items_center()
-                .gap(px(1.))
-                .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
+        let led = self.track_probe("take-clip-led".into(), self.voice_lane_focus("take-clip-led", hint(a11y::button(
+            div().id("take-clip-led").relative().flex_none().w(px(8.)).h(px(6.))
+                .cursor(CursorStyle::PointingHand)
+                .child(div().absolute().top(px(-5.)).bottom(px(-5.)).w_full()
+                    .rounded(px(2.))
+                    .when(clipped, |d| d.bg(rgb(0xff4a2e)).shadow(glint(rgb(0xff4a2e), 6.)))),
+            clip_text.clone(),
+        ), clip_text), true).on_click(cx.listener(|this, _, _, cx| {
+            let strip = &mut this.voice_takes.strip;
+            strip.meter.reset_clip();
+            strip.meter_display = strip.meter;
+            a11y::announce(i18n::t("player.voice.announceClipReset"));
+            cx.notify();
+        })));
+        let meter = self.track_probe("take-meter".into(), hint(
+            div().id("take-meter").role(Role::Meter).aria_label(i18n::t("player.voice.meter"))
+                .aria_value(value).flex_1().min_h_0().w_full().flex().flex_col().gap(px(1.))
                 .children(segments),
-        );
-        div().flex().items_center().gap(px(5.)).child(led).child(meter)
+            tip,
+        ));
+        div().absolute().top(px(8.)).bottom(px(8.)).right(px(15.)).w(px(11.))
+            .flex().flex_col().items_center().gap(px(3.)).opacity(if live { 1. } else { 0.45 })
+            .child(led).child(meter)
     }
 
-    /// The Level fader: the take lane's playback level, shown while the monitor is off.
-    pub(super) fn voice_take_level(&self, cx: &mut Context<Self>) -> Div {
-        let level = self.voice_takes.want_mix.level;
+    /// The strip uses the same level socket for the take or the live monitor.
+    pub(super) fn voice_strip_level(&self, view: &crate::voice_monitor_ui::View, cx: &mut Context<Self>) -> Stateful<Div> {
+        let takes = &self.voice_takes;
+        let (id, value, label, value_label, focus) = if view.on {
+            ("take-monitor-gain", monitor_db_to_fader(view.gain_db), view.gain_label.clone(),
+                monitor_gain_text(view.gain_db), takes.monitor_focus.clone())
+        } else {
+            ("take-level", takes.want_mix.level as f32, i18n::t("player.voice.takeLevel"),
+                format!("{}%", takes.want_mix.level), takes.strip.level_focus.clone())
+        };
+        let monitor = view.on;
         let weak = cx.entity().downgrade();
-        let slider = singz_uikit::settings_range_slider_with_focus(
-            "take-level",
-            level as f32,
-            0.,
-            100.,
-            1.,
-            self.voice_takes.strip.level_focus.clone(),
-            true,
-            move |value, _, cx| {
-                let _ = weak.update(cx, |player, cx| player.set_take_level(value.round() as u32, cx));
-            },
-        )
-        .aria_label(i18n::t("player.voice.takeLevel"))
-        .aria_value(format!("{level}%"))
-        .w(px(110.));
-        div()
-            .flex()
-            .items_center()
-            .gap(px(5.))
-            .child(self.track_probe("take-level".into(), div().id("take-level-host").w(px(110.)).child(slider)))
-            .child(
-                div().flex_none().min_w(px(34.)).ml(px(8.)).font_family("SingZ Mono 400").text_size(px(11.)).text_color(rgb(DIM)).child(format!("{level}%")),
-            )
+        let slider = singz_uikit::stem_volume_with_focus(id, value / 100., 0x5be3b0, focus, move |v, _, cx| {
+            let _ = weak.update(cx, |player, cx| {
+                let position = (v * 100.).round();
+                if monitor {
+                    player.settings.update(cx, |s, cx| s.voice_set_gain(monitor_fader_to_db(position), cx));
+                } else {
+                    player.set_take_level(position as u32, cx);
+                }
+            });
+        }).aria_label(label.clone()).aria_value(value_label.clone()).min_w(px(28.));
+        self.track_probe(id.into(), hint(slider, format!("{label} · {value_label}")))
+    }
+
+    pub(in crate) fn voice_level_focused(&self, w: &Window) -> bool {
+        self.voice_takes.monitor_focus.is_focused(w) || self.voice_takes.strip.level_focus.is_focused(w)
     }
 
     /// The Level fader moved: remembered for the session and sent to the take lane as its gain.
@@ -734,12 +742,12 @@ impl Player {
             .effects_due
             .as_ref()
             .map(|(_, effects)| effects.clone())
-            .or_else(|| self.voice_takes.selected().map(|take| take.effects.clone()))
-            .unwrap_or_default()
+            .or_else(|| self.voice_takes.audible().map(|take| take.effects.clone()))
+            .unwrap_or_else(|| self.voice_takes.strip.empty_effects.clone())
     }
 
     fn change_effects(&mut self, edit: model::EffectEdit, cx: &mut Context<Self>) {
-        if self.voice_takes.capture_busy() || self.voice_takes.selected().is_none() {
+        if self.voice_takes.capture_busy() {
             return;
         }
         let mut effects = self.shown_effects();
@@ -747,7 +755,11 @@ impl Player {
             effects = default_effects();
         }
         if model::edit_effects(&mut effects, edit) {
-            self.voice_takes.strip.effects_due = Some((Instant::now(), effects));
+            if self.voice_takes.audible().is_some() {
+                self.voice_takes.strip.effects_due = Some((Instant::now(), effects));
+            } else {
+                self.voice_takes.strip.empty_effects = effects;
+            }
             cx.notify();
         }
     }
@@ -765,6 +777,13 @@ impl Player {
     pub(crate) fn voice_focus(&self, w: &Window, cx: &App) -> (bool, bool) {
         let strip = &self.voice_takes.strip;
         (strip.settings_focus.contains_focused(w, cx), strip.gear_focus.is_focused(w))
+    }
+
+    #[cfg(feature = "ui-tests")]
+    pub(crate) fn voice_dialog_focus_order(&self) -> [FocusHandle; 7] {
+        let strip = &self.voice_takes.strip;
+        [&strip.dialog_monitor_focus, &strip.dialog_level_focus, &strip.follow_focus,
+            &strip.offset_focus, &strip.formants_focus, &strip.done_focus, &strip.dialog_speaker_focus].map(Clone::clone)
     }
 
     pub(crate) fn voice_settings_focus_inside(&self, window: &Window, cx: &App) -> bool {
@@ -791,7 +810,7 @@ impl Player {
         let strip = &mut self.voice_takes.strip;
         if strip.settings_focus_wanted && topmost_is_dialog && strip.settings_open {
             strip.settings_focus_wanted = false;
-            strip.settings_focus.focus(w, cx);
+            strip.dialog_monitor_focus.focus(w, cx);
         }
     }
 
@@ -818,22 +837,15 @@ impl Player {
 
     pub(super) fn voice_settings_gear(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let label = i18n::t("player.voice.settings");
-        let tip = label.clone();
-        self.track_probe(
-            "take-settings".into(),
-            a11y::button(
-                pill("take-settings", "\u{2699}", self.voice_takes.strip.settings_open)
-                    .min_h(px(24.))
-                    .h_auto()
-                    .px(px(7.))
-                    .py(px(2.))
-                    .text_size(px(12.))
-                    .track_focus(&self.voice_takes.strip.gear_focus),
-                label,
-            )
-            .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
-            .on_click(cx.listener(|this, _, w, cx| this.open_voice_settings(w, cx))),
-        )
+        let weak = cx.entity().downgrade();
+        self.track_probe("take-settings".into(), singz_uikit::settings_control_with_focus(
+            hint(a11y::button(icon_button("take-settings", rgb(DIM))
+                .hover(|s| s.bg(rgba(0xfff0d614)).text_color(rgb(TEXT)))
+                .child(icon("voice-settings", rgb(DIM).into())), label.clone())
+                .aria_expanded(self.voice_takes.strip.settings_open), label),
+            self.voice_takes.strip.gear_focus.clone(), true,
+            move |w, cx| { let _ = weak.update(cx, |this, cx| this.open_voice_settings(w, cx)); },
+        ))
     }
 
     pub(crate) fn voice_track_dialog(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -842,40 +854,35 @@ impl Player {
         let locked = takes.capture_busy();
         let effects = self.shown_effects();
         let effect = effects.iter().find(|effect| effect.id == "pitch-follow").cloned();
-        let take = takes.selected();
-        let shift = take.zip(effect.as_ref()).filter(|(_, effect)| effect.enabled).map(|(take, effect)| {
-            f64::from(self.transpose) - take.transpose_semitones + effect.params.manual_offset_semitones
+        let take = takes.audible();
+        let shift = effect.as_ref().filter(|effect| effect.enabled).map(|effect| {
+            take.map_or(0., |take| f64::from(self.transpose) - take.transpose_semitones + effect.params.manual_offset_semitones)
         });
         let title = i18n::t("player.voice.settingsTitle");
         let weak = cx.entity().downgrade();
         let monitor_weak = weak.clone();
-        let field = |id: &'static str, label: String, value: String, slider: Stateful<Div>| {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                .child(
-                    div()
-                        .flex()
-                        .justify_between()
-                        .text_size(px(12.))
-                        .text_color(rgb(TEXT))
-                        .child(label.clone())
-                        .child(div().font_family("SingZ Mono 400").text_color(rgb(DIM)).child(value.clone())),
-                )
-                .child(self.track_probe(id.into(), div().id(id).w_full().child(slider.aria_label(label).aria_value(value))))
+        let field = |id: &'static str, label: String, value: String, slider: Stateful<Div>, focus: FocusHandle, unity: bool| {
+            div().flex().flex_col().mb(px(4.))
+                .child(div().h(px(22.)).flex().items_center().justify_between().gap(px(12.))
+                    .text_size(px(12.)).text_color(rgb(DIM)).child(label.clone())
+                    .child(div().font_family("SingZ Mono 600").text_color(rgb(ACCENT)).child(value.clone())))
+                .child(self.track_probe(id.into(), div().id(id).w_full().child(hint_for_focus(slider, label, Some(focus)))))
+                .when(unity, |d| d.child(div().h(px(14.)).relative()
+                    .child(div().absolute().left(relative(0.5)).top(px(-3.)).w(px(1.)).h(px(4.)).bg(rgb(DIM).alpha(0.7)))
+                    .child(div().absolute().left(relative(0.5)).ml(px(-15.)).w(px(30.)).text_center().text_color(rgb(DIM))
+                        .text_size(px(10.)).line_height(px(14.)).child("0 dB"))))
         };
         let monitor_slider = singz_uikit::settings_range_slider_with_focus(
             "voice-settings-monitor-slider",
-            view.gain_db as f32,
-            crate::voice_monitor_ui::GAIN_MIN_DB as f32,
-            crate::voice_monitor_ui::GAIN_MAX_DB as f32,
+            monitor_db_to_fader(view.gain_db),
+            0.,
+            100.,
             1.,
             takes.strip.dialog_monitor_focus.clone(),
             true,
             move |value, _, cx| {
                 let _ = monitor_weak.update(cx, |player, cx| {
-                    player.settings.update(cx, |s, cx| s.voice_set_gain(f64::from(value.round()), cx));
+                    player.settings.update(cx, |s, cx| s.voice_set_gain(monitor_fader_to_db(value), cx));
                 });
             },
         );
@@ -900,7 +907,7 @@ impl Player {
             12.,
             1.,
             takes.strip.offset_focus.clone(),
-            take.is_some() && !locked && effect.as_ref().is_some_and(|effect| effect.enabled),
+            !locked && effect.as_ref().is_some_and(|effect| effect.enabled),
             move |value, _, cx| {
                 let _ = weak.update(cx, |player, cx| {
                     player.change_effects(model::EffectEdit::Offset(f64::from(value)), cx)
@@ -912,27 +919,33 @@ impl Player {
             let weak = cx.entity().downgrade();
             self.track_probe(
                 id.into(),
-                singz_uikit::settings_control_with_focus(a11y::button(
+                singz_uikit::settings_control_with_focus(hint(a11y::button(
                     div()
-                        .id(id)
+                        .id((id, usize::from(on)))
+                        .accessibility_id(id)
                         .flex()
                         .items_center()
                         .gap(px(8.))
                         .text_size(px(12.))
                         .text_color(rgb(TEXT))
                         .when(!enabled, |d| d.opacity(0.45))
-                        .child(singz_uikit::checkbox((id, 1usize), on))
+                        .child(if on {
+                            singz_uikit::checkbox((id, 1usize), true).into_any_element()
+                        } else {
+                            div().size(px(16.)).flex_none().rounded(px(2.)).bg(rgb(0xffffff))
+                                .border_1().border_color(rgb(0x989898)).into_any_element()
+                        })
                         .child(label.clone()),
                     format!("{label}. {help}"),
                 )
-                .aria_toggled(if on { Toggled::True } else { Toggled::False })
-                .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx)),
+                .aria_toggled(if on { Toggled::True } else { Toggled::False }), tip),
                 focus, enabled, move |_, cx| {
                     let _ = weak.update(cx, |player, cx| player.change_effects(edit, cx));
                 }),
             )
         };
-        let enabled = take.is_some() && !locked;
+        let enabled = !locked;
+        let speaker_enabled = view.enabled && !view.pending;
         let follow_label = match shift {
             Some(shift) => i18n::tv("player.voice.pitchFollowChip", &[("shift", model::signed(shift))]),
             None => i18n::t("player.voice.pitchFollowOff"),
@@ -957,21 +970,63 @@ impl Player {
             takes.strip.formants_focus.clone(),
             model::EffectEdit::PreserveFormants,
         );
-        let warnings = view.warnings.clone();
+        let mut warnings = view.warnings.clone();
+        if let Some(reason) = view.reason_text.as_ref().filter(|reason| !view.route.contains(reason.as_str())) {
+            warnings.push(reason.clone());
+        }
+        if let Some(badge) = view.badge.as_ref().filter(|badge| badge.2) {
+            warnings.push(badge.1.clone());
+        }
+        if let Some(note) = &view.hint {
+            warnings.push(note.clone());
+        }
+        let mut seen = std::collections::HashSet::new();
+        warnings.retain(|warning| seen.insert(warning.clone()));
+        let speaker = {
+            let weak = cx.entity().downgrade();
+            let color: Hsla = rgb(if view.on { BG } else { DIM }).into();
+            let tip = view.reason_text.clone().unwrap_or_else(|| view.label.clone());
+            self.track_probe("voice-settings-speaker".into(), singz_uikit::settings_control_with_focus(
+                hint(a11y::button(icon_button(("voice-settings-speaker", usize::from(view.on)), color)
+                    .accessibility_id("voice-settings-speaker")
+                    .when(view.on, |d| d.bg(rgb(0x5be3b0)))
+                    .when(!speaker_enabled, |d| d.opacity(0.35))
+                    .child(icon("voice-speaker", color)), view.label.clone())
+                    .aria_toggled(if view.on { Toggled::True } else { Toggled::False }), tip),
+                takes.strip.dialog_speaker_focus.clone(), speaker_enabled,
+                move |_, cx| { let _ = weak.update(cx, |this, cx| this.settings.update(cx, |s, cx| s.voice_toggle(cx))); },
+            ))
+        };
+        let offset_label = i18n::t("player.voice.manualOffset");
+        let offset_value = format!("{} st", model::signed(offset));
+        let monitor_slider = voice_settings_rail(monitor_slider.aria_label(view.gain_label.clone())
+            .aria_value(monitor_gain_text(view.gain_db)), monitor_db_to_fader(view.gain_db) / 100., takes.strip.dialog_monitor_focus.clone());
+        let level_slider = voice_settings_rail(level_slider.aria_label(i18n::t("player.voice.takeLevel"))
+            .aria_value(format!("{}%", takes.want_mix.level)), takes.want_mix.level as f32 / 100., takes.strip.dialog_level_focus.clone());
+        let offset_slider = voice_settings_rail(offset_slider.aria_label(offset_label.clone())
+            .aria_value(offset_value.clone()), (offset as f32 + 12.) / 24., takes.strip.offset_focus.clone());
+        let offset = self.track_probe("voice-settings-offset".into(), hint(div().id("voice-settings-offset")
+            .h(px(16.)).flex().items_center().gap(px(6.)).text_size(px(12.))
+            .child(div().min_w_0().truncate().child(offset_label.clone()))
+            .child(offset_slider.w(px(129.)).flex_none()
+                .when(!enabled || !follow_on, |d| d.opacity(0.4)))
+            .child(div().font_family("SingZ Mono 400").min_w(px(42.)).text_right().child(offset_value)),
+            i18n::t("player.voice.manualOffsetHelp")));
         let card = singz_uikit::modal_card()
             .id("voice-settings-card")
             .w(px(440.))
-            .max_w_full()
-            .gap(px(14.))
-            .p(px(22.))
+            .max_w(relative(0.92))
+            .max_h(relative(0.96))
+            .overflow_y_scroll()
+            .p(px(28.))
             .key_context("SingZVoiceSettings")
             .track_focus(&takes.strip.settings_focus)
             .on_action(cx.listener(move |this, _: &NextFocus, w, cx| {
-                this.voice_takes.strip.move_settings_focus(false, enabled, follow_on, w, cx);
+                this.voice_takes.strip.move_settings_focus(false, enabled, follow_on, speaker_enabled, w, cx);
                 cx.stop_propagation();
             }))
             .on_action(cx.listener(move |this, _: &PreviousFocus, w, cx| {
-                this.voice_takes.strip.move_settings_focus(true, enabled, follow_on, w, cx);
+                this.voice_takes.strip.move_settings_focus(true, enabled, follow_on, speaker_enabled, w, cx);
                 cx.stop_propagation();
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
@@ -982,55 +1037,57 @@ impl Player {
                 cx.stop_propagation();
             }))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(a11y::heading("voice-settings-title", title.clone(), 2).text_size(px(16.)).child(title.clone()))
+            .child(div().flex().items_center().justify_between().gap(px(8.)).mb(px(12.))
+                .child(a11y::heading("voice-settings-title", title.clone(), 2)
+                    .font_family("SingZ Display 800").text_size(px(21.)).line_height(px(25.)).child(title.clone()))
+                .child(speaker))
             .child(field(
                 "voice-settings-monitor",
                 i18n::t("player.voice.monitorLevel"),
-                view.gain_text.clone(),
+                monitor_gain_text(view.gain_db),
                 monitor_slider,
+                takes.strip.dialog_monitor_focus.clone(),
+                true,
             ))
             .children(view.high_gain.clone().map(|warning| {
-                a11y::text_region("voice-settings-high-gain", warning.clone()).text_size(px(11.)).text_color(rgb(TAKE_COLORS[4])).child(warning)
+                a11y::text_region("voice-settings-high-gain", warning.clone()).text_size(px(11.)).text_color(rgb(0xd9822b)).mb(px(4.)).child(warning)
             }))
             .child(field(
                 "voice-settings-level",
                 i18n::t("player.voice.takeLevel"),
                 format!("{}%", takes.want_mix.level),
                 level_slider,
+                takes.strip.dialog_level_focus.clone(),
+                false,
             ))
             .child(
                 a11y::text_region("voice-settings-route", view.route.clone())
-                    .text_size(px(11.))
-                    .text_color(rgb(DIM))
-                    .child(view.route.clone()),
+                    .font_family("SingZ Mono 400").text_size(px(13.5)).line_height(px(22.275))
+                    .mt(px(4.)).mb(px(14.)).text_color(rgb(DIM)).child(view.route.clone()),
             )
             .children(warnings.into_iter().map(|warning| {
-                div().text_size(px(11.)).text_color(rgb(TAKE_COLORS[4])).child(warning)
+                div().text_size(px(11.)).text_color(rgb(0xd9822b)).mb(px(4.)).child(warning)
             }))
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(8.))
-                    .child(a11y::heading("voice-settings-effects", i18n::t("player.voice.effects"), 3).text_size(px(13.)).child(i18n::t("player.voice.effects")))
-                    .child(div().text_size(px(11.)).text_color(rgb(DIM)).child(i18n::t("player.voice.pitchFollowBypassNote")))
-                    .child(follow)
-                    .child(field(
-                        "voice-settings-offset",
-                        i18n::t("player.voice.manualOffset"),
-                        format!("{} st", model::signed(offset)),
-                        offset_slider,
-                    ))
-                    .child(div().text_size(px(11.)).text_color(rgb(DIM)).child(i18n::t("player.voice.manualOffsetHelp")))
-                    .child(formants),
+                    .child(a11y::heading("voice-settings-effects", i18n::t("player.voice.effects"), 3)
+                        .font_family("SingZ Display 700").text_size(px(16.38)).line_height(px(19.5)).child(i18n::t("player.voice.effects")))
+                    .child(div().mt(px(10.)).mb(px(14.)).text_size(px(13.5)).line_height(px(22.275)).text_color(rgb(DIM))
+                        .child(i18n::t("player.voice.pitchFollowBypassNote")))
+                    .child(div().flex().flex_col().gap(px(8.)).mt(px(8.)).p_0()
+                        .px(px(10.)).py(px(8.)).border_1().border_color(rgba(0xfff0d633)).rounded(px(8.))
+                        .child(follow.h(px(16.))).child(offset).child(formants.h(px(16.)))),
             )
-            .child(div().flex().justify_end().child({
+            .child(div().flex().mt(px(20.)).child({
                 let done = i18n::t("player.voice.settingsDone");
                 let weak = cx.entity().downgrade();
                 self.track_probe(
                     "voice-settings-done".into(),
                     singz_uikit::settings_control_with_focus(
-                        a11y::button(pill("voice-settings-done", done.clone(), false), done),
+                        hint(a11y::button(pill("voice-settings-done", done.clone(), false)
+                            .h(px(35.5)).px(px(16.)).font_family("SingZ Display 600").text_size(px(13.)).text_color(rgb(TEXT)), done.clone()), done),
                         takes.strip.done_focus.clone(),
                         true,
                         move |w, cx| {
@@ -1040,6 +1097,7 @@ impl Player {
                 )
             }));
         singz_uikit::modal_scrim()
+            .bg(rgba(0x0806039e))
             .id("voice-settings-scrim")
             .a11y_dialog(title)
             .on_mouse_down(
@@ -1049,7 +1107,16 @@ impl Player {
                     cx.stop_propagation();
                 }),
             )
-            .child(card)
+            .child(card.with_animation(
+                "voice-settings-rise",
+                Animation::new(Duration::from_millis(250)).with_easing(|t| 1. - (1. - t).powi(3)),
+                |d, t| d.mt(px(32. * (1. - t))).opacity(t),
+            ))
+            .with_animation(
+                "voice-settings-fade",
+                Animation::new(Duration::from_millis(180)).with_easing(|t| 1. - (1. - t).powi(2)),
+                |d, t| d.bg(rgb(0x080603).alpha(0.62 * t)),
+            )
     }
 }
 
@@ -1091,5 +1158,69 @@ mod tests {
         assert_eq!(list_space(px(200.), px(180.)), (true, px(200.)));
         assert_eq!(list_space(px(150.), px(600.)), (false, px(280.)));
         assert_eq!(list_space(px(150.), px(240.)), (false, px(240.)));
+    }
+}
+
+// These fields use the source's full-width rail and its 14 px thumb. The
+// shared range remains the interaction surface and supplies the AX slider.
+fn voice_settings_rail(slider: Stateful<Div>, fraction: f32, focus: FocusHandle) -> Stateful<Div> {
+    div().id("voice-settings-rail").relative().h(px(18.)).w_full()
+        .child(slider.absolute().inset_0().size_full().opacity(0.))
+        .child(canvas(|b, _, _| b, move |_, b, w, _| {
+            let y = b.center().y;
+            let track = Bounds::new(point(b.left(), y - px(2.)), size(b.size.width, px(4.)));
+            let center = b.left() + px(7.) + (b.size.width - px(14.)).max(px(0.)) * fraction;
+            let thumb = Bounds::new(point(center - px(7.), y - px(7.)), size(px(14.), px(14.)));
+            w.paint_quad(quad(track, px(2.), rgb(0x5f411a), px(0.), rgba(0), BorderStyle::Solid));
+            if focus.is_focused(w) && w.last_input_was_keyboard() {
+                w.paint_quad(quad(track.dilate(px(5.)), px(6.), rgba(0), px(2.), rgb(ACCENT), BorderStyle::Solid));
+            }
+            w.paint_drop_shadows(thumb, px(7.).into(), &[BoxShadow::new(px(0.), px(0.), rgb(ACCENT).alpha(0.6).into()).blur_radius(px(6.))]);
+            w.paint_quad(quad(thumb, px(7.), rgb(ACCENT), px(2.), rgb(BG), BorderStyle::Solid));
+        }).absolute().inset_0())
+}
+
+const MONITOR_FADER_KNOTS: [(f32, f64); 4] = [(0., -60.), (20., -24.), (80., 24.), (100., 36.)];
+
+fn monitor_fader_to_db(position: f32) -> f64 {
+    let position = position.clamp(0., 100.);
+    for pair in MONITOR_FADER_KNOTS.windows(2) {
+        let [(x0, db0), (x1, db1)] = [pair[0], pair[1]];
+        if position <= x1 {
+            let db = db0 + f64::from((position - x0) / (x1 - x0)) * (db1 - db0);
+            return (db * 2. + 0.5).floor() / 2.;
+        }
+    }
+    MONITOR_FADER_KNOTS[3].1
+}
+
+fn monitor_db_to_fader(db: f64) -> f32 {
+    let db = db.clamp(-60., 36.);
+    for pair in MONITOR_FADER_KNOTS.windows(2) {
+        let [(x0, db0), (x1, db1)] = [pair[0], pair[1]];
+        if db <= db1 {
+            return (x0 + ((db - db0) / (db1 - db0)) as f32 * (x1 - x0)).round();
+        }
+    }
+    100.
+}
+
+fn monitor_gain_text(db: f64) -> String {
+    format!("{db} dB")
+}
+
+#[cfg(test)]
+mod taper_tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn monitor_taper_matches_the_unity_mark_and_half_db_steps() {
+        assert_eq!(monitor_db_to_fader(-6.), 43.);
+        assert_eq!(monitor_db_to_fader(0.), 50.);
+        assert_eq!(monitor_fader_to_db(50.), 0.);
+        for position in 0..=100 {
+            let position = position as f32;
+            assert_eq!(monitor_db_to_fader(monitor_fader_to_db(position)), position);
+        }
     }
 }

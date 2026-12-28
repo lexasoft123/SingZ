@@ -24,6 +24,11 @@ async fn wait(
     }
 }
 
+fn control_bounds(player: &Player, app: &App, id: &str) -> Option<Bounds<Pixels>> {
+    player.track_bounds.borrow().get(id).copied()
+        .or_else(|| player.transport.read(app).bounds(id))
+}
+
 fn press(
     handle: AnyWindowHandle,
     view: &Entity<Player>,
@@ -31,7 +36,10 @@ fn press(
     id: &str,
 ) -> Result<()> {
     handle.update(cx, |_, window, app| {
-        ui_custom_tracks::press(view, window, app, id)
+        ui_training_run::draw(window, app);
+        let b = control_bounds(view.read(app), app, id).with_context(|| format!("No control {id}"))?;
+        ui_training_run::click(window, app, b.center());
+        Ok(())
     })?
 }
 
@@ -68,10 +76,10 @@ fn receipt(
                 .is_some_and(|chip| chip.size.width > px(40.)),
             "The rendered Pitch follow chip is missing"
         );
-        ensure!(
-            bounds.contains_key("take-shifted") == (state["shifted"] == true),
-            "The rendered shifted tag disagrees with Pitch follow"
-        );
+        ensure!(!bounds.contains_key("take-shifted"), "Shift is described in the clip tooltip");
+        let help = player.voice_clip_help().context("Missing active clip tooltip")?;
+        ensure!(help.contains(&i18n::t("player.voice.voiceShifted")) == (state["shifted"] == true),
+            "The active clip tooltip disagrees with Pitch follow: {help}");
         drop(bounds);
         window
             .render_to_image()?
@@ -129,17 +137,15 @@ async fn exercise(
                     let state = view.read(app).voice_take_status();
                     ui_training_run::draw(window, app);
                     let player = view.read(app);
-                    let controls = player.track_bounds.borrow();
                     let mut widths = Vec::new();
                     for id in [
                         "take-arm",
-                        "take-record",
+                        "transport-record",
                         "take-mute",
                         "take-solo",
                         "take-pitch",
                     ] {
-                        let bounds = controls
-                            .get(id)
+                        let bounds = control_bounds(player, app, id)
                             .context("Localized take control is absent")?;
                         ensure!(
                             bounds.size.width > px(12.)
@@ -216,9 +222,9 @@ async fn exercise(
     wait(handle, view, cx, "empty take list", |s| s["busy"] == false).await?;
     press(handle, view, cx, "take-arm")?;
     wait(handle, view, cx, "armed input", |s| s["armed"] == true).await?;
-    press(handle, view, cx, "take-record")?;
+    press(handle, view, cx, "transport-record")?;
     wait(handle, view, cx, "recording fixture", |s| {
-        s["recording"] == true
+        s["recording"] == true && s["position"].as_f64().is_some_and(|position| position > 0.1)
     })
     .await?;
     let click = handle.update(cx, |_, _, app| {
@@ -234,15 +240,16 @@ async fn exercise(
         .background_executor()
         .spawn(async move { click.recv_timeout(Duration::from_secs(4)) })
         .await?;
-    ensure!(
-        matches!(reply, Ok(voice::Response::Native(value)) if value["ok"] == true),
-        "Fake click was not scheduled"
-    );
+    match reply {
+        Ok(voice::Response::Native(value)) => ensure!(value["ok"] == true, "Fake click was not scheduled: {value}"),
+        Ok(_) => anyhow::bail!("Fake click got an unexpected helper response"),
+        Err(error) => anyhow::bail!("Fake click was not scheduled: {error}"),
+    }
     wait(handle, view, cx, "song passed the fixture click", |s| {
         s["position"].as_f64().is_some_and(|p| p > 2.8)
     })
     .await?;
-    press(handle, view, cx, "take-record")?;
+    press(handle, view, cx, "transport-record")?;
     let first = wait(handle, view, cx, "first take", |s| {
         s["ready"] == true && s["count"] == 1
     })
@@ -261,12 +268,10 @@ async fn exercise(
     cx.background_executor()
         .spawn(async move { std::fs::copy(path, evidence) })
         .await?;
-    handle.update(cx, |_, _, app| {
-        view.update(app, |p, cx| {
-            p.native_transport(transport::TransportEvent::Play, cx)
-        })
-    })?;
-    wait(handle, view, cx, "paused", |s| s["playing"] == false).await?;
+    ensure!(first["playing"] == false && first["armed"] == true,
+        "An explicit arm should survive a transport Stop, and the song should pause: {first}");
+    press(handle, view, cx, "take-arm")?;
+    wait(handle, view, cx, "explicit disarm before recording with R", |s| s["armed"] == false && s["busy"] == false).await?;
     handle.update(cx, |_, _, app| {
         view.update(app, |p, cx| {
             p.native_transport(transport::TransportEvent::Transpose(2), cx)
@@ -296,33 +301,32 @@ async fn exercise(
         matches!(reply, Ok(voice::Response::Native(value)) if value["ok"] == true),
         "Fake input did not restore its tone"
     );
-    press(handle, view, cx, "take-record")?;
+    ensure!(handle.update(cx, |_, window, app| view.read(app).voice_arm_focused(window))?,
+        "The second R journey must start with focus on the mounted Arm control");
+    key(handle, cx, "r")?;
     wait(handle, view, cx, "second recording", |s| {
         s["recording"] == true && s["suppressed"] == true
     })
     .await?;
-    press(handle, view, cx, "take-pitch")?;
-    let locked = handle.update(cx, |_, _, app| view.read(app).voice_take_status())?;
-    ensure!(
-        locked["pitch"] == "Pitch follow +2 st",
-        "Pitch follow changed during recording"
-    );
-    cx.background_executor()
-        .timer(Duration::from_millis(450))
-        .await;
     handle.update(cx, |_, window, app| -> Result<()> {
-        ui_custom_tracks::press(view, window, app, "take-record")?;
-        ui_custom_tracks::press(view, window, app, "take-pitch")?;
-        ensure!(
-            view.read(app).voice_take_status()["pitch"] == "Pitch follow +2 st",
-            "Pitch follow changed during finalization"
-        );
+        view.read(app).track_bounds.borrow_mut().remove("take-pitch");
+        ui_training_run::draw(window, app);
+        ensure!(view.read(app).focus_handle.is_focused(window),
+            "Recording left focus on a control that can lose keyboard dispatch");
+        ensure!(control_bounds(view.read(app), app, "take-recording").is_some(), "The live take must occupy a real clip");
+        ensure!(control_bounds(view.read(app), app, "take-pitch").is_none(), "Pitch follow must be hidden during capture");
+        ensure!(view.read(app).voice_take_status()["pitch"] == "Pitch follow +2 st", "Pitch follow changed during recording");
         Ok(())
     })??;
+    cx.background_executor().timer(Duration::from_millis(450)).await;
+    key(handle, cx, "r")?;
     let second = wait(handle, view, cx, "second take", |s| {
         s["ready"] == true && s["count"] == 2
     })
     .await?;
+    let after_stop = wait(handle, view, cx, "implicit capture lease released", |s| s["busy"] == false).await?;
+    ensure!(after_stop["playing"] == false && after_stop["armed"] == false,
+        "The second R should pause the song and release Record's implicit arm: {after_stop}");
     ensure!(
         first["take"] != second["take"] && first["laneRevision"] != second["laneRevision"],
         "Take lane did not swap"
@@ -352,7 +356,7 @@ async fn exercise(
     wait(handle, view, cx, "nudged take", |s| {
         s["offset"]
             .as_f64()
-            .is_some_and(|offset| (offset - 0.1).abs() < 0.0001)
+            .is_some_and(|offset| (offset - 1.).abs() < 0.0001)
             && s["ready"] == true
             && s["busy"] == false
     })
@@ -362,7 +366,8 @@ async fn exercise(
         s["offset"] == 0. && s["busy"] == false
     })
     .await?;
-    handle.update(cx, |_, window, app| -> Result<()> {
+    let drag = |handle: AnyWindowHandle, cx: &mut AsyncApp, cancel: bool| -> Result<()> {
+        handle.update(cx, |_, window, app| -> Result<()> {
         ui_training_run::draw(window, app);
         let bounds = view
             .read(app)
@@ -390,6 +395,8 @@ async fn exercise(
             }),
             app,
         );
+        ensure!(view.read(app).voice_take_status()["dragging"] == true, "Clip did not start a drag");
+        if cancel { window.dispatch_keystroke(Keystroke::parse("escape").unwrap(), app); }
         window.dispatch_event(
             PlatformInput::MouseUp(MouseUpEvent {
                 position: end,
@@ -400,18 +407,79 @@ async fn exercise(
             app,
         );
         Ok(())
-    })??;
+        })?
+    };
+    drag(handle, cx, true)?;
+    let cancelled = wait(handle, view, cx, "cancelled drag idle", |s| s["busy"] == false).await?;
+    ensure!(cancelled["offset"] == 0. && cancelled["editSelected"] == true && cancelled["dragging"] == false,
+        "Escape must cancel the preview before pointer release and keep edit selection: {cancelled}");
+    key(handle, cx, "enter")?;
+    ensure!(handle.update(cx, |_, _, app| view.read(app).voice_take_status()["editSelected"] == false)?,
+        "Enter did not deselect the focused take");
+    key(handle, cx, "space")?;
+    ensure!(handle.update(cx, |_, _, app| {
+        let state = view.read(app).voice_take_status();
+        state["editSelected"] == true && state["playing"] == false
+    })?, "Space should select the focused clip without playing the song");
+    drag(handle, cx, false)?;
     wait(handle, view, cx, "dragged take", |s| {
         s["offset"].as_f64().is_some_and(|offset| offset > 0.1)
             && s["ready"] == true
             && s["busy"] == false
     })
     .await?;
-    press(handle, view, cx, "take-delete")?;
-    wait(handle, view, cx, "deleted take", |s| {
-        s["ready"] == true && s["count"] == 1
+    // Two quick steps add up, also while the first one is still being saved.
+    press(handle, view, cx, "take-reset")?;
+    wait(handle, view, cx, "reset before chained steps", |s| s["offset"] == 0. && s["busy"] == false).await?;
+    press(handle, view, cx, "take-clip-1")?;
+    key(handle, cx, "right")?;
+    key(handle, cx, "right")?;
+    wait(handle, view, cx, "two chained steps", |s| {
+        s["offset"].as_f64().is_some_and(|offset| (offset - 0.2).abs() < 0.0001)
+            && s["ready"] == true && s["busy"] == false
     })
     .await?;
+    // A delete is final, so it needs the selected clip itself: neither another clip nor another control.
+    let focus_clip = |cx: &mut AsyncApp, id: &Value| -> Result<()> {
+        let id = id.as_str().context("Take without an id")?.to_owned();
+        handle.update(cx, |_, window, app| {
+            ensure!(view.update(app, |p, cx| p.focus_take_clip(&id, window, cx)), "No clip {id}");
+            Ok(())
+        })?
+    };
+    let untouched = |cx: &mut AsyncApp, from: &str| -> Result<()> {
+        let state = handle.update(cx, |_, _, app| view.read(app).voice_take_status())?;
+        ensure!(state["count"] == 2 && state["busy"] == false && state["take"] == first["take"]
+            && state["offset"].as_f64().is_some_and(|offset| (offset - 0.2).abs() < 0.0001),
+            "A key on {from} changed the selected take: {state}");
+        Ok(())
+    };
+    focus_clip(cx, &second["take"])?;
+    for name in ["delete", "backspace", "right"] { key(handle, cx, name)?; }
+    untouched(cx, "another clip")?;
+    press(handle, view, cx, "take-mute")?;
+    wait(handle, view, cx, "muted before keys", |s| s["muted"] == true && s["busy"] == false).await?;
+    for name in ["delete", "backspace"] { key(handle, cx, name)?; }
+    untouched(cx, "Mute")?;
+    press(handle, view, cx, "take-mute")?;
+    wait(handle, view, cx, "unmuted after keys", |s| s["muted"] == false && s["busy"] == false).await?;
+    press(handle, view, cx, "take-clip-1")?;
+    press(handle, view, cx, "take-delete")?;
+    let kept = wait(handle, view, cx, "deleted take", |s| {
+        s["ready"] == true && s["count"] == 1 && s["busy"] == false
+    })
+    .await?;
+    ensure!(kept["take"] == second["take"] && kept["editSelected"] == false,
+        "The take that moved up must be audible but not selected for editing: {kept}");
+    handle.update(cx, |_, window, app| -> Result<()> {
+        ui_training_run::draw(window, app);
+        ensure!(view.read(app).focus_handle.is_focused(window), "The deleted take kept the keyboard focus");
+        Ok(())
+    })??;
+    for name in ["delete", "backspace"] { key(handle, cx, name)?; }
+    let kept = handle.update(cx, |_, _, app| view.read(app).voice_take_status())?;
+    ensure!(kept["count"] == 1 && kept["busy"] == false,
+        "Pressing Delete again removed a take nobody selected: {kept}");
 
     for (transpose, present) in [(5, false), (6, true)] {
         handle.update(cx, |_, _, app| {

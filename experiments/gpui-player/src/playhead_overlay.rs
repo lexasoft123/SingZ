@@ -94,7 +94,6 @@ pub(crate) fn paint(
     window: &mut Window,
     bounds: Bounds<Pixels>,
     fraction: f64,
-    voice: Option<(Pixels, Bounds<Pixels>)>,
 ) {
     let dpr = window.scale_factor();
     let x = snap_device(f32::from(bounds.left()) + (fraction * f64::from(f32::from(bounds.size.width))) as f32, dpr);
@@ -120,14 +119,7 @@ pub(crate) fn paint(
             ));
         }
     };
-    if let Some((voice_top, clip)) = voice {
-        paint_line(window, bounds.top(), voice_top.min(bounds.bottom()));
-        if clip.size.height > px(0.) {
-            paint_line(window, clip.top().max(bounds.top()), clip.bottom().min(bounds.bottom()));
-        }
-    } else {
-        paint_line(window, bounds.top(), bounds.bottom());
-    }
+    paint_line(window, bounds.top(), bounds.bottom());
     let cap_bounds = Bounds::new(point(px(x + 0.5 - CAP_W / 2.), bounds.top()), size(px(CAP_W), px(CAP_H)));
     let _ = window.paint_image(cap_bounds, cap_bounds, Corners::default(), cap, 0, false);
 }

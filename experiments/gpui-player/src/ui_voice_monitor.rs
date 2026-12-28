@@ -248,6 +248,9 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
                 });
                 let before_escape = behind(handle, cx)?;
                 handle.update(cx, |_, w, cx| -> anyhow::Result<()> {
+                    let order = view.read(cx).voice_dialog_focus_order();
+                    anyhow::ensure!(order.len() == 7, "Empty take dialog must offer both gains, three effects, Done and Speaker");
+                    anyhow::ensure!(w.focused(cx).as_ref() == order.first(), "The monitor fader must receive initial focus");
                     let mut tab = |backwards| -> anyhow::Result<FocusHandle> {
                         let stroke = Keystroke::parse(if backwards { "shift-tab" } else { "tab" }).unwrap();
                         w.dispatch_keystroke(stroke.clone(), cx);
@@ -255,15 +258,12 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
                         anyhow::ensure!(view.read(cx).voice_focus(w, cx).0, "Tab left the voice settings dialog (backwards={backwards})");
                         w.focused(cx).ok_or_else(|| anyhow::anyhow!("Tab cleared focus in the voice settings dialog"))
                     };
-                    // This song has no take. Only monitor level, take level and Done are enabled.
-                    let monitor = tab(false)?;
-                    let level = tab(false)?;
-                    let done = tab(false)?;
-                    anyhow::ensure!(monitor != level && monitor != done && level != done, "Tab must visit three distinct controls");
-                    anyhow::ensure!(tab(false)? == monitor, "Tab did not wrap to the first dialog control");
-                    anyhow::ensure!(tab(true)? == done, "Shift+Tab did not wrap to the last dialog control");
-                    anyhow::ensure!(tab(true)? == level && tab(true)? == monitor && tab(true)? == done,
-                        "Shift+Tab did not walk the dialog in reverse");
+                    for expected in order.iter().skip(1).chain(order.first()) {
+                        anyhow::ensure!(&tab(false)? == expected, "Tab did not follow the voice settings control order");
+                    }
+                    for expected in order.iter().rev() {
+                        anyhow::ensure!(&tab(true)? == expected, "Shift+Tab did not reverse the voice settings control order");
+                    }
                     w.dispatch_action(Box::new(desktop_lifecycle::DesktopSettings), cx);
                     Ok(())
                 })??;
@@ -325,7 +325,9 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
                 cx.background_executor().timer(Duration::from_millis(1200)).await;
                 result["switched"] = observe(handle, cx, &view)?;
                 let _ = handle.update(cx, |_, w, _| w.render_to_image().map(|i| i.save(out.join("strip-switched.png"))));
-                // Stop, from the chip.
+                // The title chip takes over only when the lane is unmounted.
+                handle.update(cx, |_, _, cx| view.update(cx, |p, cx| p.enter_desktop_catalog(cx)))?;
+                result["catalog"] = observe(handle, cx, &view)?;
                 handle.update(cx, |_, w, cx| super::ui_training_run::header_control(&view, w, cx, "voice-monitor"))??;
                 until(handle, &view, cx, 15, "monitor off from the chip", |s| s["monitor"]["on"] == false && s["monitor"]["stopping"] == false).await?;
                 cx.background_executor().timer(Duration::from_millis(300)).await;

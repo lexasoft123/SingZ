@@ -497,31 +497,39 @@ impl Store {
             return Err(invalid("Take is recording or finalizing"));
         }
         let path = self.song_dir(song, false)?.join(format!("{take}.wav"));
-        let wav = wav_info(&path)?;
-        let step = (wav.rate as f64 * 0.01).round().max(1.) as u64;
-        let step = step.max(wav.frames.div_ceil(maximum as u64)).max(1);
-        let mut peaks = vec![0f32; wav.frames.div_ceil(step) as usize];
-        let mut file = File::open(path)?;
-        file.seek(SeekFrom::Start(44))?;
-        let mut buffer = [0u8; 64 * 1024];
-        let mut frame = 0;
-        while frame < wav.frames {
-            let bytes = ((wav.frames - frame) * 2).min(buffer.len() as u64) as usize;
-            file.read_exact(&mut buffer[..bytes])?;
-            for sample in buffer[..bytes].chunks_exact(2) {
-                let magnitude =
-                    i16::from_le_bytes([sample[0], sample[1]]).unsigned_abs() as f32 / 32768.;
-                let peak = &mut peaks[(frame / step) as usize];
-                *peak = peak.max(magnitude);
-                frame += 1;
-            }
-        }
-        Ok(Peaks {
-            step_sec: step as f64 / wav.rate as f64,
-            duration_sec: wav.frames as f64 / wav.rate as f64,
-            peaks,
-        })
+        wav_peaks(&path, maximum, 0)
     }
+}
+
+/// Read the same bounded envelope from a finished take or a pinned conform.
+/// A conform is aligned to the song, so its prefix before placement is silent.
+pub(crate) fn wav_peaks(path: &Path, maximum: usize, first_frame: u64) -> Result<Peaks> {
+    let wav = wav_info(path)?;
+    let first_frame = first_frame.min(wav.frames);
+    let frame_count = wav.frames - first_frame;
+    let step = (wav.rate as f64 * 0.01).round().max(1.) as u64;
+    let step = step.max(frame_count.div_ceil(maximum as u64)).max(1);
+    let mut peaks = vec![0f32; frame_count.div_ceil(step) as usize];
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::Start(44 + first_frame * 2))?;
+    let mut buffer = [0u8; 64 * 1024];
+    let mut frame = 0;
+    while frame < frame_count {
+        let bytes = ((frame_count - frame) * 2).min(buffer.len() as u64) as usize;
+        file.read_exact(&mut buffer[..bytes])?;
+        for sample in buffer[..bytes].chunks_exact(2) {
+            let magnitude =
+                i16::from_le_bytes([sample[0], sample[1]]).unsigned_abs() as f32 / 32768.;
+            let peak = &mut peaks[(frame / step) as usize];
+            *peak = peak.max(magnitude);
+            frame += 1;
+        }
+    }
+    Ok(Peaks {
+        step_sec: step as f64 / wav.rate as f64,
+        duration_sec: frame_count as f64 / wav.rate as f64,
+        peaks,
+    })
 }
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]

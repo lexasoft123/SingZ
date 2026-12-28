@@ -1394,7 +1394,7 @@ impl Player {
                 }
                 Tempo(value) => this.tempo = value,
                 Volume(value) => this.master_volume = value,
-                Metronome | BpmClosed => unreachable!(),
+                Metronome | BpmClosed | Record => unreachable!(),
                 CarryLine => {
                     this.notice =
                         Some(Notice::information("Line continuation is not connected in this prototype."))
@@ -4808,6 +4808,7 @@ impl Player {
     }
     fn native_transport(&mut self, event: transport::TransportEvent, cx: &mut Context<Self>) {
         use transport::TransportEvent::*;
+        if matches!(event, Record) { self.toggle_voice_record(cx); return; }
         if let Tempo(value)=event {self.request_tempo(value,cx);return;}
         if let Transpose(value)=event {self.request_transpose(value,cx);return;}
         if matches!(event, StemFiles) {
@@ -4834,7 +4835,7 @@ impl Player {
             return;
         }
         match event {
-            CancelSplit => unreachable!(),
+            Record | CancelSplit => unreachable!(),
             Split(mode) => self.split_source(mode, cx),
             Play => {
                 let playing=self.transport_flight.native_play.payload().map_or(self.playing,|target|*target);
@@ -5532,7 +5533,7 @@ impl Player {
         div()
             .flex()
             .flex_1()
-            .min_h(px(64.))
+            .min_h(px(if self.project.as_ref().is_some_and(|p| p.lanes.len() >= 6) { 48. } else { 64. }))
             .opacity(enter)
             .border_b_1()
             .border_color(rgba(0xfff0d614))
@@ -5802,6 +5803,7 @@ impl Render for Player {
             if !enabled&&self.track_reset_focus[index].is_focused(window){self.focus_player=true;}
         }
         if self.backend.is_some()&&!self.audio_available()&&self.track_header_focus[1].is_focused(window){self.focus_player=true;}
+        if self.take_focus_removed(window) {self.focus_player=true;}
         let save_enabled=!self.loading && !self.saving && !self.source_saving
             && self.source_publication.is_none() && self.audio_recovery.is_none();
         if !save_enabled && self.header.read(cx).save_control_focused(window) {
@@ -5940,7 +5942,9 @@ impl Render for Player {
         let output_mounted=(self.screen==Screen::Player
             ||(matches!(self.screen,Screen::Settings|Screen::Log|Screen::Models)&&self.previous_screen==Screen::Player))
             &&(!self.loading||self.source_pending.is_some()||self.audio_recovery.is_some());
+        let record = self.voice_record_control(modal_open, cx);
         self.transport.update(cx, |transport, cx| {
+            transport.set_record(record, cx);
             transport.set_output_mounted(output_mounted,self.master_volume,cx);
             transport.set_state(
                 self.display_position(),
@@ -5958,7 +5962,10 @@ impl Render for Player {
                 && self.previous_screen == Screen::Library;
         let voice_chip = {
             let view = self.settings.read(cx).voice_view();
-            view.on.then(|| (i18n::t("player.voice.monitorChip"), view.badge.map(|badge| badge.0)))
+            let player_mounted = self.screen == Screen::Player
+                || (matches!(self.screen, Screen::Settings | Screen::Log | Screen::Models) && self.previous_screen == Screen::Player);
+            (view.on && !(player_mounted && self.voice_lane_mounted()))
+                .then(|| (i18n::t("player.voice.monitorChip"), view.badge.map(|badge| badge.0)))
         };
         self.header.update(cx, |header, cx| {
             header.set_voice_monitor(voice_chip,cx);
@@ -6057,6 +6064,7 @@ impl Render for Player {
             }
             demand.set(frame_demand::Source::Capture, true);
         }
+        demand.set(frame_demand::Source::Voice, self.voice_animating(cx));
         demand.set(frame_demand::Source::Timeline, self.advance_timeline(now,self.screen==Screen::Player&&!modal_open));
         self.pitch_strip.update(cx, |strip, cx| {
             strip.set_position(self.display_position(), cx);
@@ -6089,13 +6097,6 @@ impl Render for Player {
         }, step);
         let scrub_bounds = self.region.bounds.clone();
         let scrub_hit = scrub_bounds.clone();
-        let voice_row = if self.backend.is_some() && !self.loading {
-            self.project.as_ref().map(|project| project.lanes.len())
-        } else {
-            None
-        };
-        let lane_scroll = self.stem_scroll_handle.clone();
-        let voice_clips = self.voice_takes.clip_bounds.clone();
         let head =
             if self.duration>0.&&self.view_end>self.view_start{(self.display_position()/self.duration-self.view_start)/(self.view_end-self.view_start)}else{-1.};
         let region_owner=cx.entity().downgrade();
@@ -6112,8 +6113,11 @@ impl Render for Player {
             .right(px(22.))
             .top(px(4.))
             .bottom(px(10.))
-            .min_h(px(414.))
-            .on_scroll(cx.listener(|this,event:&ScrollEvent,window,cx| {if let Some(bounds)=this.region.bounds.get(){this.timeline_scroll(event,bounds,window,cx);}}))
+            .on_scroll(cx.listener(|this,event:&ScrollEvent,window,cx| {
+                if !this.scroll_voice_rows(event,window,cx) {
+                    if let Some(bounds)=this.region.bounds.get(){this.timeline_scroll(event,bounds,window,cx);}
+                }
+            }))
             .on_pinch(cx.listener(|this,event:&PinchEvent,_,cx| {if let Some(bounds)=this.region.bounds.get(){this.timeline_pinch(event,bounds,cx);}}))
             .child(
                 canvas(
@@ -6122,10 +6126,19 @@ impl Render for Player {
                         bounds
                     },
                     move |_, _, window, _| {
+                        if !modal_open {
+                            let owner = region_owner.clone();
+                            window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
+                                if phase == DispatchPhase::Capture {
+                                    let _ = owner.update(cx, |this, cx| this.voice_outside_press(event.position, cx));
+                                }
+                            });
+                        }
                         let moving=region_owner.clone();
                         window.on_mouse_event(move |event:&MouseMoveEvent,phase,_,cx| {
                             if phase!=DispatchPhase::Capture {return;}
                             let _=moving.update(cx,|this,cx| {
+                                this.track_voice_drag(event,cx);
                                 if this.region.gesture.is_some() {
                                     if event.pressed_button==Some(MouseButton::Left) {
                                         this.move_region(f32::from(event.position.x),cx);
@@ -6136,7 +6149,7 @@ impl Render for Player {
                         let ending=region_owner.clone();
                         window.on_mouse_event(move |event:&MouseUpEvent,phase,_,cx| {
                             if phase!=DispatchPhase::Capture || event.button!=MouseButton::Left {return;}
-                            let _=ending.update(cx,|this,cx|this.end_region(cx));
+                            let _=ending.update(cx,|this,cx|{this.finish_take_drag(event.position.x,cx);this.end_region(cx);});
                         });
                     },
                 )
@@ -6150,13 +6163,7 @@ impl Render for Player {
                 overlay.child(canvas(
                     |b, _, _| b,
                     move |_, b, w, _| alloc_probe::scope(|| {
-                        let voice = voice_row.and_then(|index| {
-                            let row = lane_scroll.bounds_for_item(index)?;
-                            let viewport = lane_scroll.bounds();
-                            let top = (row.top() + lane_scroll.offset().y).max(viewport.top());
-                            Some((top, voice_clips.get().intersect(&viewport)))
-                        });
-                        playhead_overlay::paint(w, b, head, voice);
+                        playhead_overlay::paint(w, b, head);
                     }),
                 ).absolute().inset_0())
             });
@@ -6269,7 +6276,7 @@ impl Render for Player {
                                     }))
                                     .child(self.beat_handles.clone())
                                 ))
-                            .child(div().id("stem-lane-scroll").track_scroll(&self.stem_scroll_handle).flex().flex_col().flex_1().min_h_0().overflow_y_scroll().children(self.project.as_ref().map(|p|p.lanes.iter().map(|(slot,_)|*slot).collect::<Vec<_>>()).unwrap_or_else(||(0..6).collect()).into_iter().map(|i|self.lane(i,cx))).when(self.backend.is_some() && self.project.is_some() && !self.loading, |d| d.child(self.voice_take_strip(cx)))).when(self.audio_available(),|d|d.child(playhead)).child(zoom_controls))
+                            .child(div().id("stem-lane-scroll").track_scroll(&self.stem_scroll_handle).flex().flex_col().flex_1().min_h_0().overflow_y_scroll().children(self.project.as_ref().map(|p|p.lanes.iter().map(|(slot,_)|*slot).collect::<Vec<_>>()).unwrap_or_else(||(0..6).collect()).into_iter().map(|i|self.lane(i,cx))).when(self.voice_lane_mounted(), |d| d.child(self.voice_take_strip(modal_open,timeline_width,cx)))).when(self.audio_available(),|d|d.child(playhead)).when(self.voice_lane_mounted(),|d|d.child(self.voice_gutter_stripe())).child(zoom_controls))
                         .when(self.karaoke, |column| column.child(self.pitch_strip.clone())))
                     .when(self.karaoke,|row|row.child(div().w(px(360.)).flex_shrink_0().border_l_1().border_color(rgba(0xfff0d614)).bg(rgba(0x1b181466)).flex().flex_col()
                         .child(div().h(px(53.)).flex_shrink_0().when(true,|d|self.quick_start.read(cx).anchors.track_box(d,"lyrics",[0.,0.,0.,1.])).px(px(18.)).pt(px(14.)).pb(px(12.)).flex().items_center().justify_between().border_b_1().border_color(rgba(0xfff0d614))
@@ -6665,6 +6672,11 @@ struct Assets;
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
         Ok(Some(Cow::Borrowed(match path {
+            "voice-speaker" => include_bytes!("../assets/icons/voice-speaker.svg"),
+            "voice-settings" => include_bytes!("../assets/icons/voice-settings.svg"),
+            "voice-reset" => include_bytes!("../assets/icons/voice-reset.svg"),
+            "voice-spinner" => include_bytes!("../assets/icons/voice-spinner.svg"),
+            "voice-trash" => include_bytes!("../assets/icons/voice-trash.svg"),
             "transport-met" => include_bytes!("../assets/icons/transport-met.svg"),
             "transport-carry" => include_bytes!("../assets/icons/transport-carry.svg"),
             "transport-mic" => include_bytes!("../assets/icons/transport-mic.svg"),

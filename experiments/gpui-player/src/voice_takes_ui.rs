@@ -9,7 +9,12 @@ use crate::voice::{
 };
 use crate::voice_strip_model::{self as model, CaptureIntent, Failure, RecordBlock};
 use anyhow::Context as _;
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
+
+#[path = "voice_lane_ui.rs"]
+pub(crate) mod lane_ui;
+pub(super) use lane_ui::RecordControl;
+use lane_ui::{LiveWave, scale_voice_peak, take_song_span};
 
 #[path = "voice_strip_ui.rs"]
 mod strip_ui;
@@ -39,6 +44,8 @@ enum LaneState {
 struct Library {
     takes: Vec<Summary>,
     interrupted: Vec<String>,
+    visuals: HashMap<String, TakeVisual>,
+    next_take_number: usize,
 }
 
 enum Edit {
@@ -65,8 +72,8 @@ impl Drop for Job {
 }
 
 enum Work {
-    Listed(Library, Option<Conformer>),
-    Prepared(Conformed, Vec<f32>),
+    Listed(Library, Option<Conformer>, bool),
+    Prepared(Conformed, Option<Arc<Vec<f32>>>),
 }
 
 pub(super) struct Takes {
@@ -75,7 +82,11 @@ pub(super) struct Takes {
     library: Library,
     selected: Option<String>,
     focused: bool,
-    focus: FocusHandle,
+    clip_hint_suspended: bool,
+    clip_focus: HashMap<String, FocusHandle>,
+    lane_focus: HashMap<&'static str, FocusHandle>,
+    clip_scroll: ScrollHandle,
+    voice_targets: Rc<RefCell<Vec<Bounds<Pixels>>>>,
     /// The monitor level fader's focus.
     monitor_focus: FocusHandle,
     /// The mix the native lane has.
@@ -86,6 +97,8 @@ pub(super) struct Takes {
     /// Where the pointer is while a clip is dragged, for its live position.
     drag_now: Pixels,
     armed: Option<(String, u32)>,
+    armed_since: Option<Instant>,
+    implicit_arm: bool,
     requested_arm: Option<(String, u32)>,
     capture: Option<(CaptureAction, voice::Responses)>,
     waiting_for_play: Option<Instant>,
@@ -94,15 +107,24 @@ pub(super) struct Takes {
     job: Option<Job>,
     lane_reply: Option<(LaneReply, voice::Responses)>,
     lane: LaneState,
+    preparing_since: Option<Instant>,
+    move_conform_due: Option<Instant>,
     native_lane: Option<(u64, u64)>,
     #[cfg(feature = "ui-tests")]
     conformed_path: Option<std::path::PathBuf>,
     // Keep cancellation alive after conform, while a swap awaits admission.
     swap: Option<Cancellation>,
     conformer: Option<Conformer>,
-    peaks: Arc<Vec<f32>>,
+    conformed_wave: Option<(f64, f64, Arc<Vec<f32>>)>,
+    live: Option<LiveWave>,
     drag: Option<(String, Pixels, f64)>,
-    pub(super) clip_bounds: Rc<Cell<Bounds<Pixels>>>,
+    deferred_move: Option<(String, f64)>,
+    /// The song position a move being saved leads to.
+    saving_move: Option<(String, f64)>,
+    /// Clips that were removed. The next render returns their keyboard focus to the player.
+    removed_focus: Vec<FocusHandle>,
+    clip_bounds: Rc<Cell<Bounds<Pixels>>>,
+    lane_bounds: Rc<Cell<Bounds<Pixels>>>,
     error: Option<&'static str>,
 }
 
@@ -114,13 +136,23 @@ impl Takes {
             library: Library::default(),
             selected: None,
             focused: false,
-            focus: cx.focus_handle(),
+            clip_hint_suspended: false,
+            clip_focus: HashMap::new(),
+            lane_focus: [
+                "take-input", "take-arm", "take-monitor", "take-mute", "take-solo",
+                "take-pitch", "take-reset", "take-delete", "take-retry", "take-recover",
+                "take-error-retry", "take-allow-mic", "take-check-inputs", "take-clip-led",
+            ].into_iter().map(|id| (id, cx.focus_handle().tab_stop(true))).collect(),
+            clip_scroll: ScrollHandle::new(),
+            voice_targets: Rc::default(),
             monitor_focus: cx.focus_handle().tab_stop(true),
             mix: TakeMix::default(),
             want_mix: TakeMix::default(),
             strip: Strip::new(cx),
             drag_now: px(0.),
             armed: None,
+            armed_since: None,
+            implicit_arm: false,
             requested_arm: None,
             capture: None,
             waiting_for_play: None,
@@ -129,14 +161,21 @@ impl Takes {
             job: None,
             lane_reply: None,
             lane: LaneState::Idle,
+            preparing_since: None,
+            move_conform_due: None,
             native_lane: None,
             #[cfg(feature = "ui-tests")]
             conformed_path: None,
             swap: None,
             conformer: None,
-            peaks: Arc::default(),
+            conformed_wave: None,
+            live: None,
             drag: None,
+            deferred_move: None,
+            saving_move: None,
+            removed_focus: Vec::new(),
             clip_bounds: Default::default(),
+            lane_bounds: Default::default(),
             error: None,
         }
     }
@@ -150,19 +189,28 @@ impl Takes {
         let requested = self.requested_arm.take();
         // The helper releases the old capture before it tries to open the selected input.
         self.armed = if success { requested } else { None };
+        self.armed_since = self.armed.as_ref().map(|_| Instant::now());
     }
 
     fn editing(&self) -> bool {
-        self.job.is_some() || self.lane_reply.is_some() || self.recovery.is_some()
+        self.job.is_some() || self.lane_reply.is_some() || self.recovery.is_some() || self.move_conform_due.is_some()
     }
 
-    fn selected(&self) -> Option<&Summary> {
+    /// Where the take will be once the moves asked for so far are done.
+    fn requested_start(&self, take: &Summary) -> f64 {
+        [&self.deferred_move, &self.saving_move].into_iter().flatten()
+            .find(|(id, _)| *id == take.take_id)
+            .map_or(take.start_position_sec + take.user_offset_sec, |(_, target)| *target)
+    }
+
+    fn audible(&self) -> Option<&Summary> {
         let id = self.selected.as_deref()?;
         self.library.takes.iter().find(|take| take.take_id == id)
     }
 
     fn cancel_work(&mut self) {
         self.job = None;
+        self.move_conform_due = None;
         if let Some(token) = self.swap.take() {
             token.cancel();
         }
@@ -205,11 +253,50 @@ fn shifted(take: &Summary, transpose: i32) -> bool {
     shift(take, transpose).is_some_and(|shift| shift.abs() > 3.)
 }
 
-fn read_library(store: &Store, song: &str) -> anyhow::Result<Library> {
+#[derive(Clone)]
+struct TakeVisual {
+    number: usize,
+    span: f64,
+    peaks: Arc<Vec<f32>>,
+    silent: bool,
+    /// The recording could be read. A failed read is tried again with the next list.
+    read: bool,
+}
+
+fn read_library(
+    store: &Store,
+    song: &str,
+    mut previous: HashMap<String, TakeVisual>,
+    next_take_number: usize,
+    token: &Cancellation,
+) -> anyhow::Result<Library> {
     let interrupted = store.interrupted(song)?;
     let mut takes = store.list(song)?;
     takes.retain(|take| interrupted.binary_search(&take.take_id).is_err());
-    Ok(Library { takes, interrupted })
+    let mut visuals = HashMap::with_capacity(takes.len());
+    let mut next = next_take_number.max(1);
+    for take in takes.iter().rev() {
+        token.check()?;
+        let known = previous.remove(&take.take_id);
+        let known_number = known.as_ref().map(|visual| visual.number);
+        let visual = known.filter(|visual| visual.read).unwrap_or_else(|| {
+            let peaks = store.peaks(song, &take.take_id, 2000).map(|p| p.peaks);
+            let read = peaks.is_ok();
+            let mut peaks = peaks.unwrap_or_default();
+            let silent = model::take_is_silent(&peaks);
+            peaks.iter_mut().for_each(|peak| *peak = scale_voice_peak(*peak));
+            let span = store.read(song, &take.take_id).ok()
+                .and_then(|sidecar| take_song_span(sidecar.value(), take.duration_sec))
+                .unwrap_or(take.duration_sec * take.tempo);
+            let number = known_number.unwrap_or_else(|| {
+                next += 1;
+                next - 1
+            });
+            TakeVisual { number, span, peaks: Arc::new(peaks), silent, read }
+        });
+        visuals.insert(take.take_id.clone(), visual);
+    }
+    Ok(Library { takes, interrupted, visuals, next_take_number: next })
 }
 
 impl Player {
@@ -263,7 +350,7 @@ impl Player {
     #[cfg(feature = "ui-tests")]
     pub(super) fn voice_take_status(&self) -> serde_json::Value {
         let takes = &self.voice_takes;
-        let take = takes.selected();
+        let take = takes.audible();
         let status = self.transport_flight.timing_status.as_ref();
         let native_lane = status
             .and_then(|status| status.observed_lanes.as_array())
@@ -275,6 +362,7 @@ impl Player {
             "pitch": take.map(|t| pitch_label(t, self.transpose)), "shifted": take.is_some_and(|t| shifted(t, self.transpose)),
             "offset": take.map(|t| t.user_offset_sec), "playing": self.playing,
             "position": self.playhead.position(), "error": takes.error, "transpose": self.transpose,
+            "editSelected": takes.focused, "dragging": takes.drag.is_some(),
             "saved": !self.saving && self.saved_seq > 0 && self.saved_seq == self.edit_seq,
             "busy": takes.editing() || takes.capture_busy(), "armed": takes.armed.is_some(),
             "level": takes.want_mix.level, "strip": takes.strip.snapshot(),
@@ -305,38 +393,117 @@ impl Player {
             }
             return true;
         }
-        if !self.voice_takes.focused || !self.voice_takes.focus.is_focused(w) {
+        let takes = &mut self.voice_takes;
+        if key == "escape" {
+            takes.clip_hint_suspended = true;
+            if takes.drag.take().is_some() {
+                cx.notify();
+                return true;
+            }
+            if takes.focused {
+                takes.focused = false;
+                cx.notify();
+                return true;
+            }
             return false;
         }
-        let Some(take) = self.voice_takes.selected() else {
+        if takes.clip_hint_suspended {
+            takes.clip_hint_suspended = false;
+            cx.notify();
+        }
+        let focused_clip = takes.clip_focus.iter().find(|(_, focus)| focus.is_focused(w)).map(|(id, _)| id.clone());
+        let recording = takes.capture_busy();
+        if matches!(key, "enter" | "space") && let Some(id) = focused_clip.clone() {
+            if !recording && !event.is_held {
+                if takes.focused && takes.selected.as_ref() == Some(&id) {
+                    takes.focused = false;
+                    cx.notify();
+                } else {
+                    self.select_take(id, cx);
+                }
+            }
+            return true;
+        }
+        // Delete and the arrows belong to the selected clip itself. From any other control they must not
+        // reach a take: a delete removes the recording for good.
+        let Some(start) = takes.audible()
+            .filter(|take| takes.focused && focused_clip.as_ref() == Some(&take.take_id))
+            .map(|take| takes.requested_start(take))
+        else {
             return false;
         };
         match key {
-            "escape" => {
-                self.voice_takes.focused = false;
-                cx.notify();
+            "backspace" | "delete" => {
+                if !event.is_held {
+                    self.edit_take(Edit::Delete, cx);
+                }
             }
-            "backspace" | "delete" => self.edit_take(Edit::Delete, cx),
             "left" | "right" => {
-                let step = if modifiers.shift { 0.1 } else { 0.01 };
+                let step = if modifiers.shift { 1. } else { 0.1 };
                 let delta = if key == "left" { -step } else { step };
-                self.move_take(take.start_position_sec + take.user_offset_sec + delta, cx);
+                self.move_take(start + delta, cx);
             }
             _ => return false,
         }
         true
     }
 
-    fn finish_take_drag(&mut self, x: Pixels, cx: &mut Context<Self>) {
-        let Some((id, origin, start)) = self.voice_takes.drag.take() else {
-            return;
-        };
-        let width = f64::from(f32::from(self.voice_takes.clip_bounds.get().size.width));
-        let dx = f64::from(f32::from(x - origin));
-        if dx.abs() >= 3. && width > 0. && self.voice_takes.selected.as_ref() == Some(&id) {
-            let span = self.duration * f64::from(self.view_end - self.view_start);
-            self.move_take(start + dx * span / width, cx);
+    fn take_drag_preview(&self, take: &Summary) -> Option<f64> {
+        let takes = &self.voice_takes;
+        let (id, origin, start) = takes.drag.as_ref()?;
+        let viewport = takes.clip_bounds.get().size.width;
+        let width = f64::from(f32::from(if takes.clip_scroll.max_offset().y > px(0.) {
+            viewport - px(10.)
+        } else {
+            viewport
+        }));
+        let dx = f64::from(f32::from(takes.drag_now - *origin));
+        if id != &take.take_id || dx.abs() < 3. || width <= 0. {
+            return None;
         }
+        let span = self.duration * (self.view_end - self.view_start);
+        Some((start + dx * span / width).clamp(0., self.take_max_start(take)))
+    }
+
+    fn take_max_start(&self, take: &Summary) -> f64 {
+        let span = self.voice_takes.library.visuals.get(&take.take_id)
+            .map_or(take.duration_sec * take.tempo, |visual| visual.span);
+        (self.duration - span).max(0.)
+    }
+
+    pub(super) fn track_voice_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if self.voice_takes.drag.is_some() {
+            if event.pressed_button == Some(MouseButton::Left) {
+                if self.voice_takes.drag_now == event.position.x { return; }
+                self.voice_takes.drag_now = event.position.x;
+            } else {
+                self.voice_takes.drag = None;
+            }
+            cx.notify();
+        }
+    }
+
+    pub(super) fn finish_take_drag(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        if self.voice_takes.drag.is_none() { return; }
+        self.voice_takes.drag_now = x;
+        let target = self.voice_takes.audible().and_then(|take| self.take_drag_preview(take));
+        self.voice_takes.drag = None;
+        if let Some(target) = target { self.move_take(target, cx); }
+        cx.notify();
+    }
+
+    #[cfg(feature = "ui-tests")]
+    pub(super) fn focus_take_clip(&self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let focus = self.voice_takes.clip_focus.get(id);
+        focus.inspect(|focus| focus.focus(window, cx)).is_some()
+    }
+
+    /// True when the clip or clip action that had the keyboard focus was removed.
+    pub(super) fn take_focus_removed(&mut self, window: &Window) -> bool {
+        let takes = &mut self.voice_takes;
+        let clip = takes.removed_focus.drain(..).any(|focus| focus.is_focused(window));
+        clip || !takes.focused && ["take-delete", "take-reset"].iter()
+            .any(|id| takes.lane_focus[id].is_focused(window))
     }
 
     pub(super) fn can_guide_voice_record(&self, cx: &App) -> bool {
@@ -347,497 +514,6 @@ impl Player {
             && !self.voice_takes.capture_busy()
             && !self.voice_takes.editing()
             && self.settings.read(cx).input_availability() == Some(true)
-    }
-
-    pub(super) fn voice_take_strip(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let takes = &self.voice_takes;
-        let armed = takes.armed.is_some();
-        let recording = takes.recording_at.is_some();
-        let blocked = takes.capture_busy() || takes.editing();
-        let playable = matches!(takes.lane, LaneState::Ready(_));
-        let mix_disabled = takes.capture_busy() || takes.job.is_some() || takes.recovery.is_some() || !playable;
-        let block = self.record_block().filter(|block| *block != RecordBlock::NoSong);
-        let arm_label = i18n::t(if armed {
-            "player.voice.disarm"
-        } else {
-            "player.voice.arm"
-        });
-        let rec_label = i18n::t(if recording {
-            "player.voice.stop"
-        } else {
-            "player.voice.record"
-        });
-        let mute_label = i18n::t(if !playable {
-            "player.voice.noPlayableTake"
-        } else if takes.want_mix.muted {
-            "player.voice.unmute"
-        } else {
-            "player.voice.mute"
-        });
-        let solo_label = i18n::t(if playable { "player.voice.solo" } else { "player.voice.noPlayableTake" });
-        // Why Record is unavailable is its tooltip, as in Electron (blockText).
-        let rec_hint = match block.and_then(model::block_text) {
-            Some(key) if !recording => i18n::t(key),
-            _ => rec_label.clone(),
-        };
-        let voice = self.settings.read(cx).voice_view();
-        let mut header = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(5.))
-            .child({
-                let name = i18n::t("player.voice.name");
-                a11y::heading("voice-strip-name", name.clone(), 2)
-                    .mr(px(4.))
-                    .text_size(px(12.))
-                    .text_color(rgb(TEXT))
-                    .child(name)
-            })
-            .child(
-                self.take_button("take-arm", arm_label.clone(), arm_label, armed, blocked)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if !this.voice_takes.capture_busy() {
-                            if this.voice_takes.armed.is_some() {
-                                this.arm_take(false, cx);
-                            } else if !this.refresh_before_voice_capture(CaptureIntent::Arm) {
-                                this.arm_take(true, cx);
-                            }
-                            cx.notify();
-                        }
-                    })),
-            )
-            .child(
-                self.take_button(
-                    "take-record",
-                    rec_label,
-                    rec_hint,
-                    recording,
-                    takes.capture.is_some()
-                        || takes.waiting_for_play.is_some()
-                        || takes.editing()
-                        || !self.audio_available()
-                        || (block.is_some() && !recording),
-                )
-                .when(!recording, |button| {
-                    self.quick_start.read(cx).anchors.track(button, "record")
-                })
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_voice_record(cx))),
-            )
-            .child(
-                self.take_button(
-                    "take-mute",
-                    i18n::t("player.voice.muteShort"),
-                    mute_label,
-                    takes.want_mix.muted,
-                    mix_disabled,
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_take_mix(false, cx))),
-            )
-            .child(
-                self.take_button(
-                    "take-solo",
-                    i18n::t("player.voice.soloShort"),
-                    solo_label,
-                    takes.want_mix.solo,
-                    mix_disabled,
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_take_mix(true, cx))),
-            );
-        header = self.monitor_controls(header, &voice, cx);
-        header = header
-            .child(self.voice_input_picker(cx))
-            .child(self.voice_meter(cx))
-            .when(!voice.on, |header| header.child(self.voice_take_level(cx)))
-            .child(self.voice_settings_gear(cx));
-        if let Some(take) = takes.selected() {
-            header = header.child(
-                self.take_button(
-                    "take-pitch",
-                    pitch_label(take, self.transpose),
-                    i18n::t(if shift(take, self.transpose).is_some() {
-                        "player.voice.pitchFollowHelp"
-                    } else {
-                        "player.voice.pitchFollowOffHelp"
-                    }),
-                    shift(take, self.transpose).is_some(),
-                    blocked,
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_take_pitch(cx))),
-            );
-            if takes.focused {
-                let label = i18n::t("player.voice.deleteTake");
-                let mut actions = div()
-                    .id("take-actions")
-                    .role(gpui_kit::accesskit::Role::Group)
-                    .aria_label(i18n::t("player.voice.takeActions"))
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .child(
-                        self.take_button("take-delete", label.clone(), label, false, blocked)
-                            .on_click(cx.listener(|this, _, _, cx| this.edit_take(Edit::Delete, cx))),
-                    );
-                if take.user_offset_sec != 0. {
-                    let label = i18n::t("player.voice.resetPosition");
-                    actions = actions.child(
-                        self.take_button("take-reset", label.clone(), label, false, blocked)
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.edit_take(Edit::Move(0.), cx)),
-                            ),
-                    );
-                }
-                header = header.child(actions);
-            }
-        }
-        let status = match takes.lane {
-            LaneState::Preparing => Some("player.voice.preparingTake"),
-            LaneState::Omitted(LaneOmission::LaneLimit | LaneOmission::NodeLimit) => {
-                Some("player.voice.laneTooManyTracks")
-            }
-            LaneState::Omitted(_) => Some("player.voice.laneUnavailable"),
-            _ => None,
-        };
-        if takes.lane == LaneState::Error && takes.selected.is_some() {
-            let label = i18n::t("player.voice.retry");
-            header = header.child(
-                self.take_button("take-retry", label.clone(), label, false, blocked)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if !this.voice_takes.editing() && !this.voice_takes.capture_busy() {
-                            this.voice_takes.error = None;
-                            this.prepare_take(cx);
-                            cx.notify();
-                        }
-                    })),
-            );
-        }
-        for id in &takes.library.interrupted {
-            let id = id.clone();
-            let label = i18n::t("player.voice.retry");
-            let hint = i18n::t("player.voice.laneFailed");
-            header = header.child(
-                self.take_button("take-recover", label, hint, false, blocked)
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.recover_voice_take(id.clone(), cx)),
-                    ),
-            );
-        }
-        let clip_bounds = takes.clip_bounds.clone();
-        // What needs attention first: the failure, the microphone, the monitor's warning.
-        let attention = self.voice_status(cx).map(|line| self.voice_status_row(line, cx));
-        let lane_line = takes.error.is_none()
-            .then_some(status)
-            .flatten()
-            .map(|key| div().px(px(12.)).text_size(px(11.)).text_color(rgb(DIM)).child(i18n::t(key)));
-        div()
-            .id("voice-strip")
-            .role(gpui_kit::accesskit::Role::Group)
-            .aria_label(i18n::t("player.voice.stripLabel"))
-            .flex()
-            .flex_col()
-            .flex_shrink_0()
-            .gap(px(4.))
-            .py(px(6.))
-            .border_b_1()
-            .border_color(rgba(0xffffff21))
-            .child(header.px(px(12.)))
-            .children(attention)
-            .children(lane_line)
-            .child(
-                div()
-                    .id("take-clips")
-                    .role(gpui_kit::accesskit::Role::Group)
-                    .aria_label(i18n::t("player.voice.takesLane"))
-                    .relative()
-                    .ml(px(timeline_host::LANE_CONTROLS_WIDTH))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .track_focus(&takes.focus)
-                    .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                        if this.voice_takes.drag.is_some() {
-                            this.voice_takes.drag_now = event.position.x;
-                            cx.notify();
-                        }
-                    }))
-                    .child(
-                        canvas(
-                            move |bounds, _, _| clip_bounds.set(bounds),
-                            |_, _, _, _| {},
-                        )
-                        .absolute()
-                        .inset_0(),
-                    )
-                    .when_some(takes.recording_at, |lane, start| {
-                        let tip = i18n::t("player.voice.clipRecording");
-                        lane.child(
-                            div()
-                                .id("take-recording")
-                                .ml(px(-timeline_host::LANE_CONTROLS_WIDTH))
-                                .mb(px(2.))
-                                .px(px(12.))
-                                .text_size(px(11.))
-                                .text_color(rgb(TAKE_COLORS[3]))
-                                .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
-                                .child(i18n::tv(
-                                    "player.voice.recordingInfo",
-                                    &[("time", clock((self.playhead.position() - start).max(0.)))],
-                                )),
-                        )
-                    })
-                    .children(
-                        takes
-                            .library
-                            .takes
-                            .iter()
-                            .enumerate()
-                            .map(|(index, take)| self.take_clip(index, take, blocked, cx)),
-                    ),
-            )
-    }
-
-    fn take_button(
-        &self,
-        id: &'static str,
-        text: String,
-        hint: String,
-        active: bool,
-        disabled: bool,
-    ) -> Stateful<Div> {
-        self.track_probe(
-            id.into(),
-            a11y::button(
-                pill(id, text, active)
-                    .min_h(px(24.))
-                    .h_auto()
-                    .px(px(7.))
-                    .py(px(2.))
-                    .text_size(px(11.)),
-                hint.clone(),
-            )
-            .when(disabled, |d| d.opacity(0.45))
-            .tooltip(move |w, cx| {
-                gpui_kit::component::tooltip::Tooltip::new(hint.clone()).build(w, cx)
-            }),
-        )
-    }
-
-    /// The live monitor in the strip, as in VoiceStrip.tsx: the Speaker, the level fader and the delay
-    /// badge while it is on. State and commands belong to Settings' hub, so this, Settings and
-    /// the title-bar chip always show one monitor.
-    fn monitor_controls(&self, header: Div, view: &crate::voice_monitor_ui::View, cx: &mut Context<Self>) -> Div {
-        let tip = match (&view.reason_text, view.enabled) {
-            (Some(reason), _) if !view.on => reason.clone(),
-            _ if view.on && view.hint.is_some() => format!("{} · {}", view.label, view.hint.clone().unwrap_or_default()),
-            _ => view.label.clone(),
-        };
-        let name = match (&view.reason_text, view.on) {
-            (Some(reason), false) => format!("{}. {reason}", view.label),
-            _ => view.label.clone(),
-        };
-        let usable = view.enabled && !view.pending;
-        let icon = crate::voice_monitor_ui::speaker_icon(view.on, view.enabled);
-        let speaker = self.track_probe(
-            "take-monitor".into(),
-            a11y::button(
-                pill("take-monitor", "", view.on).min_h(px(24.)).h_auto().px(px(7.)).py(px(2.)).child(icon),
-                name,
-            )
-            .aria_toggled(if view.on { Toggled::True } else { Toggled::False })
-            .when(!usable, |d| d.opacity(0.45))
-            .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
-            .on_click(cx.listener(|this, _, _, cx| this.settings.update(cx, |s, cx| s.voice_toggle(cx)))),
-        );
-        let mut header = header.child(speaker);
-        if view.on {
-            let weak = cx.entity().downgrade();
-            let slider = singz_uikit::settings_range_slider_with_focus(
-                "take-monitor-gain",
-                view.gain_db as f32,
-                crate::voice_monitor_ui::GAIN_MIN_DB as f32,
-                crate::voice_monitor_ui::GAIN_MAX_DB as f32,
-                1.,
-                self.voice_takes.monitor_focus.clone(),
-                true,
-                move |value, _window, cx| {
-                    let _ = weak.update(cx, |player, cx| {
-                        player.settings.update(cx, |s, cx| s.voice_set_gain(f64::from(value.round()), cx));
-                    });
-                },
-            )
-            .aria_label(view.gain_label.clone())
-            .aria_value(view.gain_text.clone())
-            .w(px(110.));
-            header = header
-                .child(self.track_probe("take-monitor-gain".into(), div().id("take-monitor-gain-host").w(px(110.)).child(slider)))
-                .child(
-                    div().flex_none().min_w(px(40.)).font_family("SingZ Mono 400").text_size(px(11.)).text_color(rgb(DIM))
-                        .child(view.gain_text.clone()),
-                );
-            if let Some((text, badge_tip, delayed)) = view.badge.clone() {
-                let tooltip: SharedString = badge_tip.clone().into();
-                header = header.child(self.track_probe(
-                    "take-monitor-badge".into(),
-                    a11y::text_region("take-monitor-badge", format!("{text}. {badge_tip}"))
-                        .flex_none().px(px(7.)).py(px(2.)).rounded_full().border_1()
-                        .border_color(if delayed { rgb(0xef695a) } else { rgba(0xffffff33) })
-                        .font_family("SingZ Mono 400").text_size(px(11.))
-                        .text_color(if delayed { rgb(0xef695a) } else { rgb(DIM) })
-                        .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tooltip.clone()).build(w, cx))
-                        .child(text),
-                ));
-            }
-        }
-        header
-    }
-
-    fn take_clip(
-        &self,
-        index: usize,
-        take: &Summary,
-        blocked: bool,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let takes = &self.voice_takes;
-        let number = takes.library.takes.len() - index;
-        let color = TAKE_COLORS[(number - 1) % TAKE_COLORS.len()];
-        let selected = takes.selected.as_ref() == Some(&take.take_id);
-        let start = (take.start_position_sec + take.user_offset_sec).max(0.);
-        let label = i18n::tv(
-            "player.voice.clipLabel",
-            &[("n", number.to_string()), ("time", clock(start))],
-        );
-        let title_key = match take.status.as_str() {
-            "partial" => "player.voice.takeInfoPartial",
-            "recovered" => "player.voice.takeInfoRecovered",
-            _ => "player.voice.takeInfo",
-        };
-        let title = take.name.clone().unwrap_or_else(|| {
-            i18n::tv(
-                title_key,
-                &[
-                    ("n", number.to_string()),
-                    ("time", clock(take.duration_sec)),
-                ],
-            )
-        });
-        let tag = (selected && shifted(take, self.transpose))
-            .then(|| i18n::t("player.voice.voiceShifted"));
-        // The tooltip names the take, then only what differs from the song (takeTags), then the hint.
-        let tags = model::take_tags(
-            take.tempo,
-            take.transpose_semitones,
-            selected && shifted(take, self.transpose),
-            take.settings_changed,
-        );
-        let silent = selected && model::take_is_silent(&self.voice_takes.peaks);
-        let mut hint_parts = vec![title.clone()];
-        hint_parts.extend(tags.iter().map(strip_text));
-        hint_parts.push(i18n::t("player.voice.clipHint"));
-        let hint = hint_parts.join(" · ");
-        let drag_shown = takes.drag.as_ref().filter(|(id, ..)| *id == take.take_id).and_then(|(_, origin, from)| {
-            let width = f64::from(f32::from(takes.clip_bounds.get().size.width));
-            let dx = f64::from(f32::from(takes.drag_now - *origin));
-            (dx.abs() >= 3. && width > 0.).then(|| {
-                let span = self.duration * f64::from(self.view_end - self.view_start);
-                let end = (self.duration - (take.duration_sec * take.tempo).max(0.)).max(0.);
-                (from + dx * span / width).clamp(0., end)
-            })
-        });
-        let position_tag = drag_shown.map(|at| i18n::tv("player.voice.positionAt", &[("time", clock(at))]));
-        let silent_tag = (silent && drag_shown.is_none()).then(|| i18n::t("player.voice.takeSilent"));
-        let shown = drag_shown.unwrap_or(start);
-        let id = take.take_id.clone();
-        let length = take.duration_sec * take.tempo;
-        let span = f64::from(self.view_end - self.view_start).max(f64::EPSILON);
-        let viewport_fraction = |position: f64| {
-            ((position / self.duration.max(f64::EPSILON) - f64::from(self.view_start)) / span)
-                .clamp(0., 1.) as f32
-        };
-        let left = viewport_fraction(shown);
-        let end = viewport_fraction(shown + length);
-        if left == 1. || end == 0. {
-            return div();
-        }
-        let peaks = takes.peaks.clone();
-        div().relative().h(px(26.)).overflow_hidden().child(
-            self.track_probe(
-                format!("take-clip-{index}"),
-                a11y::button(
-                    div()
-                        .id(("take-clip", index))
-                        .absolute()
-                        .left(relative(left))
-                        .w(relative(end - left))
-                        .h_full()
-                        .min_w(px(if tag.is_some() { 160. } else { 100. }))
-                        .rounded(px(4.))
-                        .border_1()
-                        .border_color(rgb(color).alpha(if selected { 0.9 } else { 0.45 }))
-                        .bg(rgb(color).alpha(if selected { 0.20 } else { 0.10 }))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .px(px(5.))
-                        .cursor(if blocked {
-                            CursorStyle::Arrow
-                        } else {
-                            CursorStyle::PointingHand
-                        })
-                        .child(
-                            div()
-                                .truncate()
-                                .text_size(px(11.))
-                                .text_color(rgb(TEXT))
-                                .child(title),
-                        )
-                        .children(tag.map(|tag| {
-                            self.track_probe(
-                                "take-shifted".into(),
-                                div()
-                                    .id("take-shifted")
-                                    .truncate()
-                                    .text_size(px(10.))
-                                    .text_color(rgb(color))
-                                    .child(tag),
-                            )
-                        }))
-                        .children(position_tag.or(silent_tag).map(|text| {
-                            div().id("take-clip-tag").truncate().text_size(px(10.)).text_color(rgb(color)).child(text)
-                        }))
-                        .when(selected, |d| d.child(take_waveform(peaks, color))),
-                    label,
-                )
-                .aria_selected(selected)
-                .tooltip(move |w, cx| {
-                    gpui_kit::component::tooltip::Tooltip::new(hint.clone()).build(w, cx)
-                })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, event: &MouseDownEvent, w, cx| {
-                        if this.voice_takes.capture_busy() || this.voice_takes.editing() {
-                            return;
-                        }
-                        this.voice_takes.focus.focus(w, cx);
-                        this.select_take(id.clone(), cx);
-                        this.voice_takes.drag_now = event.position.x;
-                        this.voice_takes.drag = Some((id.clone(), event.position.x, start));
-                    }),
-                )
-                .on_mouse_up(
-                    MouseButton::Left,
-                    cx.listener(|this, event: &MouseUpEvent, _, cx| {
-                        this.finish_take_drag(event.position.x, cx);
-                    }),
-                )
-                .on_mouse_up_out(
-                    MouseButton::Left,
-                    cx.listener(|this, event: &MouseUpEvent, _, cx| {
-                        this.finish_take_drag(event.position.x, cx);
-                    }),
-                ),
-            ),
-        )
     }
 
     fn voice_command(&self, request: Request) -> anyhow::Result<voice::Responses> {
@@ -869,8 +545,11 @@ impl Player {
         };
         let directory = audio_devices::directory();
         let initialize = self.voice_takes.conformer.is_none();
+        let previous = self.voice_takes.library.visuals.clone();
+        let next_take_number = self.voice_takes.library.next_take_number;
+        let moved = matches!(edit, Some((_, Edit::Move(_))));
         self.start_take_job(
-            move |_| {
+            move |token| {
                 let store = Store::new(directory)?;
                 if let Some((id, edit)) = edit {
                     match edit {
@@ -879,10 +558,11 @@ impl Player {
                         Edit::Delete => store.remove(&song, &id)?,
                     }
                 }
-                let library = read_library(&store, &song)?;
+                let library = read_library(&store, &song, previous, next_take_number, &token)?;
                 Ok(Work::Listed(
                     library,
                     initialize.then(|| Conformer::new(store)),
+                    moved,
                 ))
             },
             cx,
@@ -890,7 +570,7 @@ impl Player {
     }
 
     fn prepare_take(&mut self, cx: &mut Context<Self>) {
-        let Some(take) = self.voice_takes.selected().cloned() else {
+        let Some(take) = self.voice_takes.audible().cloned() else {
             self.voice_takes.lane = LaneState::Idle;
             return;
         };
@@ -918,6 +598,7 @@ impl Player {
         }
         self.voice_takes.cancel_work();
         self.voice_takes.lane = LaneState::Preparing;
+        self.voice_takes.preparing_since = Some(Instant::now());
         let Some(conformer) = self.voice_takes.conformer.clone() else {
             return;
         };
@@ -938,10 +619,10 @@ impl Player {
                     &runner,
                     token,
                 )?;
-                let store = Store::new(audio_devices::directory())?;
-                let peaks = store
-                    .peaks(&take.song_id, &take.take_id, 256)
-                    .map_or_else(|_| vec![], |p| p.peaks);
+                let first_frame = source.placement_frame.clamp(0, source.duration_frames as i64) as u64;
+                // Without them the clip keeps the waveform of the recording.
+                let peaks = voice::store::wav_peaks(&source.path, 2000, first_frame)
+                    .map(|p| Arc::new(p.peaks.into_iter().map(scale_voice_peak).collect())).ok();
                 Ok(Work::Prepared(source, peaks))
             },
             cx,
@@ -953,9 +634,10 @@ impl Player {
             return;
         }
         self.voice_takes.focused = true;
+        self.voice_takes.clip_hint_suspended = false;
         if self.voice_takes.selected.as_ref() != Some(&id) {
             self.voice_takes.selected = Some(id);
-            self.voice_takes.peaks = Arc::default();
+            self.voice_takes.conformed_wave = None;
             self.prepare_take(cx);
         }
         cx.notify();
@@ -965,7 +647,7 @@ impl Player {
         if self.voice_takes.capture_busy() || self.voice_takes.editing() {
             return;
         }
-        let Some(take) = self.voice_takes.selected() else {
+        let Some(take) = self.voice_takes.audible() else {
             return;
         };
         let id = take.take_id.clone();
@@ -986,18 +668,22 @@ impl Player {
     }
 
     fn move_take(&mut self, target: f64, cx: &mut Context<Self>) {
-        let Some(take) = self.voice_takes.selected() else {
+        if self.voice_takes.capture_busy() { return; }
+        let Some(take) = self.voice_takes.audible() else { return; };
+        let target = target.clamp(0., self.take_max_start(take));
+        let request = Some((take.take_id.clone(), target));
+        if self.voice_takes.editing() {
+            self.voice_takes.deferred_move = request;
             return;
-        };
-        let end = (self.duration - (take.duration_sec * take.tempo).max(0.)).max(0.);
-        let offset = target.clamp(0., end) - take.start_position_sec;
-        if (offset - take.user_offset_sec).abs() >= 0.0001 {
-            self.edit_take(Edit::Move(offset), cx);
         }
+        let offset = ((target - take.start_position_sec) * 1000.).round() / 1000.;
+        if (offset - take.user_offset_sec).abs() < 0.0001 { return; }
+        self.voice_takes.saving_move = request;
+        self.edit_take(Edit::Move(offset), cx);
     }
 
     fn toggle_take_pitch(&mut self, cx: &mut Context<Self>) {
-        let Some(take) = self.voice_takes.selected() else {
+        let Some(take) = self.voice_takes.audible() else {
             return;
         };
         let mut effects = take.effects.clone();
@@ -1065,7 +751,9 @@ impl Player {
     }
 
     fn request_capture(&mut self, action: CaptureAction, request: Request) {
-        self.voice_takes.error = None;
+        if action != CaptureAction::Disarm || !self.voice_takes.implicit_arm {
+            self.voice_takes.error = None;
+        }
         match self.voice_command(request) {
             Ok(receiver) => self.voice_takes.capture = Some((action, receiver)),
             Err(error) => {
@@ -1079,14 +767,14 @@ impl Player {
     }
 
     pub(super) fn toggle_voice_record(&mut self, cx: &mut Context<Self>) {
-        if self.voice_takes.capture.is_some() || self.voice_takes.editing()
-            || self.voice_takes.strip.refresh.capture_pending()
-        {
+        if self.voice_takes.capture.is_some() || self.voice_takes.strip.refresh.capture_pending() {
             return;
         }
         if self.voice_takes.recording_at.is_some() {
+            let running = self.transport_flight.native_play.payload().copied().unwrap_or(self.playing);
+            if running { self.native_command("pause".into(), cx); }
             self.request_capture(CaptureAction::Stop, Request::Stop);
-        } else if self.can_start_voice_record() {
+        } else if self.can_start_voice_record() && self.record_block().is_none() && !self.voice_takes.editing() {
             if !self.refresh_before_voice_capture(CaptureIntent::Record) {
                 self.start_voice_record(cx);
             }
@@ -1125,8 +813,12 @@ impl Player {
     }
 
     fn start_voice_record(&mut self, cx: &mut Context<Self>) {
+        // Arm, the active-clip actions and Pitch follow can lose their focus
+        // stops during capture. Route the next R through the mounted player.
+        self.focus_player = true;
         self.voice_takes.waiting_for_play = Some(Instant::now() + Duration::from_secs(8));
         if self.voice_takes.armed.as_ref() != Some(&self.voice_input()) {
+            self.voice_takes.implicit_arm = self.voice_takes.armed.is_none();
             self.arm_take(true, cx);
         }
         if !self.playing
@@ -1177,6 +869,7 @@ impl Player {
 
     fn finish_voice_take(&mut self, result: voice::StopResult, cx: &mut Context<Self>) {
         self.voice_takes.recording_at = None;
+        self.voice_takes.live = None;
         if self.voice_takes.song.as_deref() == Some(result.take.song_id()) {
             a11y::announce_recording(a11y::Recording::Stopped);
             self.voice_takes.selected = Some(result.take.take_id().into());
@@ -1219,7 +912,14 @@ impl Player {
             takes.library = Library::default();
             takes.selected = None;
             takes.focused = false;
-            takes.peaks = Arc::default();
+            takes.clip_hint_suspended = false;
+            takes.conformed_wave = None;
+            takes.live = None;
+            takes.drag = None;
+            takes.deferred_move = None;
+            takes.saving_move = None;
+            takes.clip_focus.clear();
+            takes.clip_scroll.set_offset(point(px(0.), px(0.)));
             takes.lane = LaneState::Idle;
             takes.native_lane = None;
             takes.lane_reply = None;
@@ -1253,6 +953,7 @@ impl Player {
         if let Some(result) = self.voice.rearmed.take() {
             if let Err(error) = result {
                 self.voice_takes.armed = None;
+                self.voice_takes.armed_since = None;
                 self.take_error(error, "player.voice.errGeneric");
             }
             changed = true;
@@ -1261,6 +962,7 @@ impl Player {
             // The input went away mid-take: what was kept is named in the message (errDeviceLost).
             let kept = self.voice_takes.recording_at.map(|start| (self.playhead.position() - start).max(0.));
             self.voice_takes.recording_at = None;
+            self.voice_takes.live = None;
             self.voice_takes.strip.kept_sec = kept.unwrap_or(0.);
             self.voice_takes.strip.record_failed = true;
             // Only a take in progress has anything "kept"; an armed input that went away just has no input.
@@ -1284,7 +986,7 @@ impl Player {
                 .voice_takes
                 .capture
                 .as_ref()
-                .is_some_and(|(action, _)| *action == CaptureAction::Start)
+                .is_some_and(|(action, _)| matches!(action, CaptureAction::Start | CaptureAction::Stop))
             {
                 self.voice_takes.capture = None;
             }
@@ -1297,6 +999,27 @@ impl Player {
         changed |= was_waiting != self.voice_takes.waiting_for_play.is_some();
         changed |= self.poll_take_files(cx);
         changed |= self.poll_take_lane(cx);
+        if self.voice_takes.move_conform_due.is_some_and(|at| Instant::now() >= at)
+            && !self.voice_takes.capture_busy()
+        {
+            self.voice_takes.move_conform_due = None;
+            self.prepare_take(cx);
+            changed = true;
+        }
+        if !self.voice_takes.editing() && !self.voice_takes.capture_busy()
+            && let Some((id, target)) = self.voice_takes.deferred_move.take()
+            && self.voice_takes.selected.as_ref() == Some(&id)
+        {
+            self.move_take(target, cx);
+            changed = true;
+        }
+        if self.voice_takes.implicit_arm && !self.voice_takes.capture_busy() {
+            if self.voice_takes.armed.is_some() {
+                self.arm_take(false, cx);
+            }
+            self.voice_takes.implicit_arm = false;
+            changed = true;
+        }
         if let Some(status) = &self.transport_flight.timing_status {
             if let LaneState::Ready(revision) = self.voice_takes.lane {
                 if status.lane_revision > revision
@@ -1345,10 +1068,13 @@ impl Player {
             }
             (CaptureAction::Disarm, Ok(Response::Done)) => {
                 self.voice_takes.armed = None;
+                self.voice_takes.armed_since = None;
                 a11y::announce(i18n::t("player.voice.announceDisarmed"));
             }
             (CaptureAction::Start, Ok(Response::Done)) => {
                 self.voice_takes.recording_at = Some(self.playhead.position());
+                self.voice_takes.focused = false;
+                self.voice_takes.live = Some(LiveWave::start(f64::from(self.native_rate)));
                 a11y::announce(i18n::t("player.voice.announceRecording"));
             }
             (CaptureAction::Stop, Ok(Response::Finished(result))) => {
@@ -1358,6 +1084,7 @@ impl Player {
                 self.voice_takes.waiting_for_play = None;
                 if action == CaptureAction::Stop {
                     self.voice_takes.recording_at = None;
+                    self.voice_takes.live = None;
                 }
                 self.take_error(
                     result
@@ -1394,16 +1121,29 @@ impl Player {
             }
         };
         let job = self.voice_takes.job.take().unwrap();
+        self.voice_takes.saving_move = None;
         match result {
-            Ok(Work::Listed(library, conformer)) => {
+            Ok(Work::Listed(library, conformer, moved)) => {
                 if std::mem::take(&mut self.voice_takes.strip.discard_announce) {
                     a11y::announce(i18n::t("player.voice.announceDiscarded"));
                 }
                 if conformer.is_some() {
                     self.voice_takes.conformer = conformer;
                 }
+                let removed = &mut self.voice_takes.removed_focus;
+                self.voice_takes.clip_focus.retain(|id, focus| {
+                    let kept = library.visuals.contains_key(id);
+                    if !kept { removed.push(focus.clone()); }
+                    kept
+                });
+                for take in &library.takes {
+                    self.voice_takes.clip_focus.entry(take.take_id.clone())
+                        .or_insert_with(|| cx.focus_handle().tab_stop(true));
+                }
                 self.voice_takes.library = library;
-                if self.voice_takes.selected().is_none() {
+                if self.voice_takes.audible().is_none() {
+                    // The next take becomes the one to hear. Nobody selected it for editing.
+                    self.voice_takes.focused = false;
                     self.voice_takes.selected = self
                         .voice_takes
                         .library
@@ -1411,7 +1151,14 @@ impl Player {
                         .first()
                         .map(|take| take.take_id.clone());
                 }
-                self.prepare_take(cx);
+                if moved {
+                    self.voice_takes.lane = LaneState::Preparing;
+                    let now = Instant::now();
+                    self.voice_takes.preparing_since = Some(now);
+                    self.voice_takes.move_conform_due = Some(now + Duration::from_millis(150));
+                } else {
+                    self.prepare_take(cx);
+                }
             }
             Ok(Work::Prepared(source, peaks)) => {
                 #[cfg(feature = "ui-tests")]
@@ -1422,7 +1169,12 @@ impl Player {
                 // worker's own job and cancellation token retire.
                 let cancellation = Cancellation::default();
                 self.voice_takes.swap = Some(cancellation.clone());
-                self.voice_takes.peaks = Arc::new(peaks);
+                let first_frame = source.placement_frame.clamp(0, source.duration_frames as i64) as u64;
+                self.voice_takes.conformed_wave = peaks.map(|peaks| (
+                    first_frame as f64 / f64::from(OUTPUT_RATE),
+                    (source.duration_frames - first_frame) as f64 / f64::from(OUTPUT_RATE),
+                    peaks,
+                ));
                 let mix = self.voice_takes.want_mix;
                 self.request_take_lane(
                     LaneReply::Install(mix),
@@ -1477,29 +1229,6 @@ impl Player {
         }
         true
     }
-}
-
-fn take_waveform(peaks: Arc<Vec<f32>>, color: u32) -> impl IntoElement {
-    let scale = crate::waveform::peak_scale(&peaks);
-    canvas(
-        |_, _, _| (),
-        move |bounds, (), w, _| {
-            let width = f32::from(bounds.size.width).max(1.);
-            for (index, peak) in peaks.iter().enumerate() {
-                let x = width * index as f32 / peaks.len() as f32;
-                let height = ((f64::from(*peak) * scale).min(1.) as f32 * 14.).max(1.);
-                w.paint_quad(fill(
-                    Bounds::new(
-                        point(bounds.left() + px(x), bounds.bottom() - px(height)),
-                        size(px(1.), px(height)),
-                    ),
-                    rgb(color).alpha(0.4),
-                ));
-            }
-        },
-    )
-    .absolute()
-    .inset_0()
 }
 
 fn voice_helper() -> std::path::PathBuf {

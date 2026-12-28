@@ -250,7 +250,7 @@ with tempfile.TemporaryDirectory(prefix='singz-voice-monitor-') as folder:
         for step in ('on', 'level', 'settings', 'back', 'switched'):
             row = result[step]
             assert row['voice']['monitor']['on'] is True and row['voice']['monitor']['generation'] == generation, (step, row['voice']['monitor'])
-            assert row['chip']['visible'] is True and row['chip']['delay'], (step, row['chip'])
+            assert row['chip']['visible'] is False, (step, row['chip'])
             assert row['voice']['view']['on'] is True, step
         for step in ('on', 'level', 'back', 'switched'):
             assert result[step]['screen'] == 'player' and result[step]['strip']['fader'] and result[step]['strip']['badge'], (step, result[step]['strip'])
@@ -258,6 +258,9 @@ with tempfile.TemporaryDirectory(prefix='singz-voice-monitor-') as folder:
         assert result['level']['voice']['monitor']['gainDb'] != result['on']['voice']['monitor']['gainDb']
         assert result['switched']['song'] == 'Voice monitor second' and result['on']['song'] == 'Voice monitor fixture'
         assert result['on']['playback']['playing'] is True
+        catalog = result['catalog']
+        assert catalog['chip']['visible'] and catalog['chip']['delay'] and not catalog['strip']['speaker'], catalog
+        assert catalog['voice']['monitor']['on'] and catalog['voice']['monitor']['generation'] == generation, catalog
         stopped = result['stopped']
         assert stopped['voice']['monitor']['on'] is False and stopped['chip']['visible'] is False, stopped['chip']
         assert not stopped['strip']['fader'], 'the fader stays after the monitor stopped'

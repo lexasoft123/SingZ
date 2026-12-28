@@ -42,9 +42,9 @@ fn number(command: &serde_json::Value, key: &str) -> anyhow::Result<f32> {
 }
 
 /// `probe` names a control the UI tests already track; otherwise `x` and `y` in window points.
-fn target(command: &serde_json::Value, player: &Player) -> anyhow::Result<Point<Pixels>> {
+fn target(command: &serde_json::Value, player: &Player, cx: &App) -> anyhow::Result<Point<Pixels>> {
     if let Some(probe) = command["probe"].as_str() {
-        return player.track_bounds.borrow().get(probe).map(|b| b.center())
+        return player.track_bounds.borrow().get(probe).copied().or_else(|| player.transport.read(cx).bounds(probe)).map(|b| b.center())
             .ok_or_else(|| anyhow::anyhow!("no control named '{probe}' on screen"));
     }
     Ok(point(px(number(command, "x")?), px(number(command, "y")?)))
@@ -136,7 +136,7 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, dir: PathBuf, cx: &mut
                             Ok(serde_json::json!({"path": path, "pixels": [image.width(), image.height()], "scale": window.scale_factor()}))
                         })?,
                         "click" => handle.update(cx, |_, window, app| {
-                            let at = target(&command, view.read(app))?;
+                            let at = target(&command, view.read(app), app)?;
                             let (button, count) = (button(&command), command["count"].as_u64().unwrap_or(1) as usize);
                             hover(window, app, at, false);
                             for n in 1..=count.max(1) {
@@ -147,13 +147,13 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, dir: PathBuf, cx: &mut
                             Ok(serde_json::json!({"at": [f32::from(at.x), f32::from(at.y)]}))
                         })?,
                         "hover" => handle.update(cx, |_, window, app| {
-                            let at = target(&command, view.read(app))?;
+                            let at = target(&command, view.read(app), app)?;
                             hover(window, app, at, false);
                             Ok(serde_json::json!({"at": [f32::from(at.x), f32::from(at.y)]}))
                         })?,
                         // Press, move in steps, and release unless `hold` keeps the button down for a screenshot.
                         "drag" => {
-                            let from = handle.update(cx, |_, _, app| target(&command, view.read(app)))??;
+                            let from = handle.update(cx, |_, _, app| target(&command, view.read(app), app))??;
                             let to = point(px(number(&command, "toX")?), px(number(&command, "toY")?));
                             handle.update(cx, |_, window, app| { hover(window, app, from, false); press(window, app, from, MouseButton::Left, 1); })?;
                             for n in 1..=12 {
@@ -168,12 +168,12 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, dir: PathBuf, cx: &mut
                             Ok(serde_json::json!({}))
                         }
                         "release" => handle.update(cx, |_, window, app| {
-                            let at = target(&command, view.read(app))?;
+                            let at = target(&command, view.read(app), app)?;
                             release(window, app, at, MouseButton::Left, 1);
                             Ok(serde_json::json!({}))
                         })?,
                         "scroll" => handle.update(cx, |_, window, app| {
-                            let position = target(&command, view.read(app))?;
+                            let position = target(&command, view.read(app), app)?;
                             let delta = point(px(command["dx"].as_f64().unwrap_or(0.) as f32), px(-(command["dy"].as_f64().unwrap_or(0.) as f32)));
                             window.dispatch_event(PlatformInput::Scroll(ScrollEvent { position, delta: ScrollDelta::Pixels(delta), ..Default::default() }), app);
                             Ok(serde_json::json!({}))
@@ -205,10 +205,31 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, dir: PathBuf, cx: &mut
                             handle.update(cx, |_, window, _| window.resize(to))?;
                             Ok(serde_json::json!({}))
                         }
+                        "reduce-motion" => handle.update(cx, |_, _, app| {
+                            app.set_reduce_motion(command["enabled"].as_bool().unwrap_or(true));
+                            Ok(serde_json::json!({}))
+                        })?,
+                        "draw-budget" => handle.update(cx, |_, window, app| {
+                            let mut samples = [0.; 120];
+                            let before = alloc_probe::count();
+                            for sample in &mut samples {
+                                let instant = Instant::now();
+                                frame(window, app)?;
+                                *sample = instant.elapsed().as_secs_f64() * 1000.;
+                            }
+                            samples.sort_by(f64::total_cmp);
+                            Ok(serde_json::json!({
+                                "samples": samples.len(), "p50Ms": samples[59], "p95Ms": samples[113],
+                                "maxMs": samples[119], "paintAllocations": alloc_probe::count() - before,
+                            }))
+                        })?,
                         "state" => handle.update(cx, |_, window, app| {
                             let player = view.read(app);
-                            let probes: serde_json::Map<_, _> = player.track_bounds.borrow().iter().map(|(name, b)| (name.clone(), serde_json::json!(
+                            let mut probes: serde_json::Map<_, _> = player.track_bounds.borrow().iter().map(|(name, b)| (name.clone(), serde_json::json!(
                                 [f32::from(b.left()), f32::from(b.top()), f32::from(b.size.width), f32::from(b.size.height)].map(|v| v.round() as i32)))).collect();
+                            if let Some(b) = player.transport.read(app).bounds("transport-record") {
+                                probes.insert("transport-record".into(), serde_json::json!([b.left(), b.top(), b.size.width, b.size.height].map(|p| f32::from(p).round() as i32)));
+                            }
                             let viewport = window.viewport_size();
                             Ok(serde_json::json!({
                                 "viewport": [f32::from(viewport.width), f32::from(viewport.height)], "loading": player.loading, "playing": player.playing,
@@ -216,6 +237,10 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, dir: PathBuf, cx: &mut
                                 "view": [player.view_start, player.view_end], "waveforms": waveform::peaks_report(),
                                 "waveformMetrics": waveform::metrics(),
                                 "notice": player.notice, "probes": probes,
+                                "voice": player.voice_take_status(),
+                                "framesRequested": UI_FRAME_REQUESTS.load(std::sync::atomic::Ordering::Relaxed),
+                                "frameDemand": UI_FRAME_DEMAND_BITS.load(std::sync::atomic::Ordering::Relaxed),
+                                "paintAllocations": alloc_probe::count(),
                             }))
                         })?,
                         other => Err(anyhow::anyhow!("unknown action '{other}'")),

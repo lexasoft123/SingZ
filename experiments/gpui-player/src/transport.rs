@@ -43,6 +43,7 @@ fn reset_song_output_memory(previous:&mut f32,meter:&mut OutputMeter){
 #[derive(Clone, Copy)]
 pub enum TransportEvent {
     Play,
+    Record,
     Restart,
     Loop,
     Transpose(i32),
@@ -69,6 +70,7 @@ pub struct Transport {
     audio_available: bool,
     position: f64,
     playing: bool,
+    record: Option<crate::voice_takes_ui::RecordControl>,
     transpose: i32,
     looping: bool,
     karaoke: bool,
@@ -174,6 +176,7 @@ impl Transport {
             audio_available: true,
             position: 64.,
             playing: false,
+            record: None,
             transpose: 0,
             looping: false,
             karaoke: true,
@@ -204,7 +207,7 @@ impl Transport {
             split_open: false,
             footer_scope: cx.focus_handle(),
             split_scope: cx.focus_handle(),
-            control_focus: ["transport-restart","transport-play","transport-loop","transport-output","transport-met","transport-carry","transport-transpose-down","transport-transpose-reset","transport-transpose-up","transport-tempo-down","transport-tempo-reset","transport-tempo-up","transport-bpm-down","transport-bpm-up","transport-karaoke","transport-split","split-cancel","transport-stem-files","split-vocals","split-stems","split-combined"].into_iter().map(|id|(id,cx.focus_handle().tab_stop(true))).collect(),
+            control_focus: ["transport-restart","transport-play","transport-record","transport-loop","transport-output","transport-met","transport-carry","transport-transpose-down","transport-transpose-reset","transport-transpose-up","transport-tempo-down","transport-tempo-reset","transport-tempo-up","transport-bpm-down","transport-bpm-up","transport-karaoke","transport-split","split-cancel","transport-stem-files","split-vocals","split-stems","split-combined"].into_iter().map(|id|(id,cx.focus_handle().tab_stop(true))).collect(),
             footer_order: Default::default(),split_order:Default::default(),control_bounds:Default::default(),
             split_focus_pending:false,focus_player_pending:false,
             #[cfg(feature = "ui-tests")]
@@ -225,6 +228,7 @@ impl Transport {
     fn control_enabled(&self,id:&str)->bool {
         match id {
             "transport-output"=>true,
+            "transport-record"=>self.record.as_ref().is_some_and(|record| record.enabled()),
             "transport-transpose-down"|"transport-transpose-reset"|"transport-transpose-up"|"transport-tempo-down"|"transport-tempo-reset"|"transport-tempo-up"=>self.audio_available&&self.duration>0.,
             "transport-bpm-down"|"transport-bpm-up"=>self.bpm_enabled(),
             "split-cancel"=>self.progress.as_ref().is_some_and(|progress|progress.cancellable),
@@ -240,6 +244,7 @@ impl Transport {
     fn activate_control(&mut self,id:&'static str,w:&mut Window,cx:&mut Context<Self>){
         if !self.control_enabled(id){return;}
         let event=match id {
+            "transport-record"=>Some(TransportEvent::Record),
             "transport-restart"=>Some(TransportEvent::Restart),"transport-play"=>Some(TransportEvent::Play),"transport-loop"=>Some(TransportEvent::Loop),
             "transport-met"=>Some(TransportEvent::Metronome),"transport-carry"=>Some(TransportEvent::CarryLine),
             "transport-transpose-down"=>Some(TransportEvent::Transpose(self.transpose-1)),"transport-transpose-reset"=>Some(TransportEvent::Transpose(0)),"transport-transpose-up"=>Some(TransportEvent::Transpose(self.transpose+1)),
@@ -654,6 +659,13 @@ impl Transport {
             cx.notify();
         }
     }
+    pub(crate) fn set_record(&mut self, record: Option<crate::voice_takes_ui::RecordControl>, cx: &mut Context<Self>) {
+        if self.record != record || record.as_ref().is_some_and(|record| record.animating()) {
+            self.record = record;
+            cx.notify();
+        }
+    }
+
     pub fn set_play_context(&mut self, has_selection: bool, starting: bool, cx: &mut Context<Self>) {
         if (self.has_selection, self.starting) != (has_selection, starting) {
             self.has_selection = has_selection;
@@ -909,6 +921,11 @@ impl Render for Transport {
                             )
                             ),
                     )
+                    .when_some(self.record.as_ref(), |row, record| {
+                        row.child(self.probe("transport-record", self.guides.track(
+                            self.footer_control("transport-record", record.button(), cx), "record",
+                        ))).children(record.clock())
+                    })
                     .child(
                         div()
                             .ml(px(6.))

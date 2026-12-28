@@ -49,6 +49,7 @@ pub(super) fn capture(
         || p.header.read(cx).title_input_focused(w, cx)
         || p.track_name_input.read(cx).focus_handle(cx).is_focused(w)
         || p.transport.read(cx).bpm_focused(w, cx)
+        || p.voice_input_focused(w)
         || p.metronome_open && p.metronome_ui.read(cx).focused(w, cx)
         || p.karaoke && p.lyrics_sidebar.read(cx).input_focused(w, cx);
     let owner = if dialog {
@@ -56,12 +57,15 @@ pub(super) fn capture(
     } else if text {
         Owner::TextEntry
     } else if p.track_gain_focus.iter().any(|focus| focus.is_focused(w))
+        || p.voice_level_focused(w)
         || p.metronome_open && p.metronome_ui.read(cx).volume_focused(w) {
         Owner::Slider
     } else {
         Owner::Song
     };
-    if owner == Owner::Song && p.take_keyboard(event, w, cx) {
+    let voice_key = owner == Owner::Song
+        || (owner == Owner::Slider && event.keystroke.key == "r");
+    if voice_key && p.take_keyboard(event, w, cx) {
         w.prevent_default();
         cx.stop_propagation();
         return;
