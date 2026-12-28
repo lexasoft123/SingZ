@@ -21,6 +21,302 @@ index 0000000..753a606
 +resize zones for resizable, restored windows. Upstream's caption hit targets
 +and button dispatch handle the controls inside the frame. Opaque titlebars
 +continue through the native non-client path.
+diff --git a/src/direct_write.rs b/src/direct_write.rs
+index 9c55262..84eb3ac 100644
+--- a/src/direct_write.rs
++++ b/src/direct_write.rs
+@@ -71,12 +71,109 @@ pub(crate) fn system_font_rendering_params() -> &'static FontRenderingParams {
+ #[derive(Debug)]
+ struct FontInfo {
+     font_family_h: HSTRING,
++    alias_weight: Option<DWRITE_FONT_WEIGHT>,
+     font_face: IDWriteFontFace3,
+     features: IDWriteTypography,
+     fallbacks: Option<IDWriteFontFallback>,
+     font_collection: IDWriteFontCollection1,
+ }
+ 
++fn singz_alias_weight(family: &str) -> Option<DWRITE_FONT_WEIGHT> {
++    let (name, weight) = family.strip_prefix("SingZ ")?.rsplit_once(' ')?;
++    if name.is_empty() {
++        return None;
++    }
++    let weight = weight.parse::<i32>().ok()?;
++    (weight != DWRITE_FONT_WEIGHT_NORMAL.0 && (1..=999).contains(&weight))
++        .then_some(DWRITE_FONT_WEIGHT(weight))
++}
++
++/// Keep Windows aliases at their native weight for glyphs they cover. For
++/// actual fallback ranges, use the weight encoded in the SingZ family name
++/// without overriding the layout's attributes or splitting shaping clusters.
++#[implement(IDWriteFontFallback)]
++struct AliasWeightFallback {
++    delegate: IDWriteFontFallback,
++    locale: HSTRING,
++}
++
++fn mapped_family_name(font: &IDWriteFont, locale: &HSTRING) -> Option<String> {
++    let names = unsafe {
++        font.GetFontFamily()
++            .and_then(|family| family.GetFamilyNames())
++            .ok()?
++    };
++    get_name(names, locale).ok()
++}
++
++impl IDWriteFontFallback_Impl for AliasWeightFallback_Impl {
++    fn MapCharacters(
++        &self,
++        source: Ref<IDWriteTextAnalysisSource>,
++        position: u32,
++        length: u32,
++        collection: Ref<IDWriteFontCollection>,
++        family: &PCWSTR,
++        weight: DWRITE_FONT_WEIGHT,
++        style: DWRITE_FONT_STYLE,
++        stretch: DWRITE_FONT_STRETCH,
++        mapped_length: *mut u32,
++        mapped_font: OutRef<IDWriteFont>,
++        scale: *mut f32,
++    ) -> windows::core::Result<()> {
++        let map = |length, weight, mapped_length, font, scale| unsafe {
++            self.delegate.MapCharacters(
++                source.as_ref(),
++                position,
++                length,
++                collection.as_ref(),
++                *family,
++                weight,
++                style,
++                stretch,
++                mapped_length,
++                font,
++                scale,
++            )
++        };
++        let mut font = None;
++        map(length, weight, mapped_length, &mut font, scale)?;
++
++        // MapCharacters also returns covered primary text. Resolve at the native
++        // weight first and only remap a range that actually selected a fallback.
++        if !family.is_null()
++            && let Ok(family) = unsafe { family.to_string() }
++            && let Some(alias_weight) = singz_alias_weight(&family)
++            && alias_weight != weight
++            && let Some(chosen_family) = font
++                .as_ref()
++                .and_then(|font| mapped_family_name(font, &self.locale))
++            && !chosen_family.eq_ignore_ascii_case(&family)
++        {
++            let length = unsafe { *mapped_length };
++            let (mut remapped_length, mut remapped_font, mut remapped_scale) = (0, None, 1.0);
++            if map(
++                length,
++                alias_weight,
++                &mut remapped_length,
++                &mut remapped_font,
++                &mut remapped_scale,
++            )
++            .is_ok()
++                && remapped_length == length
++                && remapped_font
++                    .as_ref()
++                    .and_then(|font| mapped_family_name(font, &self.locale))
++                    .is_some_and(|name| !name.eq_ignore_ascii_case(&family))
++            {
++                font = remapped_font;
++                unsafe { *scale = remapped_scale };
++            }
++        }
++        mapped_font.write(font)
++    }
++}
++
+ pub(crate) struct DirectWriteTextSystem {
+     components: DirectWriteComponents,
+     state: RwLock<DirectWriteState>,
+@@ -447,6 +544,7 @@ impl DirectWriteState {
+                 });
+                 let font_info = FontInfo {
+                     font_family_h: font_family_h.clone(),
++                    alias_weight: singz_alias_weight(family.as_str()),
+                     font_face,
+                     features: direct_write_features,
+                     fallbacks,
+@@ -592,7 +690,22 @@ impl DirectWriteState {
+                         &components.locale,
+                     )?
+                     .cast()?;
+-                if let Some(ref fallbacks) = font_info.fallbacks {
++                if !text.is_ascii()
++                    && font_runs
++                        .iter()
++                        .any(|run| self.fonts[run.font_id.0].alias_weight.is_some())
++                {
++                    let fallbacks = match &font_info.fallbacks {
++                        Some(fallbacks) => fallbacks.clone(),
++                        None => components.factory.GetSystemFontFallback()?,
++                    };
++                    let fallback: IDWriteFontFallback = AliasWeightFallback {
++                        delegate: fallbacks,
++                        locale: components.locale.clone(),
++                    }
++                    .into();
++                    format.SetFontFallback(&fallback)?;
++                } else if let Some(ref fallbacks) = font_info.fallbacks {
+                     format.SetFontFallback(fallbacks)?;
+                 }
+                 if let Some(tab_interval) = tab_interval {
+@@ -1927,6 +2040,149 @@ mod tests {
+     use std::sync::Arc;
+     use windows::Win32::Graphics::DirectWrite::{DWRITE_FONT_STRETCH_NORMAL, DWRITE_TEXT_METRICS};
+ 
++    #[test]
++    #[ignore = "requires SINGZ_WINDOWS_WEIGHT_FONT_DIR with the shipped Windows fonts"]
++    fn singz_fallback_uses_alias_weight_without_changing_latin() -> Result<()> {
++        let font_dir = std::env::var_os("SINGZ_WINDOWS_WEIGHT_FONT_DIR")
++            .map(std::path::PathBuf::from)
++            .ok_or_else(|| anyhow::anyhow!("Missing shipped Windows font fixture directory"))?;
++        let fonts = DirectWriteTextSystem::new()?;
++        fonts.add_fonts(
++            ["Bricolage400.ttf", "Bricolage700.ttf"]
++                .map(|name| std::fs::read(font_dir.join(name)).map(std::borrow::Cow::Owned))
++                .into_iter()
++                .collect::<std::io::Result<_>>()?,
++        )?;
++
++        let mut fallback_weights = Vec::new();
++        for (alias, family) in [(400, "SingZ Display 400"), (700, "SingZ Display 700")] {
++            let font_id = fonts.font_id(&Font {
++                family: family.into(),
++                ..Default::default()
++            })?;
++            let face = fonts.state.read().fonts[font_id.0].font_face.clone();
++            assert_eq!(
++                unsafe { face.GetWeight().0 },
++                400,
++                "{family} is a Windows alias"
++            );
++            assert!(unsafe { face.HasCharacter('L' as u32) }.as_bool());
++            assert!(!unsafe { face.HasCharacter('Т' as u32) }.as_bool());
++            let layout = |text: &str| {
++                fonts.layout_line(
++                    text,
++                    px(24.),
++                    &[FontRun {
++                        font_id,
++                        len: text.len(),
++                    }],
++                )
++            };
++            let latin = layout("Lyrics");
++            let mixed = layout("Lyrics Текст");
++            assert_eq!(latin.runs.len(), 1);
++            assert_eq!(latin.runs[0].font_id, font_id);
++            assert_eq!(latin.runs[0].glyphs.len(), "Lyrics".len());
++            let signature = |line: &gpui::LineLayout| {
++                line.runs
++                    .iter()
++                    .flat_map(|run| run.glyphs.iter().map(move |glyph| (run.font_id, glyph)))
++                    .take_while(|(_, glyph)| glyph.index < "Lyrics".len())
++                    .map(|(face, glyph)| (face, glyph.id, glyph.position.x, glyph.index))
++                    .collect::<Vec<_>>()
++            };
++            assert_eq!(signature(&latin), signature(&mixed));
++            eprintln!(
++                "Latin {alias}: glyphs={:?}, width={:?}",
++                signature(&latin),
++                latin.width
++            );
++
++            let accented = "Ly\u{301}rics";
++            let accented_signature = |line: gpui::LineLayout| {
++                line.runs
++                    .into_iter()
++                    .flat_map(|run| {
++                        run.glyphs.into_iter().map(move |glyph| {
++                            (run.font_id, glyph.id, glyph.position.x, glyph.index)
++                        })
++                    })
++                    .take_while(|glyph| glyph.3 < accented.len())
++                    .collect::<Vec<_>>()
++            };
++            assert_eq!(
++                accented_signature(layout(accented)),
++                accented_signature(layout("Ly\u{301}rics Текст"))
++            );
++
++            let cyrillic = layout("Текст");
++            assert_eq!(cyrillic.runs.len(), 1);
++            assert_ne!(cyrillic.runs[0].font_id, font_id);
++            let fallback = fonts.state.read().fonts[cyrillic.runs[0].font_id.0]
++                .font_face
++                .clone();
++            let weight = unsafe { fallback.GetWeight().0 };
++            fallback_weights.push(weight);
++            eprintln!("Cyrillic {alias}: fallback weight={weight}");
++
++            let later_run = fonts.layout_line(
++                "Lyrics Текст",
++                px(24.),
++                &[
++                    FontRun {
++                        font_id,
++                        len: "Lyrics ".len(),
++                    },
++                    FontRun {
++                        font_id,
++                        len: "Текст".len(),
++                    },
++                ],
++            );
++            let later_face = later_run.runs.last().expect("Cyrillic run").font_id;
++            let later_weight = unsafe {
++                fonts.state.read().fonts[later_face.0]
++                    .font_face
++                    .GetWeight()
++                    .0
++            };
++            assert_eq!(later_weight, weight, "fallback in later run");
++
++            let stressed = layout("Те\u{301}кст");
++            assert!(!stressed.runs.is_empty());
++            assert!(
++                stressed
++                    .runs
++                    .iter()
++                    .all(|run| run.font_id == cyrillic.runs[0].font_id),
++                "the acute accent must stay with its Cyrillic base"
++            );
++
++            let emoji = "👩\u{200d}💻";
++            let emoji_layout = layout(emoji);
++            let emoji_with_cyrillic = layout("👩\u{200d}💻 Текст");
++            let emoji_signature = |line: gpui::LineLayout| {
++                line.runs
++                    .into_iter()
++                    .flat_map(|run| {
++                        run.glyphs
++                            .into_iter()
++                            .map(|glyph| (glyph.id, glyph.index, glyph.is_emoji))
++                    })
++                    .take_while(|glyph| glyph.1 < emoji.len())
++                    .collect::<Vec<_>>()
++            };
++            let standalone = emoji_signature(emoji_layout);
++            assert!(
++                standalone.iter().any(|glyph| glyph.2),
++                "emoji color run was lost"
++            );
++            assert_eq!(standalone, emoji_signature(emoji_with_cyrillic));
++        }
++        assert_eq!(fallback_weights, [400, 700]);
++        Ok(())
++    }
++
+     #[test]
+     fn tab_intervals_are_cached_by_font_and_size() -> Result<()> {
+         let fonts = DirectWriteTextSystem::new()?;
 diff --git a/src/events.rs b/src/events.rs
 index b28715e..f9b0ba1 100644
 --- a/src/events.rs
