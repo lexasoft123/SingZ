@@ -111,6 +111,8 @@ pub(super) struct Takes {
     move_conform_due: Option<Instant>,
     native_lane: Option<(u64, u64)>,
     #[cfg(feature = "ui-tests")]
+    test_lane: Option<LaneState>,
+    #[cfg(feature = "ui-tests")]
     conformed_path: Option<std::path::PathBuf>,
     // Keep cancellation alive after conform, while a swap awaits admission.
     swap: Option<Cancellation>,
@@ -164,6 +166,8 @@ impl Takes {
             preparing_since: None,
             move_conform_due: None,
             native_lane: None,
+            #[cfg(feature = "ui-tests")]
+            test_lane: None,
             #[cfg(feature = "ui-tests")]
             conformed_path: None,
             swap: None,
@@ -315,6 +319,18 @@ impl Player {
             {
                 takes.native_lane = Some((epoch, revision));
             }
+        }
+    }
+
+    #[cfg(feature = "ui-tests")]
+    pub(super) fn show_take_preparing_for_test(&mut self, on: bool) {
+        let takes = &mut self.voice_takes;
+        if on {
+            takes.test_lane = Some(std::mem::replace(&mut takes.lane, LaneState::Preparing));
+            takes.preparing_since = Some(Instant::now());
+        } else if let Some(lane) = takes.test_lane.take() {
+            takes.lane = lane;
+            takes.preparing_since = None;
         }
     }
 

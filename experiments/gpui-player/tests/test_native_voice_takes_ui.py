@@ -60,7 +60,7 @@ def make_project(library, name, explicit=False):
     return project
 
 
-def seed_take(prefs, project, interrupted=False):
+def seed_take(prefs, project, interrupted=False, seconds=None):
     song = take_song_id(project)
     sidecar = json.loads((FIXTURES / "gpui-sidecar.json").read_text())
     take = sidecar["takeId"]
@@ -72,8 +72,12 @@ def seed_take(prefs, project, interrupted=False):
         # A writer killed before finish has PCM with its provisional lengths.
         wav[4:8] = bytes(4)
         wav[40:44] = bytes(4)
-    (directory / f"{take}.wav").write_bytes(wav)
     rate = int.from_bytes(wav[24:28], "little")
+    if seconds:
+        del wav[44 + round(seconds * rate) * 2:]
+        wav[4:8] = (len(wav) - 8).to_bytes(4, "little")
+        wav[40:44] = (len(wav) - 44).to_bytes(4, "little")
+    (directory / f"{take}.wav").write_bytes(wav)
     size = len(wav)
     sidecar.update(songId=song, songTitle=project.name, sampleRate=rate,
                    startPositionSec=0, settings=[{"atSec": 0, "tempo": 1, "transposeSemitones": 0}],
@@ -218,12 +222,14 @@ def main():
                    SINGZ_WP6_NEXT_PROJECT=str(next_song), SINGZ_WP6_NEGATIVE=args.negative or "")
         try:
             if args.locales_only:
-                # Exercise a supported projection with a pre-existing take.
-                seed_take(prefs, project)
+                # A pre-existing take, short enough that the message shown
+                # while it is prepared has to wrap in every language.
+                seed_take(prefs, project, seconds=1.2)
                 result = launch(app, "locales", out, env, project)
                 rows = result["localizedFits"]
                 assert len(rows) == 30 and len({row["locale"] for row in rows}) == 15
                 assert all(row["pitch"] and "player.voice." not in row["pitch"] for row in rows)
+                assert any(row["preparing"]["label"][1] > 20 for row in rows), "No message had to wrap"
                 return
             exercise = launch(app, "exercise", out, env, project)
             aligned = peak_frame(out / "exercise/recorded-click.wav")

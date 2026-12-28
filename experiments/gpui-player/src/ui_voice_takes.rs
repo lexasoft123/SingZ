@@ -155,9 +155,25 @@ async fn exercise(
                         );
                         widths.push(f32::from(bounds.size.width));
                     }
+                    view.update(app, |p, _| p.show_take_preparing_for_test(true));
+                    ui_training_run::draw(window, app);
+                    let clip = control_bounds(view.read(app), app, "take-clip-0")
+                        .context("Take clip is absent")?;
+                    let label = control_bounds(view.read(app), app, "take-preparing-0")
+                        .context("Preparing message is absent")?;
+                    if width < 1100. && locale == i18n::Locale::Ru {
+                        window.render_to_image()?.save(out.join("preparing-ru-1060.png"))?;
+                    }
+                    view.update(app, |p, _| p.show_take_preparing_for_test(false));
+                    ensure!(
+                        label.left() >= clip.left() && label.right() <= clip.right(),
+                        "{locale:?} preparing message leaves its clip: {label:?} in {clip:?}"
+                    );
                     Ok(
                         json!({"locale": locale.as_str(), "viewport": [width, height],
-                              "controlWidths": widths, "pitch": state["pitch"]}),
+                              "controlWidths": widths, "pitch": state["pitch"],
+                              "preparing": {"clip": f32::from(clip.size.width),
+                                            "label": [f32::from(label.size.width), f32::from(label.size.height)]}}),
                     )
                 })??;
                 rows.push(row);

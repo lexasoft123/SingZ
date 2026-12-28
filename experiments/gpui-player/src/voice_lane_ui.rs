@@ -1298,6 +1298,15 @@ impl Player {
                 d.child(preparing(
                     takes.preparing_since,
                     modal || cx.reduce_motion(),
+                    // A short take wraps the message instead of drawing it
+                    // over the neighbouring track, as Electron does.
+                    self.track_probe(
+                        format!("take-preparing-{index}"),
+                        div()
+                            .id(("take-preparing", index))
+                            .min_w_0()
+                            .child(i18n::t("player.voice.preparingTake")),
+                    ),
                 ))
             })
             .when_some(tag, |d, (text, color)| {
@@ -1422,12 +1431,13 @@ fn clip_surface(geo: ClipGeometry, color: u32, selected: bool, dashed: bool) -> 
         })
 }
 
-fn preparing(since: Option<Instant>, static_icon: bool) -> Div {
+fn preparing(since: Option<Instant>, static_icon: bool, label: impl IntoElement) -> Div {
     let angle = since.filter(|_| !static_icon).map_or(0., |since| {
         (since.elapsed().as_secs_f32() / 0.9).fract() * std::f32::consts::TAU
     });
     let spinner = div()
         .relative()
+        .flex_none()
         .size(px(10.))
         .rounded_full()
         .border_2()
@@ -1452,8 +1462,9 @@ fn preparing(since: Option<Instant>, static_icon: bool) -> Div {
         .gap(px(6.))
         .text_size(px(10.5))
         .text_color(rgb(TEXT))
+        .overflow_hidden()
         .child(spinner)
-        .child(i18n::t("player.voice.preparingTake"))
+        .child(label)
 }
 
 // Same max-bin and perceptual scaling as the source ClipWave. The device-column
