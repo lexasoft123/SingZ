@@ -597,7 +597,10 @@ mod tests {
     #[test]
     fn unreadable_controls_use_defaults_without_blocking_or_replacing_the_file() {
         let future = br#"{"formatVersion":1,"sound":1,"volume":0.7,"tolerance":1,"focus":0,"program":null,"newField":true}"#;
-        for original in [b"{\"formatVersion\":".as_slice(), future.as_slice()] {
+        let damaged = b"{\"formatVersion\":".as_slice();
+        for (original, exercise_first) in
+            [(damaged, false), (damaged, true), (future.as_slice(), false), (future.as_slice(), true)]
+        {
             let f = Fixture::new();
             let path = f.0.join("training-controls.json");
             fs::write(&path, original).unwrap();
@@ -608,9 +611,24 @@ mod tests {
             assert!(loaded.error().is_some());
             assert_eq!(loaded.controls, Controls::default());
 
-            service.preferences(Preferences::default(), Some(Controls { sound: 2, ..Controls::default() }));
-            service.completion(complete(Kind::Note, Task::Imitate, 1, "controls-fallback", false));
-            let saved = wait(&service, |s| s.preference_error.is_some() && s.receipts.len() == 1);
+            let edit = Controls { sound: 2, ..Controls::default() };
+            let receipt = complete(Kind::Note, Task::Imitate, 1, "controls-fallback", false);
+            let saved = if exercise_first {
+                // Both are waiting when the worker wakes, so the exercise is
+                // saved first and the edit stays with the training page.
+                let mut jobs = service.jobs.0.lock().unwrap();
+                jobs.completions.push_back(receipt);
+                jobs.preferences = Some((Preferences::default(), Some(edit)));
+                service.jobs.1.notify_one();
+                drop(jobs);
+                wait(&service, |s| s.receipts.len() == 1)
+            } else {
+                service.preferences(Preferences::default(), Some(edit));
+                wait(&service, |s| s.preference_error.is_some());
+                service.completion(receipt);
+                wait(&service, |s| s.preference_error.is_some() && s.receipts.len() == 1)
+            };
+            assert!(saved.controls_error.is_some() && saved.error().is_some());
             service.retry();
             let retried = wait(&service, |s| s.revision > saved.revision);
             assert!(retried.available());
