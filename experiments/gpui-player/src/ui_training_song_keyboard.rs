@@ -166,22 +166,28 @@ pub fn run(handle:AnyWindowHandle,view:Entity<Player>,out:PathBuf,cx:&mut App){
                 for(id,kind,length,choice)in[("chords",training_domain::Kind::Mixed,6,"Chords"),("mixed",training_domain::Kind::Mixed,8,"Mixed"),
                     ("intervals",training_domain::Kind::Interval,6,"Intervals"),("notes",training_domain::Kind::Degree,6,"Notes")]{
                     press!(&format!("training-prepare-{id}"),if id=="mixed"||id=="notes"{"space"}else{"enter"});
-                    wait!(8,p,w,app => p.training.read(app).snapshot().0==training::Route::Setup);
+                    wait!(8,p,w,app => p.practice.as_ref().is_some_and(|run| run.phase == training_run::Phase::Cue));
                     handle.update(cx,|_,w,cx|->anyhow::Result<()> {
-                        let p=view.read(cx);setup_first(p,cx)?;let screen=p.training.read(cx);let config=screen.config("song-recipe".into());
+                        let p=view.read(cx);let screen=p.training.read(cx);
+                        let run=p.practice.as_ref().unwrap();
+                        let config=run.session.config();
                         let value=screen.keyboard_state(w,cx);
                         anyhow::ensure!(p.native_epoch==source&&p.transpose==2&&screen.preparation_matches(Some(source))
                             &&config.kind==kind&&config.length==length&&config.tonic==1&&config.minor&&config.low==49&&config.high==73
-                            &&config.task==training_domain::Task::Identify&&value["preparation"]["choice"]==choice,
-                            "Song recipe changed source/key/task/chosen range or setup length: {config:?}: {value}");
-                        if id=="chords"{anyhow::ensure!(training_preparation::requirements(&config)==(false,true,true)
+                            &&config.task==training_domain::Task::Identify&&value["preparation"]["choice"]==choice
+                            &&run.session.results().is_empty()&&p.mic_intent.is_none()&&p.mic_view.phase==microphone::Phase::Off,
+                            "One recipe activation did not start the expected cue with capture off: {config:?}: {value}");
+                        if id=="chords"{anyhow::ensure!(training_preparation::requirements(config)==(false,true,true)
                             &&config.mixed_kinds==vec![training_domain::Kind::Chord,training_domain::Kind::Arpeggio],"Chord recipe includes unrelated kinds");}
-                        tab_to(&view,w,cx,"training-start")?;Ok(())
+                        Ok(())
                     })??;
-                    record!(&format!("recipe-{id}-setup-first"));shot!(&format!("recipe-{id}"),width);
-                    if id!="notes"{press!("training-back","enter");wait!(8,p,w,app => p.training.read(app).snapshot().0==training::Route::Home);}
+                    record!(&format!("recipe-{id}-started"));shot!(&format!("recipe-{id}"),width);
+                    if id!="notes" {
+                        press!("training-run-exit","enter");
+                        wait!(8,p,w,app => p.practice.is_none() && p.training.read(app).snapshot().0==training::Route::Home);
+                        released!();
+                    }
                 }
-                press!("training-start","enter");
                 let mut previous_generation=0;
                 for prompt_index in 1..=6 {
                     wait!(20,p,w,app => p.practice.as_ref().is_some_and(|r|r.phase==training_run::Phase::Respond&&r.displayed_prompt().index==prompt_index)
@@ -224,7 +230,7 @@ pub fn run(handle:AnyWindowHandle,view:Entity<Player>,out:PathBuf,cx:&mut App){
                 wait!(8,p,w,app => p.screen==Screen::Training&&p.training.read(app).snapshot().0==training::Route::Home);
                 // Real pointer interaction still works after recipe keys.
                 handle.update(cx,|_,w,cx|ui_training_run::button(&view,w,cx,"training-prepare-intervals"))??;
-                wait!(8,p,w,app => p.training.read(app).snapshot().0==training::Route::Setup&&p.training.read(app).preparation_matches(Some(source)));
+                wait!(8,p,w,app => p.practice.is_some() && p.training.read(app).preparation_matches(Some(source)));
                 handle.update(cx,|_,_,cx|view.update(cx,|p,cx|p.open_project(unknown.clone(),cx)))?;
                 wait!(30,p,w,app => !p.loading&&p.project.as_ref().is_some_and(|project|project.dir==unknown)
                     &&p.native_epoch!=source&&!p.training.read(app).preparation_matches(Some(source))&&p.practice.is_none());
@@ -243,7 +249,7 @@ pub fn run(handle:AnyWindowHandle,view:Entity<Player>,out:PathBuf,cx:&mut App){
             }
             std::fs::write(out.join("keyboard-steps.json"),serde_json::to_vec_pretty(&steps)?)?;
             std::fs::write(out.join("training-song-keyboard.json"),serde_json::to_vec_pretty(&serde_json::json!({
-                "actualHeaderTab":true,"recipeKeys":true,"fourRecipes":true,"setupFirst":true,"keyStampAndTranspose":true,
+                "actualHeaderTab":true,"recipeKeys":true,"fourRecipes":true,"directKnownKeyStart":true,"keyStampAndTranspose":true,
                 "chosenRangePreserved":true,"taskPreserved":true,"songBoundary":true,"sixPromptNativeIdentify":true,
                 "singleAnswerReceipts":true,"summaryBackToPausedSong":true,"resumedNativePlayback":true,
                 "replacementInvalidatesContext":true,"unknownKeyManualSetup":true,"pointerAfterKeyboard":true,"endedOwnersReleased":true,

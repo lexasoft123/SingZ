@@ -1468,6 +1468,12 @@ impl Player {
             microphone::Service::new(backend.microphone_transport())
         });
         let training_store = backend.as_ref().map(|_| training_store::Service::new());
+        if training_store.is_none() {
+            training.update(cx, |screen, cx| screen.set_history(Arc::new(training_store::Snapshot {
+                loaded: true,
+                ..Default::default()
+            }), cx));
+        }
         let training_recording_store = backend.as_ref().map(|_| training_recording_store::Service::new(audio_devices::directory().join("training-recordings")));
         let model_service = backend.as_ref().map(|_| model_service::Service::new());
         let source_service = backend.as_ref().map(|_| source_jobs::Service::new());
@@ -4255,15 +4261,8 @@ impl Player {
         if self
             .training_store
             .as_ref()
-            .is_some_and(|store| !store.snapshot().loaded)
+            .is_some_and(|store| !store.snapshot().available())
         {
-            self.training.update(cx, |screen, cx| {
-                screen.test_state(
-                    false,
-                    Some(i18n::t("app.training.loading")),
-                    cx,
-                )
-            });
             return;
         }
         if self.screen != Screen::Training
@@ -4311,6 +4310,7 @@ impl Player {
         };
         if run.session.state() == training_session::State::Completed
             && self.training_recorded.as_deref() != Some(run.session.id())
+            && store.snapshot().available()
         {
             match training_progress::Completion::create(&run.session, training_store::now()) {
                 Ok(receipt) => {
@@ -4324,12 +4324,19 @@ impl Player {
         }
     }
     fn poll_training_store(&mut self, cx: &mut Context<Self>) {
-        self.record_completed_practice();
         let Some(store) = &self.training_store else {
             return;
         };
         let snapshot = store.snapshot();
         if !snapshot.loaded {
+            return;
+        }
+        if !snapshot.available() {
+            if self.training_store_revision != snapshot.revision {
+                self.training_store_revision = snapshot.revision;
+                self.stop_training(cx);
+                self.training.update(cx, |screen, cx| screen.set_history(snapshot, cx));
+            }
             return;
         }
         if self.training_store_revision != snapshot.revision {
@@ -4340,6 +4347,8 @@ impl Player {
                 });
                 self.training_profile_sent =
                     Some((snapshot.preferences.clone(), snapshot.controls.clone()));
+            } else if self.training.update(cx, |screen, cx| screen.restore_repaired_controls(&snapshot, cx)) {
+                self.training_profile_sent.as_mut().unwrap().1 = snapshot.controls.clone();
             }
             self.training_store_revision = snapshot.revision;
             self.training
@@ -4347,9 +4356,11 @@ impl Player {
         }
         let profile = self.training.read(cx).profile();
         if self.training_profile_sent.as_ref() != Some(&profile) {
-            store.preferences(profile.0.clone(), profile.1.clone());
+            let controls = (!self.training.read(cx).controls_need_recovery()).then(|| profile.1.clone());
+            store.preferences(profile.0.clone(), controls);
             self.training_profile_sent = Some(profile);
         }
+        self.record_completed_practice();
     }
     fn pause_practice(&mut self, cx: &mut Context<Self>) {
         if self.screen != Screen::Training { self.detach_training_recording(cx); }
@@ -6749,6 +6760,7 @@ impl AssetSource for Assets {
             "transport-carry" => include_bytes!("../assets/icons/transport-carry.svg"),
             "transport-mic" => include_bytes!("../assets/icons/transport-mic.svg"),
             "transport-speaker" => include_bytes!("../assets/icons/transport-speaker.svg"),
+            "training-session-back" => include_bytes!("../assets/icons/training-session-back.svg"),
             "transport-chevron" => include_bytes!("../assets/icons/transport-chevron.svg"),
             "header-logo-z" => include_bytes!("../assets/icons/header-logo-z.svg"),
             "header-gear" => include_bytes!("../assets/icons/header-gear.svg"),

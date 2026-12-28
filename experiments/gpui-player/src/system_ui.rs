@@ -49,7 +49,9 @@ pub fn open_url(cx: &App, url: &str) {
 }
 
 pub fn reveal_path(cx: &App, path: &Path) {
-    if answered("show in folder").is_none() {
+    if answered("show in folder").is_none()
+        && std::env::var_os("SINGZ_GPUI_BACKGROUND").is_none()
+    {
         cx.reveal_path(path);
     }
 }

@@ -192,6 +192,44 @@ fn save_grid(
     Ok(())
 }
 
+fn start_through_overlapping_footer(view: &Entity<Player>, w: &mut Window, cx: &mut App) -> anyhow::Result<()> {
+    let scroll = |dy, w: &mut Window, cx: &mut App| {
+        w.dispatch_event(PlatformInput::Scroll(ScrollEvent {
+            position: point(px(895.), px(480.)),
+            delta: ScrollDelta::Pixels(point(px(0.), dy)),
+            ..Default::default()
+        }), cx);
+        ui_training_run::draw(w, cx);
+    };
+    scroll(px(2500.), w, cx);
+    let measure = |cx: &App, id| view.read(cx).training.read(cx).bounds(id)
+        .with_context(|| format!("Missing control {id}"));
+    let start = measure(cx, START)?;
+    let slider = measure(cx, "training-volume")?;
+    scroll(start.center().y - slider.center().y, w, cx);
+    let slider = measure(cx, "training-volume")?;
+    let position = point(start.center().x,
+        (start.top().max(slider.top()) + start.bottom().min(slider.bottom())) / 2.);
+    anyhow::ensure!(start.contains(&position) && slider.contains(&position),
+        "The footer did not overlap the volume track: Start {start:?}, volume {slider:?}");
+    let volume = |cx: &App| view.read(cx).training.read(cx).practice_settings().1;
+    anyhow::ensure!(volume(cx) == 0.65, "Unexpected volume before pointer regression");
+    w.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent {
+        position, pressed_button: None, modifiers: Modifiers::default(),
+    }), cx);
+    ui_training_run::draw(w, cx);
+    w.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
+        position, button: MouseButton::Left, click_count: 1, ..Default::default()
+    }), cx);
+    anyhow::ensure!(volume(cx) == 0.65 && view.read(cx).practice.is_none(),
+        "Start mouse-down changed the covered volume slider or started the run");
+    w.dispatch_event(PlatformInput::MouseUp(MouseUpEvent {
+        position, button: MouseButton::Left, click_count: 1, ..Default::default()
+    }), cx);
+    anyhow::ensure!(volume(cx) == 0.65, "Start release changed volume");
+    Ok(())
+}
+
 async fn journey(
     handle: AnyWindowHandle,
     view: &Entity<Player>,
@@ -336,7 +374,7 @@ async fn journey(
             key(w, app, "space");
             Ok(())
         } else {
-            activate(view, w, app, START, "space")
+            Ok(())
         }
     })??;
     if blocked {
@@ -360,6 +398,17 @@ async fn journey(
             capture(view, w, app, out, "blocked")
         })?;
     }
+
+    handle.update(cx, |_, w, _| w.resize(size(px(1280.), px(820.))))?;
+    wait_for(handle, view, cx, "sticky setup viewport", 10, |_, w, _| {
+        Ok(w.viewport_size() == size(px(1280.), px(820.)))
+    }).await?;
+    handle.update(cx, |_, w, app| start_through_overlapping_footer(view, w, app))??;
+    handle.update(cx, |_, _, app| -> anyhow::Result<()> {
+        anyhow::ensure!(view.read(app).practice.is_some(), "Start release did not start the run");
+        Ok(())
+    })??;
+    handle.update(cx, |_, w, _| w.resize(size(px(1060.), px(640.))))?;
 
     let mut countdowns = Vec::new();
     wait_for(

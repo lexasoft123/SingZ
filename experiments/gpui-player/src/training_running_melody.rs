@@ -46,6 +46,7 @@ impl TrainingScreen {
                 .role(gpui_kit::accesskit::Role::Figure)
                 .aria_label(t("training.exercise.melody.label"))
                 .w(px(width))
+                .my(px(8.))
                 .flex_none()
                 .child(
                     div()
@@ -125,9 +126,9 @@ impl TrainingScreen {
                                             div().id("training-melody-current-ring"),
                                         )
                                         .absolute()
-                                        .left(px(cx - 17. * scale))
-                                        .top(px(cy - 17. * scale))
-                                        .size(px(34. * scale))
+                                        .left(px(cx - 18. * scale))
+                                        .top(px(cy - 18. * scale))
+                                        .size(px(36. * scale))
                                         .rounded_full()
                                         .border_2()
                                         .border_color(rgb(0xffb12d)),
@@ -136,9 +137,9 @@ impl TrainingScreen {
                                 .child(
                                     self.probe(dot_id.clone(), div().id(dot_id))
                                         .absolute()
-                                        .left(px(cx - 11. * scale))
-                                        .top(px(cy - 11. * scale))
-                                        .size(px(22. * scale))
+                                        .left(px(cx - 12. * scale))
+                                        .top(px(cy - 12. * scale))
+                                        .size(px(24. * scale))
                                         .rounded_full()
                                         .border_2()
                                         .bg(rgb(if done { 0xffce45 } else { 0x352c25 }))
@@ -178,7 +179,9 @@ impl TrainingScreen {
                                 }))
                         })),
                 )
-                .child(Self::text(t("training.melody.gridCaption"), 12., DIM).text_left()),
+                // Chromium's inline SVG leaves a 4px descent before figcaption.
+                .child(Self::text(t("training.melody.gridCaption"), 12., DIM)
+                    .line_height(px(15.)).pt(px(4.)).text_center()),
         )
     }
 }

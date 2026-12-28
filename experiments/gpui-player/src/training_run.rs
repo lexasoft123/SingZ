@@ -104,6 +104,7 @@ pub struct Run {
     deadline: Option<Instant>,
     waiting: Option<(Vec<domain::Reference>, bool)>,
     preparing_since: Instant,
+    acknowledgement_visible: bool,
 }
 impl Run {
     #[cfg(feature = "ui-tests")]
@@ -221,7 +222,9 @@ impl Run {
                 .iter()
                 .map(|r| self.session.prompts()[r.prompt_index - 1].instruction())
                 .collect(),
-            acknowledgement: self.session.results().last().map(|receipt|Acknowledgement {
+            acknowledgement: self.session.results().last()
+                .filter(|_| self.acknowledgement_visible || self.phase == Phase::Summary)
+                .map(|receipt|Acknowledgement {
                 prompt: self.session.prompts()[receipt.prompt_index - 1].clone(),
                 response: match &receipt.response {
                     session::Response::Skipped => ResultResponse::Skipped,
@@ -267,6 +270,7 @@ impl Run {
             deadline: None,
             waiting: None,
             preparing_since: Instant::now(),
+            acknowledgement_visible: false,
         })
     }
     pub fn needs_microphone(&self) -> bool {
@@ -366,6 +370,7 @@ impl Run {
         Ok(())
     }
     fn feedback(&mut self) {
+        self.acknowledgement_visible = true;
         self.phase = Phase::Feedback;
         self.cue = None;
         self.gate = None;
@@ -411,6 +416,7 @@ impl Run {
             && status.now_host_ns >= self.target_start
         {
             self.phase = Phase::Respond;
+            self.acknowledgement_visible = false;
             self.cue = None;
             self.deadline = None;
             if self.origin == 0 {
@@ -962,7 +968,14 @@ mod tests {
         let preparing=run.snapshot();assert_eq!(preparing.prompt.index,2);assert_eq!(preparing.acknowledgement,Some(acknowledgement.clone()));
         let plan=run.tick(&Default::default()).unwrap().unwrap();run.cue_requested(9,&plan);
         assert_eq!(run.phase,Phase::Cue);assert_eq!(run.snapshot().acknowledgement,Some(acknowledgement.clone()));
-        run.phase=Phase::Respond;assert_eq!(run.snapshot().acknowledgement,Some(acknowledgement));
+        run.deadline = Some(Instant::now());
+        run.cue_receipt(&audio::Status {
+            generation: 9, start_host_ns: 1, end_host_ns: 2, now_host_ns: 2,
+            active: false, output_latency_ms: 0., notes: vec![],
+        });
+        assert_eq!(run.phase, Phase::Respond);
+        assert!(run.snapshot().acknowledgement.is_none());
+        assert_eq!(run.session.results().len(), 1);
         let answer=session::Answer::Note(run.displayed_prompt().targets[0].midi%12);run.answer(answer).unwrap();
         let final_ack=run.snapshot().acknowledgement.unwrap();assert_eq!(final_ack.prompt.index,2);assert_eq!(final_ack.response,ResultResponse::Identify{correct:true});
     }

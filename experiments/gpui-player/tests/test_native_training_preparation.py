@@ -19,6 +19,6 @@ with tempfile.TemporaryDirectory(prefix='singz-preparation-') as folder:
     with (out/'preparation.log').open('w') as log:r=subprocess.run([str(app)],env=env,stdout=log,stderr=subprocess.STDOUT,timeout=130)
     assert r.returncode==0,(out/'preparation.log').read_text()
     for metadata,sha in original.items():assert hashlib.sha256(metadata.read_bytes()).hexdigest()==sha,'Preparation mutated saved key/analysis'
-    result=json.loads((out/'result.json').read_text());assert all(result[k] for k in ['setupFirst','keyStampAndTranspose','rangePreserved','nativePreparedScore','summaryBackToPausedSong','replacementInvalidatesContext','unknownKeyManualSetup'])
+    result=json.loads((out/'result.json').read_text());assert all(result[k] for k in ['directImitate','directFind','keyStampAndTranspose','rangePreserved','nativePreparedScore','summaryBackToPausedSong','replacementInvalidatesContext','unknownKeyManualSetup'])
     (out/'fixture.json').write_text(json.dumps({'applicationSha256':hashlib.sha256(app.read_bytes()).hexdigest(),'projects':{p.parent.name:sha for p,sha in original.items()},'captureSha256':hashlib.sha256(fixture.read_bytes()).hexdigest(),'hidden':True,'muted':True,'hardwareInput':False},indent=2))
-print('PASS: four source song recipes, explicit setup, stamped/transposed key, real native prepared score, paused song return and stale-load invalidation')
+print('PASS: four direct Imitate recipes, direct Find, manual unknown-key setup, stamped/transposed key, native scores, paused song return and stale-load invalidation')

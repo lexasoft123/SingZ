@@ -1,6 +1,5 @@
 """Hidden Melody setup, native cue and pitch replay, durable results, and profile relaunch."""
 import argparse
-from itertools import groupby
 import json
 import math
 import os
@@ -59,14 +58,15 @@ def validate_home(out):
     k = home['scale']
     with Image.open(out / 'home.png') as capture:
         image = capture.convert('RGB')
-        columns = [
-            any(r >= 230 and 100 <= g <= 185 and b <= 85
-                for row in range(round(y * k), round((y + h) * k))
-                for r, g, b in [image.getpixel((col, row))])
-            for col in range(round(x * k), round((x + w) * k))
-        ]
-    widths = [len(list(run)) for painted, run in groupby(columns) if painted]
-    assert len(widths) == 5 and min(widths[::2]) > max(widths[1::2]), (home, widths)
+        ink = [(col, row)
+               for col in range(round(x * k), round((x + w) * k))
+               for row in range(round(y * k), round((y + h) * k))
+               for r, g, b in [image.getpixel((col, row))]
+               if r >= 230 and 100 <= g <= 185 and b <= 85]
+        assert ink and max(row for _, row in ink) - min(row for _, row in ink) > 15 * k, home
+        left_foot = max(row for col, row in ink if col < (x + w / 4) * k)
+        right_step = max(row for col, row in ink if col >= (x + 3 * w / 4) * k)
+        assert left_foot - right_step > 10 * k, home
 
 
 def validate_grid(out, tag, matched):
@@ -180,6 +180,7 @@ def main():
                 run_setup_only(app, artifacts, attempt)
             validate_home(artifacts)
             if mode == 'practice':
+                assert read(root / 'prefs/training-controls.json')['volume'] == 0.65
                 validate_grid(artifacts, 'respond', 0)
                 validate_grid(artifacts, 'first-lock', 1)
                 summary = read(artifacts / 'summary.json')

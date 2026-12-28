@@ -173,6 +173,14 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.validate_inputs()?;
+        let kinds = if self.kind == Kind::Mixed { &self.mixed_kinds[..] } else { std::slice::from_ref(&self.kind) };
+        ensure!(!kinds.contains(&Kind::Interval) || !self.intervals.is_empty(), "Invalid interval sizes");
+        ensure!(!kinds.iter().any(|k| matches!(k, Kind::Chord | Kind::Arpeggio)) || !self.chord_degrees.is_empty(), "Invalid chord degrees");
+        Ok(())
+    }
+
+    fn validate_inputs(&self) -> Result<()> {
         ensure!(
             self.tonic < 12 && self.low <= self.high && self.high <= 127,
             "Invalid training key/range"
@@ -203,24 +211,16 @@ impl Config {
                 && unique(&self.mixed_kinds),
             "Invalid mixed exercise selection"
         );
-        let kinds = if self.kind == Kind::Mixed {
-            self.mixed_kinds.clone()
-        } else {
-            vec![self.kind]
-        };
         ensure!(
             self.intervals.len() <= 7
                 && self.intervals.iter().all(|n| (2..=8).contains(n))
-                && unique(&self.intervals)
-                && (!kinds.contains(&Kind::Interval) || !self.intervals.is_empty()),
+                && unique(&self.intervals),
             "Invalid interval sizes"
         );
         ensure!(
             self.chord_degrees.len() <= 7
                 && self.chord_degrees.iter().all(|n| (1..=7).contains(n))
-                && unique(&self.chord_degrees)
-                && (!(kinds.contains(&Kind::Chord) || kinds.contains(&Kind::Arpeggio))
-                    || !self.chord_degrees.is_empty()),
+                && unique(&self.chord_degrees),
             "Invalid chord degrees"
         );
         Ok(())
@@ -235,7 +235,7 @@ impl Config {
 
     pub fn range_notice(&self) -> Option<String> {
         use crate::i18n::{t, tv};
-        self.validate().ok()?;
+        self.validate_inputs().ok()?;
         let kinds = if self.kind == Kind::Mixed { &self.mixed_kinds[..] } else { std::slice::from_ref(&self.kind) };
         let directions = self.directions();
         let mut missing = vec![];

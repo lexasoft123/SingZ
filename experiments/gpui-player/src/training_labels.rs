@@ -11,6 +11,35 @@ pub(super) fn capitalize(value: String) -> String {
         first.to_uppercase().collect::<String>() + chars.as_str()
     })
 }
+pub(super) fn uppercase(value: impl AsRef<str>) -> String {
+    let value = value.as_ref();
+    if crate::i18n::current() == crate::i18n::Locale::Tr {
+        value.replace('i', "İ").to_uppercase()
+    } else {
+        value.to_uppercase()
+    }
+}
+
+pub(super) fn capitalize_words(value: &str) -> String {
+    // Match the source's text-transform without changing localized detail strings.
+    let turkish = crate::i18n::current() == crate::i18n::Locale::Tr;
+    let mut at_word_start = true;
+    let mut result = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if at_word_start && ch.is_alphabetic() {
+            if ch == 'i' && turkish {
+                result.push('İ');
+            } else {
+                result.extend(ch.to_uppercase());
+            }
+        } else {
+            result.push(ch);
+        }
+        at_word_start = ch.is_whitespace() || ch == '/' || ch == '-';
+    }
+    result
+}
+
 pub(super) fn hold_seconds(kind: Kind) -> String {
     (crate::training_lock::target_hold_ms(kind) / 1000.).to_string()
 }

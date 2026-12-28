@@ -80,9 +80,18 @@ pub(super) fn button(
 ) -> anyhow::Result<()> {
     draw(window, cx);
     if id == "training-start" {
+        let position = point(px(900.), px(450.));
+        window.dispatch_event(
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position,
+                pressed_button: None,
+                modifiers: Modifiers::default(),
+            }),
+            cx,
+        );
         window.dispatch_event(
             PlatformInput::Scroll(ScrollEvent {
-                position: point(px(900.), px(450.)),
+                position,
                 delta: ScrollDelta::Pixels(point(px(0.), px(-2500.))),
                 ..Default::default()
             }),
@@ -112,9 +121,15 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
             cx.background_executor().timer(Duration::from_millis(100)).await;
             handle.update(cx, |_,window,cx| -> anyhow::Result<()> {header_control(&view,window,cx,"training")?;view.read(cx).training.clone().update(cx,|s,cx|s.practice_fixture(false,cx));Ok(())})??;
             cx.background_executor().timer(Duration::from_millis(100)).await;
+            let deadline=Instant::now()+Duration::from_secs(30);
+            loop {
+                let ready = handle.update(cx, |_, _, cx| view.read(cx).mic_prefs_valid)?;
+                if ready { break; }
+                anyhow::ensure!(Instant::now() < deadline, "Microphone preferences did not load before Start");
+                cx.background_executor().timer(Duration::from_millis(20)).await;
+            }
             handle.update(cx,|_,window,cx|button(&view,window,cx,"training-start"))??;
             let mut phases=std::collections::BTreeSet::new();
-            let deadline=Instant::now()+Duration::from_secs(30);
             loop {
                 cx.background_executor().timer(Duration::from_millis(15)).await;
                 let done=handle.update(cx,|_,window,cx|->anyhow::Result<bool>{

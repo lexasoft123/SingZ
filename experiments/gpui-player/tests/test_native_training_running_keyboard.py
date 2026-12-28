@@ -88,6 +88,19 @@ def check_receipts(result):
         assert ended['practice'] is None and ended['ownersReleased'] is True and ended['capture']['phase'] == 'Off', ended
 
 
+def check_answer_outline(image, row):
+    keyboard = row['keyboard']
+    assert keyboard['focusedControl'].startswith('training-answer-'), keyboard
+    x, y, width, _ = keyboard['focusedBounds']
+    scale = row['scale']
+    # The recorded bounds start inside the 1 px button border. Sample halfway
+    # through the 2 px outline, past the 2 px gap outside that border.
+    sample = (round((x + width / 2) * scale), round((y - 4) * scale))
+    actual = image.getpixel(sample)[:3]
+    accent = (255, 160, 40)
+    assert all(abs(a - b) <= 2 for a, b in zip(actual, accent)), (sample, actual, accent)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('app', type=Path)
@@ -155,6 +168,8 @@ def main():
                     assert isinstance(scale, (int, float)) and not isinstance(scale, bool) and math.isfinite(scale) and scale > 0, row
                     with Image.open(out / f'{name}.png') as image:
                         assert list(image.size) == row['raster'] == [round(width * scale), round(height * scale)], row
+                        if phase == 'answer':
+                            check_answer_outline(image, row)
             steps = json.loads((out / 'keyboard-steps.json').read_text())
             assert steps, 'Actual keyboard actions were not recorded'
             for row in steps:

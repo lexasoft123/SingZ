@@ -20,7 +20,7 @@ import test_native_training_keyboard as shared
 
 FLAGS = (
     'actualLocaleControls', 'persistedLengthTwo', 'actualWrongAndCorrectKeys',
-    'noPrematureReveal', 'wrongFeedbackReveal', 'acknowledgementPersists',
+    'noPrematureReveal', 'wrongFeedbackReveal', 'acknowledgementClearsOnResponse', 'firstAnswerTabEnter',
     'currentAnswerHiddenAfterAdvance', 'finalSummaryAcknowledgement',
     'localizedTaskCopy', 'exactIdentifyReceipts', 'nativeCueReceipts',
     'nativeVocalOnTarget', 'replayOnlyInput', 'endedOwnersReleased',
@@ -68,7 +68,7 @@ def check_receipts(result, viewport, locale):
     responses = practice['responses']
     assert [r['promptIndex'] for r in responses] == [1, 2] and all(r['kind'] == 'identify' for r in responses), identify
     assert [r['correct'] for r in responses] == [False, True], identify
-    assert responses[0]['answer'] == 'Note(0)', identify
+    assert responses[0]['answer'] == 'Note(1)', identify
     ack = identify['presentation']['acknowledgement']
     assert ack['promptIndex'] == 2 and ack['good'] is True and ack['mark'] == '✓' and ack['announce'] is False and ack['answer'], identify
     assert identify['presentation']['summary']['averageSignedCents'] is None, identify
@@ -109,19 +109,21 @@ def validate_output(out):
                 assert row['viewport'] == [width, height], row
                 if phase == 'before':
                     assert row['presentation']['acknowledgement'] is None and row['presentation']['currentTargetText'] == '?', row
-                elif phase in ('wrong-feedback', 'next-cue', 'next-respond'):
+                elif phase in ('wrong-feedback', 'next-cue'):
                     ack = row['presentation']['acknowledgement']
                     assert ack['promptIndex'] == 1 and ack['good'] is False and ack['answer'], row
                     if phase != 'wrong-feedback':
                         assert row['presentation']['currentTargetText'] == '?' and row['presentation']['currentAnswerHidden'] is True and ack['announce'] is False, row
+                elif phase == 'next-respond':
+                    assert row['presentation']['acknowledgement'] is None, row
+                    assert row['presentation']['currentTargetText'] == '?' and row['presentation']['currentAnswerHidden'] is True, row
                 elif phase == 'vocal-respond':
-                    ack = row['presentation']['acknowledgement']
                     assert row['practice']['phase'] == 'Respond' and row['practice']['promptIndex'] == 2, row
-                    assert ack['promptIndex'] == 1 and ack['good'] is True and ack['answer'] is None, row
-                    for bounds_name in ('acknowledgementBounds', 'runwayBounds', 'guidanceBounds', 'dockBounds'):
+                    assert row['presentation']['acknowledgement'] is None and row['acknowledgementBounds'] is None, row
+                    for bounds_name in ('runwayBounds', 'guidanceBounds', 'dockBounds'):
                         check_bounds(row[bounds_name], row['viewport'])
-                    a, r, g, d = (row[name] for name in ('acknowledgementBounds', 'runwayBounds', 'guidanceBounds', 'dockBounds'))
-                    assert a[1] + a[3] <= r[1] + 1 and g[1] + g[3] <= d[1] + 1, row
+                    r, g, d = (row[name] for name in ('runwayBounds', 'guidanceBounds', 'dockBounds'))
+                    assert r[1] + r[3] <= d[1] + 1 and g[1] + g[3] <= d[1] + 1, row
                     if row['recordingBarBounds'] is not None:
                         check_bounds(row['recordingBarBounds'], row['viewport'])
                 assert isinstance(row['scale'], (int, float)) and math.isfinite(row['scale']) and row['scale'] > 0, row

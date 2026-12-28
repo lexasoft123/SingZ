@@ -20,7 +20,7 @@ import test_native_training_keyboard as shared
 
 
 FLAGS = (
-    'actualHeaderTab', 'recipeKeys', 'fourRecipes', 'setupFirst',
+    'actualHeaderTab', 'recipeKeys', 'fourRecipes', 'directKnownKeyStart',
     'keyStampAndTranspose', 'chosenRangePreserved', 'taskPreserved', 'songBoundary',
     'sixPromptNativeIdentify', 'singleAnswerReceipts', 'summaryBackToPausedSong',
     'resumedNativePlayback', 'replacementInvalidatesContext', 'unknownKeyManualSetup',

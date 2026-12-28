@@ -71,6 +71,12 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, dir: PathBuf, cx: &mut
                 let action = command["action"].as_str().ok_or_else(||anyhow::anyhow!("missing action"))?.to_owned();
                 let step: anyhow::Result<serde_json::Value> = async {
                     match action.as_str() {
+                        "reduce-motion" => {
+                            let enabled = command["enabled"].as_bool()
+                                .ok_or_else(|| anyhow::anyhow!("missing reduced-motion setting"))?;
+                            handle.update(cx, |_, _, app| app.set_reduce_motion(enabled))?;
+                            Ok(serde_json::json!({"enabled": enabled}))
+                        }
                         "render-metrics" => {
                             let waveform = super::waveform::metrics();
                             Ok(serde_json::json!({

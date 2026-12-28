@@ -161,9 +161,10 @@ def check_focus(state):
     left, top, width, height = bounds
     assert width > 0 and height > 0 and left >= -1 and top >= -1, state
     assert left + width <= state['viewport'][0] + 1 and top + height <= state['viewport'][1] + 1, state
-    viewport = keyboard['stickyFooterBounds'] if focused in ('training-start', 'training-length') else keyboard['viewportBounds']
-    if viewport is not None:
-        assert top >= viewport[1] - 1 and top + height <= viewport[1] + viewport[3] + 1, state
+    viewport = keyboard['viewportBounds']
+    if focused in ('training-start', 'training-length') and keyboard['stickyFooterBounds'] is not None:
+        viewport = keyboard['stickyFooterBounds']
+    assert top >= viewport[1] - 1 and top + height <= viewport[1] + viewport[3] + 1, state
 
 
 def check_native_receipts(result):

@@ -134,18 +134,20 @@ fn state(p:&Player,w:&Window,cx:&App,phase:&str)->serde_json::Value {
 }
 fn vocal_geometry(p:&Player,w:&Window,cx:&App)->anyhow::Result<()> {
     let screen=p.training.read(cx);let value=screen.feedback_ui_state();
-    anyhow::ensure!(value["phase"]=="Respond"&&value["currentPromptIndex"]==2&&value["acknowledgement"]["promptIndex"]==1,
-        "Vocal Respond geometry lacks the real previous acknowledgement: {value}");
+    anyhow::ensure!(value["phase"]=="Respond" && value["currentPromptIndex"]==2
+        && value["acknowledgement"].is_null()
+        && p.practice.as_ref().is_some_and(|run| run.session.results().len() == 1),
+        "Vocal Respond kept the previous acknowledgement or lost its result: {value}");
     let measured=|id:&str|->anyhow::Result<Bounds<Pixels>>{
         let b=screen.bounds(id).ok_or_else(||anyhow::anyhow!("Active vocal control not measured: {id}"))?;
         anyhow::ensure!(b.size.width>px(0.)&&b.size.height>px(0.)&&b.left()>=px(0.)&&b.top()>=px(52.)
             &&b.right()<=w.viewport_size().width&&b.bottom()<=w.viewport_size().height,
             "Active vocal control outside viewport: {id}: {b:?}");Ok(b)
     };
-    let ack=measured("training-result-ack")?;let runway=measured("training-run-runway")?;
+    let runway=measured("training-run-runway")?;
     let guidance=measured("training-run-guidance")?;let dock=measured("training-run-dock")?;
-    anyhow::ensure!(ack.bottom()<=runway.top()&&guidance.bottom()<=dock.top(),
-        "Retained acknowledgement overlaps vocal runway or guidance overlaps dock: ack {ack:?}, runway {runway:?}, guidance {guidance:?}, dock {dock:?}");
+    anyhow::ensure!(runway.bottom()<=dock.top() && guidance.bottom()<=dock.top(),
+        "Vocal runway or guidance overlaps dock: runway {runway:?}, guidance {guidance:?}, dock {dock:?}");
     if screen.bounds("training-recording-bar").is_some(){measured("training-recording-bar")?;}
     Ok(())
 }
@@ -209,6 +211,26 @@ pub fn run(handle:AnyWindowHandle,view:Entity<Player>,out:PathBuf,cx:&mut App){
                     press!("training-task-2","space");
                     wait!(5,p,w,app => {let c=p.training.read(app).config("feedback".into());c.length==2&&c.low==57&&c.high==59&&c.task==training_domain::Task::Identify});
                     let before_sessions=handle.update(cx,|_,_,cx|view.read(cx).training_store.as_ref().unwrap().snapshot().aggregate.sessions)?;
+                    if width == 1280. && locale == Locale::En {
+                        press!("training-start", "enter");
+                        wait!(12,p,w,app => p.training.read(app).feedback_ui_state()["phase"]=="Cue");
+                        handle.update(cx, |_, w, cx| tab_to(&view, w, cx, "training-run-exit"))??;
+                        wait!(12,p,w,app => p.training.read(app).feedback_ui_state()["phase"]=="Respond");
+                        handle.update(cx, |_, w, cx| -> anyhow::Result<()> {
+                            ui_training_run::draw(w, cx);
+                            let player = view.read(cx);
+                            anyhow::ensure!(player.training.read(cx).focused_control(w).as_deref() == Some("training-run-exit"),
+                                "The first answer stole focus from the exit selected during the cue");
+                            anyhow::ensure!(player.practice.as_ref().unwrap().session.results().is_empty());
+                            w.render_to_image()?.save(out.join("identify-exit-kept-focus.png"))?;
+                            key(w, cx, "enter");
+                            Ok(())
+                        })??;
+                        wait!(8,p,w,app => p.practice.is_none() && p.training.read(app).snapshot().0==training::Route::Home
+                            &&p.training_store.as_ref().unwrap().snapshot().aggregate.sessions==before_sessions);
+                        press!("training-exercise-0", "enter");
+                        press!("training-task-2", "enter");
+                    }
                     press!("training-start","enter");
                     wait!(12,p,w,app => p.practice.as_ref().is_some_and(|run|run.phase==training_run::Phase::Cue)
                         &&p.training.read(app).feedback_ui_state()["phase"]=="Cue"&&p.training_last.as_ref().is_some_and(|s|s.active&&Some(s.generation)==p.training_test));
@@ -225,12 +247,23 @@ pub fn run(handle:AnyWindowHandle,view:Entity<Player>,out:PathBuf,cx:&mut App){
                         anyhow::ensure!([57,59].contains(&first)&&[57,59].contains(&second)&&first!=second,
                             "Identify deck did not produce distinct A3/B3 prompts: {first},{second}");
                         Ok((p.training_last.as_ref().unwrap().generation,first,second))})??;
-                    press!("training-answer-0","enter");
+                    handle.update(cx, |_, w, cx| -> anyhow::Result<()> {
+                        let focused = |w: &Window, cx: &App| view.read(cx).training.read(cx).focused_control(w);
+                        anyhow::ensure!(focused(w, cx).as_deref() == Some("training-answer-0"),
+                            "The first Identify response did not start focused on C");
+                        key(w, cx, "tab");
+                        ui_training_run::draw(w, cx);
+                        anyhow::ensure!(focused(w, cx).as_deref() == Some("training-answer-1"),
+                            "One Tab from the initial response did not focus C sharp");
+                        key(w, cx, "enter");
+                        Ok(())
+                    })??;
                     wait!(8,p,w,app => p.practice.as_ref().is_some_and(|run|run.phase==training_run::Phase::Feedback)
                         &&p.training.read(app).feedback_ui_state()["phase"]=="Feedback");
                     handle.update(cx,|_,_,cx|->anyhow::Result<()> {let p=view.read(cx);acknowledgement(p,cx,1,false,true)?;
                         let r=p.practice.as_ref().unwrap();let value=p.training.read(cx).feedback_ui_state();
                         anyhow::ensure!(r.session.results().len()==1&&r.session.results()[0].correct==Some(false)
+                            &&matches!(r.session.results()[0].response, training_session::Response::Identify(training_session::Answer::Note(1)))
                             &&value["currentAnswerHidden"]==false&&value["currentTargetText"]==r.displayed_prompt().targets[0].note_name,
                             "Wrong answer receipt/reveal missing");Ok(())})??;
                     record!("wrong-feedback");shot!("wrong-feedback",locale,width);
@@ -245,9 +278,11 @@ pub fn run(handle:AnyWindowHandle,view:Entity<Player>,out:PathBuf,cx:&mut App){
                     record!("next-cue");shot!("next-cue",locale,width);
                     wait!(12,p,w,app => p.practice.as_ref().is_some_and(|run|run.phase==training_run::Phase::Respond&&run.displayed_prompt().index==2)
                         &&p.training.read(app).feedback_ui_state()["phase"]=="Respond");
-                    handle.update(cx,|_,_,cx|->anyhow::Result<()> {let p=view.read(cx);acknowledgement(p,cx,1,false,false)?;
+                    handle.update(cx,|_,_,cx|->anyhow::Result<()> {let p=view.read(cx);
                         let value=p.training.read(cx).feedback_ui_state();
-                        anyhow::ensure!(value["currentAnswerHidden"]==true&&value["currentTargetText"]=="?"
+                        anyhow::ensure!(value["acknowledgement"].is_null()
+                            && p.practice.as_ref().unwrap().session.results().len() == 1
+                            && value["currentAnswerHidden"]==true&&value["currentTargetText"]=="?"
                             &&hidden_sequence(p,&value)
                             &&p.mic_intent.is_none()&&p.mic_view.phase==microphone::Phase::Off,
                             "Next Identify response revealed current answer or opened input");Ok(())})??;
@@ -314,7 +349,7 @@ pub fn run(handle:AnyWindowHandle,view:Entity<Player>,out:PathBuf,cx:&mut App){
             std::fs::write(out.join("feedback-steps.json"),serde_json::to_vec_pretty(&steps)?)?;
             std::fs::write(out.join("training-feedback.json"),serde_json::to_vec_pretty(&serde_json::json!({
                 "actualLocaleControls":true,"persistedLengthTwo":true,"actualWrongAndCorrectKeys":true,"noPrematureReveal":true,
-                "wrongFeedbackReveal":true,"acknowledgementPersists":true,"currentAnswerHiddenAfterAdvance":true,"finalSummaryAcknowledgement":true,
+                "wrongFeedbackReveal":true,"acknowledgementClearsOnResponse":true,"firstAnswerTabEnter":true,"currentAnswerHiddenAfterAdvance":true,"finalSummaryAcknowledgement":true,
                 "localizedTaskCopy":true,"exactIdentifyReceipts":true,"nativeCueReceipts":true,"nativeVocalOnTarget":true,"replayOnlyInput":true,"endedOwnersReleased":true,
                 "sizes":[[1280,800],[1060,640]],"locales":["en","ru"],"receipts":receipts,"replayRespondPrompts":replay_seen.len(),
                 "hardwareInput":false,"pcmReplay":true,"liveFps":"unmeasured",

@@ -1,5 +1,4 @@
-//! Loaded-song preparation composition. Recipe clicks always open setup;
-//! capture and reference audio start only from its explicit Start action.
+//! Loaded-song preparation composition for direct ear practice and manual setup.
 use super::*;
 impl TrainingScreen {
     pub(super) fn song_card(&self, cx: &mut Context<Self>) -> Option<Div> {
@@ -44,8 +43,13 @@ impl TrainingScreen {
             .unwrap_or_else(|| t("training.home.songPrep.confirmKeyFirst"));
         Some(
             training_song_card()
+                // Composite Electron's translucent stops against the Training
+                // background first so GPUI doesn't interpolate unassociated RGB.
+                .bg(linear_gradient(110.,
+                    linear_color_stop(rgb(0x251c0f), 0.),
+                    linear_color_stop(rgb(0x100e0b), 1.)))
                 .child(training_eyebrow(
-                    t("training.home.songPrep.eyebrow").to_uppercase(),
+                    uppercase(t("training.home.songPrep.eyebrow")),
                 ))
                 .child(
                     Self::heading(

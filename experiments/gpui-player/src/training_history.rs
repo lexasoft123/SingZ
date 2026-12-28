@@ -3,6 +3,13 @@ use super::*;
 use crate::training_progress::{Aggregate, Counter};
 use std::collections::BTreeMap;
 impl TrainingScreen {
+    pub(super) fn metric(label: String, value: String, first: bool) -> Div {
+        div().flex_1().min_w_0().px(px(14.)).py(px(18.)).flex().flex_col().gap(px(7.))
+            .when(!first, |d| d.border_l_1().border_color(rgba(LINE)))
+            .child(Self::text(label, 12., DIM).font_family(MONO_400).line_height(px(14.)))
+            .child(Self::text(value, 20., TEXT).font_family("SingZ Mono 650").line_height(px(25.)))
+    }
+
     pub(super) fn saved_history(&self) -> Div {
         let a = &self.history.aggregate;
         let cents = Aggregate::average(a.centered_cents_sum, a.centered_cents_count);
@@ -20,23 +27,23 @@ impl TrainingScreen {
         };
         let metrics = [
             (
-                t("training.progress.metric.completedSessions").to_uppercase(),
+                uppercase(t("training.progress.metric.completedSessions")),
                 a.sessions.to_string(),
             ),
             (
-                t("training.progress.metric.onTargetOrClose").to_uppercase(),
+                uppercase(t("training.progress.metric.onTargetOrClose")),
                 ratio((a.on_target + a.close) as f64, a.attempts),
             ),
             (
-                t("training.progress.metric.pitchTendency").to_uppercase(),
+                uppercase(t("training.progress.metric.pitchTendency")),
                 tendency.into(),
             ),
             (
-                t("training.metric.voiceDetected").to_uppercase(),
+                uppercase(t("training.metric.voiceDetected")),
                 ratio(a.voiced_ratio_sum, a.voiced_ratio_count),
             ),
             (
-                t("training.metric.pitchHeldSteady").to_uppercase(),
+                uppercase(t("training.metric.pitchHeldSteady")),
                 ratio(a.stable_ratio_sum, a.stable_ratio_count),
             ),
         ];
@@ -126,7 +133,7 @@ impl TrainingScreen {
                         .into_iter()
                         .enumerate()
                         .map(|(i, (label, value))| {
-                            training_metric(label.clone(), value.clone(), i == 0)
+                            Self::metric(label.clone(), value.clone(), i == 0)
                                 .id(("training-progress-metric", i))
                                 .role(gpui_kit::accesskit::Role::Label)
                                 .aria_label(label)
@@ -150,7 +157,7 @@ fn weaknesses(map: &BTreeMap<String, Counter>) -> String {
             .iter()
             .map(|v| readable(v))
             .collect::<Vec<_>>()
-            .join(" · ")
+            .join(", ")
     }
 }
 fn readable(value: &str) -> String {

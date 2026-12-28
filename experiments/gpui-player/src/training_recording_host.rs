@@ -171,7 +171,10 @@ impl Player {
                     "training-recording",
                     format!("Exported training WAV to {}", path.display()),
                     diagnostics::Level::Info,
-                ); self.training_recorder.exported(&context, take_id); },
+                );
+                    self.training_recorder.exported(&context, take_id);
+                    crate::system_ui::reveal_path(cx, &path);
+                }
                 Err(error) => {
                     diagnostics::event(
                         "training-recording",

@@ -8,6 +8,66 @@ use crate::{
 #[path = "training_running_melody.rs"]
 mod melody;
 
+fn answer_label(label: String) -> Div {
+    let accidentals: Vec<_> = label
+        .char_indices()
+        .filter(|&(_, ch)| matches!(ch, '♯' | '♭'))
+        .map(|(start, ch)| start..start + ch.len_utf8())
+        .collect();
+    let mut text = StyledText::new(label);
+    if !accidentals.is_empty() {
+        // The source's display font falls back to system-ui for accidentals.
+        text = text.with_highlights(accidentals.iter().cloned().map(|range| {
+            (range, HighlightStyle { font_weight: Some(FontWeight::BOLD), ..Default::default() })
+        })).with_font_family_overrides(accidentals.into_iter().map(|range| {
+            (range, SharedString::from(".SystemUIFont"))
+        }));
+    }
+    div()
+        .font_family(DISPLAY_700)
+        .text_size(px(14.))
+        .line_height(px(17.5))
+        .text_color(rgb(TEXT))
+        .child(text)
+}
+
+const DOCK_TRANSITION: std::time::Duration = std::time::Duration::from_millis(150);
+
+#[derive(Default)]
+pub(super) struct DockMotion {
+    hover: DockTransition,
+    press: DockTransition,
+}
+
+#[derive(Default)]
+struct DockTransition {
+    start: Option<std::time::Instant>,
+    from: f32,
+    target: bool,
+}
+
+impl DockTransition {
+    fn sample(&self, now: std::time::Instant, reduced_motion: bool) -> (f32, bool) {
+        let target = if self.target { 1. } else { 0. };
+        if let Some(start) = self.start.filter(|_| !reduced_motion) {
+            let time = now.saturating_duration_since(start).as_secs_f32() / DOCK_TRANSITION.as_secs_f32();
+            if time < 1. {
+                return (self.from + (target - self.from) * cubic_bezier(time, 0.25, 0.1, 0.25, 1.), true);
+            }
+        }
+        (target, false)
+    }
+
+    fn set(&mut self, target: bool) {
+        if self.target != target {
+            let now = std::time::Instant::now();
+            (self.from, _) = self.sample(now, false);
+            self.target = target;
+            self.start = Some(now);
+        }
+    }
+}
+
 impl TrainingScreen {
     fn result_acknowledgement(&self, run:&Snapshot, compact:bool) -> Option<Stateful<Div>> {
         let acknowledgement=run.acknowledgement.as_ref()?;
@@ -46,7 +106,8 @@ impl TrainingScreen {
         let focus = self.register_keyboard(&id, enabled, cx);
         let weak = cx.entity().downgrade();
         let action_id = id.clone();
-        self.keyboard_probe(&id, settings_control_with_focus(element, focus, enabled, move |_,cx| {
+        let answer_focus = focus.clone();
+        let control = settings_control_with_focus(element, focus, enabled, move |_,cx| {
             let _ = weak.update(cx, |s,cx| {
                 // Admission is rechecked against the current phase. A queued
                 // click/key from an unmounted or newly disabled control cannot
@@ -58,6 +119,25 @@ impl TrainingScreen {
                     _ => cx.emit(action.clone()),
                 }
             });
+        });
+        self.keyboard_probe(&id, control.when(id.starts_with("training-answer-"), |button| {
+            button.child(canvas(
+                |bounds, _, _| bounds,
+                move |bounds, _, window, _| {
+                    if answer_focus.is_focused(window) && window.last_input_was_keyboard() {
+                        // The canvas spans the padding box. Include the 1px
+                        // border, 2px outline gap, and 2px outline itself.
+                        window.paint_quad(quad(
+                            bounds.inset(px(-5.)),
+                            px(12.),
+                            transparent_black(),
+                            px(2.),
+                            rgb(ACCENT),
+                            BorderStyle::Solid,
+                        ));
+                    }
+                },
+            ).absolute().inset_0())
         }))
     }
     pub(super) fn order_running_controls(&self) {
@@ -168,79 +248,130 @@ impl TrainingScreen {
         )
     }
 
-    fn running_dock(&self, compact: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn listening_orb(&self, compact: bool, cx: &App) -> Div {
+        let diameter = if compact { 42. } else { 46. };
+        let ring = div()
+            .absolute().rounded_full().border_1()
+            .border_color(rgb(ACCENT).alpha(0.42));
+        let orb = div()
+            .relative().size(px(diameter)).rounded_full().bg(rgb(ACCENT))
+            .shadow(vec![BoxShadow {
+                color: rgb(ACCENT_DEEP).alpha(0.28).into(),
+                offset: point(px(0.), px(7.)), blur_radius: px(18.),
+                spread_radius: px(0.), inset: false,
+            }])
+            .flex().items_center().justify_center()
+            .child(colored_icon(TransportIcon::Mic, PANEL_DEEP).with_size(23));
+        if cx.reduce_motion() {
+            return orb.child(ring.top(px(-4.)).bottom(px(-4.)).left(px(-4.)).right(px(-4.)));
+        }
+        orb.child(ring.with_animation(
+            "training-listening-breathe",
+            Animation::new(std::time::Duration::from_millis(1800)).repeat(),
+            move |ring, phase| {
+                let progress = cubic_bezier(1. - (2. * phase - 1.).abs(), 0.42, 0., 0.58, 1.);
+                let size = (diameter + 8.) * (0.96 + 0.08 * progress);
+                let offset = px((diameter - size) / 2.);
+                ring.size(px(size)).left(offset).top(offset).opacity(0.45 + 0.45 * progress)
+            },
+        ))
+    }
+
+    fn dock_action(
+        &self,
+        id: &'static str,
+        icon: TransportIcon,
+        label: &'static str,
+        aria: &'static str,
+        action: TrainingEvent,
+        compact: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let index = usize::from(id == "training-run-skip");
+        let motion = &self.dock_motion[index];
+        let now = std::time::Instant::now();
+        let (hover, hovering) = motion.hover.sample(now, cx.reduce_motion());
+        let (press, pressing) = motion.press.sample(now, cx.reduce_motion());
+        if hovering || pressing {
+            window.request_animation_frame();
+        }
+        let height = if compact { 62. } else { 68. };
+        let scale = 1. - 0.04 * press;
+        let icon_size = (25. * scale).round() as u32;
+        let icon_layer = |color, opacity| {
+            div().absolute().inset_0().flex().items_center().justify_center()
+                .opacity(opacity).child(colored_icon(icon, color).with_size(icon_size))
+        };
+        let dim = rgb(DIM);
+        let text = rgb(TEXT);
+        let label_color = Rgba {
+            r: dim.r + (text.r - dim.r) * hover,
+            g: dim.g + (text.g - dim.g) * hover,
+            b: dim.b + (text.b - dim.b) * hover,
+            a: 1.,
+        };
+        let button = div().id(id)
+            .w(px(82.)).h(px(height)).flex_none()
+            .flex().items_center().justify_center()
+            .rounded(px(20.)).cursor_pointer()
+            .aria_label(t(aria))
+            .role(gpui_kit::accesskit::Role::Button)
+            .on_hover(cx.listener(move |s, hovered: &bool, _, cx| {
+                let motion = &mut s.dock_motion[index];
+                // GPUI suppresses hover on mouse moves with a pending press.
+                // Keep the pressed surface lit until release or cancellation.
+                if *hovered || !motion.press.target {
+                    motion.hover.set(*hovered);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_down(MouseButton::Left, cx.listener(move |s, _, _, cx| {
+                let motion = &mut s.dock_motion[index];
+                motion.hover.set(true);
+                motion.press.set(true);
+                cx.notify();
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(move |s, _, _, cx| {
+                s.dock_motion[index].press.set(false);
+                cx.notify();
+            }))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(move |s, _, _, cx| {
+                let motion = &mut s.dock_motion[index];
+                motion.press.set(false);
+                motion.hover.set(false);
+                cx.notify();
+            }))
+            .child(div().w(px(82. * scale)).h(px(height * scale)).rounded(px(20. * scale))
+                .bg(rgb(ACCENT).alpha(rgba(ACCENT_SOFT).a * hover))
+                .flex().flex_col().items_center().justify_center().gap(px(4. * scale))
+                .child(div().relative().size(px(34. * scale))
+                    .child(icon_layer(DIM, 1. - hover))
+                    .child(icon_layer(TEXT, hover)))
+                .child(training_session_transport_label(t(label), DIM)
+                    .text_color(label_color).text_size(px(12. * scale))));
+        self.probe(id, self.run_control(id, button, action, cx))
+    }
+
+    fn running_dock(&self, compact: bool, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
         self.probe(
             "training-run-dock",
             training_session_responsive_dock(compact)
                 .id("training-run-dock")
                 .role(gpui_kit::accesskit::Role::Group)
                 .aria_label(t("training.transport.ariaControls"))
-                .child(
-                    self.probe(
-                        "training-run-replay",
-                        training_session_transport_action("training-run-replay", compact)
-                            .aria_label(t("training.transport.aria.replay"))
-                            .child(
-                                div()
-                                    .size(px(34.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(
-                                        colored_icon(TransportIcon::TrainingReplay, ACCENT)
-                                            .with_size(25),
-                                    ),
-                            )
-                            .child(training_session_transport_label(
-                                t("training.transport.label.replay"),
-                                DIM,
-                            ))
-                            .when(true,|d|self.run_control("training-run-replay",d,TrainingEvent::Replay,cx)),
-                    ),
-                )
-                .child(
-                    training_session_transport_status(compact)
-                        .id("training-run-listening")
-                        .role(gpui_kit::accesskit::Role::Status)
-                        .aria_label(t("training.transport.aria.listeningStatus"))
-                        .child(
-                            div()
-                                .size(px(if compact { 42. } else { 46. }))
-                                .rounded_full()
-                                .bg(rgb(ACCENT))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(colored_icon(TransportIcon::Mic, PANEL_DEEP).with_size(23)),
-                        )
-                        .child(training_session_transport_label(
-                            t("training.transport.listening"),
-                            ACCENT,
-                        )),
-                )
-                .child(
-                    self.probe(
-                        "training-run-skip",
-                        training_session_transport_action("training-run-skip", compact)
-                            .aria_label(t("training.transport.aria.skip"))
-                            .child(
-                                div()
-                                    .size(px(34.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(
-                                        colored_icon(TransportIcon::TrainingSkip, ACCENT)
-                                            .with_size(25),
-                                    ),
-                            )
-                            .child(training_session_transport_label(
-                                t("training.transport.label.skip"),
-                                DIM,
-                            ))
-                            .when(true,|d|self.run_control("training-run-skip",d,TrainingEvent::Skip,cx)),
-                    ),
-                ),
+                .child(self.dock_action("training-run-replay", TransportIcon::TrainingReplay,
+                    "training.transport.label.replay", "training.transport.aria.replay",
+                    TrainingEvent::Replay, compact, window, cx))
+                .child(training_session_transport_status(compact)
+                    .id("training-run-listening")
+                    .role(gpui_kit::accesskit::Role::Status)
+                    .aria_label(t("training.transport.aria.listeningStatus"))
+                    .child(self.listening_orb(compact, cx))
+                    .child(training_session_transport_label(t("training.transport.listening"), ACCENT)))
+                .child(self.dock_action("training-run-skip", TransportIcon::TrainingSkip,
+                    "training.transport.label.skip", "training.transport.aria.skip",
+                    TrainingEvent::Skip, compact, window, cx)),
         )
     }
     pub(super) fn running(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -253,7 +384,13 @@ impl TrainingScreen {
             (height * 0.013).clamp(6., 12.)
         };
         if run.phase == Phase::Summary {
-            return self.summary(run, compact, cx);
+            let width = window.viewport_size().width.min(px(1040.));
+            return div().relative().flex_1().min_h_0().flex().flex_col()
+                .child(self.summary(run, compact, cx))
+                .child(div().absolute().top_0().bottom_0()
+                    .left((window.viewport_size().width - width) / 2.).w(width)
+                    .child(production_scrollbar(&self.summary_scroll)))
+                .into_any_element();
         }
         let interval_sets = run.prompt.kind == Kind::Interval && run.prompt.task == Task::Imitate;
         let (current, total) = if interval_sets {
@@ -286,13 +423,17 @@ impl TrainingScreen {
             .child(
                 self.probe(
                     "training-run-exit",
-                    training_round_button("training-run-exit", "←")
+                    div().id("training-run-exit")
+                        .role(gpui_kit::accesskit::Role::Button)
                         .aria_label(t("training.session.aria.endSession"))
-                        .size(px(44.))
+                        .size(px(44.)).rounded_full().cursor_pointer()
+                        .flex().items_center().justify_center()
+                        .hover(|style| style.bg(rgba(ACCENT_SOFT)))
+                        .child(svg().path("training-session-back").size(px(22.)).text_color(rgb(ACCENT)))
                         .when(true,|d|self.run_control("training-run-exit",d,TrainingEvent::End,cx)),
                 ),
             )
-            .child(Self::text(progress, 12., DIM).font_family(MONO_400)
+            .child(Self::text(uppercase(progress), 12., DIM).font_family(MONO_400)
                 .id("training-run-exercise-progress")
                 .role(gpui_kit::accesskit::Role::Label)
                 .aria_label(tv("training.session.aria.exerciseProgress", &[
@@ -358,27 +499,12 @@ impl TrainingScreen {
         let grid = run.melody_grid.as_ref().map(|grid| {
             let width = f32::from(window.viewport_size().width) - 48.;
             let max_width = ((height - 640.) * (190. / 160.) + 290.).clamp(245., 480.);
-            let acknowledgement_width = if run.acknowledgement.is_some()
-                && matches!(run.phase, Phase::Respond | Phase::Completing)
-            {
-                100.
-            } else {
-                0.
-            };
-            self.melody_grid(grid, run, width.clamp(1., max_width - acknowledgement_width))
+            self.melody_grid(grid, run, width.clamp(1., max_width))
         });
         let current_note = if reveal { target.note_name.clone() } else { "?".into() };
         let target_stage = self.probe("training-run-target-stage",
             div().id("training-run-target-stage")
                 .flex_none()
-                // A retained result adds a real sibling to the live runway.
-                // Let the target's surrounding space consume the remaining
-                // budget before the fixed runway/guidance can reach the dock.
-                // Keep the source normal/compact minimum and all font sizes.
-                .when(run.acknowledgement.is_some() && run.prompt.task != Task::Identify
-                    && matches!(run.phase,Phase::Respond|Phase::Completing), |target| {
-                    target.flex_shrink_1().min_h(px(if compact {138.} else {176.}))
-                })
                 .h(px(if compact {
                     138.
                 } else {
@@ -389,8 +515,9 @@ impl TrainingScreen {
                 .flex_col()
                 .items_center()
                 .child(
-                    training_eyebrow(format!("{} · {label}", key_label(&run.key)))
-                        .h(px(if compact { 18. } else { 24. })),
+                    div().flex().items_center().justify_center()
+                        .h(px(if is_melody { 14.5 } else if compact { 18. } else { 24. }))
+                        .child(training_eyebrow(uppercase(format!("{} · {label}", key_label(&run.key))))),
                 )
                 .children(sequence)
                 .children(grid)
@@ -404,7 +531,7 @@ impl TrainingScreen {
                             current_note,
                             DISPLAY_800,
                             size,
-                            -size * 0.07,
+                            -size * if is_melody { 0.02 } else { 0.07 },
                             TEXT,
                         )
                         .line_height(size * 0.86),
@@ -483,12 +610,12 @@ impl TrainingScreen {
                             Task::Imitate => t("training.cue.imitate"),
                             Task::Find => t("training.cue.find"),
                         },
-                        16.,
-                        TEXT,
+                        12.,
+                        DIM,
                     )),
             ),
             Phase::Respond if run.prompt.task == Task::Identify => {
-                stage.child(self.answers(run, cx))
+                stage.child(self.answers(run, f32::from(window.viewport_size().width) - if compact { 36. } else { 48. }, cx))
             }
             Phase::Respond | Phase::Completing => {
                 let cents = run
@@ -542,7 +669,7 @@ impl TrainingScreen {
                                 .justify_between()
                                 .mb(px(if compact { 4. } else { 8. }))
                                 .child(training_session_text(
-                                    t("training.word.flat").to_uppercase(),
+                                    uppercase(t("training.session.pitch.flat")),
                                     "SingZ Mono 650",
                                     12.,
                                     DIM,
@@ -556,7 +683,7 @@ impl TrainingScreen {
                                     window,
                                 ))
                                 .child(training_session_text(
-                                    t("training.word.sharp").to_uppercase(),
+                                    uppercase(t("training.session.pitch.sharp")),
                                     "SingZ Mono 650",
                                     12.,
                                     DIM,
@@ -595,8 +722,7 @@ impl TrainingScreen {
                                         .gap(px(5.))
                                         .text_left()
                                         .child(training_session_text(
-                                            t("training.session.runway.youAreSinging")
-                                                .to_uppercase(),
+                                            uppercase(t("training.session.runway.youAreSinging")),
                                             MONO_400,
                                             12.,
                                             DIM,
@@ -687,11 +813,11 @@ impl TrainingScreen {
             .when(
                 matches!(run.phase, Phase::Respond | Phase::Completing)
                     && run.prompt.task != Task::Identify,
-                |d| d.child(self.running_dock(compact, cx)),
+                |d| d.child(self.running_dock(compact, window, cx)),
             )
             .into_any_element()
     }
-    fn answers(&self, run: &Snapshot, cx: &mut Context<Self>) -> Div {
+    fn answers(&self, run: &Snapshot, available_width: f32, cx: &mut Context<Self>) -> Div {
         let mut answers: Vec<(String, String, Answer)> = vec![];
         match run.prompt.kind {
             Kind::Note => {
@@ -731,11 +857,11 @@ impl TrainingScreen {
                                 capitalize(t("training.word.octave")),
                             ][number as usize - 2]
                                 .clone(),
-                            if direction == Direction::Ascending {
-                                capitalize(t("training.word.ascending")).into()
+                            t(if direction == Direction::Ascending {
+                                "training.word.ascending"
                             } else {
-                                capitalize(t("training.word.descending")).into()
-                            },
+                                "training.word.descending"
+                            }),
                             Answer::Interval(number, direction),
                         ));
                     }
@@ -790,32 +916,38 @@ impl TrainingScreen {
             }
             _ => {}
         }
+        let columns = (((available_width.min(720.) - 38. + 7.) / (100. + 7.)) as usize)
+            .clamp(1, answers.len().max(1));
         let buttons = answers
             .into_iter()
             .enumerate()
             .map(|(index, (label, detail, answer))| {
                 let button = training_answer(("training-answer", index))
                     .aria_label(if detail.is_empty() {label.clone()} else {format!("{label} · {detail}")})
-                    .min_w(px(100.))
-                    .flex_1()
-                    .child(Self::text(label, 16., TEXT).font_family(DISPLAY_700))
+                    .min_w_0().border_color(rgba(LINE))
+                    .child(answer_label(label))
                     .when(!detail.is_empty(), |d| {
-                        d.child(Self::text(detail, 12., DIM))
+                        d.child(Self::text(labels::capitalize_words(&detail), 12., DIM).line_height(px(15.)))
                     })
                     .when(true,|d|self.run_control(format!("training-answer-{index}"),d,TrainingEvent::Answer(answer),cx));
                 self.probe(format!("training-answer-{index}"), button)
             });
         div()
+            .relative()
             .w_full()
             .max_w(px(720.))
             .mx_auto()
+            .mt(px(7.))
             .p(px(18.))
+            .pt(px(26.))
             .border_1()
             .border_color(rgba(LINE_STRONG))
             .rounded(px(12.))
             .bg(rgba(0x1b1814b8))
-            .child(Self::text(t("training.session.identify.legend"), 14., DIM).mb(px(12.)))
-            .child(div().flex().flex_wrap().gap(px(7.)).children(buttons))
+            .child(div().absolute().top(px(-9.)).left_0().right_0().flex().justify_center()
+                .child(Self::text(t("training.session.identify.legend"), 13., TEXT)
+                    .font_family("SingZ Display 720").line_height(px(18.)).px(px(7.)).bg(rgb(BG))))
+            .child(div().grid().grid_cols(columns as u16).gap(px(7.)).children(buttons))
     }
     fn summary(&self, run: &Snapshot, compact:bool, cx: &mut Context<Self>) -> AnyElement {
         let copy=labels::summary_copy(run);
@@ -835,7 +967,7 @@ impl TrainingScreen {
                     .pb(px(42.))
                     .child(
                         div().mb(px(26.))
-                            .child(training_eyebrow(t("training.summary.eyebrow")))
+                            .child(training_eyebrow(uppercase(t("training.summary.eyebrow"))))
                             .child(Self::heading(copy.heading,34.).mt(px(5.)).mb(px(6.)))
                             .child(Self::text(copy.description,15.,DIM).line_height(px(23.25))),
                     )
@@ -873,7 +1005,7 @@ impl TrainingScreen {
                             .into_iter()
                             .enumerate()
                             .map(|(index, (label, value))| {
-                                training_metric(label.to_uppercase(), value.clone(), index == 0)
+                                Self::metric(uppercase(&label), value.clone(), index == 0)
                                     .id(("training-summary-metric", index))
                                     .role(gpui_kit::accesskit::Role::Label)
                                     .aria_label(label)
@@ -957,6 +1089,21 @@ impl TrainingScreen {
             )
             .into_any_element()
     }
+}
+// CSS easing times are x coordinates of the Bézier, not its parameter.
+fn cubic_bezier(progress: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
+    let (mut lower, mut upper) = (0., 1.);
+    for _ in 0..12 {
+        let t = (lower + upper) * 0.5;
+        let x = 3. * (1. - t) * t * (x1 * (1. - t) + x2 * t) + t * t * t;
+        if x < progress {
+            lower = t;
+        } else {
+            upper = t;
+        }
+    }
+    let t = (lower + upper) * 0.5;
+    3. * (1. - t) * t * (y1 * (1. - t) + y2 * t) + t * t * t
 }
 fn quality(quality: Quality) -> String {
     match quality {

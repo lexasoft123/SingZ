@@ -44,6 +44,24 @@ impl Default for Controls {
     }
 }
 impl Controls {
+    pub fn apply_edits(&mut self, baseline: &Self, edited: Self) {
+        if edited.sound != baseline.sound {
+            self.sound = edited.sound;
+        }
+        if edited.volume != baseline.volume {
+            self.volume = edited.volume;
+        }
+        if edited.tolerance != baseline.tolerance {
+            self.tolerance = edited.tolerance;
+        }
+        if edited.focus != baseline.focus {
+            self.focus = edited.focus;
+        }
+        if edited.program != baseline.program {
+            self.program = edited.program;
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.format_version == 1
@@ -70,16 +88,22 @@ pub struct Snapshot {
     pub receipts: Vec<Completion>,
     pub aggregate: Aggregate,
     pub load_error: Option<String>,
+    pub controls_error: Option<String>,
     pub preference_error: Option<String>,
     pub completion_error: Option<String>,
     pub pending: usize,
 }
 impl Snapshot {
+    pub fn available(&self) -> bool {
+        self.loaded && self.load_error.is_none()
+    }
+
     pub fn error(&self) -> Option<&str> {
         self.completion_error
             .as_deref()
             .or(self.preference_error.as_deref())
             .or(self.load_error.as_deref())
+            .or(self.controls_error.as_deref())
     }
 }
 fn read_json(path: &Path) -> Result<Option<Value>> {
@@ -264,8 +288,11 @@ fn save_preferences(dir: &Path, prefs: &Preferences) -> Result<()> {
     sync_dir(dir)
 }
 fn save_controls(dir: &Path, controls: &Controls) -> Result<()> {
-    controls.validate()?;
     load_controls(dir)?;
+    write_controls(dir, controls)
+}
+fn write_controls(dir: &Path, controls: &Controls) -> Result<()> {
+    controls.validate()?;
     let pending = temporary(dir, &serde_json::to_vec_pretty(controls)?)?;
     super::project_store::replace(&pending.0, &dir.join("training-controls.json"))?;
     sync_dir(dir)
@@ -279,7 +306,7 @@ pub fn now() -> u64 {
 }
 #[derive(Default)]
 struct Jobs {
-    preferences: Option<(Preferences, Controls)>,
+    preferences: Option<(Preferences, Option<Controls>)>,
     completions: VecDeque<Completion>,
     retry: bool,
     stop: bool,
@@ -308,7 +335,7 @@ impl Service {
     pub fn snapshot(&self) -> Arc<Snapshot> {
         self.view.lock().unwrap().clone()
     }
-    pub fn preferences(&self, prefs: Preferences, controls: Controls) {
+    pub fn preferences(&self, prefs: Preferences, controls: Option<Controls>) {
         let mut jobs = self.jobs.0.lock().unwrap();
         jobs.preferences = Some((prefs, controls));
         self.jobs.1.notify_one();
@@ -345,8 +372,15 @@ fn read_state(dir: &Path, view: &mut Snapshot) {
         Err(e) => errors.push(format!("Could not read training preferences: {e:#}")),
     }
     match load_controls(dir) {
-        Ok(c) => view.controls = c,
-        Err(e) => errors.push(format!("Could not read training controls: {e:#}")),
+        Ok(controls) => {
+            view.controls = controls;
+            view.controls_error = None;
+        }
+        Err(error) => {
+            // At first load this is the default record. After a later read
+            // failure, retain the last readable baseline for rebasing edits.
+            set_controls_error(view, &error);
+        }
     }
     match load_receipts(dir) {
         Ok(receipts) => {
@@ -358,16 +392,27 @@ fn read_state(dir: &Path, view: &mut Snapshot) {
         }
         Err(e) => errors.push(format!("Could not read training history: {e:#}")),
     }
-    view.load_error = (!errors.is_empty()).then(|| errors.join(" · "));
+    let load_error = (!errors.is_empty()).then(|| errors.join(" · "));
+    if let Some(error) = &load_error {
+        crate::diagnostics::event("training", error, crate::diagnostics::Level::Error);
+    }
+    view.load_error = load_error;
     view.loaded = true;
     view.revision += 1;
+}
+fn set_controls_error(state: &mut Snapshot, error: &anyhow::Error) {
+    let message = format!("Could not read training controls: {error:#}");
+    if state.controls_error.as_deref() != Some(&message) {
+        crate::diagnostics::event("training", &message, crate::diagnostics::Level::Error);
+    }
+    state.controls_error = Some(message);
 }
 fn worker(dir: PathBuf, jobs: Arc<(Mutex<Jobs>, Condvar)>, view: Arc<Mutex<Arc<Snapshot>>>) {
     let mut state = Snapshot::default();
     read_state(&dir, &mut state);
     *view.lock().unwrap() = Arc::new(state.clone());
     let mut failed_completion = false;
-    let mut failed_preferences: Option<(Preferences, Controls)> = None;
+    let mut failed_preferences: Option<(Preferences, Option<Controls>)> = None;
     loop {
         let mut queue = jobs.0.lock().unwrap();
         while !queue.stop
@@ -380,10 +425,17 @@ fn worker(dir: PathBuf, jobs: Arc<(Mutex<Jobs>, Condvar)>, view: Arc<Mutex<Arc<S
         if queue.retry {
             failed_completion = false;
             queue.retry = false;
+            let controls_were_unreadable = state.controls_error.is_some();
             if queue.preferences.is_none() {
                 queue.preferences = failed_preferences.take();
             }
             read_state(&dir, &mut state);
+            if (controls_were_unreadable || state.controls_error.is_some())
+                && let Some((_, controls)) = &mut queue.preferences
+            {
+                // The screen will merge its edits over the repaired record.
+                *controls = None;
+            }
         }
         let stop = queue.stop;
         let completion = if !failed_completion {
@@ -400,7 +452,14 @@ fn worker(dir: PathBuf, jobs: Arc<(Mutex<Jobs>, Condvar)>, view: Arc<Mutex<Arc<S
         if let Some(receipt) = completion {
             match record(&dir, &receipt) {
                 Ok(_) => {
-                    jobs.0.lock().unwrap().completions.pop_front();
+                    let mut queue = jobs.0.lock().unwrap();
+                    queue.completions.pop_front();
+                    if state.controls_error.is_some()
+                        && let Some((_, controls)) = &mut queue.preferences
+                    {
+                        *controls = None;
+                    }
+                    drop(queue);
                     state.completion_error = None;
                     read_state(&dir, &mut state);
                 }
@@ -412,18 +471,30 @@ fn worker(dir: PathBuf, jobs: Arc<(Mutex<Jobs>, Condvar)>, view: Arc<Mutex<Arc<S
             }
         } else if let Some((preferences, controls)) = preference {
             // A failed profile never prevents the independent receipt commit.
-            match save_preferences(&dir, &preferences).and_then(|_| save_controls(&dir, &controls))
-            {
+            let result = save_preferences(&dir, &preferences).and_then(|_| {
+                state.preferences = preferences.clone();
+                if let Some(controls) = &controls {
+                    if let Some(error) = &state.controls_error {
+                        anyhow::bail!("{error}");
+                    }
+                    if let Err(error) = load_controls(&dir) {
+                        set_controls_error(&mut state, &error);
+                        return Err(error);
+                    }
+                    write_controls(&dir, controls)?;
+                    state.controls = controls.clone();
+                }
+                Ok(())
+            });
+            match result {
                 Ok(()) => {
-                    state.preferences = preferences;
-                    state.controls = controls;
                     state.preference_error = None;
                     failed_preferences = None;
                 }
                 Err(e) => {
                     state.preference_error =
                         Some(format!("Could not save training settings: {e:#}"));
-                    failed_preferences = Some((preferences, controls));
+                    failed_preferences = Some((preferences, controls.filter(|_| state.controls_error.is_none())));
                 }
             }
         }
@@ -508,7 +579,7 @@ mod tests {
         let service = Service::at(f.0.clone());
         wait(&service, |s| s.loaded);
         let receipt = complete(Kind::Note, Task::Imitate, 1, "independent", false);
-        service.preferences(Preferences::default(), Controls::default());
+        service.preferences(Preferences::default(), Some(Controls::default()));
         service.completion(receipt.clone());
         let snapshot = wait(&service, |s| {
             s.receipts.len() == 1 && s.preference_error.is_some()
@@ -517,6 +588,43 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), original);
         drop(service);
         assert_eq!(load_receipts(&f.0).unwrap(), vec![receipt]);
+    }
+    #[test]
+    fn unreadable_controls_use_defaults_without_blocking_or_replacing_the_file() {
+        let future = br#"{"formatVersion":1,"sound":1,"volume":0.7,"tolerance":1,"focus":0,"program":null,"newField":true}"#;
+        for original in [b"{\"formatVersion\":".as_slice(), future.as_slice()] {
+            let f = Fixture::new();
+            let path = f.0.join("training-controls.json");
+            fs::write(&path, original).unwrap();
+            let service = Service::at(f.0.clone());
+            let loaded = wait(&service, |s| s.loaded);
+            assert!(loaded.available());
+            assert!(loaded.controls_error.is_some());
+            assert!(loaded.error().is_some());
+            assert_eq!(loaded.controls, Controls::default());
+
+            service.preferences(Preferences::default(), Some(Controls { sound: 2, ..Controls::default() }));
+            service.completion(complete(Kind::Note, Task::Imitate, 1, "controls-fallback", false));
+            let saved = wait(&service, |s| s.preference_error.is_some() && s.receipts.len() == 1);
+            service.retry();
+            let retried = wait(&service, |s| s.revision > saved.revision);
+            assert!(retried.available());
+            assert_eq!(retried.controls, Controls::default());
+            drop(service);
+            assert_eq!(fs::read(path).unwrap(), original);
+        }
+    }
+    #[test]
+    fn unreadable_preferences_or_receipts_block_availability() {
+        for name in ["training-preferences.json", "training-receipts"] {
+            let f = Fixture::new();
+            fs::write(f.0.join(name), b"{").unwrap();
+            let service = Service::at(f.0.clone());
+            let loaded = wait(&service, |s| s.loaded);
+            assert!(!loaded.available());
+            assert!(loaded.load_error.is_some());
+            assert!(loaded.controls_error.is_none());
+        }
     }
     #[test]
     fn shutdown_flushes_latest_profile_and_receipts_and_restart_restores_them() {
@@ -528,7 +636,7 @@ mod tests {
             p.length = n;
             service.preferences(
                 p.clone(),
-                Controls {
+                Some(Controls {
                     sound: 2,
                     volume: 0.9,
                     program: Some(Program {
@@ -536,7 +644,7 @@ mod tests {
                         started_at: 100,
                     }),
                     ..Default::default()
-                },
+                }),
             );
         }
         service.completion(complete(Kind::Note, Task::Imitate, 1, "shutdown", false));
@@ -562,7 +670,7 @@ mod tests {
             length: 30,
             ..Default::default()
         };
-        service.preferences(p, Controls::default());
+        service.preferences(p, Some(Controls::default()));
         wait(&service, |s| s.preferences.length == 30);
         fs::remove_file(f.0.join("training-receipts")).unwrap();
         service.retry();

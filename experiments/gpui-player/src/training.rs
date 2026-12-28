@@ -6,7 +6,7 @@ use crate::a11y::ButtonSurface;
 mod labels;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use labels::{capitalize, instruction, key_label, outcome};
+use labels::{capitalize, instruction, key_label, outcome, uppercase};
 use singz_uikit::{tokens::*, *};
 #[path = "training_history.rs"]
 mod history;
@@ -116,23 +116,20 @@ impl Exercise {
         }
     }
     fn cue(self, screen: &TrainingScreen) -> AnyElement {
-        if self == Self::Melody {
-            return screen.probe("training-melody-cue",
-                TrainingScreen::text("●·●·●", 12., ACCENT)
-                    .font_family(MONO_400)
-                    .id("training-melody-cue"))
-                    .into_any_element();
-        }
         let icon = match self {
             Self::Note => TransportIcon::TrainingNote,
-            Self::Degree | Self::Scale => TransportIcon::TrainingScale,
+            Self::Degree | Self::Scale | Self::Melody => TransportIcon::TrainingScale,
             Self::Interval => TransportIcon::TrainingInterval,
             Self::Chord => TransportIcon::TrainingChord,
             Self::Arpeggio => TransportIcon::TrainingArpeggio,
             Self::Mixed => TransportIcon::TrainingSettings,
-            Self::Melody => unreachable!("Melody uses a text cue"),
         };
-        colored_icon(icon, ACCENT).with_size(30).into_any_element()
+        let icon = colored_icon(icon, ACCENT).with_size(30);
+        if self == Self::Melody {
+            screen.probe("training-melody-cue", div().id("training-melody-cue").child(icon)).into_any_element()
+        } else {
+            icon.into_any_element()
+        }
     }
 }
 pub struct TrainingScreen {
@@ -171,8 +168,11 @@ pub struct TrainingScreen {
     typeahead: String,
     typeahead_at: Option<std::time::Instant>,
     keyboard_focus_pending: bool,
+    first_answer_focus_pending: bool,
+    dock_motion: [running::DockMotion; 2],
     review: bool,
     history: std::sync::Arc<crate::training_store::Snapshot>,
+    controls_fallback: Option<crate::training_store::Controls>,
     notation: String,
     guided_scale: bool,
     melody_length: Option<u8>,
@@ -213,8 +213,7 @@ impl TrainingScreen {
     #[cfg(feature = "ui-tests")]
     pub fn audio_available_for_test(&self) -> bool { self.audio_available }
     #[cfg(feature = "ui-tests")]
-    pub fn short_preparation_fixture(&mut self, cx: &mut Context<Self>) {
-        self.length = 1;
+    pub fn preparation_range_fixture(&mut self, cx: &mut Context<Self>) {
         self.low = 57.;
         self.high = 58.;
         cx.notify();
@@ -267,8 +266,11 @@ impl TrainingScreen {
             summary_scroll: ScrollHandle::new(),
             open: None,
             keyboard_scope:cx.focus_handle(),keyboard_focus:Default::default(),keyboard_order:Default::default(),keyboard_bounds:Default::default(),selector_options:Default::default(),menu_index:None,menu_scroll:ScrollHandle::new(),typeahead:String::new(),typeahead_at:None,keyboard_focus_pending:false,
+            first_answer_focus_pending: false,
+            dock_motion: Default::default(),
             review: false,
             history: Default::default(),
+            controls_fallback: None,
             notation: "note-names".into(),
             guided_scale: true,
             melody_length: None,
@@ -417,6 +419,9 @@ impl TrainingScreen {
         }
         self.notation = p.notation.clone();
         self.guided_scale = p.scale_presentation.as_deref() != Some("phrase");
+        self.restore_controls(controls, cx);
+    }
+    fn restore_controls(&mut self, controls: &crate::training_store::Controls, cx: &mut Context<Self>) {
         self.sound = controls.sound;
         self.volume = controls.volume;
         self.tolerance = controls.tolerance;
@@ -425,19 +430,70 @@ impl TrainingScreen {
         self.program_started = controls.program.as_ref().map(|p| p.started_at);
         cx.notify();
     }
+    pub fn controls_need_recovery(&self) -> bool {
+        self.controls_fallback.is_some()
+    }
+    pub fn restore_repaired_controls(
+        &mut self,
+        snapshot: &crate::training_store::Snapshot,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if snapshot.controls_error.is_some() { return false; }
+        let Some(baseline) = self.controls_fallback.take() else { return false; };
+        let mut controls = snapshot.controls.clone();
+        controls.apply_edits(&baseline, self.profile().1);
+        // The active Run owns its own sound, volume and tolerance. This
+        // updates the setup for the next Start and emits no audio event.
+        self.restore_controls(&controls, cx);
+        true
+    }
     pub fn set_history(
         &mut self,
         snapshot: std::sync::Arc<crate::training_store::Snapshot>,
         cx: &mut Context<Self>,
     ) {
+        if self.history.available() && !snapshot.available() {
+            self.end_run(cx);
+        }
+        if snapshot.controls_error.is_some() && self.controls_fallback.is_none() {
+            self.controls_fallback = Some(snapshot.controls.clone());
+        } else if snapshot.controls_error.is_none() && snapshot.available() {
+            self.controls_fallback = None;
+        }
         self.history = snapshot;
         cx.notify();
     }
+    fn history_unavailable(&self, cx: &mut Context<Self>) -> Div {
+        let failed = self.history.load_error.is_some();
+        let heading = t(if failed { "app.training.unavailable" } else { "app.training.loading" });
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .px(px(32.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .text_center()
+            .gap(px(12.))
+            .child(training_eyebrow(uppercase(t("app.titlebar.training"))).text_color(rgb(DIM)))
+            .child(Self::heading(heading.clone(), 28.).line_height(px(34.)))
+            .child(crate::a11y::live_region("live-training-history", Some(heading.into()), failed))
+            .when(failed, |page| {
+                page.child(Self::text(t("app.training.unavailableBody"), 15., DIM))
+                    .child(self.probe(
+                        "training-save-retry",
+                        self.setup_control("training-save-retry",
+                            training_primary("training-save-retry", t("app.retry")).h(px(34.)), true, cx),
+                    ))
+            })
+    }
     fn history_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
         self.history.error().map(|error| {
-            let unavailable = self.history.load_error.as_deref() == Some(error);
-            let message = if unavailable {
-                format!("{error} {}", t("app.training.unavailableBody"))
+            let message = if self.history.controls_error.is_some()
+                && self.history.preference_error.is_none() && self.history.completion_error.is_none() {
+                t("app.training.unavailableBody")
             } else {
                 tv("app.training.saveError", &[("error", error.to_owned())])
             };
@@ -447,9 +503,7 @@ impl TrainingScreen {
                 .flex()
                 .items_center()
                 .gap(px(12.))
-                .child(div().flex_1()
-                    .when(unavailable, |body| body.child(Self::label(t("app.training.unavailable"))))
-                    .child(Self::text(message.clone(), 14., DIM)))
+                .child(div().flex_1().min_w_0().child(Self::text(message.clone(), 14., DIM)))
                 .child(crate::a11y::live_region(
                     "live-training-save-error",
                     Some(message.into()),
@@ -529,6 +583,9 @@ impl TrainingScreen {
             .is_none()
             .then(|| "training.session.error.confirmKeyThenReview".into());
         self.navigate(Route::Setup, cx);
+        if song.key.is_some() && self.can_start() {
+            cx.emit(TrainingEvent::Start);
+        }
     }
     pub fn practice_settings(&self) -> (usize, f32, f64) {
         (self.sound, self.volume, [5., 10., 15., 20.][self.tolerance])
@@ -536,6 +593,11 @@ impl TrainingScreen {
     pub fn set_run(&mut self, view: Option<crate::training_run::Snapshot>, cx: &mut Context<Self>) {
         if self.run != view {
             if self.run.as_ref().map(|run|run.phase) != view.as_ref().map(|run|run.phase) {
+                self.dock_motion = Default::default();
+                self.first_answer_focus_pending = view.as_ref().is_some_and(|run| {
+                    run.phase == crate::training_run::Phase::Respond
+                        && run.prompt.task == crate::training_domain::Task::Identify
+                });
                 if let Some(run)=view.as_ref().filter(|run|run.phase==crate::training_run::Phase::Summary){
                     crate::a11y::announce_training_result(run.correct+run.close,run.attempts);
                 }
@@ -740,6 +802,7 @@ impl TrainingScreen {
     }
     fn activate_setup(&mut self,id:&str,w:&mut Window,cx:&mut Context<Self>){
         if !self.keyboard_order.borrow().iter().any(|item|item==id){return;}
+        if !self.history.available() && id != "training-save-retry" { return; }
         if let Some(choice) = match id {
             "training-prepare-notes" => Some(crate::training_preparation::Choice::Notes),
             "training-prepare-intervals" => Some(crate::training_preparation::Choice::Intervals),
@@ -748,8 +811,7 @@ impl TrainingScreen {
             _ => None,
         } {
             // A queued pointer/key event must still belong to the mounted Home
-            // card and satisfy the current song/audio eligibility. Choosing a
-            // recipe opens setup only; capture/cues require explicit Start.
+            // card and satisfy the current song/audio eligibility.
             if self.run.is_none() && self.route == Route::Home
                 && self.song.as_ref().is_some_and(|song|self.audio_available || song.key.is_none()) {
                 self.prepare_song(choice,cx);
@@ -830,12 +892,22 @@ impl TrainingScreen {
     }
     pub fn focused_control(&self,w:&Window)->Option<String>{self.keyboard_focus.borrow().iter().find(|(_,focus)|focus.is_focused(w)).map(|(id,_)|id.clone())}
     pub fn keyboard_state(&self,w:&Window,cx:&App)->serde_json::Value{
-        let focused=self.focused_control(w);let bounds=focused.as_ref().and_then(|id|self.keyboard_bounds.borrow().get(id).copied());let viewport=self.keyboard_viewport();let sticky=self.keyboard_bounds.borrow().get("training-footer").copied().filter(|_|self.run.is_none()&&self.route==Route::Setup);let body_bottom=sticky.map_or(viewport.bottom(),|footer|footer.top()-px(8.));let popup_bounds=self.open.and_then(|id|self.keyboard_bounds.borrow().get(&format!("training-popup-{id}")).copied());
+        let focused=self.focused_control(w);let bounds=focused.as_ref().and_then(|id|self.keyboard_bounds.borrow().get(id).copied());let viewport=self.keyboard_viewport();let sticky=self.keyboard_bounds.borrow().get("training-footer").copied().filter(|_|self.run.is_none()&&self.route==Route::Setup&&w.viewport_size().height>px(680.));let body_bottom=sticky.map_or(viewport.bottom(),|footer|footer.top()-px(8.));let popup_bounds=self.open.and_then(|id|self.keyboard_bounds.borrow().get(&format!("training-popup-{id}")).copied());
         serde_json::json!({"route":format!("{:?}",self.route),"exercise":format!("{:?}",self.exercise),"focusOrder":self.keyboard_order.borrow().clone(),"focusedControl":focused,"focusInside":self.keyboard_scope.contains_focused(w,cx),"focusedBounds":bounds.map(|b|[f32::from(b.left()),f32::from(b.top()),f32::from(b.size.width),f32::from(b.size.height)]),"viewportBounds":[f32::from(viewport.left()),f32::from(viewport.top()),f32::from(viewport.size.width),f32::from((body_bottom-viewport.top()).max(px(0.)))],"scrollViewportBounds":[f32::from(viewport.left()),f32::from(viewport.top()),f32::from(viewport.size.width),f32::from(viewport.size.height)],"stickyFooterBounds":sticky.map(|b|[f32::from(b.left()),f32::from(b.top()),f32::from(b.size.width),f32::from(b.size.height)]),"popupBounds":popup_bounds.map(|b|[f32::from(b.left()),f32::from(b.top()),f32::from(b.size.width),f32::from(b.size.height)]),"scrollOffset":[f32::from(self.keyboard_scroll().offset().x),f32::from(self.keyboard_scroll().offset().y)],"scrollMaxOffset":[f32::from(self.keyboard_scroll().max_offset().x),f32::from(self.keyboard_scroll().max_offset().y)],"runPhase":self.run.as_ref().map(|run|format!("{:?}",run.phase)),"popup":self.open,"menuIndex":self.menu_index,"selectorOptions":self.selector_options.borrow().clone(),"menuScrollOffset":[f32::from(self.menu_scroll.offset().x),f32::from(self.menu_scroll.offset().y)],"config":{"tonic":self.tonic,"minor":self.minor,"task":self.task,"direction":self.direction,"low":self.low,"high":self.high,"length":self.length,"sound":self.sound,"volume":self.volume,"tolerance":self.tolerance,"intervals":self.intervals,"degrees":self.degrees,"intervalFocus":self.focus,"level":self.level,"pathOpen":self.path_open},"audioAvailable":self.audio_available,"testing":self.testing,"song":self.song.as_ref().map(|song|serde_json::json!({"source":song.source,"name":song.name,"effectiveKey":song.key.map(|key|serde_json::json!({"tonic":key.tonic,"minor":key.minor})),"transpose":song.transpose})),"preparation":self.preparation.as_ref().map(|preparation|serde_json::json!({"source":preparation.source,"name":preparation.name,"choice":format!("{:?}",preparation.choice)})),"preparationNotice":self.preparation_notice,"mixedKinds":self.mixed_kinds})
     }
     fn can_start(&self) -> bool {
-        self.audio_available && (self.exercise != Exercise::Melody
-            || self.config(String::new()).select_melody(self.microphone_available).is_ok())
+        let config = self.config(String::new());
+        self.audio_available
+            && config.validate().is_ok()
+            && (self.exercise != Exercise::Melody
+                || config.select_melody(self.microphone_available).is_ok())
+    }
+
+    fn setup_error(message: String) -> Div {
+        training_banner().mt(px(16.)).min_h(px(56.))
+            .flex().items_center().justify_center()
+            .border_color(rgb(DANGER)).bg(rgb(0x32221b))
+            .child(Self::text(message, 14., DANGER))
     }
 
     fn task_enabled(&self, index: usize) -> bool {
@@ -846,13 +918,13 @@ impl TrainingScreen {
         }
     }
 
-    fn back(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        self.probe(
+    fn back(&self, cx: &mut Context<Self>) -> Div {
+        div().flex().child(self.probe(
             "training-back",
             training_back_label("training-back", t("training.nav.backToTraining"))
                 .mb(px(18.))
                 .when(true,|d|self.setup_control("training-back",d,true,cx)),
-        )
+        ))
     }
     fn lessons(&self) -> Vec<(Exercise, usize, usize)> {
         crate::training_program::lessons(self.level.unwrap_or(0))
@@ -882,19 +954,19 @@ impl TrainingScreen {
     fn lesson_label(lesson: (Exercise, usize, usize)) -> String {
         if lesson.0 == Exercise::Interval {
             [
-                capitalize(t("training.word.unison")),
-                capitalize(t("interval.minor.second")),
-                capitalize(t("interval.major.second")),
-                capitalize(t("interval.minor.third")),
-                capitalize(t("interval.major.third")),
-                capitalize(t("interval.perfect.fourth")),
-                capitalize(t("interval.diminished.fifth")),
-                capitalize(t("interval.perfect.fifth")),
-                capitalize(t("interval.minor.sixth")),
-                capitalize(t("interval.major.sixth")),
-                capitalize(t("interval.minor.seventh")),
-                capitalize(t("interval.major.seventh")),
-                capitalize(t("interval.perfect.octave")),
+                t("training.word.unison"),
+                t("interval.minor.second"),
+                t("interval.major.second"),
+                t("interval.minor.third"),
+                t("interval.major.third"),
+                t("interval.perfect.fourth"),
+                t("interval.diminished.fifth"),
+                t("interval.perfect.fifth"),
+                t("interval.minor.sixth"),
+                t("interval.major.sixth"),
+                t("interval.minor.seventh"),
+                t("interval.major.seventh"),
+                t("interval.perfect.octave"),
             ][lesson.2]
                 .clone()
         } else {
@@ -1017,11 +1089,11 @@ impl TrainingScreen {
             .when(self.level.is_some() && next.is_some(), |card| {
                 card.child(
                     training_eyebrow(if today {
-                        t("training.program.complete").to_uppercase()
+                        uppercase(t("training.program.complete"))
                     } else {
-                        tv("training.program.day", &[("day", day.to_string())]).to_uppercase()
+                        uppercase(tv("training.program.day", &[("day", day.to_string())]))
                     })
-                    .mt(px(12.)),
+                    .mt(px(12.)).text_color(rgb(DIM)),
                 )
                 .child(
                     Self::heading(Self::lesson_label(self.lessons()[index]), 30.)
@@ -1067,7 +1139,7 @@ impl TrainingScreen {
                     card.child(Self::text(t("training.program.intervalSession"), 14., DIM).mb(px(12.)))
                 })
                 .child(
-                    training_primary(
+                    div().flex().child(training_primary(
                         "training-program-start",
                         if today {
                             t("training.program.again")
@@ -1075,7 +1147,8 @@ impl TrainingScreen {
                             t("training.program.start")
                         },
                     )
-                    .when(true,|d|self.setup_control("training-program-start",d,true,cx)),
+                    .h(px(34.))
+                    .when(true,|d|self.setup_control("training-program-start",d,true,cx))),
                 )
             })
             .when(self.level.is_some(), |card| {
@@ -1085,7 +1158,8 @@ impl TrainingScreen {
                         .mt(px(20.))
                         .cursor_pointer()
                         .font_family(DISPLAY_700)
-                        .child(t("training.program.path"))
+                        .aria_expanded(self.path_open)
+                        .child(format!("{} {}", if self.path_open { "▾" } else { "▸" }, t("training.program.path")))
                         .when(true,|d|self.setup_control("training-program-path",d,true,cx)),
                 )
                 .when(self.path_open, |c| {
@@ -1096,12 +1170,22 @@ impl TrainingScreen {
                             .map(|(index, lesson)| {
                                 div()
                                     .id(format!("training-path-{index}"))
-                                    .px(px(12.))
+                                    .pl(px(24.)).pr(px(12.))
+                                    .relative()
                                     .py(px(12.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(20.))
                                     .border_b_1()
                                     .border_color(rgba(LINE))
                                     .cursor_pointer()
-                                    .child(Self::lesson_label(lesson))
+                                    .child(Self::text(format!("{}.", index + 1), 14., TEXT)
+                                        .font_family(DISPLAY_400).line_height(px(17.))
+                                        .absolute().left_0().top(px(12.)).w(px(14.)).text_right())
+                                    .child(Self::text(Self::lesson_label(lesson), 14., TEXT)
+                                        .font_family(DISPLAY_700).line_height(px(17.))
+                                        .ml(px(12.)).min_w_0())
                                     .child(Self::text(
                                         tv(
                                             "training.program.days",
@@ -1110,9 +1194,9 @@ impl TrainingScreen {
                                                 stages.get(index).map_or(0, |s| s.days).to_string(),
                                             )],
                                         ),
-                                        12.,
+                                        14.,
                                         DIM,
-                                    ))
+                                    ).font_family(DISPLAY_400).line_height(px(17.)).flex_shrink_0())
                                     .when(true,|d|self.setup_control(format!("training-path-{index}"),d,true,cx))
                             }),
                     )
@@ -1189,14 +1273,14 @@ impl TrainingScreen {
                                     DIM,
                                 )),
                         )
-                        .child(Self::text("→", 16., ACCENT))
+                        .child(Self::text("→", 14., ACCENT).font_family(".SystemUIFont").line_height(px(17.5)))
                         .when(true,|d|self.setup_control("training-progress",d,true,cx)),
                 ),
             );
         let practice = div()
             .flex_1()
             .min_w_0()
-            .child(training_eyebrow(t("training.home.eyebrow").to_uppercase()))
+            .child(training_eyebrow(uppercase(t("training.home.eyebrow"))))
             .child(
                 Self::heading(t("training.home.heading"), heading)
                     .line_height(px(heading * 1.1))
@@ -1227,7 +1311,8 @@ impl TrainingScreen {
                             .items_center()
                             .gap(px(14.))
                             .cursor_pointer()
-                            .hover(|s| s.border_color(rgba(ACCENT_LINE)))
+                            .group("training-exercise")
+                            .hover(|s| s.bg(rgb(ACCENT).alpha((33. / 255.) * 0.48)))
                             .child(
                                 div()
                                     .size(px(48.))
@@ -1254,7 +1339,9 @@ impl TrainingScreen {
                                             .line_height(px(18.85)),
                                     ),
                             )
-                            .child(Self::text("→", 20., FAINT).w(px(20.)))
+                            .child(Self::text("→", 18., FAINT).font_family(".SystemUIFont").line_height(px(22.5))
+                                .id("training-exercise-arrow").w(px(20.))
+                                .group_hover("training-exercise", |s| s.text_color(rgb(ACCENT))))
                             .when(true,|d|self.setup_control(format!("training-exercise-{i}"),d,true,cx)),
                     )
                 }),
@@ -1268,6 +1355,18 @@ impl TrainingScreen {
             .child(program)
             .child(practice)
     }
+    fn intrinsic_selector(&self, id: &'static str, options: Vec<String>, selected: usize, window: &Window, cx: &mut Context<Self>) -> Div {
+        let font = font(DISPLAY_600);
+        let width = options.iter().map(|label| {
+            let run = TextRun { len: label.len(), font: font.clone(), ..Default::default() };
+            window.text_system().shape_line(label.clone().into(), px(12.), &[run], None).width
+        }).max().unwrap_or(px(0.));
+        // Electron reserves 20px for the native select arrow in addition to
+        // the 10px leading padding, 30px trailing padding, and two 1px borders.
+        self.selector(id, options, selected, cx).flex_none()
+            .w(width.ceil() + px(62.)).max_w_full()
+    }
+
     fn selector(&self,id:&'static str,options:Vec<String>,selected:usize,cx:&mut Context<Self>)->Div{
         self.selector_options.borrow_mut().insert(id,options.clone());let open=self.open==Some(id);
         let value = options.get(selected).cloned().unwrap_or_default();
@@ -1336,7 +1435,7 @@ impl TrainingScreen {
             .unwrap_or_default()
     }
 
-    fn melody_setup(&self, cx: &mut Context<Self>) -> Div {
+    fn melody_setup(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         use gpui_kit::accesskit::Role;
         let level_keys = MelodyLevel::ALL.map(|level| match level {
             MelodyLevel::FirstPhrases => "training.melody.level.first-phrases",
@@ -1352,9 +1451,9 @@ impl TrainingScreen {
         Self::fieldset(t("training.melody.level"))
             .pt(px(27.))
             .mb(px(8.))
-            .child(self.selector("training-melody-level", levels, index, cx).max_w(px(171.)))
+            .child(self.intrinsic_selector("training-melody-level", levels, index, window, cx))
             .child(Self::text(t(&format!("{}.help", level_keys[index])), 14., TEXT))
-            .child(Self::label(length_label.to_uppercase()))
+            .child(Self::label(uppercase(&length_label)))
             .child(
                 training_segment()
                     .id("training-melody-length")
@@ -1374,7 +1473,7 @@ impl TrainingScreen {
             .child(Self::text(t("training.melody.help"), 14., TEXT))
     }
 
-    fn setup(&self, cx: &mut Context<Self>) -> Div {
+    fn setup(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let config = self.config(String::new());
         let (intervals_required, chords_required, direction) =
             crate::training_preparation::requirements(&config);
@@ -1382,7 +1481,7 @@ impl TrainingScreen {
             .pt(px(27.))
             .flex_1()
             .min_w_0()
-            .child(Self::label(t("training.setup.label.key").to_uppercase()))
+            .child(Self::label(uppercase(t("training.setup.label.key"))))
             .child(
                 div()
                     .flex()
@@ -1409,7 +1508,7 @@ impl TrainingScreen {
                         cx,
                     )),
             )
-            .child(Self::label(t("training.setup.label.task").to_uppercase()).mt(px(18.)))
+            .child(Self::label(uppercase(t("training.setup.label.task"))).mt(px(18.)))
             .child(self.segment(
                 "training-task",
                 &[
@@ -1432,7 +1531,7 @@ impl TrainingScreen {
                 d.child(Self::text(t("training.setup.error.noMic"), 12., DANGER).mt(px(8.)))
             })
             .when(direction, |d| {
-                d.child(Self::label(t("training.setup.label.direction").to_uppercase()).mt(px(18.)))
+                d.child(Self::label(uppercase(t("training.setup.label.direction"))).mt(px(18.)))
                     .child(self.segment(
                         "training-direction",
                         &[
@@ -1520,12 +1619,7 @@ impl TrainingScreen {
             .child(high.mt(px(9.)));
         div()
             .child(self.back(cx))
-            .children(self.preparation_notice.as_ref().map(|notice| {
-                training_banner()
-                    .mb(px(18.))
-                    .child(Self::text(t(notice), 14., DIM))
-            }))
-            .child(training_eyebrow(t("training.setup.eyebrow").to_uppercase()))
+            .child(training_eyebrow(uppercase(t("training.setup.eyebrow"))))
             .child(
                 Self::heading(self.exercise.title(), 34.)
                     .mt(px(5.))
@@ -1537,7 +1631,7 @@ impl TrainingScreen {
                         .text_size(px(14.)).text_color(rgb(DIM)).child(notice),
                 ))
             })
-            .when(self.exercise == Exercise::Melody, |d| d.child(self.melody_setup(cx)))
+            .when(self.exercise == Exercise::Melody, |d| d.child(self.melody_setup(window, cx)))
             .child(
                 div()
                     .flex()
@@ -1551,11 +1645,9 @@ impl TrainingScreen {
                     Self::fieldset(t("training.exercise.interval.label"))
                         .mt(px(22.))
                         .when(self.exercise == Exercise::Interval, |d| {
-                            d.child(Self::label(
-                                t("training.program.intervalFocus").to_uppercase(),
-                            ))
-                            .child(
-                                self.selector(
+                            d.child(div().flex().flex_wrap().items_center().gap(px(8.))
+                                .child(Self::text(t("training.program.intervalFocus"), 14., TEXT))
+                                .child(self.intrinsic_selector(
                                     "training-interval-focus",
                                     [
                                         t("training.program.growing"),
@@ -1574,9 +1666,9 @@ impl TrainingScreen {
                                     ]
                                     .to_vec(),
                                     self.focus,
+                                    window,
                                     cx,
-                                ),
-                            )
+                                )))
                         })
                         .when(
                             self.exercise != Exercise::Interval || self.focus == 0,
@@ -1625,20 +1717,14 @@ impl TrainingScreen {
                         }))),
                 )
             })
-            .child(self.practice(cx).mt(px(22.)))
+            .child(self.practice(window, cx).mt(px(22.)))
             .when(
-                (intervals_required
-                    && (self.exercise != Exercise::Interval || self.focus == 0)
-                    && !self.intervals.iter().any(|v| *v))
-                    || (chords_required && !self.degrees.iter().any(|v| *v)),
-                |d| {
-                    d.child(training_banner().mt(px(16.)).child(Self::text(
-                        t("training.setup.error.chooseOne"),
-                        14.,
-                        DANGER,
-                    )))
-                },
+                config.validate().is_err(),
+                |d| d.child(Self::setup_error(t("training.setup.error.chooseOne"))),
             )
+            .children(self.preparation_notice.as_ref().map(|notice| {
+                Self::setup_error(t(notice))
+            }))
     }
     fn length_options(&self) -> Vec<usize> {
         let mut options = vec![10, 20, 30, 50, self.length];
@@ -1690,9 +1776,9 @@ impl TrainingScreen {
                         .when(true,|d|self.setup_control("training-start",d,can_start,cx)),
                 ),
             );
-        self.probe("training-footer", self.keyboard_probe("training-footer",div().id("training-footer").child(footer)))
+        self.probe("training-footer", self.keyboard_probe("training-footer",div().id("training-footer").block_mouse_except_scroll().child(footer)))
     }
-    fn practice(&self, cx: &mut Context<Self>) -> Div {
+    fn practice(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let weak = cx.entity().downgrade();
         let volume = training_range_with_focus("training-volume", self.volume, 0.2, 2.,0.05,self.register_keyboard("training-volume",true,cx),true, move |v, _, cx| {
             let _ = weak.update(cx, |s, cx| {
@@ -1710,9 +1796,11 @@ impl TrainingScreen {
                     .child(
                         div()
                             .flex_1()
-                            .child(Self::label(t("training.setup.soundType").to_uppercase()))
+                            .child(div().flex().items_center().gap(px(7.)).mb(px(8.))
+                                .child(colored_icon(TransportIcon::TrainingPiano, DIM).with_size(20))
+                                .child(Self::label(uppercase(t("training.setup.soundType"))).mb_0()))
                             .child(
-                                self.selector(
+                                self.intrinsic_selector(
                                     "training-sound",
                                     [
                                         t("training.sound.piano"),
@@ -1722,9 +1810,9 @@ impl TrainingScreen {
                                     ]
                                     .to_vec(),
                                     self.sound,
+                                    window,
                                     cx,
-                                )
-                                .max_w(px(142.)),
+                                ),
                             ),
                     )
                     .child(
@@ -1737,13 +1825,10 @@ impl TrainingScreen {
                                     .items_center()
                                     .child(
                                         div()
-                                            .child(
-                                                training_eyebrow(
-                                                    t("training.setup.label.notePlaybackVolume")
-                                                        .to_uppercase(),
-                                                )
-                                                .text_color(rgb(DIM)),
-                                            )
+                                            .child(div().flex().items_center().gap(px(7.))
+                                                .child(colored_icon(TransportIcon::Speaker, DIM).with_size(18))
+                                                .child(training_eyebrow(uppercase(t("training.setup.label.notePlaybackVolume")))
+                                                    .text_color(rgb(DIM))))
                                             .child(
                                                 Self::text(
                                                     format!(
@@ -1805,7 +1890,7 @@ impl TrainingScreen {
                     .w(relative(0.5))
                     .mt(px(24.))
                     .child(
-                        training_eyebrow(t("training.setup.label.pitchTolerance").to_uppercase())
+                        training_eyebrow(uppercase(t("training.setup.label.pitchTolerance")))
                             .text_color(rgb(DIM)),
                     )
                     .child(
@@ -1843,7 +1928,7 @@ impl TrainingScreen {
         div()
             .child(self.back(cx))
             .child(training_eyebrow(
-                t("training.progress.eyebrow").to_uppercase(),
+                uppercase(t("training.progress.eyebrow")),
             ))
             .child(
                 Self::heading(t("training.progress.heading"), 34.)
@@ -1884,11 +1969,26 @@ impl Render for TrainingScreen {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.keyboard_order.borrow_mut().clear();self.selector_options.borrow_mut().clear();
         if self.keyboard_focus_pending&&crate::overlay_gate::may_focus_player() {self.keyboard_focus_pending=false;self.keyboard_scope.focus(window,cx);}
+        if !self.history.available() {
+            return self.history_unavailable(cx)
+                .track_focus(&self.keyboard_scope)
+                .key_context("SingZTrainingSetup")
+                .on_action(cx.listener(|s,_:&NextSelectorFocus,w,cx|{s.selector_next(false,w,cx);w.prevent_default();cx.stop_propagation();}))
+                .on_action(cx.listener(|s,_:&PreviousSelectorFocus,w,cx|{s.selector_next(true,w,cx);w.prevent_default();cx.stop_propagation();}))
+                .into_any_element();
+        }
         if self.run.is_some() {
             let banner = self.history_banner(cx);
             let running = self.running(window, cx);
             self.order_running_controls();
             self.recover_running_focus(window,cx);
+            if std::mem::take(&mut self.first_answer_focus_pending)
+                && crate::overlay_gate::may_focus_player()
+                && self.keyboard_scope.is_focused(window)
+                && let Some(focus) = self.keyboard_focus.borrow().get("training-answer-0")
+            {
+                focus.focus(window, cx);
+            }
             return div()
                 .id("training-run-view")
                 .when(true,|d|self.keyboard_probe("training-run-view",d))
@@ -1906,12 +2006,13 @@ impl Render for TrainingScreen {
                 .into_any_element();
         }
         let width = f32::from(window.viewport_size().width);
+        let sticky_footer = self.route == Route::Setup && window.viewport_size().height > px(680.);
         let home = self.route == Route::Home;
         let content = match self.route {
             Route::Home => div()
                 .children(self.song_card(cx))
                 .child(self.home(width, cx)),
-            Route::Setup => self.setup(cx),
+            Route::Setup => self.setup(window, cx),
             Route::Progress => self.progress(cx),
         };
         if self.route==Route::Setup {
@@ -1969,8 +2070,9 @@ impl Render for TrainingScreen {
                     )
                     .children(self.history_banner(cx))
                     .child(content)
-                    .when(self.route == Route::Setup, |inner| {
-                        inner.child(div().h(px(82.)))
+                    .when(sticky_footer, |inner| inner.child(div().h(px(82.))))
+                    .when(self.route == Route::Setup && !sticky_footer, |inner| {
+                        inner.child(self.footer(cx).mt(px(18.)))
                     }),
             );
         // The banner is painted before page content although its control is
@@ -2005,7 +2107,7 @@ impl Render for TrainingScreen {
                     .w(px(page_width))
                     .child(production_scrollbar(&self.scroll)),
             )
-            .when(self.route == Route::Setup, |d| {
+            .when(sticky_footer, |d| {
                 d.child(
                     div()
                         .absolute()
@@ -2019,9 +2121,10 @@ impl Render for TrainingScreen {
         if let Some(id)=self.focused_control(window){
             if !self.keyboard_order.borrow().contains(&id){
                 self.open=None;self.menu_index=None;self.keyboard_scope.focus(window,cx);cx.notify();
-            }else if !matches!(id.as_str(),"training-length"|"training-start"){
+            }else if window.last_input_was_keyboard()
+                && (!sticky_footer || !matches!(id.as_str(),"training-length"|"training-start")) {
                 if let Some(bounds)=self.keyboard_bounds.borrow().get(&id){
-                    let viewport=self.scroll.bounds();let bottom=if self.route==Route::Setup{self.keyboard_bounds.borrow().get("training-footer").map_or(viewport.bottom()-px(4.),|footer|footer.top()-px(8.))}else{viewport.bottom()-px(4.)};
+                    let viewport=self.scroll.bounds();let bottom=if sticky_footer{self.keyboard_bounds.borrow().get("training-footer").map_or(viewport.bottom()-px(4.),|footer|footer.top()-px(8.))}else{viewport.bottom()-px(4.)};
                     let correction=if bounds.top()<viewport.top()+px(4.){viewport.top()+px(4.)-bounds.top()}else if bounds.bottom()>bottom{bottom-bounds.bottom()}else{px(0.)};
                     if correction!=px(0.)&&viewport.size.height>px(0.){let offset=self.scroll.offset();self.scroll.set_offset(point(offset.x,offset.y+correction));cx.notify();}
                 }

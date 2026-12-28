@@ -25,7 +25,13 @@ fn narrow_range_explains_partial_interval_and_chord_selections_before_generation
     config.high = 72;
     assert!(config.range_notice().is_none());
     config.intervals.clear();
-    assert!(config.range_notice().is_none(), "Invalid setup has its own validation");
+    assert_eq!(
+        config.range_notice(),
+        Some(crate::i18n::tv("training.range.omitted", &[
+            ("items", crate::i18n::t("training.exercise.interval.label")),
+        ])),
+    );
+    assert_eq!(generate(&config).unwrap_err().to_string(), "Invalid interval sizes");
 }
 #[test]
 fn guided_references_reveal_only_the_current_target() {

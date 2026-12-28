@@ -140,7 +140,9 @@ impl Player {
         self.record_completed_practice();
         if self.training_profile_sent.is_some() {
             if let Some(store) = &self.training_store {
-                let (preferences, controls) = self.training.read(cx).profile();
+                let screen = self.training.read(cx);
+                let (preferences, controls) = screen.profile();
+                let controls = (!screen.controls_need_recovery() && store.snapshot().controls_error.is_none()).then_some(controls);
                 store.preferences(preferences, controls);
             }
         }
