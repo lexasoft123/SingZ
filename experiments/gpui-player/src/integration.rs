@@ -923,7 +923,12 @@ pub enum RefusedCommand { Seek { target:f64 }, Other }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Severity {
     Fatal,
-    OpenPlayback { path: PathBuf, kind: Option<NativeFailureKind>, lane: Option<FailureLane> },
+    OpenPlayback {
+        path: PathBuf,
+        kind: Option<NativeFailureKind>,
+        lane: Option<FailureLane>,
+        technical: Option<String>,
+    },
     Refused(RefusedCommand),
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2229,6 +2234,16 @@ struct NativeFailure {
 }
 
 impl NativeFailure {
+    fn open_technical(failure: Option<&Self>) -> Option<String> {
+        match failure.and_then(|failure| failure.kind.map(|kind| (kind, &failure.detail))) {
+            Some((NativeFailureKind { code: "unknown", .. }, detail)) => {
+                Some(format!("unknown\nNative graph prepare failed: {detail} (unknown)"))
+            }
+            None => Some("prepare-failed\nNative playback could not prepare this song.".into()),
+            _ => None,
+        }
+    }
+
     fn for_reply(value: &Value, fallback: &str) -> Self {
         let detail = value["error"].as_str().filter(|s| !s.is_empty());
         // The helper also sends "invalid-state" for every refusal that sets
@@ -2242,7 +2257,7 @@ impl NativeFailure {
         });
         Self {
             kind,
-            detail: detail.unwrap_or(fallback).into(),
+            detail: detail.unwrap_or(if code == Some("unknown") { "unknown" } else { fallback }).into(),
             lane: None,
         }
     }
@@ -2336,6 +2351,21 @@ fn project_failure_copy_uses_the_wire_reason_and_retains_diagnostic_detail() {
     }
     let old_helper = ProjectLoadRefused::for_reply(&serde_json::json!({"error":"driver detail"}));
     assert_eq!(NativeFailure::report(&old_helper.into()), "driver detail");
+}
+
+#[test]
+fn unknown_open_failure_copies_the_electron_code_and_detail() {
+    let reply = serde_json::json!({"errorCode":"unknown", "error":"Fixture preparation failed"});
+    let error = anyhow::Error::from(ProjectLoadRefused::for_reply(&reply));
+    assert_eq!(NativeFailure::report(&error), crate::i18n::t("player.failure.prepare"));
+    assert_eq!(NativeFailure::open_technical(NativeFailure::from_error(&error)).as_deref(),
+        Some("unknown\nNative graph prepare failed: Fixture preparation failed (unknown)"));
+    let reply = serde_json::json!({"errorCode":"unknown"});
+    let refusal = ProjectLoadRefused::for_reply(&reply);
+    assert_eq!(NativeFailure::open_technical(Some(&refusal.0)).as_deref(),
+        Some("unknown\nNative graph prepare failed: unknown (unknown)"));
+    assert_eq!(NativeFailure::open_technical(None).as_deref(),
+        Some("prepare-failed\nNative playback could not prepare this song."));
 }
 
 #[cfg(test)]

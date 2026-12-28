@@ -14,7 +14,8 @@ DIR is a fresh directory owned by the caller. Actions (x, y in window points fro
     {"action":"scroll","x":600,"y":400,"dy":300}  {"action":"key","key":"cmd-,"}  {"action":"type","text":"take"}
     {"action":"resize","width":1060,"height":640}  {"action":"state"}  {"action":"eval","js":"…"} (Electron only)
     {"action":"pick","path":"…"}  what the next file, folder or save panel answers (otherwise it is cancelled); no panel, browser
-                                  or Finder window ever opens
+                                  or Finder window ever opens. For Add tracks, use "paths":["…","…"].
+    {"action":"file-drag","path":"…","x":640,"y":410}  native-only drag entry. Omit "path" to end the drag inside the test.
 Any action takes "waitMs" to let the screen settle (default 150). `state` lists each side's controls with their places.
 """
 import argparse, json, math, os, shutil, signal, subprocess, sys, time

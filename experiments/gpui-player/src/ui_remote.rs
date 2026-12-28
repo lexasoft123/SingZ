@@ -10,9 +10,9 @@ const IDLE_LIMIT: Duration = Duration::from_secs(45 * 60);
 const TICK: Duration = Duration::from_millis(8);
 
 /// What the next file or folder panel answers; nothing means it was cancelled.
-static PICK: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+static PICK: std::sync::Mutex<Option<Vec<PathBuf>>> = std::sync::Mutex::new(None);
 
-pub fn take_pick() -> Option<PathBuf> {
+pub fn take_pick() -> Option<Vec<PathBuf>> {
     PICK.lock().unwrap().take()
 }
 
@@ -201,9 +201,27 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, dir: PathBuf, cx: &mut
                             Ok(serde_json::json!({}))
                         }
                         "pick" => {
-                            *PICK.lock().unwrap() = command["path"].as_str().map(PathBuf::from);
+                            let paths = if let Some(paths) = command["paths"].as_array() {
+                                paths.iter().map(|path| path.as_str().map(PathBuf::from)
+                                    .ok_or_else(|| anyhow::anyhow!("Picker paths must be strings")))
+                                    .collect::<anyhow::Result<Vec<_>>>()?
+                            } else {
+                                command["path"].as_str().map(PathBuf::from).into_iter().collect()
+                            };
+                            *PICK.lock().unwrap() = (!paths.is_empty()).then_some(paths);
                             Ok(serde_json::json!({}))
                         }
+                        "file-drag" => handle.update(cx, |_, window, app| {
+                            let event = if let Some(path) = command["path"].as_str() {
+                                let position = target(&command, view.read(app), app)?;
+                                FileDropEvent::Entered { position, paths: ExternalPaths(std::iter::once(PathBuf::from(path)).collect()) }
+                            } else {
+                                FileDropEvent::Exited
+                            };
+                            window.dispatch_event(PlatformInput::FileDrop(event), app);
+                            window.draw(app).clear(app);
+                            Ok(serde_json::json!({}))
+                        })?,
                         "resize" => {
                             let to = size(px(number(&command, "width")?), px(number(&command, "height")?));
                             handle.update(cx, |_, window, _| window.resize(to))?;

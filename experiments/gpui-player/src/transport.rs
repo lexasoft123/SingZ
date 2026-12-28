@@ -1041,6 +1041,7 @@ impl Transport {
         let clip_owner=cx.entity().downgrade();
         let clip=self.probe("transport-output-clip",singz_uikit::settings_control_with_focus(
             singz_uikit::song_output_clip("transport-output-clip",crate::i18n::t("player.volume.clipped"),self.output_meter.clipped)
+                .line_height(px(11.))
                 .aria_label(clip_hint.clone())
                 .tooltip(move|w,cx|gpui_kit::component::tooltip::Tooltip::new(clip_hint.clone()).build(w,cx)),
             self.output_control_focus[3].clone(),true,move|_,cx|{
@@ -1054,14 +1055,14 @@ impl Transport {
                 .border_1().border_color(rgba(LINE_STRONG)).bg(rgb(PANEL))
                 .shadow(vec![BoxShadow { offset: point(px(0.), px(20.)), ..singz_uikit::glow(0, 0.53, 60.) }])
                 .child(div().flex().items_start().justify_between().gap(px(12.))
-                    .child(div().child(div().font_family(DISPLAY_600).text_size(px(16.)).child(t("player.volume.title")))
-                        .child(div().mt(px(4.)).font_family(DISPLAY_400).text_size(px(11.)).text_color(rgb(DIM)).child(t("player.volume.saved"))))
+                    .child(div().child(div().font_family(DISPLAY_600).text_size(px(16.)).line_height(px(19.5)).child(t("player.volume.title")))
+                        .child(div().mt(px(4.)).font_family(DISPLAY_400).text_size(px(11.)).line_height(px(13.)).text_color(rgb(DIM)).child(t("player.volume.saved"))))
                     .child(div().px(px(7.)).py(px(4.)).border_1().border_color(rgba(LINE)).rounded(px(5.))
-                        .text_size(px(10.)).text_color(rgb(DIM)).whitespace_nowrap().child(t("player.volume.perSong"))))
+                        .text_size(px(10.)).line_height(px(12.)).text_color(rgb(DIM)).whitespace_nowrap().child(t("player.volume.perSong"))))
                 .child(div().flex().items_center().gap(px(12.)).mt(px(24.)).mb(px(20.)).child(mute)
-                    .child(div().flex().items_baseline().font_family(MONO_400).text_size(px(28.)).whitespace_nowrap()
+                    .child(div().flex().items_baseline().font_family(MONO_400).text_size(px(28.)).line_height(px(33.5)).whitespace_nowrap()
                         .child(label.trim_end_matches(" dB").to_owned())
-                        .child(div().ml(px(7.)).text_size(px(12.)).text_color(rgb(DIM)).child("dB")))
+                        .child(div().ml(px(7.)).text_size(px(12.)).line_height(px(14.5)).text_color(rgb(DIM)).child("dB")))
                     .child(div().ml_auto().child(unity)))
                 .child(div().relative().pb(px(19.)).child(self.probe("transport-output-slider", fader))
                     .child(output_ticks(&[("−∞", 0.), ("−36", 1. / 3.), ("−12", 2. / 3.), ("0", 5. / 6.), ("+12", 1.)], true))

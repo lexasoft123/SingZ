@@ -100,6 +100,7 @@ pub(super) fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, c
                     p.screen = Screen::Training;
                     p.training.update(cx, |training, cx| training.set_history(
                         Arc::new(training_store::Snapshot {
+                            loaded: true,
                             completion_error: Some(message.into()),
                             ..Default::default()
                         }), cx));
@@ -122,10 +123,14 @@ pub(super) fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, c
                 let enter = || PlatformInput::FileDrop(FileDropEvent::Entered {
                     position, paths: ExternalPaths([path.clone()].into_iter().collect()),
                 });
+                // Verify the settled frame while keeping the drag local to the hidden window.
+                let reduced = cx.reduce_motion();
+                cx.set_reduce_motion(true);
                 w.dispatch_event(enter(), cx);
                 draw(w, cx);
                 anyhow::ensure!(role_for(w, &label)?.is_some(), "File hint missing after drag enter");
                 let image = w.render_to_image()?;
+                cx.set_reduce_motion(reduced);
                 image.save(out.join("file-drag-1280.png"))?;
                 let accent_pixels = image.enumerate_pixels().filter(|(x, y, pixel)| {
                     x.abs_diff(image.width() / 2) < 290

@@ -336,6 +336,24 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
              wait!(|p: &Player| !p.source_working && p.source_publication.is_none() && p.audio_recovery.is_none()
                  && !p.tracks_audio_failed && p.voice_take_status()["recording"] == false
                  && p.last_playback_status.as_ref().is_some_and(|s| s.output_uid == uid && s.playing && s.audible_current));
+             wait!(|p: &Player| p.voice_take_status()["takeStatus"] == "partial-device-lost");
+             handle.update(cx, |_, w, cx| -> anyhow::Result<()> {
+                 let p = view.read(cx);
+                 let take = p.voice_take_status();
+                 let duration = take["takeDuration"].as_f64().context("Missing partial take duration")?;
+                 let clock = format!("{}:{:04.1}", (duration / 60.) as u64, duration % 60.);
+                 let expected = i18n::tv("player.voice.errDeviceLost", &[("time", clock)]);
+                 let message = p.voice_retry_message(cx).context("Missing microphone loss message and Retry")?;
+                 anyhow::ensure!(message == expected,
+                     "A partial take must show the localized microphone loss message: {message}");
+                 let log = p.diagnostics.as_ref().context("Missing diagnostic log")?.snapshot();
+                 anyhow::ensure!(log.entries.iter().any(|entry| entry.source == "voice" && entry.line == "Voice take: device-lost"),
+                     "Input loss was not logged");
+                 std::fs::write(out.join("input-loss-status.json"), serde_json::to_vec_pretty(&serde_json::json!({"message":message,"duration":duration}))?)?;
+                 view.update(cx, |p, cx| p.toggle_desktop_settings(w, cx));
+                 anyhow::ensure!(view.read(cx).screen == Screen::Player, "Settings still covers the Voice strip");
+                 capture_current(w, cx, &out.join("input-loss.png"))
+             })??;
          }
          _ => {
              press!("transport-record");

@@ -1052,6 +1052,7 @@ pub(super) fn run(
                                 path,
                                 kind: failure.and_then(|failure| failure.kind),
                                 lane: failure.and_then(|failure| failure.lane.clone()),
+                                technical: NativeFailure::open_technical(failure),
                             }
                         } else {
                             Severity::Fatal

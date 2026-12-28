@@ -25,7 +25,7 @@ const chord = key => (key.endsWith('--') ? [...key.slice(0, -2).split('-'), '-']
 async function main() {
   fs.mkdirSync(dir, { recursive: true })
   const app = await _electron.launch({
-    executablePath: require('electron'), args: ['-r', path.join(__dirname, 'offline.cjs'), '--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE localhost , EXCLUDE 127.0.0.1', path.join(root, 'out/main/index.js')],
+    executablePath: require('electron'), cwd: root, args: ['-r', path.join(__dirname, 'offline.cjs'), '--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE localhost , EXCLUDE 127.0.0.1', path.join(root, 'out/main/index.js')],
     env: {
       ...process.env, ...scratchProfileEnv({ dir: profile, projectsRoot: library, settings: { language: lang } }),
       SINGZ_MUTE: '1', SINGZ_NO_SYNC: '1', SINGZ_E2E_HOOKS: '1', SINGZ_E2E_HIDDEN: '1', SINGZ_FAKE_MIC: '1',
@@ -36,7 +36,7 @@ async function main() {
     // A system panel, the browser or Finder would appear on the screen of whoever is working: answer instead.
     await app.evaluate(({ dialog, shell }) => {
       const pick = () => { const path = globalThis.visualPick; globalThis.visualPick = null; return path }
-      dialog.showOpenDialog = async () => { const path = pick(); return { canceled: !path, filePaths: path ? [path] : [] } }
+      dialog.showOpenDialog = async () => { const paths = pick(); return { canceled: !paths, filePaths: paths ? [].concat(paths) : [] } }
       dialog.showSaveDialog = async () => { const path = pick(); return { canceled: !path, filePath: path || '' } }
       dialog.showMessageBox = async () => ({ response: 0, checkboxChecked: false })
       dialog.showErrorBox = () => {}
@@ -47,7 +47,7 @@ async function main() {
     await quietLaunch(app)
     const win = await app.firstWindow()
     let picked = null
-    win.on('filechooser', chooser => { const path = picked; picked = null; chooser.setFiles(path ? [path] : []).catch(() => {}) })
+    win.on('filechooser', chooser => { const paths = picked; picked = null; chooser.setFiles(paths ? [].concat(paths) : []).catch(() => {}) })
     const resize = (width, height) => app.evaluate(({ BrowserWindow }, [w, h]) => BrowserWindow.getAllWindows()[0].setContentSize(w, h), [width, height])
     await resize(1280, 820)
     const point = async c => {
@@ -82,7 +82,7 @@ async function main() {
         else if (c.action === 'scroll') { const [x, y] = await point(c); await win.mouse.move(x, y); await win.mouse.wheel(c.dx || 0, c.dy || 0) }
         else if (c.action === 'key') await win.keyboard.press(chord(c.key))
         else if (c.action === 'type') await win.keyboard.type(c.text)
-        else if (c.action === 'pick') { picked = c.path || null; await app.evaluate((_, path) => { globalThis.visualPick = path }, picked) }
+        else if (c.action === 'pick') { picked = c.paths || c.path || null; await app.evaluate((_, paths) => { globalThis.visualPick = paths }, picked) }
         else if (c.action === 'resize') await resize(c.width, c.height)
         else if (c.action === 'eval') detail = await win.evaluate(c.js)
         else if (c.action === 'state') {

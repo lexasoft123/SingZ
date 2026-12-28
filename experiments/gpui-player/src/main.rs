@@ -3914,12 +3914,12 @@ impl Player {
                     self.library.update(cx, |library, cx| library.set_open_song(None, cx));
                     self.enter_desktop_catalog(cx);
                     let input = self.source_open_retry.take();
-                    if let integration::Severity::OpenPlayback { path, kind, lane } = severity {
+                    if let integration::Severity::OpenPlayback { path, kind, lane, technical } = severity {
                         let target = playback_failure::RetryOpen::after_failure(self.native_epoch, path, input);
                         self.notice = None;
                         self.playback_failure.show_failed_open(self.native_epoch,
                             kind.map_or(playback_failure::Diagnostic::Transport, playback_failure::Diagnostic::Native),
-                            target, lane,
+                            target, lane, technical,
                         );
                     } else {
                         self.notice = Some(Notice::error(error));

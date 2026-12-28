@@ -100,6 +100,13 @@ struct Failure {
     focus_retry: bool,
     retry_open: Option<RetryOpen>,
     lane: Option<integration::FailureLane>,
+    open_technical: Option<String>,
+}
+
+impl Failure {
+    fn technical(&self) -> String {
+        self.open_technical.clone().unwrap_or_else(|| self.diagnostic.technical())
+    }
 }
 
 pub(super) struct Panel {
@@ -137,6 +144,7 @@ impl Panel {
             focus_retry: false,
             retry_open: None,
             lane: None,
+            open_technical: None,
         });
         if failure.diagnostic != diagnostic {
             failure.diagnostic = diagnostic;
@@ -151,12 +159,14 @@ impl Panel {
         diagnostic: Diagnostic,
         target: RetryOpen,
         lane: Option<integration::FailureLane>,
+        technical: Option<String>,
     ) {
         self.clear();
         self.show(epoch, diagnostic, true);
         let failure = self.failure.as_mut().unwrap();
         failure.retry_open = Some(target);
         failure.lane = lane;
+        failure.open_technical = technical;
     }
 
     pub(super) fn clear_failed_open(&mut self) {
@@ -245,7 +255,7 @@ impl Player {
                 }
             }
             Action::Copy => {
-                cx.write_to_clipboard(ClipboardItem::new_string(failure.diagnostic.technical()));
+                cx.write_to_clipboard(ClipboardItem::new_string(failure.technical()));
                 failure.copied = true;
             }
             Action::Details => failure.expanded = !failure.expanded,
@@ -374,7 +384,7 @@ impl Player {
             .flex_col()
             .child(details)
             .when(failure.expanded, |column| {
-                let text = failure.diagnostic.technical();
+                let text = failure.technical();
                 column.child(
                     a11y::text_region("playback-failure-technical", text.clone())
                         .font_family("SingZ Mono 400")

@@ -6,25 +6,28 @@ use crate::gpui::{App, PathPromptOptions};
 use std::{future::Future, path::{Path, PathBuf}};
 
 #[cfg(feature = "ui-tests")]
-fn answered(what: &str) -> Option<Option<PathBuf>> {
+fn answered(what: &str) -> Option<Option<Vec<PathBuf>>> {
     std::env::var_os("SINGZ_GPUI_REMOTE")?;
     eprintln!("UI_REMOTE kept a system window closed: {what}");
     Some(crate::ui_remote::take_pick())
 }
 #[cfg(not(feature = "ui-tests"))]
-fn answered(_what: &str) -> Option<Option<PathBuf>> {
+fn answered(_what: &str) -> Option<Option<Vec<PathBuf>>> {
     None
 }
 
 pub fn prompt_for_paths(cx: &App, options: PathPromptOptions)
     -> impl Future<Output = Result<anyhow::Result<Option<Vec<PathBuf>>>, impl std::error::Error + use<>>> + use<>
 {
-    let answer = answered("open panel");
+    let answer = answered("open panel").map(|paths| paths.map(|mut paths| {
+        if !options.multiple { paths.truncate(1); }
+        paths
+    }));
     let panel = answer.is_none().then(|| cx.prompt_for_paths(options));
     async move {
         match panel {
             Some(panel) => panel.await,
-            None => Ok(Ok(answer.flatten().map(|path| vec![path]))),
+            None => Ok(Ok(answer.flatten())),
         }
     }
 }
@@ -37,7 +40,7 @@ pub fn prompt_for_new_path(cx: &App, directory: &Path, suggested: Option<&str>)
     async move {
         match panel {
             Some(panel) => panel.await,
-            None => Ok(Ok(answer.flatten())),
+            None => Ok(Ok(answer.flatten().and_then(|paths| paths.into_iter().next()))),
         }
     }
 }

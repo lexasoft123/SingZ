@@ -1001,10 +1001,11 @@ impl Render for Header {
                             ), t(if self.saved_project { "app.save.tooltipProject" } else { "app.save.tooltipLibrary" }))
                             .when(self.saved_project && self.dirty && self.save_status == 0, |button| {
                                 let label = t("app.save.unsavedTitle");
-                                button.relative().child(with_tooltip(
+                                button.child(with_tooltip(
                                     crate::a11y::text_region("header-save-dirty", label.clone())
-                                        .absolute().top(px(3.)).right(px(3.))
-                                        .size(px(5.)).rounded_full().bg(rgb(ACCENT)),
+                                        .ml(px(7.)).flex_shrink_0().size(px(6.))
+                                        .rounded_full().bg(rgb(ACCENT))
+                                        .shadow(vec![singz_uikit::glow(ACCENT, 0.7, 7.)]),
                                     label,
                                 ))
                             })

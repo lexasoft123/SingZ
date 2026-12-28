@@ -656,6 +656,12 @@ impl TrainingScreen {
                     _ => t("training.session.runway.higher"),
                 };
                 let guidance_size = if compact { 17. } else { 20. };
+                let runway_label = |text, color| {
+                    div().font_family("SingZ Mono 650").font_weight(FontWeight::NORMAL)
+                        .text_size(px(12.))
+                        .line_height(singz_uikit::css_normal_line_metrics(window, "SingZ Mono 650", 12.).0)
+                        .text_color(rgb(color)).child(singz_uikit::tracked_label(text, 0.08))
+                };
                 stage.child(
                     div()
                         .w_full()
@@ -666,29 +672,14 @@ impl TrainingScreen {
                             div()
                                 .flex()
                                 .items_center()
-                                .justify_between()
                                 .mb(px(if compact { 4. } else { 8. }))
-                                .child(training_session_text(
-                                    uppercase(t("training.session.pitch.flat")),
-                                    "SingZ Mono 650",
-                                    12.,
-                                    DIM,
-                                    window,
-                                ))
-                                .child(training_session_text(
-                                    format!("±{}¢", run.tolerance),
-                                    "SingZ Mono 650",
-                                    12.,
-                                    ACCENT,
-                                    window,
-                                ))
-                                .child(training_session_text(
-                                    uppercase(t("training.session.pitch.sharp")),
-                                    "SingZ Mono 650",
-                                    12.,
-                                    DIM,
-                                    window,
-                                )),
+                                .child(div().flex_1().min_w_0().flex().justify_center().child(runway_label(
+                                    uppercase(t("training.session.pitch.flat")), DIM,
+                                )))
+                                .child(runway_label(format!("±{}¢", run.tolerance), ACCENT))
+                                .child(div().flex_1().min_w_0().flex().justify_end().child(runway_label(
+                                    uppercase(t("training.session.pitch.sharp")), DIM,
+                                ))),
                         )
                         .child(self.probe("training-run-runway",
                             training_runway(

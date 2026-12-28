@@ -1,6 +1,7 @@
 //! Background native custom-track controls and durable file lifecycle.
 use super::*;
 use crate::ui_training_run::{click, draw};
+use anyhow::Context as _;
 use std::{path::PathBuf, time::Duration};
 pub(super) fn press(view: &Entity<Player>, w: &mut Window, cx: &mut App, id: &str) -> anyhow::Result<()> {
     for _ in 0..8 {
@@ -123,7 +124,22 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
                 handle.update(cx,|_,w,cx|press(&view,w,cx,"add"))??;
                 wait!(p,cx=>p.tracks_flight.tracks_pending.is_none()&&p.project.as_ref().is_some_and(|s|s.custom_tracks().len()==2));
                 handle.update(cx,|_,w,cx|draw_custom_lanes(&view,w,cx))??;
-                let first=handle.update(cx,|_,_,cx|->anyhow::Result<tracks::Lane>{let p=view.read(cx);anyhow::ensure!(p.notice.as_ref().is_some_and(|s|s.to_lowercase().contains("broken")),"Mixed picker batch did not report its rejected audio");anyhow::ensure!(p.native_epoch==epoch&&p.playing&&p.duration>=6.&&p.edit_seq!=p.saved_seq&&p.project.as_ref().is_some_and(|s|s.pitch.f0.len()==300)&&p.pitch_strip.read(cx).native_duration()==Some(p.duration),"Add lost native playback/epoch or duration");Ok(p.project.as_ref().unwrap().custom_tracks()[0].clone())})??;
+                let first=handle.update(cx,|_,_,cx|->anyhow::Result<tracks::Lane>{
+                    let p=view.read(cx);
+                    let project=p.project.as_ref().unwrap();
+                    let notice=p.notice.as_ref().context("Mixed picker batch needs a notice")?;
+                    anyhow::ensure!(notice.to_lowercase().contains("broken"),"Mixed picker batch did not report its rejected audio");
+                    let names=project.custom_tracks().iter().map(|lane|lane.label.as_str()).collect::<Vec<_>>().join(", ");
+                    let added=i18n::tv("app.tracks.addedExtends", &[("names",names),("end",format!("0:{:02}",p.duration as u32))]);
+                    anyhow::ensure!(notice.lines().last() == Some(added.as_str()),"Warning obscured the Add confirmation: {notice}");
+                    anyhow::ensure!(p.native_epoch==epoch&&p.playing&&p.duration>=6.&&p.edit_seq!=p.saved_seq&&project.pitch.f0.len()==300&&p.pitch_strip.read(cx).native_duration()==Some(p.duration),"Add lost native playback/epoch or duration");
+                    Ok(project.custom_tracks()[0].clone())
+                })??;
+                handle.update(cx,|_,w,cx|->anyhow::Result<()>{
+                    draw(w,cx);
+                    w.render_to_image()?.save(out.join(format!("mixed-add-{}.png",width as u32)))?;
+                    Ok(())
+                })??;
                 handle.update(cx,|_,_,cx|view.update(cx,|p,cx|{p.notice=None;cx.notify();}))?;
                 // Record settled rows, then exercise visible controls. This is
                 // appearance evidence, not a live display-cadence measurement.

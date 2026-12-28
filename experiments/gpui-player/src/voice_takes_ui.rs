@@ -388,6 +388,12 @@ impl Player {
     }
 
     #[cfg(feature = "ui-tests")]
+    pub(super) fn voice_retry_message(&self, cx: &App) -> Option<String> {
+        self.voice_status(cx).filter(|line| line.action == Some(strip_ui::StatusAction::Retry))
+            .map(|line| line.text)
+    }
+
+    #[cfg(feature = "ui-tests")]
     pub(super) fn voice_take_status(&self) -> serde_json::Value {
         let takes = &self.voice_takes;
         let take = takes.audible();
@@ -399,6 +405,7 @@ impl Player {
             "announced": a11y::latest_status().map(|text| text.to_string()),
             "song": takes.song, "take": takes.selected, "count": takes.library.takes.len(),
             "interrupted": takes.library.interrupted.len(), "conformed": takes.conformed_path,
+            "takeStatus": take.map(|t| t.status.as_str()), "takeDuration": take.map(|t| t.duration_sec),
             "pitch": take.map(|t| pitch_label(t, self.transpose)), "shifted": take.is_some_and(|t| shifted(t, self.transpose)),
             "offset": take.map(|t| t.user_offset_sec), "playing": self.playing,
             "position": self.playhead.position(), "error": takes.error, "transpose": self.transpose,
@@ -913,7 +920,13 @@ impl Player {
         self.voice_takes.recording_at = None;
         self.voice_takes.live = None;
         if self.voice_takes.song.as_deref() == Some(result.take.song_id()) {
-            a11y::announce_recording(a11y::Recording::Stopped);
+            let take = result.take.value();
+            if take["status"] == "partial-device-lost" {
+                self.voice_takes.strip.kept_sec = take["durationSec"].as_f64().unwrap_or_default();
+                self.take_error("device-lost".into(), "player.voice.errGeneric");
+            } else {
+                a11y::announce_recording(a11y::Recording::Stopped);
+            }
             self.voice_takes.selected = Some(result.take.take_id().into());
             self.voice_takes.focused = false;
             self.list_takes(None, cx);

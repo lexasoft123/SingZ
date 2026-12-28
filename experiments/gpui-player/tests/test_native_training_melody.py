@@ -135,6 +135,18 @@ def main():
             (root / folder).mkdir()
         pcm = root / 'c-d-e.wav'
         make_pcm(pcm)
+        # Inventory must describe the fixture input even on a host without
+        # microphones. The shared helper still reads the supplied PCM for pitch.
+        helper = app.with_name('singz-gpui-audio')
+        fixture_helper = root / 'fixture-audio'
+        fixture_helper.write_text(
+            f'#!{sys.executable}\n'
+            'import os, sys\n'
+            'args = sys.argv[1:]\n'
+            'if args == ["--devices"]: args.insert(0, "--test-fake-host")\n'
+            f'os.execv({str(helper)!r}, [{str(helper)!r}, *args])\n'
+        )
+        fixture_helper.chmod(0o700)
         catalog = root / 'catalog.json'
         catalog.write_text(json.dumps({'flavor': 'linux', 'entries': []}))
         profile = {'formatVersion': 1, 'preferences': {
@@ -170,6 +182,7 @@ def main():
                 SINGZ_GPUI_TRAINING_MELODY_TEST=mode,
                 SINGZ_GPUI_TRAINING_KEYBOARD_TEST=str(artifacts),
                 SINGZ_GPUI_CONFIG_DIR=str(root / ('blocked-prefs' if mode == 'blocked' else 'prefs')),
+                SINGZ_GPUI_AUDIO_HELPER=str(fixture_helper),
             )
             if mode == 'blocked':
                 attempt['SINGZ_GPUI_AUDIO_HELPER'] = str(root / 'missing-audio')
