@@ -117,6 +117,8 @@ pub fn run(handle:AnyWindowHandle,view:Entity<Player>,out:PathBuf,cx:&mut App){
                 handle.update(cx,|_,_,cx|view.update(cx,|p,cx|p.open_project(known.clone(),cx)))?;
                 wait!(30,p,w,app => !p.loading&&p.project.as_ref().is_some_and(|project|project.dir==known)
                     &&w.viewport_size()==size(px(width),px(height))&&p.last_playback_status.is_some());
+                // The second size opens it from the training pages.
+                handle.update(cx,|_,_,cx|{let p=view.read(cx);anyhow::ensure!(p.screen==Screen::Player,"Opening a song did not show it");Ok(())})??;
                 let source=handle.update(cx,|_,_,cx|view.read(cx).native_epoch)?;
                 handle.update(cx,|_,w,cx|play(&view,w,cx))??;
                 wait!(8,p,w,app => p.last_playback_status.as_ref().is_some_and(|s|s.playing&&s.position>0.12));

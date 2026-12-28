@@ -412,6 +412,22 @@ impl Drop for Service {
         }
     }
 }
+fn has_audio_extension(path: &Path) -> bool {
+    path.extension().and_then(|s| s.to_str()).is_some_and(|ext| {
+        ["mp3", "wav", "flac", "m4a", "aac", "ogg", "oga", "opus", "aif", "aiff"]
+            .iter()
+            .any(|e| ext.eq_ignore_ascii_case(e))
+    })
+}
+/// Whether `Job::Open` will take this path for a song or a saved project. Known
+/// before the job runs, so that a wrong drop leaves the current page alone.
+pub(crate) fn opens_song(path: &Path) -> bool {
+    if path.is_dir() {
+        return path.join("project.json").is_file();
+    }
+    path.is_file() && (path.file_name().is_some_and(|name| name == "project.json") || has_audio_extension(path))
+}
+
 fn publish(s: &mut Snapshot, view: &Mutex<Arc<Snapshot>>) {
     s.revision += 1;
     *view.lock().unwrap() = Arc::new(s.clone());
@@ -1788,8 +1804,7 @@ fn execute_with_engine(
                     target: None,
                 });
             }
-            ensure!(path.extension().and_then(|s| s.to_str()).is_some_and(|ext|
-                ["mp3", "wav", "flac", "m4a", "aac", "ogg", "oga", "opus", "aif", "aiff"].iter().any(|e| ext.eq_ignore_ascii_case(e))),
+            ensure!(has_audio_extension(&path),
                 crate::i18n::unsupported_audio_file(&path, "main.error.cantUseFileDrop", "Choose an audio file or a SingZ project"));
             if path
                 .parent()
@@ -2284,6 +2299,24 @@ pub(crate) fn safe_name(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_songs_and_projects_leave_the_training_pages() {
+        let root = std::env::temp_dir().join(format!("singz-opens-song-{}", std::process::id()));
+        let project = root.join("Saved song");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(root.join("album.mp3")).unwrap();
+        for name in ["take.WAV", "notes.txt", "cover", "Saved song/project.json"] {
+            fs::write(root.join(name), b"{}").unwrap();
+        }
+        for name in ["take.WAV", "Saved song", "Saved song/project.json"] {
+            assert!(opens_song(&root.join(name)), "{name}");
+        }
+        for name in ["notes.txt", "cover", "album.mp3", "missing.wav", "."] {
+            assert!(!opens_song(&root.join(name)), "{name}");
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
     #[test]
     fn reuses_electron_sha1_split_cache_without_relaunching_splitter() {
         let fixture = Fixture::new();

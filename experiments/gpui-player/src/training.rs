@@ -186,6 +186,21 @@ pub struct TrainingScreen {
     #[cfg(feature = "ui-tests")]
     bounds: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, Bounds<Pixels>>>>,
 }
+/// A practice or preference that could not be saved comes before an unreadable
+/// controls file. That file alone only warns until one of its settings changes.
+fn banner_message(history: &crate::training_store::Snapshot, controls_edited: bool) -> Option<String> {
+    let error = history.error()?;
+    let read_only = history.controls_error.is_some()
+        && !controls_edited
+        && history.preference_error.is_none()
+        && history.completion_error.is_none();
+    Some(if read_only {
+        t("app.training.unavailableBody")
+    } else {
+        tv("app.training.saveError", &[("error", error.to_owned())])
+    })
+}
+
 impl TrainingScreen {
     #[cfg(feature = "ui-tests")]
     pub fn practice_fixture(&mut self, identify: bool, cx: &mut Context<Self>) {
@@ -373,18 +388,21 @@ impl TrainingScreen {
                     .into(),
                 ),
             },
-            crate::training_store::Controls {
-                format_version: 1,
-                sound: self.sound,
-                volume: self.volume,
-                tolerance: self.tolerance,
-                focus: self.focus,
-                program: self.level.map(|level| crate::training_store::Program {
-                    level,
-                    started_at: self.program_started.unwrap_or(0),
-                }),
-            },
+            self.controls(),
         )
+    }
+    fn controls(&self) -> crate::training_store::Controls {
+        crate::training_store::Controls {
+            format_version: 1,
+            sound: self.sound,
+            volume: self.volume,
+            tolerance: self.tolerance,
+            focus: self.focus,
+            program: self.level.map(|level| crate::training_store::Program {
+                level,
+                started_at: self.program_started.unwrap_or(0),
+            }),
+        }
     }
     pub fn restore_profile(
         &mut self,
@@ -441,7 +459,7 @@ impl TrainingScreen {
         if snapshot.controls_error.is_some() { return false; }
         let Some(baseline) = self.controls_fallback.take() else { return false; };
         let mut controls = snapshot.controls.clone();
-        controls.apply_edits(&baseline, self.profile().1);
+        controls.apply_edits(&baseline, self.controls());
         // The active Run owns its own sound, volume and tolerance. This
         // updates the setup for the next Start and emits no audio event.
         self.restore_controls(&controls, cx);
@@ -489,14 +507,12 @@ impl TrainingScreen {
                     ))
             })
     }
+    pub(super) fn history_banner_message(&self) -> Option<String> {
+        let edited = self.controls_fallback.as_ref().is_some_and(|baseline| self.controls() != *baseline);
+        banner_message(&self.history, edited)
+    }
     fn history_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
-        self.history.error().map(|error| {
-            let message = if self.history.controls_error.is_some()
-                && self.history.preference_error.is_none() && self.history.completion_error.is_none() {
-                t("app.training.unavailableBody")
-            } else {
-                tv("app.training.saveError", &[("error", error.to_owned())])
-            };
+        self.history_banner_message().map(|message| {
             training_banner()
                 .relative()
                 .mb(px(18.))
@@ -2131,5 +2147,24 @@ impl Render for TrainingScreen {
             }
         }
         view
+    }
+}
+
+#[cfg(test)]
+mod banner_tests {
+    use super::{banner_message, t, tv};
+    #[test]
+    fn an_unsaved_practice_is_named_before_unreadable_controls() {
+        let save = |error: &str| Some(tv("app.training.saveError", &[("error", error.to_owned())]));
+        let mut history = crate::training_store::Snapshot::default();
+        assert_eq!(banner_message(&history, false), None);
+        history.controls_error = Some("controls".into());
+        assert_eq!(banner_message(&history, false), Some(t("app.training.unavailableBody")));
+        assert_eq!(banner_message(&history, true), save("controls"));
+        history.preference_error = Some("preferences".into());
+        assert_eq!(banner_message(&history, true), save("preferences"));
+        history.completion_error = Some("practice".into());
+        assert_eq!(banner_message(&history, true), save("practice"));
+        assert_eq!(banner_message(&history, false), save("practice"));
     }
 }

@@ -28,13 +28,32 @@ async fn unreadable_profile_case(
             anyhow::ensure!(store.available() && store.controls_error.is_some(), "{store:?}");
             anyhow::ensure!(screen.profile().1 == training_store::Controls::default(), "Invalid controls were not replaced in memory by defaults");
             anyhow::ensure!(screen.bounds("training-save-retry").is_some(), "Missing controls warning banner");
+            anyhow::ensure!(
+                screen.history_banner_message() == Some(crate::i18n::t("app.training.unavailableBody")),
+                "Unreadable controls should show the read warning before any edits",
+            );
             window.render_to_image()?.save(out.join("controls-warning.png"))?;
             button(view, window, cx, "training-exercise-0")?;
             button(view, window, cx, "training-task-2")?;
             if case == "controls-retry" {
+                anyhow::ensure!(
+                    view.read(cx).training.read(cx).history_banner_message()
+                        == Some(crate::i18n::t("app.training.unavailableBody")),
+                    "Changing exercise preferences alone should leave the controls read warning",
+                );
                 button(view, window, cx, "training-volume-plus")?;
-                anyhow::ensure!(view.read(cx).training.read(cx).profile().1.volume == 0.65 + 0.1,
+                draw(window, cx);
+                let screen = view.read(cx).training.read(cx);
+                anyhow::ensure!(screen.profile().1.volume == 0.65 + 0.1,
                     "Volume did not change while the controls file was unreadable");
+                window.render_to_image()?.save(out.join("controls-unsaved.png"))?;
+                let expected = crate::i18n::tv(
+                    "app.training.saveError",
+                    &[("error", store.controls_error.clone().unwrap())],
+                );
+                let message = screen.history_banner_message();
+                anyhow::ensure!(message.as_deref() == Some(expected.as_str()),
+                    "Edited controls did not warn that the changes were unsaved: {message:?}");
             }
             button(view, window, cx, "training-start")?;
             return Ok(());

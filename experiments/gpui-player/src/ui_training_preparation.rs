@@ -109,6 +109,7 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
                 window.render_to_image()?.save(out.join("song-summary-1280.png"))?;
                 button(&view, window, cx, "training-run-song")
             })??;
+            cx.background_executor().timer(Duration::from_millis(120)).await;
             handle.update(cx,|_,window,cx|->anyhow::Result<()>{let p=view.read(cx);anyhow::ensure!(p.screen==Screen::Player&&p.project.is_some()&&!p.playing&&p.practice.is_none(),"Back to song failed or resumed playback");click(window,cx,point(px(295.),px(26.)));Ok(())})??;
             handle.update(cx, |_, window, cx| -> anyhow::Result<()> {
                 button(&view, window, cx, "training-exercise-1")?;

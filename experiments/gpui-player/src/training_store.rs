@@ -57,8 +57,13 @@ impl Controls {
         if edited.focus != baseline.focus {
             self.focus = edited.focus;
         }
-        if edited.program != baseline.program {
-            self.program = edited.program;
+        if edited.program != baseline.program
+            && let Some(mut program) = edited.program
+        {
+            if let Some(repaired) = &self.program {
+                program.started_at = repaired.started_at;
+            }
+            self.program = Some(program);
         }
     }
 
@@ -613,6 +618,56 @@ mod tests {
             drop(service);
             assert_eq!(fs::read(path).unwrap(), original);
         }
+    }
+    #[test]
+    fn retry_keeps_program_days_when_a_level_was_picked_with_unreadable_controls() {
+        let day = 86_400_000;
+        let mut recovered_days = Vec::new();
+        for (picked_level, exercise) in [(0, Kind::Note), (1, Kind::Arpeggio)] {
+            let f = Fixture::new();
+            let path = f.0.join("training-controls.json");
+            fs::write(&path, b"{").unwrap();
+            let mut receipt = complete(exercise, Task::Imitate, 6, "earlier-program-day", false);
+            receipt.completed_at = 2 * day;
+            assert!(receipt.qualifies_day());
+            record(&f.0, &receipt).unwrap();
+            let service = Service::at(f.0.clone());
+            let fallback = wait(&service, |s| s.loaded);
+            assert!(fallback.controls_error.is_some());
+            let edited = Controls {
+                program: Some(Program {
+                    level: picked_level,
+                    started_at: 3 * day,
+                }),
+                ..fallback.controls.clone()
+            };
+            write_controls(
+                &f.0,
+                &Controls {
+                    program: Some(Program {
+                        level: 0,
+                        started_at: day,
+                    }),
+                    ..Controls::default()
+                },
+            )
+            .unwrap();
+            service.retry();
+            let repaired = wait(&service, |s| s.revision > fallback.revision && s.error().is_none());
+            let mut merged = repaired.controls.clone();
+            merged.apply_edits(&fallback.controls, edited);
+            service.preferences(repaired.preferences.clone(), Some(merged.clone()));
+            let saved = wait(&service, |s| s.revision > repaired.revision);
+            assert_eq!(saved.controls, merged);
+            assert_eq!(load_controls(&f.0).unwrap(), saved.controls);
+            let program = saved.controls.program.as_ref().unwrap();
+            let days = crate::training_program::stages(program, &saved.receipts, 4 * day)
+                .into_iter()
+                .map(|stage| stage.days)
+                .sum::<usize>();
+            recovered_days.push((program.level, program.started_at, days));
+        }
+        assert_eq!(recovered_days, [(0, day, 1), (1, day, 1)]);
     }
     #[test]
     fn unreadable_preferences_or_receipts_block_availability() {

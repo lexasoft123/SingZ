@@ -1984,6 +1984,9 @@ impl Player {
             };
             match service.start(job) {
                 Ok(id) => {
+                    if input.as_ref().is_some_and(|path| source_jobs::opens_song(path)) {
+                        self.leave_training_for_song();
+                    }
                     self.source_open_input = input;
                     self.playback_failure.clear_failed_open();
                     self.source_lyrics_fingerprint = self.project.as_ref().map(|p|p.lyrics_fingerprint.clone());
@@ -2858,6 +2861,7 @@ impl Player {
         let previous_epoch=self.native_epoch;
         self.open_project_now(path, cx);
         if self.native_epoch!=previous_epoch {
+            self.leave_training_for_song();
             self.transport.update(cx,|transport,cx|transport.reset_song_output(cx));
         }
     }
@@ -2867,6 +2871,20 @@ impl Player {
     fn open_project_verified(&mut self, path: std::path::PathBuf, confirmed:Option<project_delete::Target>,cx:&mut Context<Self>) {
         self.source_open_input = None;
         self.open_project_with_overlay(path,confirmed,None,cx);
+    }
+    /// Opening a song from the training pages shows the song, as in Electron.
+    /// Going back to them while it loads keeps them on screen, and so does a
+    /// Save, split or rename that reloads the open song by itself.
+    fn leave_training_for_song(&mut self) {
+        let songs = if self.loaded_song { Screen::Player } else { Screen::Library };
+        match self.screen {
+            Screen::Training => self.screen = songs,
+            Screen::Settings | Screen::Log | Screen::Models if self.previous_screen == Screen::Training => {
+                self.previous_screen = songs
+            }
+            _ => return,
+        }
+        self.songs_catalog = false;
     }
     fn opening_title(&self, path: &std::path::Path, cx: &App) -> SharedString {
         self.library.read(cx).project_name(path).unwrap_or_else(|| {
