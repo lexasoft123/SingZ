@@ -57,7 +57,7 @@ impl Player {
                         self.drive_test_urls.push(url);
                         continue;
                     }
-                    cx.open_url(&url);
+                    crate::system_ui::open_url(cx, &url);
                 }
                 drive_service::Event::LibraryChanged(_) => {
                     if let Some(backend) = &self.backend {

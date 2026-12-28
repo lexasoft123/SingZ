@@ -56,10 +56,30 @@ fn header(view: &Entity<Player>, window: &mut Window, cx: &mut App) -> Result<()
 fn enter(view: &Entity<Player>, field: Field, value: &str, window: &mut Window, cx: &mut App) {
     let input = view.read(cx).downloads.read(cx).inputs[field as usize].clone();
     input.update(cx, |input, cx| {
-        input.set_value(value, window, cx);
+        input.set_value("", window, cx);
         input.focus(window, cx);
     });
+    write(window, cx, "@");
+    assert_eq!(input.read(cx).value().as_ref(), "@", "An Option character did not reach the field");
+    input.update(cx, |input, cx| input.set_value("", window, cx));
+    write(window, cx, value);
+    assert_eq!(input.read(cx).value().as_ref(), value, "Typed text did not reach the field");
     key(window, cx, "enter");
+}
+
+/// Real key presses: a value set by program would hide a dialog that swallows them.
+fn write(window: &mut Window, cx: &mut App, text: &str) {
+    draw(window, cx);
+    for c in text.chars() {
+        let stroke = Keystroke {
+            modifiers: Modifiers { alt: c == '@', ..Default::default() },
+            key: if c == ' ' { "space".into() } else { c.to_lowercase().to_string() },
+            key_char: Some(c.to_string()),
+        };
+        window.dispatch_keystroke(stroke.clone(), cx);
+        window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke: stroke }), cx);
+        draw(window, cx);
+    }
 }
 
 fn snapshot(

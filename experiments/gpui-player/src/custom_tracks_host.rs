@@ -228,7 +228,7 @@ impl Player {
                 }
             }
         }
-        let prompt = cx.prompt_for_paths(PathPromptOptions {
+        let prompt = crate::system_ui::prompt_for_paths(cx, PathPromptOptions {
             files: true,
             directories: false,
             multiple: true,

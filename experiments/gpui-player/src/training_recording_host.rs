@@ -204,7 +204,7 @@ impl Player {
         let directory = dirs::desktop_dir()
             .or_else(dirs::home_dir)
             .unwrap_or_else(audio_devices::directory);
-        let prompt = cx.prompt_for_new_path(&directory, Some(&take.filename));
+        let prompt = crate::system_ui::prompt_for_new_path(cx, &directory, Some(&take.filename));
         cx.spawn(async move |this, cx| {
             let result = prompt.await;
             let _ = this.update(cx, |this, cx| match result {

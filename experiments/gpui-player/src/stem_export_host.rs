@@ -68,7 +68,7 @@ impl Player {
                 return;
             }
         }
-        let prompt = cx.prompt_for_paths(PathPromptOptions {
+        let prompt = crate::system_ui::prompt_for_paths(cx, PathPromptOptions {
             files:false, directories:true, multiple:false,
             prompt:Some("Choose export folder".into()),
         });

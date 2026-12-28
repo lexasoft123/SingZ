@@ -549,6 +549,16 @@ impl DownloadsView {
         }
     }
 
+    /// The key is a character for the focused field, not a command. Option types characters on a Mac
+    /// ("@" on many layouts), and AltGr reports Control and Alt.
+    pub fn takes_text(&self, event: &KeyDownEvent, window: &Window, cx: &App) -> bool {
+        let keys = &event.keystroke.modifiers;
+        event.keystroke.key_char.is_some()
+            && !keys.platform
+            && (keys.alt || !keys.control)
+            && self.inputs.iter().any(|input| input.read(cx).focus_handle(cx).is_focused(window))
+    }
+
     fn input(&mut self, field: Field, cx: &mut Context<Self>) -> Input {
         let state = &self.inputs[field as usize];
         if !self.busy() {
@@ -1737,7 +1747,12 @@ impl Render for DownloadsView {
                     _ => {}
                 }
             }))
-            .on_key_down(|_, _, cx| cx.stop_propagation())
+            .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                // A handled key never becomes text: the platform inserts it only when nobody claims it.
+                if !view.takes_text(event, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(|_, _, cx| cx.stop_propagation())
             .child(body);

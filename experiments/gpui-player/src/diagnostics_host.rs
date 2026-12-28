@@ -130,7 +130,7 @@ impl Player {
             "SingZ-log-{}.txt",
             chrono::Utc::now().format("%Y-%m-%d-%H-%M-%S")
         );
-        let prompt = cx.prompt_for_new_path(&directory, Some(&suggested));
+        let prompt = crate::system_ui::prompt_for_new_path(cx, &directory, Some(&suggested));
         cx.spawn(async move |this, cx| {
             let result = prompt.await;
             let _ = this.update(cx, |this, cx| match result {

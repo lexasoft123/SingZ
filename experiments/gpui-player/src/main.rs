@@ -162,6 +162,7 @@ mod carry_line_popover;
 mod stem_export;
 mod stem_export_dialog;
 mod stem_export_host;
+mod system_ui;
 mod library;
 mod log_panel;
 mod lyric_glow;
@@ -294,6 +295,8 @@ mod ui_accessibility;
 mod ui_accessibility_routes;
 #[cfg(all(feature = "ui-tests", target_os = "macos"))]
 mod ui_shell_parity;
+#[cfg(feature = "ui-tests")]
+mod ui_remote;
 #[cfg(feature = "ui-tests")]
 mod ui_review;
 #[cfg(feature = "ui-tests")]
@@ -880,7 +883,7 @@ impl Player {
             || std::env::var_os("SINGZ_GPUI_SETTINGS_KEYBOARD_TEST").is_some(){
                         this.release_external_urls.push(url.clone());cx.notify();return;
                     }
-                    cx.open_url(url);
+                    system_ui::open_url(cx, url);
                 },
             }
             cx.notify();
@@ -902,7 +905,7 @@ impl Player {
                     if std::env::var_os("SINGZ_GPUI_ENGINE_SETUP_TEST").is_some(){
                         this.engine_setup_external_urls.push(URL.into());cx.notify();return;
                     }
-                    cx.open_url(URL);
+                    system_ui::open_url(cx, URL);
                 },
             }
         });
@@ -1830,7 +1833,7 @@ impl Player {
                 Ok(())=>self.request_desktop_exit(desktop_actions::DesktopExit::Quit,cx),
                 Err(error)=>diagnostics::event("updater",format!("{error:#}"),diagnostics::Level::Error),
             },
-            Some(updater_host::View::Available{url,..})=>cx.open_url(&url),
+            Some(updater_host::View::Available{url,..})=>system_ui::open_url(cx,&url),
             _=>{}
         }
     }
@@ -2631,7 +2634,7 @@ impl Player {
         let token=(self.project_picker_session,self.project_picker_prompt_serial);
         self.project_picker_prompt=Some(token);
         self.project_picker.update(cx,|p,cx|p.set_moving(true,cx));
-        let prompt=cx.prompt_for_paths(PathPromptOptions{files:false,directories:true,multiple:false,prompt:Some(i18n::t("main.dialog.chooseProjectsRoot").into())});
+        let prompt=system_ui::prompt_for_paths(cx,PathPromptOptions{files:false,directories:true,multiple:false,prompt:Some(i18n::t("main.dialog.chooseProjectsRoot").into())});
         cx.spawn(async move|this,cx|{
             let result=prompt.await;
             let _=this.update(cx,|s,cx|{
@@ -2700,7 +2703,7 @@ impl Player {
             // Detect leaked shortcuts without presenting a system chooser.
             self.release_unexpected_browse+=1;cx.notify();return;
         }
-        let prompt = cx.prompt_for_paths(PathPromptOptions {
+        let prompt = system_ui::prompt_for_paths(cx, PathPromptOptions {
             files: true,
             directories: true,
             multiple: false,
@@ -4705,7 +4708,7 @@ impl Player {
             if !self.loading {
                 if let Some(path) = self.project.as_ref().filter(|project| project.lane_id(0) == Some("vocals"))
                     .and_then(|project| project.lanes.iter().find(|(slot, _)| *slot == 0).map(|(_, path)| path.clone())) {
-                    cx.reveal_path(&path);
+                    system_ui::reveal_path(cx, &path);
                 }
             }
             return;
@@ -6226,6 +6229,7 @@ impl Render for Player {
                 if this.backend.is_some()&&this.karaoke&&this.lyrics_sidebar.read(cx).input_focused(window,cx){return;}
                 if this.lyrics_editor_open&&this.lyrics_editor.read(cx).text_input_focused(window,cx){return;}
                 if this.drive_projects_open&&this.drive_projects.read(cx).text_input_focused(window,cx){return;}
+                if this.downloads.read(cx).takes_text(event,window,cx){return;}
                 if this.voice_settings_open() {
                     // Focus can rest on the root for a frame; the dialog still owns every key.
                     if event.keystroke.key=="escape" { this.close_voice_settings(window,cx); }
@@ -7001,6 +7005,11 @@ fn main() {
             if directory.join("wp1-auto-crash").is_file() {
                 ui_project_lifecycle::run(window_handle,view.clone(),directory,cx);
             }else {ui_perf_scenario::run(window_handle, view.clone(), directory, cx);}
+        }
+        #[cfg(feature = "ui-tests")]
+        if let Some(directory) = std::env::var_os("SINGZ_GPUI_REMOTE") {
+            assert!(background && std::env::var("SINGZ_MUTE").as_deref() == Ok("1"));
+            ui_remote::run(window_handle, view.clone(), directory.into(), cx);
         }
         #[cfg(feature = "ui-tests")]
         if let Some(directory) = std::env::var_os("SINGZ_GPUI_FRAMES_VISIBLE") {
