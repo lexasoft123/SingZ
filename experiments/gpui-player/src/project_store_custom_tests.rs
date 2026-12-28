@@ -130,7 +130,7 @@ fn missing_custom_source_warns_and_drops_only_that_definition() {
     let saved = f.save(&[missing, good]);
     assert_eq!(saved.warnings.len(), 1);
     assert_eq!(saved.warnings[0], crate::i18n::tv("app.project.savedMissingFile", &[
-        ("dir", f.project.canonicalize().unwrap().display().to_string()),
+        ("dir", crate::i18n::shown_path(&f.project.canonicalize().unwrap())),
         ("names", label),
     ]));
     assert_eq!(saved.custom.len(), 1);
