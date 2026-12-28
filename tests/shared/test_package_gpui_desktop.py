@@ -203,6 +203,7 @@ class AssemblyTests(unittest.TestCase):
             self.assertNotIn('RMDir', generated)
             self.assertNotIn('UninstallPayload', generated)
             self.assertIn('/oname=.singz-original-manifest.json', generated)
+            self.assertIn('/DICON=' + str(package.ROOT / 'build/icon.ico'), args)
             Path(next(x[9:] for x in args if x.startswith('/DOUTPUT='))).write_bytes(b'installer')
             return SimpleNamespace(returncode=0)
         package.build_installer(self.output, self.base / 'setup.exe', runner=runner, env={})
@@ -225,6 +226,9 @@ class AssemblyTests(unittest.TestCase):
         self.assertLess(uninstall.index('payload_removed:'), uninstall.index('DeleteRegKey'))
         self.assertIn('!uninstfinalize', source)
         self.assertIn('= 0', source)
+        for name in ('MUI_ICON', 'MUI_UNICON'):
+            self.assertLess(source.index(f'!define {name} "${{ICON}}"'), source.index('MUI_PAGE_WELCOME'))
+        self.assertIn('"DisplayIcon" "$INSTDIR\\singz-gpui-player.exe"', source)
         self.assertIn('MUI_LANGUAGE "PortugueseBR"', source)
         self.assertIn('MUI_LANGUAGE "Hindi"', source)
         self.assertNotIn('MUI_LANGDLL_DISPLAY', source)

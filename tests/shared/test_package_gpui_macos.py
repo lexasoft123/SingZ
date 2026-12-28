@@ -271,6 +271,13 @@ class AssemblyTests(unittest.TestCase):
                     self.assemble(inspector=lambda _: ([dependency], []))
                 self.assert_clean()
 
+    def test_every_bundle_has_the_app_icon(self):
+        self.assemble()
+        with (self.output / 'Contents/Info.plist').open('rb') as stream:
+            self.assertEqual(plistlib.load(stream)['CFBundleIconFile'], 'SingZ.icns')
+        self.assertEqual((self.output / 'Contents/Resources/SingZ.icns').read_bytes(),
+                         (package.ROOT / 'build/icon.icns').read_bytes())
+
     def test_explicit_engine_payload_internal_dependency_and_icon(self):
         engines = self.base / 'engines'
         engines.mkdir()

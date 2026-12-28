@@ -41,7 +41,26 @@ fn check_referenced_i18n_keys(
     );
 }
 
+/// Explorer, shortcuts and the installer show the program's first icon; GPUI
+/// loads icon 1 for its windows and the taskbar.
+fn embed_windows_icon() {
+    let icon = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../../build/icon.ico");
+    println!("cargo:rerun-if-changed={}", icon.display());
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+    assert!(icon.is_file(), "Missing app icon: {}", icon.display());
+    let script = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("app-icon.rc");
+    let path = icon.display().to_string().replace('\\', "\\\\");
+    // rc.exe reads the script in the system's code page unless it names one.
+    fs::write(&script, format!("#pragma code_page(65001)\n1 ICON \"{path}\"\n")).unwrap();
+    embed_resource::compile(&script, embed_resource::NONE)
+        .manifest_required()
+        .expect("Could not embed the app icon");
+}
+
 fn main() {
+    embed_windows_icon();
     let i18n_root =
         PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../../src/shared/i18n");
     println!("cargo:rerun-if-changed=build_i18n.rs");

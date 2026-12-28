@@ -10,6 +10,8 @@ ShowUninstDetails show
 !ifdef SIGN_PYTHON
 !uninstfinalize '"${SIGN_PYTHON}" "${SIGN_SCRIPT}" --sign-uninstaller "%1"' = 0
 !endif
+!define MUI_ICON "${ICON}"
+!define MUI_UNICON "${ICON}"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
@@ -38,6 +40,7 @@ Section
   CreateShortcut "$SMPROGRAMS\SingZ Native\SingZ Native.lnk" "$INSTDIR\singz-gpui-player.exe"
   CreateShortcut "$DESKTOP\SingZ Native.lnk" "$INSTDIR\singz-gpui-player.exe"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.lexasoft.singz.native" "DisplayName" "SingZ Native"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.lexasoft.singz.native" "DisplayIcon" "$INSTDIR\singz-gpui-player.exe"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.lexasoft.singz.native" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.lexasoft.singz.native" "NoModify" 1
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.lexasoft.singz.native" "NoRepair" 1

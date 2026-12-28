@@ -30,6 +30,7 @@ EXECUTABLES = ('singz-gpui-player', 'singz-gpui-audio', 'singz-analyze')
 SAMPLES = tuple(f'{sound}-C{octave}.mp3' for sound in ('piano', 'electric', 'guitar') for octave in range(2, 7)) + ('LICENSE.md', 'loudness-calibration.json')
 MAGICS = {bytes.fromhex(value) for value in ('feedface', 'cefaedfe', 'feedfacf', 'cffaedfe', 'cafebabe', 'bebafeca', 'cafebabf', 'bfbafeca')}
 BUNDLE_ID = 'com.lexasoft.singz.gpui.preview'
+APP_ICON = ROOT / 'build/icon.icns'
 FONT_LICENSES = ('Bricolage-OFL.txt', 'MartianMono-OFL.txt')
 DOWNLOADS = runpy.run_path(str(ROOT / 'scripts/gpui-downloads-payload.py'))
 
@@ -657,11 +658,10 @@ def assemble(runtime: Path, output: Path, *, version: str | None = None, engines
     for source_tree in copied_trees:
         if output.parent.is_relative_to(source_tree.resolve()):
             raise PackageError(f'Output/staging parent is inside recursively copied payload: {source_tree}')
-    if icon is not None:
-        icon = Path(icon).absolute()
-        ordinary(icon)
-        if icon.suffix != '.icns' or icon.stat().st_size < 8 or icon.read_bytes()[:4] != b'icns':
-            raise PackageError('Icon must be an ordinary .icns file')
+    icon = Path(icon or APP_ICON).absolute()
+    ordinary(icon)
+    if icon.suffix != '.icns' or icon.stat().st_size < 8 or icon.read_bytes()[:4] != b'icns':
+        raise PackageError('Icon must be an ordinary .icns file')
     with tempfile.TemporaryDirectory(prefix='.singz-package-', dir=output.parent) as temporary:
         staging = Path(temporary)
         bundle = staging / output.name
@@ -695,14 +695,11 @@ def assemble(runtime: Path, output: Path, *, version: str | None = None, engines
         codec_runtime = copy_codec_runtime(runtime, macos, resources)
         if engines is not None:
             copy_payload_tree(engines, resources / 'engines')
-        if icon is not None:
-            copy_payload_file(icon, resources / 'SingZ.icns')
+        copy_payload_file(icon, resources / 'SingZ.icns')
         info = {'CFBundleIdentifier': BUNDLE_ID, 'CFBundleName': 'SingZ Preview', 'CFBundleDisplayName': 'SingZ Preview',
                 'CFBundleExecutable': EXECUTABLES[0], 'CFBundlePackageType': 'APPL', 'CFBundleVersion': version,
-                'CFBundleShortVersionString': version, 'NSHighResolutionCapable': True,
+                'CFBundleShortVersionString': version, 'CFBundleIconFile': 'SingZ.icns', 'NSHighResolutionCapable': True,
                 'NSMicrophoneUsageDescription': 'SingZ uses your selected microphone for live pitch matching, input meters and headphone monitoring.'}
-        if icon is not None:
-            info['CFBundleIconFile'] = 'SingZ.icns'
         require_native_payload(bundle)
         dependencies = dependency_inventory(bundle, inspector, executables=executables)
         indexed = {record['path']: record for record in dependencies}
@@ -789,7 +786,7 @@ def main() -> None:
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--version')
     parser.add_argument('--engines-dir', type=Path, required=True)
-    parser.add_argument('--icon', type=Path, help='Optional existing .icns; no image generation')
+    parser.add_argument('--icon', type=Path, help='Another .icns instead of the SingZ app icon; no image generation')
     parser.add_argument('--font-license-dir', type=Path, help='Directory containing required Bricolage-OFL.txt and MartianMono-OFL.txt notices')
     signing = parser.add_mutually_exclusive_group()
     signing.add_argument('--ad-hoc-sign', action='store_true')

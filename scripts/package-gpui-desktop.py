@@ -514,6 +514,14 @@ def nsis_literal(value: str) -> str:
     return value.replace('$', '$$')
 
 
+def ordinary_icon() -> Path:
+    icon = ROOT / 'build/icon.ico'
+    ordinary(icon)
+    if icon.read_bytes()[:4] != b'\0\0\1\0':
+        raise PackageError('The app icon must be an ordinary .ico file')
+    return icon
+
+
 def build_installer(payload: Path, output: Path, *, runner=subprocess.run, env=None) -> Path:
     env = dict(os.environ if env is None else env)
     config = signing_config(env)
@@ -560,7 +568,8 @@ def build_installer(payload: Path, output: Path, *, runner=subprocess.run, env=N
         include.write_text('\n'.join(lines) + '\n', encoding='utf-8-sig')
         staged = temp / 'setup.exe'
         script = ROOT / 'experiments/gpui-player/packaging/windows/singz-native.nsi'
-        command = [env.get('SINGZ_MAKENSIS', 'makensis'), '/V2', '/DINCLUDE=' + str(include), '/DOUTPUT=' + str(staged)]
+        command = [env.get('SINGZ_MAKENSIS', 'makensis'), '/V2', '/DINCLUDE=' + str(include), '/DOUTPUT=' + str(staged),
+                   '/DICON=' + str(ordinary_icon())]
         if config:
             command += ['/DSIGN_PYTHON=' + sys.executable, '/DSIGN_SCRIPT=' + str(Path(__file__).resolve())]
         command.append(str(script))
