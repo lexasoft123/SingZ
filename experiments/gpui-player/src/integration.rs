@@ -2817,7 +2817,13 @@ impl Connection {
                 let reply=self.read(deadline.saturating_duration_since(Instant::now()))?;
                 if reply["unloadAnswer"].as_u64()==Some(self.unloads) {break reply;}
             };
-            anyhow::ensure!(Status::parse(&receipt)?.training_only,"The audio helper kept the song after unloading it");
+            let idle = Status::parse(&receipt)?;
+            anyhow::ensure!(idle.training_only && idle.graph_generation == 0 && idle.lane_ids.is_empty(),
+                "The audio helper kept the song after unloading it");
+            // The matching unload receipt ends the song graph within the same load ID.
+            // Subsequent status replies belong to the idle graph's revision sequence.
+            self.lane_revision = idle.lane_revision;
+            self.carry_revision = idle.carry_revision;
         }
         self.project_dir=None;self.loaded_lanes.clear();self.loaded_stamps.clear();
         self.take_lane = None;

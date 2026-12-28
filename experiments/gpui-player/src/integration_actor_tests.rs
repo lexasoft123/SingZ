@@ -59,10 +59,11 @@ v={"loadId":1,"protocol":1,"provider":"coreaudio","backendProvider":"fake","fixt
 v['provider']=sys.argv[1]
 mode=sys.argv[3] if len(sys.argv)>3 else ''
 if mode=='retained-training':v.update(state=0,duration=0,position=0,trainingOnly=True,cueGeneration=1)
+if mode=='unload-revisions':v.update(graphGeneration=4,laneSetRevision=2,carryRevision=2,laneIds=['vocals'],playing=True)
 if mode.startswith('voice'):
  v.update(voice=1,voiceActive=True,captureArmed=True,monitorActive=True,takeActive=mode in ('voice-take','voice-timeout-take'),captureGeneration=17,monitorGeneration=29,takeId='old-song',takeDirectory='/old-song')
 unloads=0
-no_song=dict(state=0,duration=0,position=0,playing=False,trainingOnly=True,laneIds=[],cueGeneration=1)
+no_song=dict(state=0,duration=0,position=0,playing=False,trainingOnly=True,graphGeneration=0,laneIds=[],cueGeneration=1)
 for line in sys.stdin:
  c=line.strip()
  unload=c.startswith('project-unload ');unloads+=unload
@@ -77,7 +78,10 @@ for line in sys.stdin:
   # Unread answers to an older status, project-cancel and refused command.
   if mode!='unload-disconnect':
    for old in (v,dict(v,**no_song),dict(v,ok=False,error='An older refusal')):print(json.dumps(old),flush=True)
-  if mode!='unload-stale':sys.exit(0)
+  if mode=='unload-revisions':
+   print(json.dumps(dict(v,**no_song,loadId=0,unloadAnswer=unloads)),flush=True)
+   v.update(no_song,laneSetRevision=1,carryRevision=1)
+  elif mode!='unload-stale':sys.exit(0)
  if mode.startswith('voice-eof-'):
   trigger={'rate':'rate ','region':'region ','lanes':'lanes-begin ','output':'output ','restore':'seek ','recovery':'output '}[mode.removeprefix('voice-eof-')]
   if c.startswith(trigger):sys.exit(0)
@@ -102,6 +106,7 @@ for line in sys.stdin:
    with open(sys.argv[2]+'.wav','r+b') as f:
     f.seek(4);f.write(struct.pack('<I',36+2048));f.seek(40);f.write(struct.pack('<I',2048))
  reply=v.copy()
+ if mode=='unload-revisions' and c=='status-stale':reply['laneSetRevision']=0
  if mode=='held-carry-cancel' and c.startswith('carry-begin '):
   reply.update(ok=False,error='Injected Carry staging refusal')
  if mode.startswith('voice') and c.startswith('take-finish '):reply.update(voiceCommand='take-finish',generation=int(c.split()[1]))
@@ -2198,6 +2203,58 @@ fn unload_waits_for_its_own_answer() {
         assert_eq!(child.ownership["unloadAnswer"],asked,"an older reply was taken as the unload receipt");
         assert!(matches!(child.replies.try_recv(),Err(mpsc::TryRecvError::Empty)),"the unload left a reply for the next command");
     }
+}
+
+#[test]
+fn rename_a_playing_song_adopts_idle_revisions() {
+    let Some(root) = isolated("rename_a_playing_song_adopts_idle_revisions") else { return; };
+    let root = root.canonicalize().unwrap();
+    let dir = root.join("Song");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("project.json"), br#"{"version":2,"name":"Song","settings":{}}"#).unwrap();
+    let (_, hash) = crate::project_store::read(&dir, "project.json").unwrap();
+    let cx = gpui_kit::TestAppContext::build(gpui_kit::TestDispatcher::new(449), None);
+    let backend = Backend::new(cx.text_system().clone());
+    backend.epoch.store(1, Ordering::Release);
+    let mut child = fixture_connection_mode(&backend, None, "unload-revisions");
+    child.project_dir = Some(dir.clone());
+    let playing = child.command("status").unwrap();
+    assert!(playing.playing);
+    assert_eq!((playing.graph_generation, child.lane_revision, child.carry_revision), (4, 2, 2));
+    let pid = child.helper.id().unwrap();
+    let (ack, installed) = mpsc::sync_channel(1);
+    backend.requests.send(Request::InstallTestConnection(child, ack)).unwrap();
+    installed.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let epoch = backend.rename(dir, hash, "Renamed".into()).unwrap();
+    actor_event(&backend, |event| match event {
+        Event::Renamed(e, dir, warning, _) if e == epoch => {
+            assert!(warning.is_none(), "rename failed: {warning:?}");
+            assert_eq!(dir, root.join("Renamed").canonicalize().unwrap());
+            Some(())
+        }
+        Event::TransportFailed(e, message) if e == epoch => panic!("{message}"),
+        _ => None,
+    });
+    backend.control(epoch, "status".into()).unwrap();
+    actor_barrier(&backend);
+    let (reported_epoch, idle) = backend.drain().into_iter().find_map(|event| match event {
+        Event::TransportFailed(e, message) if e == epoch => panic!("{message}"),
+        Event::Status(e, status) => Some((e, status)),
+        _ => None,
+    }).expect("missing idle status");
+    assert_eq!(reported_epoch, epoch);
+    assert!(idle.training_only && idle.lane_ids.is_empty());
+    assert_eq!((idle.graph_generation, idle.lane_revision, idle.carry_revision), (0, 1, 1));
+    assert_eq!(actor_owner_pid(&backend), Some(pid));
+
+    backend.control(epoch, "status-stale".into()).unwrap();
+    let error = actor_event(&backend, |event| match event {
+        Event::TransportFailed(e, message) if e == epoch => Some(message),
+        _ => None,
+    });
+    assert_eq!(error, "Stale native lane-set status");
+    assert_eq!(actor_owner_pid(&backend), None);
 }
 
 #[test]
