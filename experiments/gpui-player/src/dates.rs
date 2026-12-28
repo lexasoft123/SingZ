@@ -26,6 +26,23 @@ pub fn short(month: u32, day: u32) -> String {
     short_in(format_locale(), month, day)
 }
 
+pub fn short_saved(value: &str) -> Option<String> {
+    saved_local_day(value).map(|(month, day)| short(month, day))
+}
+
+pub fn saved_local_day(value: &str) -> Option<(u32, u32)> {
+    let local = chrono::DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|date| date.with_timezone(&chrono::Local))
+        .or_else(|| {
+            chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
+                .ok()
+                .and_then(|date| date.and_hms_opt(0, 0, 0))
+                .map(|date| date.and_utc().with_timezone(&chrono::Local))
+        })?;
+    Some((local.month(), local.day()))
+}
+
 fn short_in(locale: Locale, month: u32, day: u32) -> String {
     use Locale::*;
     match locale {

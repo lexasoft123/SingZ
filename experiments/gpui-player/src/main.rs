@@ -383,7 +383,7 @@ use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
     rc::Rc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use singz_uikit::{
@@ -638,7 +638,11 @@ struct Player {
     native_glows: Rc<RefCell<project_lyrics::GlowCache>>,
     project: Option<integration::Project>,
     loading: bool,
-    open_stage: Option<(u64, integration::OpenStage)>,
+    open_stage: integration::OpenStage,
+    open_title: SharedString,
+    open_fraction: f32,
+    opening_was_uncovered: bool,
+    source_open_title: Option<SharedString>,
     duration: f64,
     screen: Screen,
     #[cfg(feature = "ui-tests")]
@@ -1424,6 +1428,12 @@ impl Player {
                 desktop_lifecycle::observe(store, window, cx);
             }
         });
+        let visibility_subscription = cx.observe_window_visibility(window, |this, visibility, _, cx| {
+            if !visibility.is_visible() {
+                this.library.update(cx, |library, cx| library.pause_bar_clock(cx));
+            }
+            cx.notify();
+        });
         let backend = (!integration::fixture_mode())
             .then(|| integration::Backend::new(cx.text_system().clone()));
         let stem_export_service=backend.as_ref().map(|_|stem_export::Service::new(
@@ -1576,7 +1586,11 @@ impl Player {
             training_stopped: 0,
             project: None,
             loading: false,
-            open_stage: None,
+            open_stage: Default::default(),
+            open_title: "".into(),
+            open_fraction: 0.,
+            opening_was_uncovered: false,
+            source_open_title: None,
             duration: DURATION,
             screen: if gated_env!("SINGZ_GPUI_PROFILE").is_some() {
                 Screen::Player
@@ -1702,6 +1716,7 @@ impl Player {
                 desktop_release_subscription,
                 system_wake_subscription,
                 bounds_subscription,
+                visibility_subscription,
                 pitch_subscription,
                 library_subscription,
                 settings_subscription,
@@ -1909,6 +1924,10 @@ impl Player {
         if matches!(&job, source_jobs::Job::Open(_)) && self.source_split_loading() {
             self.cancel_source(cx);
         }
+        let opening = match &job {
+            source_jobs::Job::Open(path) => Some(self.opening_title(path, cx)),
+            _ => None,
+        };
         let combined = matches!(&job, source_jobs::Job::RefreshLyrics { .. }) && self.source_split_combined;
         let saving=matches!(&job,source_jobs::Job::Save{..});
         self.pause_practice(cx);
@@ -1925,6 +1944,7 @@ impl Player {
                 Ok(id) => {
                     self.source_lyrics_fingerprint = self.project.as_ref().map(|p|p.lyrics_fingerprint.clone());
                     self.source_job = Some(id);
+                    self.source_open_title = opening;
                     self.source_saving=saving;
                     if saving { self.source_save_seq=self.edit_seq; }
                     self.source_split = split;
@@ -2029,6 +2049,7 @@ impl Player {
             service.cancel();
         }
         self.source_job = None;
+        self.source_open_title = None;
         self.cancel_source_publication(cx);
         self.source_saving=false;
         self.source_split = None;
@@ -2294,7 +2315,10 @@ impl Player {
         self.source_saving=false;
             self.source_split = None;
             self.source_cancelling = None;
-            if snapshot.result.is_none() { self.source_split_combined = false; }
+            if snapshot.result.is_none() {
+                self.source_split_combined = false;
+                self.source_open_title = None;
+            }
             if let Some(output) = &snapshot.result {
                 if was_splitting { a11y::announce(i18n::t("a11y.announce.splitDone")); }
                 if output.publication_hash.is_some() {
@@ -2372,10 +2396,13 @@ impl Player {
         let rate_navigation=self.transport_flight.native_rate_navigation.take();
         let rate_save=std::mem::take(&mut self.transport_flight.native_rate_save_requested);
         let pending_path = output.path.clone();
+        // A loose file opens from a private folder whose name means nothing to the singer.
+        let title = self.source_open_title.take();
         let attempt = self.open_project_with_overlay(output.path.clone(),None,overlay,cx);
         self.transport_flight.native_rate_navigation=rate_navigation;
         self.transport_flight.native_rate_save_requested=rate_save;
         if self.native_epoch != epoch {
+            if let Some(title) = title { self.open_title = title; }
             self.source_pending = Some((self.native_epoch, output.working, output.target, resume, pending_path));
             if let Some(mut handoff) = handoff {
                 handoff.epoch = self.native_epoch;
@@ -2383,6 +2410,7 @@ impl Player {
             }
         } else if attempt == source_jobs::OpenAttempt::Deferred {
             // No backend request was issued. Keep the output for a later poll.
+            self.source_open_title = title;
             self.deferred_source_open = Some((output, resume, self.native_epoch));
         } else {
             source_jobs::discard_failed_source_open(&pending_path, attempt, self.source_pending.as_ref().map(|(_, _, _, _, path)| path.as_path()), self.project.as_ref().map(|project| project.dir.as_path()));
@@ -2790,6 +2818,57 @@ impl Player {
     fn open_project_verified(&mut self, path: std::path::PathBuf, confirmed:Option<project_delete::Target>,cx:&mut Context<Self>) {
         self.open_project_with_overlay(path,confirmed,None,cx);
     }
+    fn opening_title(&self, path: &std::path::Path, cx: &App) -> SharedString {
+        self.library.read(cx).project_name(path).unwrap_or_else(|| {
+            let name = if path.file_name().is_some_and(|name| name == "project.json") {
+                path.parent().and_then(std::path::Path::file_name)
+            } else {
+                path.file_stem()
+            };
+            name.map(|name| name.to_string_lossy().into_owned()).unwrap_or_default().into()
+        })
+    }
+
+    /// A source job without a split that is not an Open: the first Save of a loose song.
+    fn first_save_running(&self) -> bool {
+        self.source_job.is_some() && self.source_split.is_none() && (self.source_saving || self.source_open_title.is_none())
+    }
+
+    fn opening_content(&self) -> Option<(&str, &'static str, f32)> {
+        if self.source_job.is_some() && !self.first_save_running() {
+            if let Some(title) = &self.source_open_title {
+                return Some((title, "app.load.opening", 0.));
+            }
+        }
+        (self.loading && self.audio_recovery.is_none() && !self.source_split_loading())
+            .then(|| (self.open_title.as_ref(), self.open_stage.label(), self.open_fraction))
+    }
+
+    fn mark_open_stage(&mut self, stage: integration::OpenStage, cx: &mut Context<Self>) {
+        self.open_stage = stage;
+        self.open_fraction = stage.fraction(Duration::ZERO);
+        if stage == integration::OpenStage::ReadingStems {
+            let epoch = self.native_epoch;
+            let started = Instant::now();
+            cx.spawn(async move |player, cx| loop {
+                cx.background_executor().timer(Duration::from_millis(100)).await;
+                let keep = player.update(cx, |player, cx| {
+                    if player.native_epoch != epoch || !player.loading || player.open_stage != stage {
+                        return false;
+                    }
+                    let fraction = stage.fraction(started.elapsed());
+                    if (player.open_fraction * 100.).round() != (fraction * 100.).round() {
+                        player.open_fraction = fraction;
+                        cx.notify();
+                    }
+                    true
+                }).unwrap_or(false);
+                if !keep { break; }
+            }).detach();
+        }
+        cx.notify();
+    }
+
     fn open_project_with_overlay(&mut self,path:std::path::PathBuf,confirmed:Option<project_delete::Target>,overlay:Option<integration::OpenCustomOverlay>,cx:&mut Context<Self>) -> source_jobs::OpenAttempt {
         if self.project_delete.read(cx).is_open() || self.delete_flight.delete.is_some() { return source_jobs::OpenAttempt::Deferred; }
         self.retain_source_edits();
@@ -2824,6 +2903,8 @@ impl Player {
                     self.transport.update(cx,|transport,cx|transport.set_karaoke(false,cx));
                     self.settings.update(cx, |settings, cx| settings.set_playback_status(None, cx));
                     self.loading = true;
+                    self.open_title = self.opening_title(&path, cx);
+                    self.mark_open_stage(integration::OpenStage::Opening, cx);
                     self.playing = false;
                     self.playhead.stop_projection();
                     self.notice = None;
@@ -2871,8 +2952,7 @@ impl Player {
             .with(Layer::Downloads, self.downloads.read(cx).is_open())
             .with(Layer::VoiceSettings, self.voice_settings_open())
             .with(Layer::Page, matches!(self.screen, Screen::Settings | Screen::Log | Screen::Models))
-            .with(Layer::LoadingScrim, self.loading && !self.source_split_loading())
-            .with(Layer::SourceScrim, self.source_job.is_some() && self.source_split.is_none())
+            .with(Layer::SourceScrim, self.first_save_running())
             .with(Layer::QuickStart, self.quick_start_mounted(cx))
             .with(Layer::LanguageMenu, self.language_menu.read(cx).is_open())
             .with(Layer::Notice, self.notice.is_some())
@@ -2885,7 +2965,7 @@ impl Player {
         if held == self.notice_focus { return false; }
         match topmost {
             None => self.focus_handle.contains(&held, window),
-            Some(layer) if layer.is_scrim() => held == self.focus_handle,
+            Some(Layer::SourceScrim) => held == self.focus_handle,
             Some(Layer::WhatsNew) => self.whats_new.read(cx).focus_inside(window, cx),
             Some(Layer::EngineSetup) => self.engine_setup.read(cx).focus_inside(window, cx),
             Some(Layer::StemExport) => self.stem_export_dialog.read(cx).focus_inside(window, cx),
@@ -2904,7 +2984,7 @@ impl Player {
                 _ => self.focus_handle.contains(&held, window),
             },
             Some(Layer::LanguageMenu) => self.language_menu.read(cx).focus_scope_inside(window, cx),
-            Some(Layer::LoadingScrim | Layer::SourceScrim | Layer::Notice) => false,
+            Some(Layer::Notice) => false,
         }
     }
     /// Ask the topmost owner, a layer that manages its own focus, to focus its default control (see
@@ -2930,7 +3010,7 @@ impl Player {
                 _ => return false,
             },
             Layer::VoiceSettings => self.request_voice_settings_focus(cx),
-            Layer::LoadingScrim | Layer::SourceScrim | Layer::LanguageMenu | Layer::Notice => return false,
+            Layer::SourceScrim | Layer::LanguageMenu | Layer::Notice => return false,
         }
         true
     }
@@ -3152,9 +3232,12 @@ impl Player {
                 },
                 integration::Event::CarryPrefsSaved(epoch,_,error)=>if epoch==self.native_epoch{if let Some(error)=error{self.notice=Some(Notice::error(error));cx.notify();}},
                 integration::Event::LanesReplaced(epoch,serial,result)=>self.replaced_custom_lanes(epoch,serial,result,cx),
-                integration::Event::Opening(epoch, stage) if epoch == self.native_epoch && self.loading => {
-                    self.open_stage = Some((epoch, stage));
+                integration::Event::OpenName(epoch, title) if epoch == self.native_epoch && self.loading => {
+                    self.open_title = title.into();
                     cx.notify();
+                }
+                integration::Event::Opening(epoch, stage) if epoch == self.native_epoch && self.loading => {
+                    self.mark_open_stage(stage, cx);
                 }
                 integration::Event::Opened(epoch, project, status, peaks)
                     if epoch == self.native_epoch =>
@@ -3173,6 +3256,7 @@ impl Player {
                     self.lyrics_editor_open=false;
                     self.lyrics_flight.lyrics_editor_pending.cancel();
                     self.loading = false;
+                    self.mark_open_stage(integration::OpenStage::Complete, cx);
                     self.loaded_song = true;
                     self.header.update(cx, |header, cx| {
                         header.set_output_label(status.output_label.clone(), cx)
@@ -3315,7 +3399,12 @@ impl Player {
                         // Source loadPath clears selection before restoring it,
                         // even when the new song has identical saved bounds.
                         self.restart_cycle.reset();
-                        self.screen = Screen::Player;
+                        match self.screen {
+                            Screen::Settings | Screen::Log | Screen::Models if self.previous_screen == Screen::Training => {}
+                            Screen::Settings | Screen::Log | Screen::Models => self.previous_screen = Screen::Player,
+                            Screen::Training => {}
+                            _ => self.screen = Screen::Player,
+                        }
                         self.songs_catalog = false;
                     }
                     self.started = Instant::now();
@@ -5600,7 +5689,7 @@ impl Player {
     fn cancel_source_from_escape(&mut self, cx: &mut Context<Self>) {
         // Escape has no Save-cancel action in the current interface. A writer
         // may already have committed before its result reaches the next frame.
-        if (self.source_job.is_some() && !self.source_saving) || self.source_split_loading() {
+        if (self.source_job.is_some() && self.source_split.is_some()) || self.source_split_loading() {
             self.cancel_source(cx);
         }
     }
@@ -5700,6 +5789,19 @@ impl Render for Player {
         let active = self.active_layers(cx);
         let topmost = overlay_gate::topmost_of(active);
         overlay_gate::set(active);
+        let base_screen = if matches!(self.screen, Screen::Settings | Screen::Log | Screen::Models) {
+            self.previous_screen
+        } else {
+            self.screen
+        };
+        let opening = base_screen != Screen::Training && self.opening_content().is_some();
+        let opening_uncovered = opening && topmost.is_none();
+        if opening_uncovered && !self.opening_was_uncovered {
+            // The search, card or player control that held focus was unmounted.
+            // The song page needs a focus route for shortcuts and header Tab.
+            self.focus_player = true;
+        }
+        self.opening_was_uncovered = opening_uncovered;
         let explicit_player_focus=self.focus_player && topmost.is_none();
         if explicit_player_focus {
             self.focus_handle.focus(window, cx);
@@ -5750,25 +5852,22 @@ impl Render for Player {
             if notice_open { self.save_overlay_restore(window,cx); self.notice_focus.focus(window,cx); }
             self.notice_was_open=notice_open;
         }
-        // Level-triggered: while an overlay owns input, focus must not rest on the page behind it, whatever order
-        // the overlay, the page and any focus restoration arrived in. A notice owns its Close button; a project
-        // loading or a source job has no focusable owner, so the player root owns its keys; the dialogs and the
-        // mounted quick start keep the focus they manage. Acted on only when violated, so there is no refocus
-        // loop and no redraw while idle. The control that held focus is saved once and survives stacked overlays
-        // (a notice replaced by a source scrim, say); it is restored when neither a notice nor a scrim owns input.
+        // While a notice or the first Save owns input, focus must not rest on the page behind it. The Save has no
+        // focusable owner, so the player root owns its keys. The control that held focus is saved once and restored
+        // when neither owns input.
         match topmost {
             Some(overlay_gate::Layer::Notice) if !self.notice_focus.is_focused(window) => {
                 self.save_overlay_restore(window, cx);
                 self.notice_focus.focus(window, cx);
             }
-            Some(layer) if layer.is_scrim() && !self.focus_handle.is_focused(window) => {
+            Some(overlay_gate::Layer::SourceScrim) if !self.focus_handle.is_focused(window) => {
                 self.save_overlay_restore(window, cx);
                 self.focus_handle.focus(window, cx);
             }
             _ => {}
         }
-        let notice_or_scrim = topmost.is_some_and(|layer| layer == overlay_gate::Layer::Notice || layer.is_scrim());
-        if self.overlay_restore.is_some() && !notice_or_scrim {
+        let covered = matches!(topmost, Some(overlay_gate::Layer::Notice | overlay_gate::Layer::SourceScrim));
+        if self.overlay_restore.is_some() && !covered {
             if let Some((epoch, previous)) = self.overlay_restore.take() {
                 if !explicit_player_focus {
                     let restorable = epoch == self.native_epoch && self.focus_handle.contains(&previous, window);
@@ -5794,20 +5893,18 @@ impl Render for Player {
         if !modal_open && !self.language_menu.read(cx).is_open() && window.focused(cx).is_none() {
             self.focus_handle.focus(window,cx);
         }
+        let bar_scene = if opening {
+            Some(library::BarScene::Opening)
+        } else if base_screen == Screen::Library {
+            Some(library::BarScene::Catalog)
+        } else {
+            None
+        };
+        let animate_bars = window.is_visible() && !cx.reduce_motion() && topmost.is_none()
+            && !cx.active_drag_is::<ExternalPaths>();
         self.library.update(cx, |library, cx| {
-            library.set_suspended(
-                matches!(self.screen, Screen::Settings | Screen::Log | Screen::Models)
-                    || self.project_delete.read(cx).is_open()
-                    || self.notice.is_some()
-                    || self.project_picker_open || self.drive_projects_open
-                    || self.library_import_open || self.stem_export_open
-                    || self.lyrics_editor_open
-                    || self.engine_setup.read(cx).is_open()
-                    || self.whats_new.read(cx).is_open()
-                    || self.downloads.read(cx).is_open()
-                    || self.quick_start.read(cx).is_open(),
-                cx,
-            )
+            library.set_catalog_mounted(bar_scene == Some(library::BarScene::Catalog), cx);
+            library.set_bar_scene(bar_scene, animate_bars, cx);
         });
         let transport_mounted=self.screen==Screen::Player || matches!(self.screen,Screen::Settings|Screen::Log|Screen::Models)&&self.previous_screen==Screen::Player;
         if !self.karaoke||!transport_mounted {self.lyric_countdown_clock.borrow_mut().clear();}
@@ -5886,7 +5983,7 @@ impl Render for Player {
                     && self.previous_screen == Screen::Training;
             header.set_training(training, cx);
             header.set_state(
-                self.loaded_song && !training,
+                self.loaded_song && !training && !opening,
                 base_catalog,
                 self.song_title.clone(),
                 cx,
@@ -5953,12 +6050,6 @@ impl Render for Player {
             window.request_animation_frame();
         }
 
-        let base_screen = if matches!(self.screen, Screen::Settings | Screen::Log | Screen::Models)
-        {
-            self.previous_screen
-        } else {
-            self.screen
-        };
         let timeline_width =
             (f32::from(window.viewport_size().width) - if self.karaoke { 360. } else { 0. } - 260.)
                 .max(1.);
@@ -6093,7 +6184,10 @@ impl Render for Player {
             ])));
         self.backdrop_clock.painted(self.native_epoch, self.playhead.position());
         let playback_failure = self.render_playback_failure(window,cx);
-        let content = match base_screen {
+        let content = if opening {
+            let (title, step, fraction) = self.opening_content().expect("opening content");
+            self.library.read(cx).opening_view(title, &i18n::t(step), fraction, cx).into_any_element()
+        } else { match base_screen {
             Screen::Training => self.training.clone().into_any_element(),
             Screen::Library => self.library.clone().into_any_element(),
             Screen::Settings | Screen::Log | Screen::Models => unreachable!(),
@@ -6174,13 +6268,7 @@ impl Render for Player {
                 })
                 .when(playback_failure.is_none(), |player| player.child(self.transport.clone()))
                 .children(playback_failure).into_any_element(),
-        };
-        // While an overlay that owns input is up (`overlay_owns_input`, the overlay part of the predicate behind
-        // `modal_open`: a project loading, a source job, a dialog, a notice) and focus rests on the player root, gpui-component's `Root`
-        // Tab action would walk the tab stops of the page behind it. This deeper context binds Tab and Shift+Tab to
-        // a no-op for exactly that state. It keys on the overlay, not on the page behind it, so it also holds over
-        // Settings, Log and Models; a page with no overlay owns its own Tab order, and focus inside a dialog is not
-        // the root's, so neither is touched.
+        }};
         let tab_held = self.overlay_owns_input_without_menu(cx) && self.focus_handle.is_focused(window);
         let root = div()
             .id("app")
@@ -6282,6 +6370,19 @@ impl Render for Player {
                 }
                 let command = (cfg!(target_os = "macos") && event.keystroke.modifiers.platform)
                     || (!cfg!(target_os = "macos") && event.keystroke.modifiers.control);
+                if this.backend.is_some() && command && event.keystroke.key == "o"
+                    && this.opening_content().is_some()
+                {
+                    this.browse(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if this.opening_content().is_some() && matches!(this.screen, Screen::Library | Screen::Player) {
+                    // Escape leaves the open request running. The header's normal
+                    // keyboard handlers still own their focused controls.
+                    if event.keystroke.key == "escape" { cx.stop_propagation(); }
+                    return;
+                }
                 if event.keystroke.key=="escape" && this.dismiss_screen_on_escape(cx) {
                     cx.stop_propagation();return;
                 }
@@ -6463,21 +6564,10 @@ impl Render for Player {
         let root = root.when(self.text_phase_check, |root| {
             root.child(ui_text_phase::overlay())
         });
-        let root = root.when(self.loading && !self.source_split_loading(), |root| {
-            let key = self.open_stage
-                .filter(|(epoch, _)| *epoch == self.native_epoch)
-                .map_or("app.load.opening", |(_, stage)| stage.label());
-            let text = i18n::t(key);
-            root.child(
-                singz_uikit::modal_scrim().id("loading-scrim").a11y_dialog(text.clone()).child(
-                    singz_uikit::modal_card()
-                        .w(px(360.))
-                        .child(text),
-                ),
-            )
-        });
+        // The first Save of a loose song adopts the published copy when it ends. A mixer change made meanwhile
+        // would be shown but not saved, so the page stays covered.
         let root = root.when(
-            self.source_job.is_some() && self.source_split.is_none(),
+            self.first_save_running(),
             |root| {
                 root.child(
                     singz_uikit::modal_scrim().id("source-job-scrim").a11y_dialog(if self.source_status.label.is_empty() { i18n::t("app.load.opening") } else { self.source_status.label.clone() }).child(

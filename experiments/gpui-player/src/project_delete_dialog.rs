@@ -205,6 +205,7 @@ impl DeleteDialog {
         id: &str,
         label: String,
         danger: bool,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let focus = self
@@ -217,18 +218,16 @@ impl DeleteDialog {
             self.order.borrow_mut().push(id.into());
         }
         let mouse_focus = focus.clone();
+        let show_ring = !self.busy && self.keyboard.get() && focus.is_focused(window);
         let click_id = id.to_owned();
         self.probe(
             id,
             ui::project_delete_action(id.to_owned(), label.clone(), danger, !self.busy)
                 .a11y_button(label)
-                .when(!self.busy, |d| {
-                    d.track_focus(&focus).child(ui::guide_focus_ring(
-                        focus,
-                        self.keyboard.clone(),
-                        1.,
-                    ))
-                })
+                .when(!self.busy, |d| d.track_focus(&focus))
+                .when(show_ring, |d| d.child(div().absolute()
+                    .top(px(-4.)).right(px(-4.)).bottom(px(-4.)).left(px(-4.))
+                    .rounded_full().border_2().border_color(rgb(ui::tokens::ACCENT))))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |s, _, w, cx| {
@@ -341,15 +340,16 @@ impl Render for DeleteDialog {
                     &[("name", details.name.clone())],
                 ),
                 w,
-            ))
-            .child(ui::project_delete_body(body))
-            .child(ui::project_delete_note(note))
+            ).text_center())
+            .child(ui::project_delete_body(body).text_center())
+            .child(ui::project_delete_note(note).text_center().mb_0())
             .child(
                 ui::project_delete_actions()
                     .child(self.button(
                         "project-delete-keep",
                         t("library.dropScreen.keepIt"),
                         false,
+                        w,
                         cx,
                     ))
                     .child(self.button(
@@ -360,6 +360,7 @@ impl Render for DeleteDialog {
                             tv("library.dropScreen.deleteSize", &[("size", size.clone())])
                         },
                         true,
+                        w,
                         cx,
                     )),
             );

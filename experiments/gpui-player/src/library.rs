@@ -8,7 +8,7 @@ use singz_uikit::tokens::{DIM, FAINT, TEXT};
 use singz_uikit::{catalog_project_card, catalog_project_delete, catalog_search, ghost_pill, production_scrollbar, text_link};
 use std::{
     sync::{Arc, OnceLock},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 actions!(singz_library_drive, [NextCatalogFocus, PreviousCatalogFocus]);
@@ -35,6 +35,122 @@ fn equalizer_primitives() -> &'static [Arc<RenderImage>] {
             })
             .collect()
     })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BarScene {
+    Catalog,
+    Opening,
+}
+
+#[derive(Default)]
+struct Equalizer {
+    scene: Option<BarScene>,
+    elapsed: Duration,
+    running_since: Option<Instant>,
+    fixed_time: Option<f32>,
+}
+
+impl Equalizer {
+    fn set_scene(&mut self, scene: Option<BarScene>, animate: bool, cx: &mut Context<Self>) {
+        let changed = self.scene != scene;
+        if changed {
+            self.scene = scene;
+            self.elapsed = Duration::ZERO;
+            self.running_since = None;
+        }
+        let running = scene.is_some() && animate && self.fixed_time.is_none();
+        if running != self.running_since.is_some() {
+            if running {
+                self.running_since = Some(Instant::now());
+            } else if let Some(started) = self.running_since.take() {
+                self.elapsed += started.elapsed();
+            }
+            cx.notify();
+        } else if changed {
+            cx.notify();
+        }
+    }
+}
+
+impl Render for Equalizer {
+    fn render(&mut self, _window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let running = self.running_since.is_some();
+        let period = if self.scene == Some(BarScene::Opening) { 0.5 } else { 1.5 };
+        let time = self.fixed_time.unwrap_or_else(|| {
+            (self.elapsed + self.running_since.map_or(Duration::ZERO, |start| start.elapsed()))
+                .as_secs_f32()
+        });
+        canvas(
+            move |bounds, window, cx| {
+                let mut demand = crate::frame_demand::FrameDemand::default();
+                demand.set(crate::frame_demand::Source::CatalogEqualizer,
+                    running && window.is_visible() && !cx.reduce_motion()
+                        && !bounds.intersect(&window.content_mask().bounds).is_empty());
+                if !demand.is_empty() {
+                    window.request_animation_frame();
+                    #[cfg(feature = "ui-tests")]
+                    EQUALIZER_REQUESTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            },
+            move |bounds, (), window, _| {
+                if bounds.intersect(&window.content_mask().bounds).is_empty() {
+                    return;
+                }
+                for (i, texture) in equalizer_primitives().iter().enumerate() {
+                    let scale = bar_scale(i, time, period);
+                    let x = bounds.center().x + px(7. * (i as f32 - 27.5));
+                    let image_bounds = Bounds::new(
+                        point(x - px(22.), bounds.center().y - px(67. * scale)),
+                        size(px(44.), px(134. * scale)),
+                    );
+                    let _ = window.paint_image(
+                        image_bounds, image_bounds, Corners::default(), texture.clone(), 0, false,
+                    );
+                }
+            },
+        )
+        .size_full()
+    }
+}
+
+#[cfg(feature = "ui-tests")]
+pub(crate) static EQUALIZER_REQUESTS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn bar_scale(index: usize, time: f32, period: f32) -> f32 {
+    let delay = (index as f32 * 0.137) % 1.4;
+    // Positive CSS delays have no backwards fill. Keep the original height
+    // until the first half-cycle starts.
+    if time < delay {
+        return 1.;
+    }
+    let elapsed = (time - delay) / period;
+    let phase = if elapsed as usize % 2 == 0 { elapsed.fract() } else { 1. - elapsed.fract() };
+    0.3 + 0.7 * cubic_bezier(phase, 0.42, 0., 0.58, 1.)
+}
+
+fn cubic_bezier(phase: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
+    let sample = |t: f32, a: f32, b: f32| {
+        let u = 1. - t;
+        3. * u * u * t * a + 3. * u * t * t * b + t * t * t
+    };
+    let mut lo = 0.;
+    let mut hi = 1.;
+    for _ in 0..16 {
+        let t = (lo + hi) * 0.5;
+        if sample(t, x1, x2) < phase { lo = t; } else { hi = t; }
+    }
+    sample((lo + hi) * 0.5, y1, y2)
+}
+
+fn entry_pose(elapsed: f32, delay: f32) -> (f32, f32) {
+    let phase = ((elapsed - delay) / 0.7).clamp(0., 1.);
+    let opacity = match phase {
+        0. | 1. => phase,
+        _ => cubic_bezier(phase, 0.2, 0.7, 0.2, 1.),
+    };
+    (16. * (1. - opacity), opacity)
 }
 
 #[derive(Clone)]
@@ -145,13 +261,23 @@ struct CatalogSong {
     /// then filters without allocating a lowercase copy of every title.
     lower: String,
     saved: String,
+    saved_day: Option<(u32, u32)>,
     lyrics: bool,
     project_dir: Option<std::path::PathBuf>,
     stems: usize,
 }
 impl CatalogSong {
     fn new(title: String, saved: String, lyrics: bool, project_dir: Option<std::path::PathBuf>, stems: usize) -> Self {
-        Self { lower: title.to_lowercase(), title, saved, lyrics, project_dir, stems }
+        let saved_day = crate::dates::saved_local_day(&saved);
+        Self { lower: title.to_lowercase(), title, saved, saved_day, lyrics, project_dir, stems }
+    }
+
+    fn date_text(&self) -> String {
+        if let Some((month, day)) = self.saved_day {
+            return crate::dates::short(month, day);
+        }
+        // Review fixtures carry display text rather than a saved timestamp.
+        self.saved.split_once(' ').map_or_else(|| self.saved.clone(), |(month, day)| format!("{day} {month}"))
     }
 }
 
@@ -170,15 +296,24 @@ pub struct LibraryScreen {
     card_focus: std::cell::RefCell<std::collections::HashMap<(std::path::PathBuf,bool),FocusHandle>>,
     removed_card_focus: Vec<FocusHandle>,
     browse_focus: FocusHandle,
+    storage_focus: FocusHandle,
     search: Entity<InputState>,
     downloads_focus: FocusHandle,
     query: String,
     clear_search_input: bool,
     open_song: Option<SharedString>,
-    animation_epoch: Instant,
-    animation_time: Option<f32>,
+    equalizer: Entity<Equalizer>,
+    catalog_grid: Entity<CatalogGrid>,
+    cards_covered: bool,
+    catalog_mounted: bool,
+    drop_mounted_at: Option<Instant>,
+    entry_time: Option<f32>,
+    animate_entry: bool,
+    #[cfg(target_os = "macos")]
+    system_reduce_motion: bool,
+    #[cfg(target_os = "macos")]
+    _motion_observer: Subscription,
     scroll: ScrollHandle,
-    suspended_at: Option<Instant>,
     _search_subscription: Subscription,
     #[cfg(feature = "ui-tests")]
     delete_bounds: std::rc::Rc<
@@ -186,23 +321,6 @@ pub struct LibraryScreen {
     >,
     #[cfg(feature = "ui-tests")]
     project_bounds: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<std::path::PathBuf, Bounds<Pixels>>>>,
-}
-
-fn catalog_date(date: &str) -> String {
-    let fields = date
-        .get(..10)
-        .unwrap_or(date)
-        .split('-')
-        .collect::<Vec<_>>();
-    if fields.len() == 3 {
-        if let (Ok(month), Ok(day)) = (fields[1].parse::<u32>(), fields[2].parse::<u32>()) {
-            if (1..=12).contains(&month) && (1..=31).contains(&day) {
-                return crate::dates::short(month, day);
-            }
-        }
-    }
-    // Review fixtures carry display text rather than a saved timestamp.
-    date.split_once(' ').map_or_else(|| date.into(), |(month, day)| format!("{day} {month}"))
 }
 
 impl EventEmitter<LibraryEvent> for LibraryScreen {}
@@ -241,6 +359,11 @@ impl LibraryScreen {
                 cx.notify();
             }
         });
+        let library = cx.entity();
+        let catalog_grid = cx.new(|cx| CatalogGrid {
+            library: library.downgrade(),
+            _subscription: cx.observe(&library, |_, _, cx| cx.notify()),
+        });
         Self {
             native_root: String::new(),
             downloads_focus: cx.focus_handle().tab_stop(true),
@@ -254,6 +377,7 @@ impl LibraryScreen {
             card_focus: Default::default(),
             removed_card_focus: vec![],
             browse_focus: cx.focus_handle().tab_stop(true),
+            storage_focus: cx.focus_handle().tab_stop(true),
             guides: Default::default(),
             page_scroll: ScrollHandle::new(),
             songs: if crate::integration::fixture_mode() {
@@ -268,10 +392,18 @@ impl LibraryScreen {
             query: String::new(),
             clear_search_input: false,
             open_song: None,
-            animation_epoch: Instant::now(),
-            animation_time: None,
+            equalizer: cx.new(|_| Equalizer::default()),
+            catalog_grid,
+            cards_covered: false,
+            catalog_mounted: false,
+            drop_mounted_at: None,
+            entry_time: None,
+            animate_entry: false,
+            #[cfg(target_os = "macos")]
+            system_reduce_motion: objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion(),
+            #[cfg(target_os = "macos")]
+            _motion_observer: Self::observe_system_motion(cx),
             scroll: ScrollHandle::new(),
-            suspended_at: None,
             _search_subscription: subscription,
             #[cfg(feature = "ui-tests")]
             delete_bounds: Default::default(),
@@ -480,7 +612,7 @@ impl LibraryScreen {
             // A signed-in account alone is not evidence of a durable Drive copy.
             singz_uikit::drive_status_line(t("library.dropScreen.waitingTitle"),true,false,false,false,w)
         } else {
-            singz_uikit::drive_status_line(t("library.dropScreen.keepCopyHint"),true,false,true,false,w)
+            singz_uikit::drive_status_line(t("library.dropScreen.keepCopyHint"),true,false,false,false,w)
         };
         let mut row=singz_uikit::drive_storage_subrow().child(singz_uikit::drive_status_body().child(status));
         if drive.signed_in { row=row.child(self.drive_browse(w,cx)); }
@@ -604,30 +736,38 @@ impl LibraryScreen {
     fn card_focus_handle(&self,key:std::path::PathBuf,delete:bool,cx:&mut Context<Self>)->FocusHandle {
         self.card_focus.borrow_mut().entry((key,delete)).or_insert_with(||cx.focus_handle().tab_stop(true)).clone()
     }
-    fn catalog_tab(&mut self,backwards:bool,window:&mut Window,cx:&mut Context<Self>)->bool {
-        let indices=self.filtered_indices();
-        let order=indices.iter().flat_map(|index|[(self.song_key(*index),false),(self.song_key(*index),true)]).collect::<Vec<_>>();
-        let current=self.card_focus.borrow().iter().find(|(_,f)|f.is_focused(window)).map(|(key,_)|key.clone());
-        let search=self.search.read(cx).focus_handle(cx).is_focused(window);
-        let target=if search && !backwards {order.first().cloned()}
-            else if let Some(current)=current {
-                let Some(index)=order.iter().position(|key|key==&current) else{return false;};
-                if backwards {
-                    if index==0 {
-                        if !self.search_visible() {return false;}
-                        self.focus_search(window,cx);cx.notify();return true;
-                    }
-                    order.get(index-1).cloned()
-                }else{order.get(index+1).cloned()}
-            }else{None};
-        let Some((key,delete))=target else{return false;};
-        let index=indices.iter().position(|i|self.song_key(*i)==key).unwrap();
-        let width=(f32::from(window.viewport_size().width)-80.).min(880.).max(240.);
-        let columns=((width-14.+12.)/252.).floor().max(1.) as usize;
-        self.scroll.scroll_to_item(index/columns);
-        self.reveal_guide(self.scroll.bounds());
-        self.card_focus_handle(key,delete,cx).focus(window,cx);
-        cx.notify();true
+    fn catalog_tab(&mut self, backwards: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let mut order = Vec::new();
+        if self.search_visible() {
+            order.push((self.search.read(cx).focus_handle(cx), None));
+        }
+        order.push((self.storage_focus.clone(), None));
+        for id in self.enabled_drive_controls() {
+            order.push((self.drive_handle(id, cx), None));
+        }
+        for (index, song) in self.filtered_indices().into_iter().enumerate() {
+            let key = self.song_key(song);
+            order.push((self.card_focus_handle(key.clone(), false, cx), Some(index)));
+            order.push((self.card_focus_handle(key, true, cx), Some(index)));
+        }
+        let Some(current) = order.iter().position(|(focus, _)| focus.is_focused(window)) else {
+            return false;
+        };
+        let next = if backwards { current.checked_sub(1) } else { Some(current + 1) };
+        let Some((focus, card_index)) = next.and_then(|index| order.get(index)) else {
+            return false;
+        };
+        if let Some(index) = card_index {
+            let width = (f32::from(window.viewport_size().width) - 80.).min(880.).max(240.);
+            let columns = ((width - 14. + 12.) / 252.).floor().max(1.) as usize;
+            self.scroll.scroll_to_item(index / columns);
+            self.reveal_guide(self.scroll.bounds());
+        } else if focus == &self.storage_focus {
+            if let Some(bounds) = self.guides.get("storage") { self.reveal_guide(bounds); }
+        }
+        focus.focus(window, cx);
+        cx.notify();
+        true
     }
     #[cfg(feature="ui-tests")]
     pub fn focused_project(&self,window:&Window)->Option<(std::path::PathBuf,bool)> {
@@ -636,6 +776,10 @@ impl LibraryScreen {
     #[cfg(feature = "ui-tests")]
     pub fn search_focused(&self, window: &Window, cx: &App) -> bool {
         self.search.read(cx).focus_handle(cx).is_focused(window)
+    }
+    #[cfg(feature = "ui-tests")]
+    pub fn storage_focused(&self, window: &Window) -> bool {
+        self.storage_focus.is_focused(window)
     }
     #[cfg(feature = "ui-tests")]
     pub fn browse_focused(&self, window: &Window) -> bool {
@@ -648,21 +792,116 @@ impl LibraryScreen {
         }
     }
 
+    pub(crate) fn project_name(&self, path: &std::path::Path) -> Option<SharedString> {
+        self.songs.iter().find(|song| song.project_dir.as_deref() == Some(path))
+            .map(|song| song.title.clone().into())
+    }
+
     /// Match the reference's paused CSS animation clock in hidden captures.
     pub fn set_animation_time(&mut self, seconds: f32, cx: &mut Context<Self>) {
-        self.animation_time = Some(seconds.max(0.));
+        self.entry_time = Some(0.78);
+        self.equalizer.update(cx, |bars, cx| {
+            bars.fixed_time = Some(seconds.max(0.));
+            cx.notify();
+        });
         cx.notify();
     }
 
-    pub fn set_suspended(&mut self, suspended: bool, cx: &mut Context<Self>) {
-        if self.suspended_at.is_some() != suspended {
-            if suspended {
-                self.suspended_at = Some(Instant::now());
-            } else if let Some(paused) = self.suspended_at.take() {
-                self.animation_epoch += paused.elapsed();
-            }
-            cx.notify();
+    #[cfg(feature = "ui-tests")]
+    pub fn set_entry_time(&mut self, seconds: f32, cx: &mut Context<Self>) {
+        self.entry_time = Some(seconds.max(0.));
+        cx.notify();
+    }
+
+    pub(crate) fn set_bar_scene(&mut self, scene: Option<BarScene>, animate: bool, cx: &mut Context<Self>) {
+        let animate = animate && !self.reduce_motion(cx);
+        self.animate_entry = animate;
+        let covered = crate::overlay_gate::topmost().is_some();
+        if self.cards_covered != covered {
+            self.cards_covered = covered;
+            self.catalog_grid.update(cx, |_, cx| cx.notify());
         }
+        if scene.is_some() {
+            self.drop_mounted_at.get_or_insert_with(Instant::now);
+        } else {
+            self.drop_mounted_at = None;
+        }
+        self.equalizer.update(cx, |bars, cx| bars.set_scene(scene, animate, cx));
+    }
+
+    pub(crate) fn pause_bar_clock(&self, cx: &mut App) {
+        self.equalizer.update(cx, |bars, cx| bars.set_scene(bars.scene, false, cx));
+    }
+
+    fn reduce_motion(&self, cx: &App) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.system_reduce_motion { return true; }
+        cx.reduce_motion()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn observe_system_motion(cx: &mut Context<Self>) -> Subscription {
+        use block2::RcBlock;
+        use objc2_app_kit::{NSWorkspace, NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification};
+        use objc2_foundation::NSNotification;
+
+        let center = NSWorkspace::sharedWorkspace().notificationCenter();
+        let (send, receive) = async_channel::bounded(1);
+        let block = RcBlock::new(move |_: std::ptr::NonNull<NSNotification>| {
+            let _ = send.try_send(());
+        });
+        // The block only sends a signal. All GPUI and NSWorkspace reads happen
+        // on the foreground executor after Cocoa returns from the notification.
+        let observer = unsafe {
+            center.addObserverForName_object_queue_usingBlock(
+                Some(NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification), None, None, &block,
+            )
+        };
+        let task = cx.spawn(async move |library, cx| {
+            while receive.recv().await.is_ok() {
+                let reduced = NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
+                if library.update(cx, |library, cx| {
+                    if library.system_reduce_motion != reduced {
+                        library.system_reduce_motion = reduced;
+                        cx.refresh_windows();
+                    }
+                }).is_err() { break; }
+            }
+        });
+        Subscription::new(move || {
+            drop(task);
+            // This token belongs to this notification center.
+            unsafe { center.removeObserver(observer.as_ref()); }
+        })
+    }
+
+    pub(crate) fn set_catalog_mounted(&mut self, mounted: bool, cx: &mut Context<Self>) {
+        if mounted && !self.catalog_mounted {
+            self.clear_search_input = !self.search.read(cx).value().is_empty();
+            if !self.query.is_empty() {
+                self.query.clear();
+                self.catalog_grid.update(cx, |_, cx| cx.notify());
+            }
+            self.page_scroll.set_offset(point(px(0.), px(0.)));
+            self.scroll.set_offset(point(px(0.), px(0.)));
+        }
+        self.catalog_mounted = mounted;
+    }
+
+    fn entry_elapsed(&self, cx: &App) -> f32 {
+        if self.reduce_motion(cx) { 0.78 } else {
+            self.entry_time.unwrap_or_else(|| {
+                self.drop_mounted_at.map_or(0.78, |start| start.elapsed().as_secs_f32())
+            })
+        }
+    }
+
+    fn equalizer(&self) -> Div {
+        let mut style = StyleRefinement::default();
+        style.size.width = Some(relative(1.).into());
+        style.size.height = Some(px(110.).into());
+        div().w_full().h(px(110.)).flex_shrink_0().mb(px(40.))
+            .child(self.equalizer.clone().cached(style))
     }
 
     fn song_card(&self, index: usize, palette: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
@@ -685,8 +924,9 @@ impl LibraryScreen {
             else{LibraryEvent::DeleteSong{title:song.title.clone().into()}};
         let delete_key_event=delete_event.clone();
         let delete = catalog_project_delete(format!("library-delete:{key:?}"))
+            .occlude()
             .aria_label(tv("library.dropScreen.deleteAria", &[("name", song.title.to_string())]))
-            .when(true, |button| crate::a11y::with_tooltip(button, tv(
+            .when(!self.cards_covered, |button| crate::a11y::with_tooltip(button, tv(
                 "library.dropScreen.deleteTitle", &[("name", song.title.to_string())],
             )))
             .track_focus(&delete_focus).tab_index(0)
@@ -730,7 +970,7 @@ impl LibraryScreen {
         }
         if !song.saved.is_empty() {
             meta.push_str(" · ");
-            meta.push_str(&catalog_date(&song.saved));
+            meta.push_str(&song.date_text());
         }
         let song_label=format!("{} · {}",song.title,meta);
         let card=div()
@@ -817,7 +1057,14 @@ impl LibraryScreen {
                         };
                         let bounds=self.drive_bounds.clone();
                         let id=format!("library-drive-badge-{index}");
-                        card.child(singz_uikit::drive_project_badge_title(("library-drive-badge",index),state,title,window)
+                        // A pending tooltip belongs to the interactive badge.
+                        // Give the covered copy a distinct element-state key.
+                        let tooltip_owner = if !self.cards_covered {
+                            "library-drive-badge"
+                        } else {
+                            "covered-drive-badge"
+                        };
+                        card.child(singz_uikit::drive_project_badge_title((tooltip_owner,index),state,title,window)
                             .relative().child(canvas(move |b,_,_|{bounds.borrow_mut().insert(id.clone(),b);b},|_,_,_,_|{}).absolute().inset_0()))
                     }),
             )
@@ -830,113 +1077,74 @@ impl LibraryScreen {
         card.into_any_element()
     }
 
-    fn equalizer(time: f32) -> Div {
+    pub(crate) fn opening_view(&self, title: &str, step: &str, fraction: f32, cx: &App) -> impl IntoElement {
+        let (heading, file) = if title.is_empty() || title.encode_utf16().count() > 28 {
+            (t("library.dropScreen.reading"), (!title.is_empty()).then(|| format!("“{title}”")))
+        } else {
+            (tv("library.dropScreen.readingSong", &[("song", title.to_owned())]), None)
+        };
+        let fraction = (fraction * 100.).round() / 100.;
+        let (rise, opacity) = entry_pose(self.entry_elapsed(cx), 0.);
         div()
-            .h(px(110.))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .gap(px(3.))
-            .children((0..56).map(|i| {
-                let delay = (i as f32 * 0.137) % 1.4;
-                let elapsed = (time - delay).max(0.) / 1.5;
-                let phase = if elapsed as usize % 2 == 0 {
-                    elapsed.fract()
-                } else {
-                    1. - elapsed.fract()
-                };
-                // CSS ease-in-out = cubic-bezier(.42,0,.58,1).
-                let mut lo = 0.;
-                let mut hi = 1.;
-                for _ in 0..16 {
-                    let t = (lo + hi) * 0.5;
-                    let x = 3. * (1. - t) * (1. - t) * t * 0.42
-                        + 3. * (1. - t) * t * t * 0.58
-                        + t * t * t;
-                    if x < phase {
-                        lo = t;
-                    } else {
-                        hi = t;
-                    }
-                }
-                let t = (lo + hi) * 0.5;
-                // The CSS animation has no backwards fill: before a bar's
-                // positive delay it keeps its untransformed full height.
-                let scale = if time < delay {
-                    1.
-                } else {
-                    0.3 + 0.7 * (3. * t * t - 2. * t * t * t)
-                };
-                div().w(px(4.)).h(px(110.)).flex_none().child(
-                    canvas(
-                        |bounds, _, _| bounds,
-                        move |bounds, _, window, _| {
-                            let texture = equalizer_primitives()[i].clone();
-                            let image_bounds = Bounds::new(
-                                point(bounds.left() - px(20.), bounds.center().y - px(67. * scale)),
-                                size(px(44.), px(134. * scale)),
-                            );
-                            let _ = window.paint_image(
-                                image_bounds,
-                                image_bounds,
-                                Corners::default(),
-                                texture,
-                                0,
-                                false,
-                            );
-                        },
-                    )
-                    .size_full(),
-                )
-            }))
+            .id("opening-view")
+            .w_full().flex_1().min_h_0().overflow_y_scroll()
+            .flex().flex_col().items_center().p(px(40.))
+            .child(div().mt_auto())
+            .child(div().w(px(520.)).max_w_full().flex_shrink_0().flex().flex_col().items_center()
+                .relative().top(px(rise)).opacity(opacity)
+                .child(self.equalizer())
+                .child(crate::a11y::heading("opening-heading", heading.clone(), 1)
+                    .w_full().mb(px(14.)).text_center().text_size(px(52.)).line_height(px(62.5))
+                    .font_family("SingZ Display 800")
+                    .child(singz_uikit::tracked_label(heading, -0.01).wrap()))
+                .children(file.map(|file| {
+                    div().w_full().mt(px(-2.)).mb(px(12.))
+                        .text_center().text_size(px(17.)).line_height(px(27.2)).text_color(rgb(DIM))
+                        .child(file)
+                }))
+                .child(div().w_full().mb(px(28.)).text_center().text_size(px(15.)).line_height(px(24.))
+                    .text_color(rgb(DIM)).child(step.to_owned()))
+                .child(crate::a11y::progress_percent(
+                    crate::a11y::expose_id(div().id("opening-progress"))
+                        .w(relative(0.7)).max_w(px(420.)).h(px(4.)).rounded_full()
+                        .bg(rgba(0xffffff1a)).overflow_hidden()
+                        .child(div().w(relative(fraction)).h_full().rounded_full()
+                            .bg(rgb(singz_uikit::tokens::ACCENT))),
+                    step.to_owned(), f64::from((fraction * 100.).round()),
+                )))
+            .child(div().mb_auto())
+    }
+
+}
+
+fn catalog_width(window: &Window) -> f32 {
+    (f32::from(window.viewport_size().width) - 80.).min(880.).max(240.)
+}
+
+// GPUI invalidates the equalizer's ancestors on a frame request. Retaining
+// the measured grid keeps catalog cards out of that repeated layout and paint.
+struct CatalogGrid {
+    library: WeakEntity<LibraryScreen>,
+    _subscription: Subscription,
+}
+
+impl Render for CatalogGrid {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.library.update(cx, |library, cx| library.render_grid(window, cx))
+            .unwrap_or_else(|_| div().into_any_element())
     }
 }
 
-impl Render for LibraryScreen {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.search_visible() && self.search.read(cx).focus_handle(cx).is_focused(window) {
-            self.browse_focus.focus(window, cx);
-        } else if self.search_visible() && self.browse_focus.is_focused(window) {
-            self.focus_search(window, cx);
-        }
-        if std::mem::take(&mut self.clear_search_input) {
-            self.search.update(cx, |input, cx| input.set_value("", window, cx));
-        }
+impl LibraryScreen {
+    fn render_grid(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         #[cfg(feature = "ui-tests")]
         self.delete_bounds.borrow_mut().clear();
         #[cfg(feature = "ui-tests")]
         self.project_bounds.borrow_mut().clear();
-        self.recover_drive_focus(window,cx);
-        // Native Tab can focus a storage action below the page's fold.
-        // Reveal only on an actual Drive focus change, using its last measured
-        // bounds before clearing them. Keeping the same focus while wheeling
-        // must not pin the page back to that action on every render.
-        let drive_focus=self.drive_focus.borrow().iter().find(|(id,focus)|
-            self.drive_control_enabled(id)&&self.drive_bounds.borrow().contains_key(*id)&&focus.is_focused(window)).map(|(id,_)|id.clone());
-        if drive_focus!=self.revealed_drive_focus {
-            if let Some(id)=drive_focus.as_deref() {
-                if let Some(bounds)=self.drive_bounds(id) {
-                    self.reveal_guide(bounds);
-                    self.revealed_drive_focus=drive_focus;
-                }
-            } else {self.revealed_drive_focus=None;}
-        }
-        self.drive_bounds.borrow_mut().clear();
-        let indices=self.filtered_indices();
-        #[cfg(feature = "ui-tests")]
-        {
-            RENDERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if let Ok(mut shown) = LAST_RENDERED_QUERY.lock() { shown.clone_from(&self.query); }
-        }
-        let focused_card=self.card_focus.borrow().iter().find(|(_,f)|f.is_focused(window)).map(|((key,_),_)|key.clone());
-        let removed_focus = self.removed_card_focus.drain(..).any(|focus| focus.is_focused(window));
-        if removed_focus || focused_card.is_some_and(|key|!indices.iter().any(|index|self.song_key(*index)==key)) {
-            self.focus_catalog(window, cx);
-        }
-        let width = (f32::from(window.viewport_size().width) - 80.)
-            .min(880.)
-            .max(240.);
+        self.drive_bounds.borrow_mut().retain(|id, _| !id.starts_with("library-drive-badge-"));
+        let indices = self.filtered_indices();
+        let native = self.native_catalog();
+        let width = catalog_width(window);
         let columns = ((width - 14. + 12.) / 252.).floor().max(1.) as usize;
         let rows: Vec<AnyElement> = indices
             .chunks(columns)
@@ -964,15 +1172,72 @@ impl Render for LibraryScreen {
         } else {
             0.
         };
-        let time = self.animation_time.unwrap_or_else(|| {
-            self.suspended_at
-                .unwrap_or_else(Instant::now)
-                .duration_since(self.animation_epoch)
-                .as_secs_f32()
-        });
-        // The catalog's equalizer is decorative; it has no state transition
-        // that requires a continuous display-link request. Its current phase
-        // is rendered when the catalog changes and then remains still.
+        div()
+            .id("library-grid")
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .pr(px(gutter + 4.))
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .children(rows)
+            .when(indices.is_empty(), |d| {
+                let message = if native && self.query.trim().is_empty() {
+                    t("library.picker.noPlayable")
+                } else {
+                    tv("library.dropScreen.noMatches", &[("query", self.query.clone())])
+                };
+                d.child(crate::a11y::text_region("library-empty-results", message.clone())
+                    .flex_shrink_0()
+                    .w(px((width - gutter - 4. - (columns - 1) as f32 * 12.) / columns as f32))
+                    .text_size(px(12.))
+                    .line_height(px(19.2))
+                    .mb(px(28.))
+                    .text_color(rgb(FAINT))
+                    .child(message))
+            })
+            .into_any_element()
+    }
+}
+
+impl Render for LibraryScreen {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.search_visible() && self.search.read(cx).focus_handle(cx).is_focused(window) {
+            self.browse_focus.focus(window, cx);
+        } else if self.search_visible() && self.browse_focus.is_focused(window) {
+            self.focus_search(window, cx);
+        }
+        if std::mem::take(&mut self.clear_search_input) {
+            self.search.update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        self.recover_drive_focus(window,cx);
+        // Native Tab can focus a storage action below the page's fold.
+        // Reveal only on an actual Drive focus change, using its last measured
+        // bounds before clearing them. Keeping the same focus while wheeling
+        // must not pin the page back to that action on every render.
+        let drive_focus=self.drive_focus.borrow().iter().find(|(id,focus)|
+            self.drive_control_enabled(id)&&self.drive_bounds.borrow().contains_key(*id)&&focus.is_focused(window)).map(|(id,_)|id.clone());
+        if drive_focus!=self.revealed_drive_focus {
+            if let Some(id)=drive_focus.as_deref() {
+                if let Some(bounds)=self.drive_bounds(id) {
+                    self.reveal_guide(bounds);
+                    self.revealed_drive_focus=drive_focus;
+                }
+            } else {self.revealed_drive_focus=None;}
+        }
+        self.drive_bounds.borrow_mut().retain(|id, _| id.starts_with("library-drive-badge-"));
+        #[cfg(feature = "ui-tests")]
+        {
+            RENDERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Ok(mut shown) = LAST_RENDERED_QUERY.lock() { shown.clone_from(&self.query); }
+        }
+        let focused_card=self.card_focus.borrow().iter().find(|(_,f)|f.is_focused(window)).map(|((key,_),_)|key.clone());
+        let removed_focus = self.removed_card_focus.drain(..).any(|focus| focus.is_focused(window));
+        if removed_focus || focused_card.is_some_and(|key|!self.filtered_indices().into_iter().any(|index|self.song_key(index)==key)) {
+            self.focus_catalog(window, cx);
+        }
+        let width = catalog_width(window);
         let native = self.native_catalog();
         let browse_label = t("library.common.browseFiles");
         let browse = ghost_pill("library-browse", browse_label.clone())
@@ -995,13 +1260,22 @@ impl Render for LibraryScreen {
             Some(song)=>tv("library.dropScreen.catalogHint", &[("song",song.to_string())]),
             None=>t("library.dropScreen.dropHintDesc"),
         };
-        let description_height = if self.open_song.is_some() { 72. } else { 48. };
-        // Keep the immutable demo reference's min-height:0 negotiation. The
-        // real native catalog reserves one complete card row instead: the old
-        // zero-height grid at 1060×640 made Open/Delete unreachable. Its section
-        // takes an intrinsic, nonshrinking flex basis so the outer page can
-        // scroll that row into view. This is a native usability correction,
-        // not a pixel-parity claim for the broken reference state.
+        let entry_time = self.entry_elapsed(cx);
+        let mut demand = crate::frame_demand::FrameDemand::default();
+        demand.set(crate::frame_demand::Source::CatalogEntry, self.animate_entry
+            && self.entry_time.is_none() && entry_time < 0.78);
+        if !demand.is_empty() {
+            window.request_animation_frame();
+        }
+        let hero_entry = entry_pose(entry_time, 0.);
+        let grid_entry = entry_pose(entry_time, 0.08);
+        // The grid normally takes the space below the hero and storage.
+        // In the compact window, give it one complete row and let the outer
+        // page scroll to the grid when chrome uses up that space.
+        let page_fallback = native && window.viewport_size().height <= px(640.);
+        let mut grid_style = StyleRefinement::default();
+        grid_style.size.width = Some(relative(1.).into());
+        grid_style.size.height = Some(relative(1.).into());
         div()
             .id("library-screen")
             .key_context("SingZLibrary")
@@ -1036,12 +1310,12 @@ impl Render for LibraryScreen {
                 div()
                     .w(px(520.))
                     .max_w_full()
-                    .h(px(321.5 + description_height))
+                    .relative().top(px(hero_entry.0)).opacity(hero_entry.1)
                     .flex_shrink_0()
                     .flex()
                     .flex_col()
                     .items_center()
-                    .child(Self::equalizer(time).w_full().mb(px(40.)))
+                    .child(self.equalizer())
                     .child(
                         div()
                             .w_full()
@@ -1065,7 +1339,6 @@ impl Render for LibraryScreen {
                     .child(
                         div()
                             .w_full()
-                            .h(px(description_height))
                             .text_center()
                             .text_size(px(15.))
                             .line_height(px(24.))
@@ -1098,18 +1371,19 @@ impl Render for LibraryScreen {
             .child(
                 div()
                     .w(px(width))
+                    .relative().top(px(grid_entry.0)).opacity(grid_entry.1)
                     .mt(px(30.))
                     .pt(px(20.))
                     .border_t_1()
                     .border_color(rgba(0xfff0d614))
                     .flex_1()
                     .min_h_0()
-                    .when(native, |section| section.flex_auto().flex_shrink_0())
+                    .when(page_fallback, |section| section.flex_auto().flex_shrink_0())
                     .flex()
                     .flex_col()
                     .child(
                         div()
-                            .h(px(29.))
+                            .when(self.search_visible(), |header| header.h(px(29.)))
                             .flex_shrink_0()
                             .flex()
                             .items_center()
@@ -1163,7 +1437,7 @@ impl Render for LibraryScreen {
                                     .flex_col()
                                     .gap(px(2.))
                                     .child(
-                                        div()
+                                        div().id("library-folder")
                                             .flex()
                                             .items_center()
                                             .gap(px(6.))
@@ -1178,10 +1452,13 @@ impl Render for LibraryScreen {
                                             // (12.5px); CoreText's color-glyph advance is wider.
                                             // Preserve the source flex-item width without scaling ink.
                                             .child(div().w(px(12.5)).flex_none().child("📁"))
-                                            .child(if native {
-                                                self.native_root.clone()
+                                            .child(div().min_w_0().truncate().child(if native {
+                                                folder_breadcrumb(&self.native_root)
                                             } else {
                                                 "Demo › SingZ".into()
+                                            }))
+                                            .when(native && crate::overlay_gate::topmost().is_none(), |row| {
+                                                crate::a11y::with_tooltip(row, self.native_root.clone())
                                             }),
                                     )
                                     .child(
@@ -1197,13 +1474,20 @@ impl Render for LibraryScreen {
                             .child(
                                 self.guides
                                     .track_box(
-                                        text_link("library-storage", t("library.dropScreen.change")),
+                                        {
+                                            let label = t("library.dropScreen.change");
+                                            let owner = cx.weak_entity();
+                                            crate::a11y::button(singz_uikit::song_button_with_focus(
+                                                text_link("library-storage", label.clone()),
+                                                self.storage_focus.clone(), true,
+                                                move |_, cx| {
+                                                    let _ = owner.update(cx, |_, cx| cx.emit(LibraryEvent::ManageStorage));
+                                                },
+                                            ), label)
+                                        },
                                         "storage",
                                         [1.; 4],
-                                    )
-                                    .on_click(cx.listener(|_, _, _, cx| {
-                                        cx.emit(LibraryEvent::ManageStorage)
-                                    })),
+                                    ),
                             )
                             .when(native && self.drive.configured, |storage| {
                                 singz_uikit::drive_storage_panel()
@@ -1233,47 +1517,14 @@ impl Render for LibraryScreen {
                     )
                     .child(
                         div()
+                            .id(if self.cards_covered { "library-grid-covered" } else { "library-grid-slot" })
                             .relative()
                             .flex_1()
                             .min_h_0()
-                            .when(native, |grid| {
-                                grid.min_h(px(if indices.is_empty() { 47.2 } else { 68. }))
+                            .when(page_fallback, |grid| {
+                                grid.min_h(px(if self.filtered_indices().is_empty() { 47.2 } else { 68. }))
                             })
-                            .child(
-                                div()
-                                    .id("library-grid")
-                                    .size_full()
-                                    .overflow_y_scroll()
-                                    .track_scroll(&self.scroll)
-                                    .pr(px(gutter + 4.))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(12.))
-                                    .children(rows)
-                                    .when(indices.is_empty(), |d| {
-                                        d.child(
-                                            {
-                                            let message = if native && self.query.trim().is_empty() {
-                                                t("library.picker.noPlayable")
-                                            } else {
-                                                tv("library.dropScreen.noMatches", &[("query", self.query.clone())])
-                                            };
-                                            crate::a11y::text_region("library-empty-results", message.clone())
-                                                .flex_shrink_0()
-                                                .w(px((width
-                                                    - gutter
-                                                    - 4.
-                                                    - (columns - 1) as f32 * 12.)
-                                                    / columns as f32))
-                                                .text_size(px(12.))
-                                                .line_height(px(19.2))
-                                                .mb(px(28.))
-                                                .text_color(rgb(FAINT))
-                                                .child(message)
-                                            },
-                                        )
-                                    }),
-                            )
+                            .child(self.catalog_grid.clone().cached(grid_style))
                             .child(production_scrollbar(&self.scroll)),
                     ),
             )
@@ -1290,6 +1541,18 @@ fn folder_cloud_key(root: &str) -> &'static str {
         "library.dropScreen.cloudOnedrive"
     } else {
         "library.dropScreen.cloudLocal"
+    }
+}
+fn folder_breadcrumb(root: &str) -> String {
+    let path = std::path::Path::new(root);
+    let Some(last) = path.file_name() else { return root.to_owned(); };
+    if root.contains("Mobile Documents") {
+        return format!("iCloud Drive › {}", last.to_string_lossy());
+    }
+    if let Some(parent) = path.parent().and_then(std::path::Path::file_name) {
+        format!("{} › {}", parent.to_string_lossy(), last.to_string_lossy())
+    } else {
+        last.to_string_lossy().into_owned()
     }
 }
 /// Source driveMsg survives the completed operation for these kinds only. The
@@ -1333,6 +1596,96 @@ mod drive_progress_tests {
         assert!(!drive_keeps_progress(&english));
         let finishing = Snapshot { progress_kind: ProgressKind::Finishing, ..Default::default() };
         assert!(!drive_keeps_progress(&finishing));
+    }
+}
+
+#[cfg(test)]
+mod motion_tests {
+    use super::{BarScene, Equalizer, bar_scale, entry_pose};
+    use gpui_kit::{AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, TestAppContext, Window, div, px};
+
+    #[test]
+    fn equalizer_uses_electron_half_cycles_and_positive_delays() {
+        let close = |actual: f32, expected: f32| assert!((actual - expected).abs() < 0.0001);
+        close(bar_scale(0, 0., 1.5), 0.3);
+        close(bar_scale(0, 0.75, 1.5), 0.65);
+        close(bar_scale(0, 1.5, 1.5), 1.);
+        close(bar_scale(0, 2.25, 1.5), 0.65);
+        close(bar_scale(1, 0.136, 1.5), 1.);
+        close(bar_scale(1, 0.137, 1.5), 0.3);
+        close(bar_scale(0, 0.25, 0.5), 0.65);
+        close(bar_scale(0, 0.5, 0.5), 1.);
+        assert_eq!(entry_pose(0.08, 0.08), (16., 0.));
+        close(entry_pose(0.78, 0.08).0, 0.);
+    }
+
+    #[test]
+    fn visible_bars_request_frames_and_covered_or_reduced_bars_do_not() {
+        let mut cx = TestAppContext::single();
+        let (bars, cx) = cx.add_window_view(|_, _| Equalizer::default());
+        cx.update(|window, app| {
+            bars.update(app, |bars, cx| bars.set_scene(Some(BarScene::Catalog), true, cx));
+            window.draw(app).clear(app);
+            assert_eq!(window.simulate_next_frame(app), 1, "visible catalog never animates");
+        });
+        cx.update(|window, app| {
+            bars.update(app, |bars, cx| bars.set_scene(Some(BarScene::Catalog), false, cx));
+            // A callback already queued by the visible scene can still arrive.
+            window.simulate_next_frame(app);
+            window.draw(app).clear(app);
+            assert_eq!(window.simulate_next_frame(app), 0, "covered catalog kept animating");
+        });
+        cx.update(|window, app| {
+            bars.update(app, |bars, cx| bars.set_scene(Some(BarScene::Opening), true, cx));
+            app.set_reduce_motion(true);
+            window.draw(app).clear(app);
+            assert_eq!(window.simulate_next_frame(app), 0, "reduced-motion opening still animates");
+        });
+    }
+
+    #[test]
+    fn bars_outside_the_scrollport_do_not_request_frames() {
+        struct ScrolledCatalog(Entity<Equalizer>);
+        impl Render for ScrolledCatalog {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size(px(100.)).overflow_hidden()
+                    .child(div().size(px(100.)).mt(px(110.)).child(self.0.clone()))
+            }
+        }
+
+        let mut cx = TestAppContext::single();
+        let (_, cx) = cx.add_window_view(|_, cx| ScrolledCatalog(cx.new(|cx| {
+            let mut bars = Equalizer::default();
+            bars.set_scene(Some(BarScene::Catalog), true, cx);
+            bars
+        })));
+        cx.update(|window, app| {
+            window.draw(app).clear(app);
+            assert_eq!(window.simulate_next_frame(app), 0);
+        });
+    }
+}
+
+#[cfg(test)]
+mod catalog_metadata_tests {
+    use super::{CatalogSong, folder_breadcrumb};
+
+    #[test]
+    fn card_date_depends_on_the_instant_not_the_saved_offset() {
+        let date = |saved: &str| CatalogSong::new("Song".into(), saved.into(), false, None, 1).date_text();
+        assert_eq!(
+            date("2025-12-25T23:59:30Z"),
+            date("2025-12-26T13:59:30+14:00"),
+        );
+    }
+
+    #[test]
+    fn folder_breadcrumb_keeps_two_names_or_the_icloud_label() {
+        let project_root = ["music", "projects", "catalog"].iter().collect::<std::path::PathBuf>();
+        assert_eq!(folder_breadcrumb(project_root.to_str().unwrap()), "projects › catalog");
+        let cloud_root = ["Library", "Mobile Documents", "CloudDocs", "catalog"]
+            .iter().collect::<std::path::PathBuf>();
+        assert_eq!(folder_breadcrumb(cloud_root.to_str().unwrap()), "iCloud Drive › catalog");
     }
 }
 

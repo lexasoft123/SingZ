@@ -150,6 +150,7 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, dir: PathBuf, cx: &mut
                         // source acts on. Only then does the tick draw, as a real window would.
                         "idle-window" | "steady-playback" => {
                             let playing = action == "steady-playback";
+                            let bars_before = super::library::EQUALIZER_REQUESTS.load(std::sync::atomic::Ordering::Relaxed);
                             let settle = command["settleSeconds"].as_f64().unwrap_or(if playing { 0. } else { 2. });
                             let seconds = command["seconds"].as_f64().unwrap_or(2.);
                             // A slow renderer (a CI VM) draws fewer frames per second; keep measuring
@@ -188,7 +189,8 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, dir: PathBuf, cx: &mut
                                 }
                                 if measuring { measured_seconds = started.elapsed().as_secs_f64(); }
                             }
-                            Ok(serde_json::json!({"demandedFrames": demanded, "pendingCallbacks": callbacks, "dirtyTicks": dirtied, "seconds": measured_seconds, "trace": trace}))
+                            let bar_requests = super::library::EQUALIZER_REQUESTS.load(std::sync::atomic::Ordering::Relaxed) - bars_before;
+                            Ok(serde_json::json!({"demandedFrames": demanded, "pendingCallbacks": callbacks, "dirtyTicks": dirtied, "seconds": measured_seconds, "equalizerRequests": bar_requests, "trace": trace}))
                         }
                         // First-run Models screen (D-02 N5): open it, start the fixture download,
                         // and read the service's published progress.

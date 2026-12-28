@@ -141,6 +141,16 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, project: PathBuf,
             }}; }
             macro_rules! focus_card {($path:expr) => {{
                 handle.update(cx, |_, w, cx| {super::ui_training_run::draw(w,cx);key(w,cx,"tab");})?;
+                wait!(p,w,app => p.library.read(app).storage_focused(w));
+                let drive_controls = handle.update(cx, |_, w, cx| {
+                    view.read(cx).library.read(cx).drive_state(w)["enabledControls"]
+                        .as_array().cloned().unwrap_or_default()
+                })?;
+                for id in drive_controls {
+                    handle.update(cx, |_, w, cx| key(w,cx,"tab"))?;
+                    wait!(p,w,app => p.library.read(app).drive_state(w)["focusedControl"] == id);
+                }
+                handle.update(cx, |_, w, cx| key(w,cx,"tab"))?;
                 wait!(p,w,app => p.library.read(app).focused_project(w) == Some(($path.clone(),false)));
             }}; }
             handle.update(cx, |_, _, cx| -> anyhow::Result<()> {
@@ -155,7 +165,12 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, project: PathBuf,
             open_catalog!();
             wait!(p,w,app => contains(p,app,&external));
             query!("External"); focus_card!(external);
-            handle.update(cx,|_,w,cx|key(w,cx,"shift-tab"))?;
+            let drive_count = handle.update(cx, |_,w,cx| {
+                view.read(cx).library.read(cx).drive_state(w)["enabledControls"].as_array().map_or(0, Vec::len)
+            })?;
+            for _ in 0..drive_count + 2 {
+                handle.update(cx,|_,w,cx|key(w,cx,"shift-tab"))?;
+            }
             wait!(p,w,app => p.library.read(app).search_focused(w,app));
             focus_card!(external);
             handle.update(cx, |_, w, cx| key(w,cx,"enter"))?;
@@ -165,7 +180,8 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, project: PathBuf,
             // Rename while the catalog is closed: entry must rescan, rather than reuse rows.
             std::fs::rename(&external,&renamed)?;
             open_catalog!();
-            wait!(p,w,app => contains(p,app,&renamed) && !contains(p,app,&external));
+            wait!(p,w,app => contains(p,app,&renamed) && !contains(p,app,&external)
+                && p.library.read(app).review_snapshot()["query"] == "");
             for width in [1280.,1060.] {
                 handle.update(cx,|_,w,_|w.resize(size(px(width),px(if width==1280. {800.} else {640.}))))?;
                 wait!(p,w,app => w.viewport_size().width == px(width));
@@ -175,7 +191,8 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, project: PathBuf,
                 handle.update(cx,|_,w,cx|key(w,cx,"enter"))?;
                 wait!(p,w,app => p.delete_flight.delete_inspect.is_none() && p.project_delete.read(app).is_open());
                 handle.update(cx,|_,w,cx|key(w,cx,"escape"))?;
-                wait!(p,w,app => !p.project_delete.read(app).is_open());
+                wait!(p,w,app => !p.project_delete.read(app).is_open()
+                    && p.library.read(app).review_snapshot()["query"] == "External");
                 anyhow::ensure!(renamed.is_dir(),"Escape removed the catalog fixture");
                 query!("External"); focus_card!(renamed);
                 handle.update(cx,|_,w,cx|->anyhow::Result<()> {

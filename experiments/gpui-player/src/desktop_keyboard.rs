@@ -35,7 +35,7 @@ pub(super) fn capture(
     w: &mut Window,
     cx: &mut Context<Player>,
 ) {
-    if p.backend.is_none() || p.screen != Screen::Player || p.source_blocks_except_rate() {
+    if p.backend.is_none() || p.screen != Screen::Player || p.opening_content().is_some() || p.source_blocks_except_rate() {
         return;
     }
     // The owner list is `Player::active_layers` (paint order, `overlay_gate`); a page keeps its own keys.

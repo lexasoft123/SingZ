@@ -3,7 +3,7 @@
 Usage: python3 test_native_idle_redraw.py APP OUTPUT
 Drives the hidden perf scenario (request/receipt files) with a simulated ~120 Hz
 display link and asserts, from the app's own counters:
-  * an idle library, a paused player and an open modal each demand 0 frames (2 s
+  * a hidden catalog, a paused player and an open modal each demand 0 frames (2 s
     quick check and 60 s N5 runs), counted from the window's own dirty state and
     pending next-frame callbacks, so nested entities are included;
   * the first-run Models screen is idle at 0 frames, and a slow fixture download costs
@@ -214,12 +214,17 @@ def main():
 
                 action('launch')
                 library = action('idle-window', settleSeconds=2, seconds=2)
-                report['idleLibrary'] = library
-                check(library['demandedFrames'] == 0, f'idle library demanded {library["demandedFrames"]} frames in 2 s (want 0)')
+                report['hiddenCatalog'] = library
+                # N5 permits the visible bars to animate. The harness keeps
+                # its window hidden, so neither the bars nor anything else
+                # should ask for another frame.
+                check(library['demandedFrames'] == 0, f'hidden catalog demanded {library["demandedFrames"]} frames in 2 s (want 0)')
+                check(library['equalizerRequests'] == 0, f'hidden equalizer requested frames: {library}')
 
                 library60 = action('idle-window', budget=120, settleSeconds=2, seconds=60)
-                report['idleLibrary60s'] = library60
-                check(library60['demandedFrames'] == 0, f'idle library demanded {library60["demandedFrames"]} frames in 60 s (want 0)')
+                report['hiddenCatalog60s'] = library60
+                check(library60['demandedFrames'] == 0, f'hidden catalog demanded {library60["demandedFrames"]} frames in 60 s (want 0)')
+                check(library60['equalizerRequests'] == 0, f'hidden equalizer requested frames: {library60}')
 
                 action('open')
                 paused = action('idle-window', settleSeconds=3, seconds=2)

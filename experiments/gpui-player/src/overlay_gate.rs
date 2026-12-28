@@ -50,14 +50,14 @@ pub enum Layer {
     VoiceSettings,
     /// Settings, Log and Models: full-screen pages, painted above the dialogs.
     Page,
-    LoadingScrim,
+    /// The first Save of a loose song. Opening a song has no layer: it is page content.
     SourceScrim,
     QuickStart,
     LanguageMenu,
     Notice,
 }
 
-pub const PAINT_ORDER: [Layer; 16] = [
+pub const PAINT_ORDER: [Layer; 15] = [
     Layer::WhatsNew,
     Layer::EngineSetup,
     Layer::StemExport,
@@ -69,7 +69,6 @@ pub const PAINT_ORDER: [Layer; 16] = [
     Layer::Downloads,
     Layer::VoiceSettings,
     Layer::Page,
-    Layer::LoadingScrim,
     Layer::SourceScrim,
     Layer::QuickStart,
     Layer::LanguageMenu,
@@ -79,10 +78,6 @@ pub const PAINT_ORDER: [Layer; 16] = [
 impl Layer {
     fn bit(self) -> u16 {
         1 << PAINT_ORDER.iter().position(|l| *l == self).expect("every layer is in PAINT_ORDER")
-    }
-    /// A scrim has no focusable owner: the player root holds focus (and its keys) while it is up.
-    pub fn is_scrim(self) -> bool {
-        matches!(self, Layer::LoadingScrim | Layer::SourceScrim)
     }
 }
 
@@ -157,7 +152,7 @@ mod tests {
 
     /// The source text each layer is added by in `Player::render`; every marker is unique in `main.rs`, and the
     /// layers must appear in exactly `PAINT_ORDER`.
-    const MARKERS: [(Layer, &[&str]); 16] = [
+    const MARKERS: [(Layer, &[&str]); 15] = [
         (Layer::WhatsNew, &["root.child(self.whats_new.clone())"]),
         (Layer::EngineSetup, &["root.child(self.engine_setup.clone())"]),
         (Layer::StemExport, &["root.child(self.stem_export_dialog.clone())"]),
@@ -169,7 +164,6 @@ mod tests {
         (Layer::Downloads, &["root.child(self.downloads.clone())"]),
         (Layer::VoiceSettings, &["root.child(self.voice_track_dialog(cx))"]),
         (Layer::Page, &[".child(self.settings.clone())", "root.child(self.log_panel.clone())", "root.child(self.models.clone())"]),
-        (Layer::LoadingScrim, &["id(\"loading-scrim\")"]),
         (Layer::SourceScrim, &["id(\"source-job-scrim\")"]),
         (Layer::QuickStart, &["root.child(self.quick_start.clone())"]),
         (Layer::LanguageMenu, &["root.child(self.language_menu.clone())"]),

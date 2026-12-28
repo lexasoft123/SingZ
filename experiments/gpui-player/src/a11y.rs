@@ -6,6 +6,7 @@
 //! a live region only carries text that the state change already draws.
 use crate::{Player, Screen};
 use gpui_kit::accesskit::{Live, Node, Role};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::cell::RefCell;
 
@@ -62,6 +63,10 @@ pub fn with_tooltip(element: Stateful<Div>, text: String) -> Stateful<Div> {
 pub fn progress(element: Stateful<Div>, name: String, fraction: f32) -> Stateful<Div> {
     // Expose milestones so the platform tree does not update on every pitch frame.
     let percent = (f64::from(fraction.clamp(0., 1.)) * 10.).floor() * 10.;
+    progress_percent(element, name, percent)
+}
+
+pub fn progress_percent(element: Stateful<Div>, name: String, percent: f64) -> Stateful<Div> {
     element.role(Role::ProgressIndicator).aria_label(name).a11y_synthetic_children(move |builder| {
         let node = builder.parent_node();
         node.set_min_numeric_value(0.);
@@ -278,7 +283,8 @@ impl Player {
         div()
             .absolute()
             .size(px(1.))
-            .child(self::heading("route-heading", heading, 1))
+            .when(self.opening_content().is_none() || !matches!(self.screen, Screen::Library | Screen::Player),
+                |view| view.child(self::heading("route-heading", heading, 1)))
             .child(live_region(
                 "live-notice",
                 self.notice.as_ref().map(|notice| notice.to_string().into()),

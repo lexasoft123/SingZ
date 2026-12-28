@@ -300,9 +300,12 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
                     for _ in 0..idle_frames { idle.push(handle.update(cx, |_, w, cx| frame(w, cx))?); }
                     mark!("library-loaded");
 
-                    // Scroll to the bottom and back with the wheel, one frame per step.
-                    // The page scrolls, not the grid: the grid is as tall as its 200 cards.
-                    let position = point(px(640.), px(500.));
+                    // This viewport leaves room for the clipped card grid. Wheel
+                    // over the grid and measure its own scroll offset.
+                    let grid = &state["grid"];
+                    let coord = |name| grid[name].as_f64().unwrap() as f32;
+                    let position = point(px(coord("x") + coord("width") / 2.),
+                                         px(coord("y") + coord("height") / 2.));
                     handle.update(cx, |_, w, cx| { w.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: None, modifiers: Modifiers::default() }), cx); draw(w, cx); })?;
                     let mut scroll_frames = vec![];
                     let (mut reached_bottom, mut returned_top) = (false, false);
@@ -313,7 +316,7 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
                             frame(w, cx)
                         })?;
                         scroll_frames.push(ms);
-                        let now = handle.update(cx, |_, _, cx| view.read(cx).library.read(cx).long_state()["page"].clone())?;
+                        let now = handle.update(cx, |_, _, cx| view.read(cx).library.read(cx).long_state()["grid"].clone())?;
                         let (top, max) = (now["scrollTop"].as_f64().unwrap(), now["maxScroll"].as_f64().unwrap());
                         if down && max > 0. && (max - top).abs() < 0.5 { reached_bottom = true; }
                         if !down && top < 0.5 { returned_top = true; break; }
@@ -321,7 +324,7 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
                         cx.background_executor().timer(Duration::from_millis(2)).await;
                     }
                     state = handle.update(cx, |_, _, cx| view.read(cx).library.read(cx).long_state())?;
-                    let grid_after = state["page"].clone();
+                    let grid_after = state["grid"].clone();
 
                     // Type a search a character at a time; the last project's number matches exactly one card.
                     let query = plan["query"].as_str().unwrap().to_string();

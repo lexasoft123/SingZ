@@ -81,8 +81,7 @@ impl Player {
     /// A menu command must not navigate behind an overlay that owns user input.
     pub(super) fn toggle_desktop_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.desktop_shutdown_done
-            || self.loading
-            || (self.source_job.is_some() && self.source_split.is_none())
+            || self.first_save_running()
             || self.notice.is_some()
             || self.project_delete.read(cx).is_open()
             || self.lyrics_editor_open

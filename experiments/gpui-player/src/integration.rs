@@ -849,17 +849,34 @@ fn publish_resolved_lyrics(project:&Project,mut proposal:crate::lyrics_resolutio
 pub enum RefusedCommand { Seek { target:f64 }, Other }
 #[derive(Clone,Copy,Debug,PartialEq)]
 pub enum Severity { Fatal, Refused(RefusedCommand) }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OpenStage {
+    #[default]
+    Opening,
     ReadingStems,
     DrawingWaveforms,
+    StartingPlayback,
+    Complete,
 }
 
 impl OpenStage {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Opening => "app.load.opening",
             Self::ReadingStems => "app.load.readingStems",
             Self::DrawingWaveforms => "app.load.drawingWaveforms",
+            Self::StartingPlayback => "app.load.startingPlayback",
+            Self::Complete => "open",
+        }
+    }
+
+    pub fn fraction(self, elapsed: std::time::Duration) -> f32 {
+        match self {
+            Self::Opening => 0.,
+            Self::ReadingStems => 0.05 + (0.58 - 0.05) * (1. - (-elapsed.as_secs_f32() / 1.4).exp()),
+            Self::DrawingWaveforms => 0.62,
+            Self::StartingPlayback => 0.9,
+            Self::Complete => 1.,
         }
     }
 }
@@ -909,6 +926,7 @@ pub enum Event {
     KaraokePrefSaved(u64, Option<String>),
     OutputChanged(u64, String, Option<Status>, Option<String>),
     Catalog(u64,PathBuf,Vec<Project>),
+    OpenName(u64, String),
     Opening(u64, OpenStage),
     Opened(u64, Project, Status, Vec<Vec<f32>>),
     Status(u64, Status),

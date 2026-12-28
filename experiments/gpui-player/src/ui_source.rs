@@ -71,7 +71,9 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
   wait!(|p:&Player|p.source_job.is_some()&&p.source_status.busy&&p.source_status.percent>1.&&p.source_status.ready);
   handle.update(cx,|_,_,cx|->anyhow::Result<()>{let p=view.read(cx);anyhow::ensure!(p.source_status.busy&&p.header.read(cx).engine_ready(),"Header remained stale until inference completion");Ok(())})??;
   capture!("ready-during-inference-1280.png");
-  handle.update(cx,|_,w,cx|->anyhow::Result<()>{button(&view,w,cx,"split-cancel")?;draw(w,cx);let p=view.read(cx);anyhow::ensure!(p.source_job.is_some()&&p.source_cancelling==p.source_job,"Cancel prematurely removed its owned request");anyhow::ensure!(p.transport.read(cx).bounds("split-progress").is_some()&&p.transport.read(cx).bounds("split-cancel").is_none(),"Cancelling pill or disabled cancellation admission missing");w.render_to_image()?.save(out.join("cancelling-before-retirement-1280.png"))?;Ok(())})??;
+  handle.update(cx,|_,w,cx|button(&view,w,cx,"split-cancel"))??;
+  // The transport delivers its emitted click after the window update returns.
+  handle.update(cx,|_,w,cx|->anyhow::Result<()>{draw(w,cx);let p=view.read(cx);anyhow::ensure!(p.source_job.is_some()&&p.source_cancelling==p.source_job,"Cancel prematurely removed its owned request");anyhow::ensure!(p.transport.read(cx).bounds("split-progress").is_some()&&p.transport.read(cx).bounds("split-cancel").is_none(),"Cancelling pill or disabled cancellation admission missing");w.render_to_image()?.save(out.join("cancelling-before-retirement-1280.png"))?;Ok(())})??;
   wait!(|p:&Player|p.source_job.is_none()&&!p.loading);
   handle.update(cx,|_,_,cx|->anyhow::Result<()>{anyhow::ensure!(view.read(cx).project.as_ref().unwrap().dir==original,"Inference cancellation adopted its private result");Ok(())})??;
 
@@ -85,7 +87,7 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
   // Combined is offered for originals only. Navigate through a fresh real file
   // drop before testing its independent stage-two cancellation path.
   let fresh=source.with_file_name("Combined cancellation original.wav");std::fs::copy(&source,&fresh)?;
-  handle.update(cx,|_,w,cx|{let at=point(px(500.),px(350.));w.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Entered{position:at,paths:ExternalPaths(vec![fresh.clone()].into())}),cx);w.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Submit{position:at}),cx);})?;
+  handle.update(cx,|_,w,cx|{let at=point(px(500.),px(350.));w.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Entered{position:at,paths:ExternalPaths(vec![fresh.clone()].into())}),cx);draw(w,cx);w.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Submit{position:at}),cx);})?;
   wait!(|p:&Player|p.source_job.is_none()&&!p.loading&&p.project.as_ref().is_some_and(|project|project.original&&project.name=="Combined cancellation original"));
   std::fs::write(control,"hold-vocals")?;
   split!("split-combined");
@@ -132,7 +134,7 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
   wait!(|p:&Player|p.loading&&p.source_split_loading()&&gate.with_extension("ready").exists());
   let disowned_epoch=handle.update(cx,|_,_,cx|view.read(cx).native_epoch)?;
   let newer=source.with_file_name("Newer navigation.wav");std::fs::copy(&source,&newer)?;
-  handle.update(cx,|_,w,cx|{let at=point(px(500.),px(350.));w.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Entered{position:at,paths:ExternalPaths(vec![newer.clone()].into())}),cx);w.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Submit{position:at}),cx);})?;
+  handle.update(cx,|_,w,cx|{let at=point(px(500.),px(350.));w.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Entered{position:at,paths:ExternalPaths(vec![newer.clone()].into())}),cx);draw(w,cx);w.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Submit{position:at}),cx);})?;
   wait!(|p:&Player|p.source_job.is_none()&&!p.loading&&p.project.as_ref().is_some_and(|project|project.original&&project.name=="Newer navigation"));
   std::fs::remove_file(&gate)?;
   cx.background_executor().timer(Duration::from_millis(200)).await;

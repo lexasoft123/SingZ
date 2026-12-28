@@ -7,8 +7,9 @@ driver judges them against per-step budgets and checks, from outside the process
 
   * identity: the project the app reports is exactly the folder it was asked for;
   * no decode: every launch of the audio helper (a logging wrapper) is a device
-    query, the one playback process that streams the stems from their files, or a
-    background waveform scan; never a one-shot decode the open waits for
+    query, the one playback process kept across opens, or a background waveform
+    scan. Each completed open sends all six stem paths and applies its own project
+    epoch through that process; never a one-shot decode the open waits for
     (--measure-input, --vocal-envelope, --render-*), and the beat analyzer is never
     started. A stem is scanned once: the re-open reads its waveforms from the cache;
   * the fixtures are left byte for byte as found (opening is not an edit).
@@ -27,6 +28,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -130,7 +132,8 @@ with tempfile.TemporaryDirectory(prefix='singz-open-steps-') as temporary, Step(
     duration = json.loads(measured.stdout)['frames'] / json.loads(measured.stdout)['sampleRate']
     stem_names = sorted(p.stem for p in (SAMPLE / 'stems').iterdir())
     fixtures = {}
-    for key, name in (('A', 'Open step A'), ('B', 'Open step B')):
+    long_name = 'An opening title too long for the large heading'
+    for key, name in (('A', 'Open step A'), ('B', long_name)):
         folder = library / name
         shutil.copytree(SAMPLE, folder)
         raw = json.loads((folder / 'project.json').read_text())
@@ -145,9 +148,15 @@ with tempfile.TemporaryDirectory(prefix='singz-open-steps-') as temporary, Step(
     before = {k: inventory(v) for k, v in fixtures.items()}
     # A logging wrapper records every helper launch, then becomes the real helper.
     helper_log = root / 'helper.log'
+    helper_commands = root / 'helper-commands.log'
     wrapper = root / 'helper-wrapper'
+    program = shlex.quote(str(helper))
     wrapper.write_text('#!/bin/sh\n{ printf "ARGV"; for a in "$@"; do printf "\\t%s" "$a"; done; printf "\\n"; } >> "$SINGZ_OPEN_STEPS_HELPER_LOG"\n'
-                       f'exec "{helper}" "$@"\n')
+                       'if [ "$1" = "--output" ]; then\n'
+                       f'    tee -a "$SINGZ_OPEN_STEPS_HELPER_COMMANDS" | {program} "$@"\n'
+                       'else\n'
+                       f'    exec {program} "$@"\n'
+                       'fi\n')
     wrapper.chmod(0o700)
     analyzer_log = root / 'analyzer.log'
     analyzer = root / 'analyzer'
@@ -161,6 +170,7 @@ with tempfile.TemporaryDirectory(prefix='singz-open-steps-') as temporary, Step(
     environment.update(SINGZ_MUTE='1', SINGZ_NO_SYNC='1', SINGZ_NO_SYSTEM_ENGINES='1', SINGZ_GPUI_BACKGROUND='1', SINGZ_GPUI_TEST_NO_CAPTURE='1',
         SINGZ_GPUI_CONFIG_DIR=str(root / 'prefs'), SINGZ_GPUI_PROJECTS_ROOT=str(library),
         SINGZ_GPUI_AUDIO_HELPER=str(wrapper), SINGZ_OPEN_STEPS_HELPER_LOG=str(helper_log),
+        SINGZ_OPEN_STEPS_HELPER_COMMANDS=str(helper_commands),
         SINGZ_GPUI_ANALYZER=str(analyzer), SINGZ_OPEN_STEPS_ANALYZER_LOG=str(analyzer_log),
         SINGZ_PACK_DIR=str(root / 'missing-pack'), SINGZ_MODELS_DIR=str(root / 'missing-models'),
         SINGZ_GPUI_OPEN_STEPS_TEST=str(out / 'app'), SINGZ_GPUI_OPEN_STEPS_A=str(fixtures['A']), SINGZ_GPUI_OPEN_STEPS_B=str(fixtures['B']))
@@ -176,7 +186,7 @@ with tempfile.TemporaryDirectory(prefix='singz-open-steps-') as temporary, Step(
         opens = json.loads((out / 'app/result.json').read_text())['opens']
         assert [o['label'] for o in opens] == ['first', 'second', 'reopen'], opens
         expected = {'first': fixtures['A'], 'second': fixtures['B'], 'reopen': fixtures['A']}
-        names = {'first': 'Open step A', 'second': 'Open step B', 'reopen': 'Open step A'}
+        names = {'first': 'Open step A', 'second': long_name, 'reopen': 'Open step A'}
         rows = []
         for record in opens:
             label = record['label']
@@ -187,6 +197,8 @@ with tempfile.TemporaryDirectory(prefix='singz-open-steps-') as temporary, Step(
             assert abs(record['duration'] - duration) < 0.5, (label, record['duration'], duration)
             assert record['notice'] is None and record['saving'] is False and record['beatJob'] is False, (label, 'open raised a notice, saved, or started analysis', record)
             assert record['hidden'] and record['muted'], record
+            assert record['openingView'] == {'inline': True, 'escape': True, 'settings': True, 'log': True}, record
+            assert record['completedFraction'] == 1, record
             # --- per-step timings ------------------------------------------------
             steps = record['stepsMs']
             for name, limit in OPEN_BUDGET_MS.items():
@@ -209,6 +221,23 @@ with tempfile.TemporaryDirectory(prefix='singz-open-steps-') as temporary, Step(
         # Each of the two song switches may interrupt one scan, which then runs again.
         assert len(scans) - len(set(scans)) <= 2, f'stems scanned again although they are cached: {scans}'
         assert len(sessions) + len(queries) + len(scans) == len(launches), f'unclassified helper launches: {launches}'
+        applied = {}
+        lanes = {}
+        epoch = None
+        for line in helper_commands.read_text().splitlines():
+            verb, *params = line.split()
+            if verb == 'project-begin':
+                epoch = int(params[0])
+                assert epoch not in lanes and epoch not in applied, (epoch, line)
+                lanes[epoch] = []
+            elif verb == 'project-lane':
+                lanes[epoch].append(Path(os.fsdecode(bytes.fromhex(params[1]))).resolve())
+            elif verb == 'project-apply':
+                applied[epoch] = lanes.pop(epoch)
+        for record in opens:
+            fixture_stems = set((expected[record['label']] / 'stems').glob('*.flac'))
+            streamed = applied.get(record['epoch'], [])
+            assert len(streamed) == 6 and set(streamed) == fixture_stems, (record['label'], streamed)
         assert not analyzer_log.read_text().strip(), 'open started the beat/pitch analyzer: ' + analyzer_log.read_text()
         # --- the library is left as found --------------------------------------------
         for key, folder in fixtures.items():

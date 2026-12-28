@@ -895,6 +895,7 @@ pub(super) fn run(
                     if let Some(target) = confirmed.as_ref() {
                         verify_delete_recovery_path(&path, target)?;
                     }
+                    let _ = events.send(Event::OpenName(epoch, project.name.clone()));
                     if connection.is_none() {
                         let (mut child,_)=Connection::open(
                             None,epoch,latest.clone(),alive.clone(),copy_handoff.clone(),
@@ -946,6 +947,9 @@ pub(super) fn run(
                         let _ = events.send(Event::Opening(epoch, OpenStage::DrawingWaveforms));
                     }
                     let peaks = peaks_from(&value, true)?;
+                    if !project.original && project.has_audio() {
+                        let _ = events.send(Event::Opening(epoch, OpenStage::StartingPlayback));
+                    }
                     let mut configured = if let Some(carry) =
                         open_carry_plan(&mut project, status.duration as f64)?
                     {

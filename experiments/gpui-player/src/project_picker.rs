@@ -47,21 +47,6 @@ pub struct Picker {
 }
 impl EventEmitter<Event> for Picker {}
 
-fn date(value: &str) -> String {
-    use chrono::Datelike;
-    let parsed = chrono::DateTime::parse_from_rfc3339(value)
-        .ok()
-        .map(|d| d.with_timezone(&chrono::Local))
-        .or_else(|| {
-            chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
-                .ok()
-                .and_then(|d| d.and_hms_opt(0, 0, 0))
-                .map(|d| d.and_utc().with_timezone(&chrono::Local))
-        });
-    parsed
-        .map(|d| crate::dates::short(d.month(), d.day()))
-        .unwrap_or_default()
-}
 impl Picker {
     pub fn new(_w: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.bind_keys([
@@ -494,7 +479,7 @@ impl Render for Picker {
                             .when(p.has_lyrics, |d| {
                                 d.child(ui::badge(t("library.projectPicker.lyricsBadge"), false))
                             })
-                            .child(ui::project_picker_date(date(&p.saved_at), w)),
+                            .child(ui::project_picker_date(crate::dates::short_saved(&p.saved_at).unwrap_or_default(), w)),
                     );
                 list = list.child(self.control(id, row, true, cx));
             }

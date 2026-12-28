@@ -15,6 +15,8 @@ pub(crate) enum Source {
     Timeline = 1 << 7,
     LyricsScroll = 1 << 8,
     CountIn = 1 << 9,
+    CatalogEqualizer = 1 << 10,
+    CatalogEntry = 1 << 11,
 }
 
 impl FrameDemand {

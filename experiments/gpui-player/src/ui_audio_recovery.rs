@@ -551,11 +551,12 @@ fn press(window: &mut Window, cx: &mut App, name: &'static str) {
         cx,
     );
 }
-/// An overlay that comes up OVER a full page (a source job dropped while Settings is showing, or a load) must take
-/// focus from the page: the page's own key handler would otherwise keep walking and activating its controls
+/// The first Save coming up OVER a full page must take focus from the page (opening a song is no overlay and leaves
+/// the pages usable): the page's own key handler would otherwise keep walking and activating its controls
 /// behind it. Settings is up with a control focused; start the overlay; Tab, Shift+Tab and Enter must move and
 /// change nothing in Settings.
-fn overlay_over_settings(view: &Entity<Player>, window: &mut Window, cx: &mut App, overlay: &str) -> anyhow::Result<()> {
+fn overlay_over_settings(view: &Entity<Player>, window: &mut Window, cx: &mut App) -> anyhow::Result<()> {
+    let overlay = "first save";
     draw(window, cx);
     let settings = view.read(cx).settings.clone();
     settings.update(cx, |s, cx| s.focus_first_control(window, cx));
@@ -564,7 +565,8 @@ fn overlay_over_settings(view: &Entity<Player>, window: &mut Window, cx: &mut Ap
     let before = view.read(cx).settings.read(cx).native_snapshot();
     let before = (before.1, before.2, before.3);
     view.update(cx, |p, cx| {
-        if overlay == "source job" { p.source_job = Some(u64::MAX); p.source_saving = true; } else { p.loading = true; }
+        p.source_job = Some(u64::MAX);
+        p.source_saving = true;
         cx.notify();
     });
     draw(window, cx);
@@ -574,7 +576,7 @@ fn overlay_over_settings(view: &Entity<Player>, window: &mut Window, cx: &mut Ap
     let after = view.read(cx).settings.read(cx).native_snapshot();
     let after = (after.1, after.2, after.3);
     let intact = view.read(cx).screen == Screen::Settings && view.read(cx).notice.is_none();
-    view.update(cx, |p, cx| { p.source_job = None; p.source_saving = false; p.loading = false; cx.notify(); });
+    view.update(cx, |p, cx| { p.source_job = None; p.source_saving = false; cx.notify(); });
     draw(window, cx);
     anyhow::ensure!(focus_left, "{overlay}: the overlay did not take focus from the Settings control");
     anyhow::ensure!(walked.is_none(), "{overlay}: a Tab walked to the Settings control {walked:?} behind the overlay");
@@ -820,7 +822,7 @@ impl std::fmt::Debug for WalkCase {
 }
 fn walk_cases() -> Vec<WalkCase> {
     use crate::overlay_gate::{Layer, PAINT_ORDER};
-    let mut cases: Vec<WalkCase> = PAINT_ORDER.iter().filter(|l| !matches!(l, Layer::Page | Layer::LoadingScrim | Layer::SourceScrim | Layer::LanguageMenu | Layer::Notice)).map(|l| WalkCase::Layer(*l)).collect();
+    let mut cases: Vec<WalkCase> = PAINT_ORDER.iter().filter(|l| !matches!(l, Layer::Page | Layer::SourceScrim | Layer::LanguageMenu | Layer::Notice)).map(|l| WalkCase::Layer(*l)).collect();
     cases.extend([Screen::Settings, Screen::Models, Screen::Log].map(WalkCase::Page));
     cases
 }
@@ -1474,9 +1476,7 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
                         && player.settings.read(app).native_snapshot().3.is_none()
                         && player.saved_seq == player.edit_seq);
                     shot!("retained-settings-retried-1280");
-                    for overlay in ["source job", "loading"] {
-                        handle.update(cx, |_, window, cx| overlay_over_settings(&view, window, cx, overlay))??;
-                    }
+                    handle.update(cx, |_, window, cx| overlay_over_settings(&view, window, cx))??;
                     handle.update(cx, |_, window, cx| notice_replaced_by_source_over_settings(&view, window, cx))??;
                     handle.update(cx, |_, window, cx| models_mounts_under_overlay(&view, window, cx))??;
                     handle.update(cx, |_, window, cx| log_opened_under_scrim(&view, window, cx))??;

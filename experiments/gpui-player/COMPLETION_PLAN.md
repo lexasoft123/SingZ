@@ -121,7 +121,7 @@ is available, before Q-15.
 | N2 | Frame time | p99 ≤ 8.3 ms at 120 Hz (≤ one refresh period elsewhere) | Same |
 | N3 | Dropped frames | 0 dropped presented frames over 3 minutes of steady playback | Same |
 | N4 | Input latency | Pan and zoom reach the screen within one frame | Wheel pan, pinch zoom, drag, window resize |
-| N5 | Idle redraw | No presented frames when nothing changes | Paused; idle library; modal open |
+| N5 | Idle redraw | Zero presented frames when nothing changes. The catalog's visible equalizer may request frames while it animates. | Paused; hidden or covered catalog; catalog with its equalizer scrolled out or reduced motion enabled; dialog open |
 | N6 | Idle CPU | App + helpers < 1% of one core | Paused and idle, 60 s |
 | N7 | Playing CPU | App + helpers ≤ Electron all-process total; target half | Reference song |
 | N8 | GPU, Windows | App GPU and DWM share each ≤ Electron (about 20% GPU playing on the field laptop) | Reference song, visible, per adapter |

@@ -98,6 +98,36 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, dir: PathBuf, cx: &mut
                 }
                 let step: anyhow::Result<serde_json::Value> = async {
                     match action.as_str() {
+                        "catalog-clock" => handle.update(cx, |_, window, app| {
+                            let bars = number(&command, "bars")?;
+                            let entry = command["entry"].as_f64().unwrap_or(0.78) as f32;
+                            view.read(app).library.clone().update(app, |library, cx| {
+                                library.set_animation_time(bars, cx);
+                                library.set_entry_time(entry, cx);
+                            });
+                            frame(window, app)?;
+                            Ok(serde_json::json!({"bars": bars, "entry": entry}))
+                        })?,
+                        "opening-preview" => handle.update(cx, |_, window, app| {
+                            let title = command["title"].as_str().ok_or_else(|| anyhow::anyhow!("missing title"))?;
+                            let elapsed = Duration::try_from_secs_f32(number(&command, "elapsed")?)?;
+                            let stage = match command["stage"].as_str() {
+                                Some("opening") => integration::OpenStage::Opening,
+                                Some("reading") => integration::OpenStage::ReadingStems,
+                                Some("waveforms") => integration::OpenStage::DrawingWaveforms,
+                                Some("starting") => integration::OpenStage::StartingPlayback,
+                                _ => anyhow::bail!("unknown opening stage"),
+                            };
+                            view.update(app, |player, cx| {
+                                player.loading = true;
+                                player.open_title = title.to_owned().into();
+                                player.open_stage = stage;
+                                player.open_fraction = stage.fraction(elapsed);
+                                cx.notify();
+                            });
+                            frame(window, app)?;
+                            Ok(serde_json::json!({"fraction": stage.fraction(elapsed)}))
+                        })?,
                         "shot" => handle.update(cx, |_, window, app| {
                             let path = command["path"].as_str().ok_or_else(|| anyhow::anyhow!("missing path"))?;
                             frame(window, app)?;
