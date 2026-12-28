@@ -68,7 +68,7 @@ fn shot(view:&Entity<Player>,window:&mut Window,cx:&mut App,out:&Path,name:&str,
     let native=p.last_playback_status.as_ref().map(|s|serde_json::json!({"empty":s.empty_project,"physicalOutputReleased":s.physical_output_released,
         "graph":s.graph_generation,"laneRevision":s.lane_revision,"explicitGraph":s.explicit_graph,"playing":s.playing,"position":s.position}));
     let state=serde_json::json!({"case":name,"viewport":[f32::from(window.viewport_size().width),f32::from(window.viewport_size().height)],"scale":window.scale_factor(),
-        "hidden":true,"active":false,"physicalInput":false,"browserOpen":p.drive_projects_open,"browser":p.drive_projects.read(cx).state(window,cx),
+        "hidden":true,"active":false,"physicalInput":false,"keyboardModality":window.last_input_was_keyboard(),"browserOpen":p.drive_projects_open,"browser":p.drive_projects.read(cx).state(window,cx),
         "pickerOpen":p.project_picker_open,"project":p.project.as_ref().map(|project|&project.dir),"native":native,"duration":p.duration,
         "playing":p.playing,"epoch":p.native_epoch,"liveFps":"unmeasured","productionParity":"unqualified"});
     window.render_to_image()?.save(out.join(format!("{name}.png")))?;marker(&out.join(format!("{name}.state.json")),&state)?;captures.push(name.into());Ok(())
@@ -159,9 +159,33 @@ pub fn run(handle:AnyWindowHandle,view:Entity<Player>,out:PathBuf,cx:&mut App) {
             }
             wait!("Drive signed in",|p:&Player,_:&Window,_:&App|p.drive_snapshot.signed_in&&!p.drive_snapshot.signing_in);
             browser!(false);both!("browser");
+            handle.update(cx, |_, window, cx| -> anyhow::Result<()> {
+                let dialog = view.read(cx).drive_projects.clone();
+                anyhow::ensure!(dialog.read(cx).state(window, cx)["focusedControl"].is_null(),
+                    "Drive browser did not open on its dialog scope");
+                key(window, cx, "tab");
+                ui_training_run::draw(window, cx);
+                anyhow::ensure!(window.last_input_was_keyboard() && dialog.read(cx).state(window, cx)["focusedControl"] == "drive-projects-close",
+                    "The first Tab did not reach Close");
+                shot(&view, window, cx, &out, "browser-close-first-tab-1060", &mut captures)?;
+                Ok(())
+            })??;
             handle.update(cx,|_,window,cx|search(&view,window,cx,"No matching fixture"))??;
             wait!("typed no-result search",|p:&Player,window:&Window,cx:&App|{let state=p.drive_projects.read(cx).state(window,cx);state["query"]=="No matching fixture"&&state["visibleRows"].as_array().is_some_and(Vec::is_empty)});
             both!("search-miss");
+            handle.update(cx, |_, window, cx| -> anyhow::Result<()> {
+                let dialog = view.read(cx).drive_projects.clone();
+                let field = dialog.read(cx).bounds("drive-projects-search")
+                    .ok_or_else(|| anyhow::anyhow!("Drive search bounds missing"))?;
+                ui_training_run::click(window, cx, point(field.right() - px(16.), field.center().y));
+                ui_training_run::draw(window, cx);
+                Ok(())
+            })??;
+            wait!("clear restores Drive rows and keeps editor focus", |p: &Player, window: &Window, cx: &App| {
+                let state = p.drive_projects.read(cx).state(window, cx);
+                state["query"] == "" && state["searchFocused"] == true
+                    && state["visibleRows"].as_array().is_some_and(|rows| !rows.is_empty())
+            });
             handle.update(cx,|_,window,cx|search(&view,window,cx,"Stem"))??;
             wait!("typed stem search",|p:&Player,window:&Window,cx:&App|{let state=p.drive_projects.read(cx).state(window,cx);state["query"]=="Stem"&&state["visibleRows"].as_array().is_some_and(|rows|rows.len()==1&&rows[0]["id"]=="project-default")});
             both!("search-stem");

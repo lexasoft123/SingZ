@@ -25,6 +25,18 @@ fn settings_focus(view:&Entity<Player>,window:&mut Window,cx:&mut App,id:&str)->
     }
     anyhow::bail!("Playback graph actual Tab did not reach Settings {id}: {}",view.read(cx).settings.read(cx).keyboard_snapshot(window,cx))
 }
+fn open_diagnostics(view: &Entity<Player>, window: &mut Window, cx: &mut App) -> anyhow::Result<()> {
+    ui_training_run::draw(window, cx);
+    let state = view.read(cx).settings.read(cx).graph_ui_state();
+    anyhow::ensure!(state["available"] == true && state["graphBounds"].is_null(),
+        "Playback graph expanded before diagnostics was opened: {state}");
+    settings_focus(view, window, cx, "settings-diagnostics")?;
+    key(window, cx, "enter");
+    ui_training_run::draw(window, cx);
+    anyhow::ensure!(!view.read(cx).settings.read(cx).graph_ui_state()["graphBounds"].is_null(),
+        "Opening diagnostics did not draw the graph");
+    Ok(())
+}
 fn quiet(p:&Player,window:&Window,cx:&App)->anyhow::Result<()> {
     anyhow::ensure!(!window.is_visible()&&!window.is_window_active(),"Playback graph test activated its window");
     anyhow::ensure!(!p.settings.read(cx).monitor_active_or_pending()&&!p.mic_requested&&!p.mic_permission_requested,"Playback graph test requested microphone or monitoring");
@@ -54,8 +66,10 @@ fn capture(view:&Entity<Player>,window:&mut Window,cx:&mut App,out:&Path,name:&s
             "Settings omitted supplied native modules or connections: {graph}");
     } else {
         anyhow::ensure!(graph["mode"]=="monitor" && graph["available"]==false && graph["graph"].is_null()
-            && p.settings.read(cx).field_bounds("settings-voice-monitor").is_some(),
-            "Unloaded Settings lost monitoring controls or showed a playback graph: {graph}");
+            && p.settings.read(cx).field_bounds("settings-buffer-size").is_some()
+            && p.settings.read(cx).field_bounds("settings-meter").is_some()
+            && p.settings.read(cx).field_bounds("settings-voice-monitor").is_none(),
+            "Unloaded Settings must show the buffer and mic without playback diagnostics or monitoring controls: {graph}");
     }
     let viewport=window.viewport_size();let image=window.render_to_image()?;
     image.save(out.join(format!("{name}.png")))?;
@@ -161,7 +175,7 @@ pub fn run(handle:AnyWindowHandle,view:Entity<Player>,out:PathBuf,cx:&mut App) {
                 }
             }};}
             // Start without an audio project. The ordinary Settings path must
-            // retain the common monitor controls without claiming a playback snapshot.
+            // retain its mic and buffer controls without claiming a playback snapshot.
             for (width,height) in [(1280.,800.),(1060.,640.)] {
                 resize!(width,height);
                 if handle.update(cx,|_,_,cx|view.read(cx).screen!=Screen::Settings)? {
@@ -181,7 +195,7 @@ pub fn run(handle:AnyWindowHandle,view:Entity<Player>,out:PathBuf,cx:&mut App) {
                     resize!(width,height);
                     handle.update(cx,|_,window,cx|header(&view,window,cx,"header-settings"))??;
                     wait!("playback Settings",|p:&Player,cx:&App|p.screen==Screen::Settings&&p.settings.read(cx).graph_ui_state()["available"]==true);
-                    handle.update(cx,|_,window,cx|{settings_focus(&view,window,cx,"settings-playback-graph")?;key(window,cx,"home");ui_training_run::draw(window,cx);
+                    handle.update(cx,|_,window,cx|{open_diagnostics(&view,window,cx)?;settings_focus(&view,window,cx,"settings-playback-graph")?;key(window,cx,"home");ui_training_run::draw(window,cx);
                         if kind=="custom" && index==1 { check_graph_wheel(&view,window,cx)?; }
                         capture(&view,window,cx,&out,&format!("graph-{kind}-paused-{}",width as u32),true)})??;
                     handle.update(cx,|_,_,cx|view.update(cx,|p,cx|p.native_transport(transport::TransportEvent::Play,cx)))?;
@@ -215,7 +229,7 @@ pub fn run(handle:AnyWindowHandle,view:Entity<Player>,out:PathBuf,cx:&mut App) {
                         &&p.last_playback_status.as_ref().is_some_and(|s|s.graph_snapshot.is_some()&&s.explicit_graph));
                     handle.update(cx,|_,window,cx|header(&view,window,cx,"header-settings"))??;
                     wait!("reopened Settings graph",|p:&Player,cx:&App|p.screen==Screen::Settings&&p.settings.read(cx).graph_ui_state()["graph"]==native_graph(p).unwrap_or_default());
-                    handle.update(cx,|_,window,cx|->anyhow::Result<()>{settings_focus(&view,window,cx,"settings-playback-graph")?;
+                    handle.update(cx,|_,window,cx|->anyhow::Result<()>{open_diagnostics(&view,window,cx)?;settings_focus(&view,window,cx,"settings-playback-graph")?;
                         let current=native_graph(view.read(cx))?;let ids:Vec<_>=current["nodes"].as_array().unwrap().iter().map(|n|n["id"].clone()).collect();
                         anyhow::ensure!(ids==supplied_ids,"Reopened native graph replaced its actual node identity");
                         capture(&view,window,cx,&out,"graph-custom-reopened-1060",true)?;Ok(())})??;
@@ -223,7 +237,7 @@ pub fn run(handle:AnyWindowHandle,view:Entity<Player>,out:PathBuf,cx:&mut App) {
             }
             std::fs::write(out.join("result.json"),serde_json::to_vec_pretty(&serde_json::json!({"passed":true,"actualHeaderSettingsKeys":true,
                 "ordinaryAndCustomNativeSnapshots":true,"actualGenerationReplacements":true,"allSuppliedNodesAndConnections":true,
-                "keyboardHorizontalEnd":true,"keyboardConnectionPageDown":true,"customGraphSaveAndReopen":true,"unloadedMonitorFallback":true,"receipts":receipts,
+                "keyboardHorizontalEnd":true,"keyboardConnectionPageDown":true,"customGraphSaveAndReopen":true,"unloadedAudioControls":true,"diagnosticsClosedOnOpen":true,"receipts":receipts,
                 "captureCount":23,"physicalInput":false,"hidden":true,"muted":true,"liveFps":"unmeasured",
                 "scope":"Actual native runtime graph presentation; rate changes use production transport events; absent/malformed/stale snapshots require separate parser tests; production visual parity unqualified"}))?)?;
             Ok(())

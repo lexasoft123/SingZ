@@ -34,6 +34,17 @@ fn press(view: &Entity<Player>, window: &mut Window, cx: &mut App, id: &str) -> 
     Ok(())
 }
 
+fn tab_to(view: &Entity<Player>, window: &mut Window, cx: &mut App, id: &str) -> Result<()> {
+    let stops = view.read(cx).downloads.read(cx).tab_order.len();
+    for _ in 0..stops {
+        key(window, cx, "tab");
+        if view.read(cx).downloads.read(cx).bindings.get(id).is_some_and(|focus| focus.is_focused(window)) {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("Tab did not reach Downloads control {id}")
+}
+
 fn header(view: &Entity<Player>, window: &mut Window, cx: &mut App) -> Result<()> {
     draw(window, cx);
     for _ in 0..50 {
@@ -107,6 +118,8 @@ fn snapshot(
         "case": case, "viewport": [f32::from(window.viewport_size().width), f32::from(window.viewport_size().height)],
         "scale": window.scale_factor(), "locale": i18n::current().as_str(), "phase": format!("{:?}", view.state.page),
         "busy": view.busy(), "focusInside": view.focus_inside(window, cx),
+        "keyboardModality": window.last_input_was_keyboard(),
+        "focusedControl": view.bindings.iter().find(|(_, focus)| focus.is_focused(window)).map(|(id, _)| id),
         "a11y": window.debug_a11y_tree_json().and_then(|tree| serde_json::from_str::<serde_json::Value>(&tree).ok()),
         "jobs": view.state.queue.downloads.iter().map(|job| json!({"index": job.index, "state": format!("{:?}", job.state), "done": job.done})).collect::<Vec<_>>(),
     });
@@ -253,13 +266,55 @@ pub(crate) fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, c
                 press!("downloads-connect");
                 watch!(45, "challenge sign-in", _p, d => !d.busy() && d.state.connected && d.state.page == Page::Search);
                 shot!("songs-empty");
-                handle.update(cx, |_, w, cx| {
-                    let input = view.read(cx).downloads.read(cx).inputs[Field::Artist as usize].clone();
-                    input.update(cx, |input, cx| input.set_value("Fixture", w, cx));
-                })?;
-                enter!(Field::Title, "first");
+                handle.update(cx, |_, w, cx| key(w, cx, "escape"))?;
+                watch!(5, "close connected Downloads", _p, d => !d.open);
+                handle.update(cx, |_, w, cx| header(&view, w, cx))??;
+                watch!(25, "open a fresh connected Songs dialog", _p, d => d.open && !d.busy() &&
+                    d.state.connected && d.state.page == Page::Search);
+                // Type as soon as the dialog is ready. Clicking or manually focusing
+                // Artist here would hide an autofocus or keyboard-admission regression.
+                handle.update(cx, |_, w, cx| -> Result<()> {
+                    write(w, cx, "Fixture");
+                    let d = view.read(cx).downloads.read(cx);
+                    ensure!(d.value(Field::Artist, cx) == "Fixture", "Artist lost keys on open");
+                    key(w, cx, "tab");
+                    write(w, cx, "first");
+                    let d = view.read(cx).downloads.read(cx);
+                    ensure!(d.value(Field::Title, cx) == "first", "Tab did not reach Title");
+                    key(w, cx, "enter");
+                    Ok(())
+                })??;
                 watch!(45, "artist and song", _p, d => !d.busy() && d.state.songs.as_ref().is_some_and(|songs| songs.match_count == 1));
                 shot!("song-result");
+                handle.update(cx, |_, w, cx| -> Result<()> {
+                    tab_to(&view, w, cx, "downloads-mode-song")?;
+                    for (index, id) in ["downloads-mode-song", "downloads-mode-release", "downloads-format-mp3", "downloads-format-all"].into_iter().enumerate() {
+                        if index != 0 { key(w, cx, "tab"); }
+                        let d = view.read(cx).downloads.read(cx);
+                        ensure!(w.last_input_was_keyboard() && d.bindings[id].is_focused(w), "Tab did not focus {id}");
+                        snapshot(&view, w, cx, &out, id)?;
+                    }
+                    tab_to(&view, w, cx, "downloads-find-song")?;
+                    key(w, cx, "enter");
+                    let d = view.read(cx).downloads.read(cx);
+                    ensure!(d.busy() && d.scope.is_focused(w), "Busy song search did not move focus from Find to the dialog scope");
+                    key(w, cx, "tab");
+                    let d = view.read(cx).downloads.read(cx);
+                    ensure!(d.busy() && d.bindings["downloads-close"].is_focused(w), "Tab did not reach Close while the search was pending");
+                    key(w, cx, "escape");
+                    Ok(())
+                })??;
+                watch!(5, "Escape closes before the search reply", p, d => !d.open && p.screen == Screen::Library);
+                handle.update(cx, |_, w, cx| -> Result<()> {
+                    // The title-bar event opens through a deferred subscriber. Enter the
+                    // same production opener here to observe its initial state before polling.
+                    view.update(cx, |player, cx| player.open_downloads(false, w, cx));
+                    let d = view.read(cx).downloads.read(cx);
+                    ensure!(d.open && d.busy(), "Reopening did not start an account request");
+                    ensure!(d.state.connected, "Opening dropped the last known sign-in state before the reply");
+                    Ok(())
+                })??;
+                watch!(25, "reopen after cancelling a search", _p, d => d.open && !d.busy() && d.state.connected && d.state.page == Page::Search);
                 press!("downloads-mode-release");
                 watch!(5, "release mode", _p, d => !d.busy() && d.state.kind == SearchKind::Releases);
                 enter!(Field::Query, "Browser check");
@@ -278,6 +333,21 @@ pub(crate) fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, c
                 enter!(Field::Query, "Nothing");
                 watch!(45, "no releases", _p, d => !d.busy() && d.state.searched && d.state.releases.is_empty() && d.state.error.is_none());
                 shot!("no-releases");
+                handle.update(cx, |_, w, cx| key(w, cx, "escape"))?;
+                watch!(5, "close after a release search", _p, d => !d.open);
+                handle.update(cx, |_, w, cx| header(&view, w, cx))??;
+                watch!(25, "reopen after a release search", _p, d => d.open && !d.busy() && d.state.connected);
+                handle.update(cx, |_, _, cx| -> Result<()> {
+                    let d = view.read(cx).downloads.read(cx);
+                    ensure!(d.state.kind == SearchKind::Songs && d.state.listing.is_none()
+                        && d.state.releases.is_empty() && d.state.songs.is_none(),
+                        "Reopening restored the previous view or search results");
+                    ensure!(Field::ALL.into_iter().all(|field| d.value(field, cx).is_empty()),
+                        "Reopening restored the previous search text");
+                    Ok(())
+                })??;
+                press!("downloads-mode-release");
+                watch!(5, "release mode after reopening", _p, d => !d.busy() && d.state.kind == SearchKind::Releases);
                 enter!(Field::Query, "Fixture");
                 watch!(45, "release results", _p, d => !d.busy() && d.state.releases.len() == 1);
                 press!("downloads-release-77001");
@@ -333,8 +403,27 @@ pub(crate) fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, c
                     fs::write(out.join("audio-counters.json"), serde_json::to_vec_pretty(&json!({"fields":["callbacks","xruns","deadlineMisses"],"baselineStart":start,"baselineEnd":idle,"transferEnd":transfer}))?)?;
                     ensure!(transfer.0 > idle.0 && transfer.1 == idle.1 && transfer.2 == idle.2, "Native playback added xruns or deadline misses during the transfer");
                 }
+                press!("downloads-find");
+                watch!(5, "return to search with a Ready job", _p, d => !d.busy() && d.state.page == Page::Search);
+                press!("downloads-show-queue");
+                watch!(5, "return to Ready queue", _p, d => !d.busy() && d.state.page == Page::Downloads);
+                handle.update(cx, |_, w, cx| -> Result<()> {
+                    let player = view.read(cx);
+                    let d = player.downloads.read(cx);
+                    ensure!(d.bindings["downloads-open-77001-0"].is_focused(w),
+                        "The Ready queue did not focus Open in SingZ");
+                    key(w, cx, "tab");
+                    let d = view.read(cx).downloads.read(cx);
+                    ensure!(d.bindings["downloads-remove-77001-0"].is_focused(w),
+                        "Tab did not advance to the Ready job's Remove action");
+                    key(w, cx, "shift-tab");
+                    let d = view.read(cx).downloads.read(cx);
+                    ensure!(w.last_input_was_keyboard() && d.bindings["downloads-open-77001-0"].is_focused(w),
+                        "Shift-Tab did not return keyboard focus to Open in SingZ");
+                    Ok(())
+                })??;
                 shot!("ready");
-                press!("downloads-open-77001-0");
+                handle.update(cx, |_, w, cx| key(w, cx, "enter"))?;
                 watch!(55, "audio opened through source import", p, d => !d.open && !p.loading && p.loaded_song
                     && p.project.is_some() && p.screen == Screen::Player && p.song_title.to_lowercase().contains("first"));
                 let title = handle.update(cx, |_, _, cx| view.read(cx).song_title.to_string())?;

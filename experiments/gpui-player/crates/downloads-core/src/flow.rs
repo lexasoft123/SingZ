@@ -327,6 +327,13 @@ impl<T: Transport> TorrentFlow<T> {
     ) -> Result<Option<ReadyFile>> {
         match action {
             Action::Initialize { downloads } => {
+                self.state = State {
+                    queue: std::mem::take(&mut self.state.queue),
+                    connected: self.state.connected,
+                    restarted: self.state.restarted,
+                    ..State::default()
+                };
+                self.clear_search();
                 self.state.queue = self.transport.queue()?;
                 if downloads || !self.state.queue.downloads.is_empty() {
                     self.state.page = Page::Downloads;

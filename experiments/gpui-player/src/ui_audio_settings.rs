@@ -360,7 +360,7 @@ fn run_preferences(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, 
                     handle.update(cx,|_,_,cx|->anyhow::Result<()>{anyhow::ensure!(view.read(cx).mic_prefs.channel==7,"End/Space did not select last input channel");Ok(())})??;
                     key!("space");key!("home");key!("enter");
                     handle.update(cx,|_,_,cx|->anyhow::Result<()>{anyhow::ensure!(view.read(cx).mic_prefs.channel==0,"Home/Enter did not select first input channel");Ok(())})??;
-                    handle.update(cx,|_,window,cx|->anyhow::Result<()>{let state=view.read(cx).settings.read(cx).keyboard_snapshot(window,cx);anyhow::ensure!(!state["focusOrder"].as_array().unwrap().iter().any(|id|id=="settings-voice-monitor"),"Disabled Speaker remained in Tab order");preferences_capture(&view,window,cx,&out,&format!("keyboard-focused-{}",width as u32))})??;
+                    handle.update(cx,|_,window,cx|preferences_capture(&view,window,cx,&out,&format!("keyboard-focused-{}",width as u32)))??;
                     // Persist actual keyboard changes before exercising modal actions.
                     let deadline=Instant::now()+Duration::from_secs(5);
                     loop {cx.background_executor().timer(Duration::from_millis(20)).await;let saved=std::fs::read(config.join("audio.json")).ok().and_then(|b|serde_json::from_slice::<serde_json::Value>(&b).ok());if saved.as_ref().is_some_and(|v|v["inputChannel"]==0){break;}anyhow::ensure!(Instant::now()<deadline,"Keyboard preferences were not persisted");}
@@ -371,6 +371,27 @@ fn run_preferences(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, 
                     key!("escape");
                     handle.update(cx,|_,_,cx|->anyhow::Result<()>{anyhow::ensure!(!view.read(cx).quick_start.read(cx).is_open()&&view.read(cx).screen==Screen::Player,"Quick start Escape did not return to Player");Ok(())})??;
                     std::fs::write(out.join(format!("keyboard-{}.steps.json",width as u32)),serde_json::to_vec_pretty(&steps)?)?;
+                    handle.update(cx, |_, window, cx| -> anyhow::Result<()> {
+                        let settings = view.read(cx).settings.clone();
+                        settings.update(cx, |s, cx| s.set_voice_fixture(None, Some(crate::voice_monitor_ui::Reason::Platform), cx));
+                        view.update(cx, |p, cx| p.open_voice_settings_for_test(window, cx));
+                        draw_preferences(window, cx);
+                        let order = view.read(cx).voice_dialog_focus_order();
+                        let speaker = &order[order.len() - 1];
+                        anyhow::ensure!(!settings.read(cx).voice_view().enabled, "Voice fixture did not disable Speaker");
+                        anyhow::ensure!(order[0].is_focused(window), "Voice settings did not focus Monitor level");
+                        for direction in ["tab", "shift-tab"] {
+                            for expected in if direction == "tab" { [1, 2, 3, 4, 5, 0] } else { [5, 4, 3, 2, 1, 0] } {
+                                preferences_key(window, cx, direction);
+                                draw_preferences(window, cx);
+                                anyhow::ensure!(!speaker.is_focused(window), "Disabled Speaker remained in Voice settings Tab order");
+                                anyhow::ensure!(order[expected].is_focused(window), "Voice settings {direction} skipped an enabled control");
+                            }
+                        }
+                        preferences_key(window, cx, "escape");
+                        settings.update(cx, |s, cx| s.set_voice_fixture(None, None, cx));
+                        Ok(())
+                    })??;
                 }
                 std::fs::write(out.join("keyboard-result.json"),serde_json::to_vec_pretty(&serde_json::json!({"tabAndShiftTab":true,"selectCommitAndCancel":true,"typeahead":true,"close":true,"quickStart":true,"songKeysContained":true,"appCommandsContained":true,"disabledFocusRecovery":true,"unmountedFocusRecovery":true,"focusedControlsVisible":true,"sizes":[[1280,800],[1060,640]],"hardwareActivated":false}))?)?;
             }

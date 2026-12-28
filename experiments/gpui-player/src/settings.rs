@@ -3,7 +3,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::{cell::{Cell, RefCell}, collections::HashMap, rc::Rc, time::{Duration, Instant}};
 actions!(singz_settings, [NextFocus, PreviousFocus]);
-use singz_uikit::tokens::{ACCENT, DANGER, DIM, DISPLAY_650, FAINT, LINE, LINE_STRONG, PANEL, PANEL_DEEP, TEXT};
+use singz_uikit::tokens::{ACCENT, DANGER, DIM, DISPLAY_650, FAINT, LINE, PANEL_DEEP, SUCCESS, TEXT};
 use singz_uikit::{
     checkbox, ghost_pill, modal_card, nav_tab,
     production_scrollbar, scrolling_select_popup, select_field, select_option,
@@ -29,6 +29,42 @@ pub enum SettingsEvent {
 }
 impl EventEmitter<SettingsEvent> for SettingsScreen {}
 
+#[derive(Clone, Copy)]
+pub(crate) struct DialogEntrance(Instant);
+
+impl DialogEntrance {
+    pub fn new() -> Self { Self(Instant::now()) }
+
+    fn elapsed(&self, cx: &App) -> f32 {
+        if cx.reduce_motion() { 0.25 } else { self.0.elapsed().as_secs_f32() }
+    }
+
+    pub fn card(&self, card: Stateful<Div>, window: &Window, cx: &App) -> Stateful<Div> {
+        let elapsed = self.elapsed(cx);
+        if elapsed < 0.25 { window.on_next_frame(|window, _| window.refresh()); }
+        singz_uikit::project_picker_entrance(card, elapsed / 0.25)
+    }
+
+    pub fn scrim(&self, cx: &App) -> Div {
+        let mut scrim = singz_uikit::modal_scrim();
+        let fade = (self.elapsed(cx) / 0.18).clamp(0., 1.);
+        let background = scrim.style().background.as_ref().and_then(Fill::color);
+        scrim.when_some(background, |scrim, background| scrim.bg(background.opacity(css_ease(fade))))
+    }
+}
+
+/// CSS's default ease timing function, cubic-bezier(.25,.1,.25,1).
+pub(crate) fn css_ease(progress: f32) -> f32 {
+    if progress <= 0. || progress >= 1. { return progress.clamp(0., 1.); }
+    let cubic = |t: f32, a: f32, b: f32| 3. * (1. - t).powi(2) * t * a + 3. * (1. - t) * t * t * b + t * t * t;
+    let (mut lo, mut hi) = (0., 1.);
+    for _ in 0..16 {
+        let t = (lo + hi) / 2.;
+        if cubic(t, 0.25, 0.25) < progress { lo = t; } else { hi = t; }
+    }
+    cubic((lo + hi) / 2., 0.1, 1.)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct PlaybackGraphView {
     generation: u64,
@@ -53,6 +89,8 @@ pub struct SettingsScreen {
     #[cfg(feature = "ui-tests")]
     inventory_revision: u64,
     window_height: Pixels,
+    card_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub(crate) entrance: DialogEntrance,
     field_bounds:
         std::rc::Rc<std::cell::RefCell<std::collections::HashMap<&'static str, Bounds<Pixels>>>>,
     #[cfg(feature = "ui-tests")]
@@ -61,6 +99,8 @@ pub struct SettingsScreen {
     field_labels: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<&'static str, String>>>,
     input_prefs: crate::microphone::Prefs,
     microphone: crate::microphone::View,
+    mic_meter: MicMeter,
+    mic_peak_wake: Option<Task<()>>,
     /// The Voice strip holds the input (armed, recording or monitoring): the level it reads, shared here.
     voice_shared: Option<f64>,
     input_pref_error: Option<String>,
@@ -75,6 +115,9 @@ pub struct SettingsScreen {
     route_retry_failed: bool,
     route_unloaded: bool,
     route_buffer_frames: Option<u64>,
+    route_device: String,
+    route_sample_rate: Option<f64>,
+    route_latency_ms: Option<f64>,
     provider: Option<crate::integration::ProviderSnapshot>,
     provider_renderer_revision: u64,
     provider_renderer_busy: bool,
@@ -94,6 +137,7 @@ pub struct SettingsScreen {
     review_fixture: bool,
     scroll: ScrollHandle,
     graph_scroll: ScrollHandle,
+    diagnostics_open: bool,
     playback_graph: Option<PlaybackGraphView>,
     graph_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     graph_viewport_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -101,13 +145,10 @@ pub struct SettingsScreen {
     graph_last_node_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     graph_last_connection_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
-/// Every voice and buffer line the locale fit check measures; each render forgets them first, so a
-/// line that is not drawn in this state is not reported from an earlier one.
+/// Buffer lines measured by the locale driver.
 #[cfg(feature = "ui-tests")]
-const VOICE_FIT_IDS: [&str; 18] = ["settings-buffer-size", "settings-buffer-hint", "settings-buffer-pending", "settings-buffer-output",
-    "settings-buffer-input", "settings-buffer-failed", "settings-buffer-unsupported", "settings-voice-monitor", "settings-voice-gain",
-    "settings-voice-gain-label", "settings-voice-gain-value", "settings-voice-latency", "settings-voice-reason", "settings-voice-warning-0",
-    "settings-voice-warning-1", "settings-voice-warning-2", "settings-voice-high-gain", "settings-voice-hint"];
+const BUFFER_FIT_IDS: [&str; 8] = ["settings-buffer-size", "settings-buffer-hint", "settings-buffer-change-hint",
+    "settings-buffer-pending", "settings-buffer-output", "settings-buffer-input", "settings-buffer-failed", "settings-buffer-unsupported"];
 /// Fixture device rows. An empty first entry is the localized default row
 /// (`options` fills it from the dictionary); the rest are device names, data.
 const OUTPUTS: &[&str] = &["", "MacBook Pro speakers", "Studio interface"];
@@ -154,6 +195,115 @@ fn microphone_unchanged(old: &crate::microphone::View, new: &crate::microphone::
     old.revision == new.revision && old.phase == new.phase && old.error == new.error
 }
 
+// Ballistics from the Electron kit's peak-meter-motion.ts. The canvas consumes
+// a fixed-size snapshot so the meter does not allocate in its paint callback.
+const METER_BRICKS: usize = 40;
+#[derive(Clone, Copy)]
+struct MicMeter {
+    live: f32,
+    peak: f32,
+    hold: f32,
+    trail: [f32; METER_BRICKS],
+    last: Option<Instant>,
+}
+
+impl Default for MicMeter {
+    fn default() -> Self {
+        Self { live: -60., peak: -60., hold: 0., trail: [0.; METER_BRICKS], last: None }
+    }
+}
+
+impl MicMeter {
+    fn position(db: f32) -> f32 { (db + 60.) / 60. * METER_BRICKS as f32 }
+
+    fn step(&mut self, target: f32, peak: f32, elapsed_ms: f32, reduced: bool) -> bool {
+        let dt = elapsed_ms.clamp(0., 100.);
+        let previous_hold = self.hold;
+        let punched = peak > self.peak;
+        let tau = if target > self.live { 20. } else { 110. };
+        self.live = target + (self.live - target) * (-dt / tau).exp();
+        if reduced || (self.live - target).abs() < 0.05 { self.live = target; }
+        self.hold = (self.hold - elapsed_ms.max(0.)).max(0.);
+        if peak > -60. && peak >= self.peak {
+            self.peak = peak;
+            self.hold = 1100.;
+        } else if self.hold == 0. {
+            self.peak = if reduced { peak } else { self.live.max(self.peak - 13. * (dt - previous_hold).max(0.) / 1000.) };
+        }
+        let end = Self::position(self.peak).ceil() as i32 - 1;
+        let decay = (-dt / 450.).exp();
+        for (index, brick) in self.trail.iter_mut().enumerate() {
+            let distance = end - index as i32;
+            let deposit = if punched && (1..14).contains(&distance) {
+                (1. - distance as f32 / 14.).powf(1.7) * 0.32
+            } else { 0. };
+            let energy = (*brick * decay).max(deposit);
+            *brick = if reduced || energy < 0.015 { 0. } else { energy };
+        }
+        self.live != target || self.peak > peak || self.trail.iter().any(|energy| *energy > 0.)
+    }
+
+    fn paint(self, bounds: Bounds<Pixels>, clipped: bool, window: &mut Window) {
+        let gap = px(2.);
+        let width = ((bounds.size.width - gap * (METER_BRICKS - 1) as f32) / METER_BRICKS as f32).max(px(0.));
+        let live = Self::position(self.live);
+        let peak = Self::position(self.peak).ceil() as i32 - 1;
+        let color = |index| rgb(match index { 38.. => DANGER, 34..=37 => 0xffd05b, _ => SUCCESS });
+        let brick = |index| Bounds::new(point(bounds.left() + (width + gap) * index as f32, bounds.top()), size(width, bounds.size.height));
+        for index in 0..METER_BRICKS {
+            let bounds = brick(index);
+            let background = if clipped { rgb(DANGER).alpha(0.24) } else { rgb(FAINT).alpha(0.30) };
+            window.paint_quad(fill(bounds, background).corner_radii(px(1.)));
+            if self.trail[index] > 0. {
+                window.paint_quad(fill(bounds, color(index).alpha(self.trail[index])).corner_radii(px(1.)));
+            }
+            let fraction = (live - index as f32).clamp(0., 1.);
+            if fraction > 0. {
+                window.paint_quad(fill(Bounds::new(bounds.origin, size(width * fraction, bounds.size.height)), color(index)).corner_radii(px(1.)));
+            }
+        }
+        if peak >= 0 {
+            let bounds = brick(peak as usize);
+            let color = color(peak as usize);
+            window.paint_drop_shadows(bounds, px(1.).into(), &[BoxShadow {
+                color: color.into(), offset: point(px(0.), px(0.)), blur_radius: px(2.), spread_radius: px(0.), inset: false,
+            }]);
+            window.paint_quad(fill(bounds, color).corner_radii(px(1.)));
+            window.paint_quad(fill(Bounds::new(bounds.origin, size(width, px(2.))), rgb(TEXT).alpha(0.45)).corner_radii(px(1.)));
+        }
+    }
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn mic_meter_has_the_reference_attack_hold_and_trail() {
+    let mut meter = MicMeter::default();
+    assert!(!meter.step(-60., -60., 16., false));
+    assert!(meter.step(-30., -3., 20., false));
+    assert!((meter.live - (-30. - 30. / std::f32::consts::E)).abs() < 0.001);
+    assert_eq!(meter.peak, -3.);
+    assert!(meter.trail[36] > 0.);
+    for _ in 0..10 { assert!(meter.step(-60., -60., 100., false)); }
+    assert_eq!(meter.peak, -3.);
+    assert!(meter.step(-60., -60., 100., false));
+    assert_eq!(meter.peak, -3.);
+    meter.step(-60., -60., 100., false);
+    assert!((meter.peak - -4.3).abs() < 0.001);
+    for _ in 0..100 { meter.step(-60., -60., 100., false); }
+    assert!(!meter.step(-60., -60., 16., false));
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn reduced_motion_peak_expires_after_one_full_hold_without_intermediate_frames() {
+    let mut meter = MicMeter::default();
+    assert!(!meter.step(-30., -3., 0., true));
+    assert!(meter.step(-60., -60., 100., true));
+    assert_eq!(meter.peak, -3.);
+    assert!(!meter.step(-60., -60., meter.hold, true));
+    assert_eq!(meter.peak, -60.);
+}
+
 impl SettingsScreen {
     pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.bind_keys([
@@ -169,6 +319,8 @@ impl SettingsScreen {
             #[cfg(feature = "ui-tests")]
             inventory_revision: 0,
             window_height: px(0.),
+            card_bounds: Default::default(),
+            entrance: DialogEntrance::new(),
             field_bounds: Default::default(),
             #[cfg(feature = "ui-tests")]
             option_bounds: Default::default(),
@@ -176,6 +328,8 @@ impl SettingsScreen {
             field_labels: Default::default(),
             input_prefs: Default::default(),
             microphone: Default::default(),
+            mic_meter: MicMeter::default(),
+            mic_peak_wake: None,
             voice_shared: None,
             input_pref_error: None,
             native: !crate::integration::fixture_mode(),
@@ -189,6 +343,9 @@ impl SettingsScreen {
             route_retry_failed: false,
             route_unloaded: true,
             route_buffer_frames: None,
+            route_device: String::new(),
+            route_sample_rate: None,
+            route_latency_ms: None,
             provider: None,
             provider_renderer_revision: 0,
             provider_renderer_busy: true,
@@ -207,6 +364,7 @@ impl SettingsScreen {
             review_fixture: false,
             scroll: ScrollHandle::new(),
             graph_scroll: ScrollHandle::new(),
+            diagnostics_open: false,
             playback_graph: None,
             graph_bounds: Default::default(),
             graph_viewport_bounds: Default::default(),
@@ -256,11 +414,21 @@ impl SettingsScreen {
     pub fn set_playback_status(&mut self, status: Option<&crate::integration::Status>, cx: &mut Context<Self>) {
         self.set_effective_output(status.map(|status| status.output_uid.as_str()), cx);
         let unloaded = status.is_none_or(|s| s.training_only || s.state == 0);
-        let buffer_frames = status.filter(|s| !unloaded && !s.physical_output_released)
-            .and_then(|s| s.output_buffer_frames);
-        if self.route_unloaded != unloaded || self.route_buffer_frames != buffer_frames {
+        let route = status.filter(|s| !unloaded && !s.physical_output_released);
+        let device = route.map_or("", |s| s.output_label.as_str());
+        let rate = route.and_then(|s| s.output_sample_rate);
+        let buffer_frames = route.and_then(|s| s.output_buffer_frames);
+        let latency = route.and_then(|s| s.presentation_latency_frames).zip(rate)
+            .map(|(frames, rate)| ((frames / rate) * 1000.).round().max(1.));
+        if self.route_unloaded != unloaded || self.route_buffer_frames != buffer_frames
+            || self.route_device != device || self.route_sample_rate != rate || self.route_latency_ms != latency
+        {
             self.route_unloaded = unloaded;
             self.route_buffer_frames = buffer_frames;
+            self.route_device.clear();
+            self.route_device.push_str(device);
+            self.route_sample_rate = rate;
+            self.route_latency_ms = latency;
             cx.notify();
         }
         let next = status.filter(|s| !s.training_only && !s.empty_project && s.graph_generation != 0 && s.state != 0)
@@ -371,11 +539,10 @@ impl SettingsScreen {
             });
         }).detach();
     }
-    /// Settings came on screen or went away. A visible page asks the helper how buffers stand; a
-    /// hidden one stops monitoring, since nothing else on screen says the microphone is audible.
+    /// Settings asks the helper how the audio buffers stand. Monitoring follows the Voice track.
     pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if !visible { self.mic_peak_wake = None; }
         if self.voice.set_visible(visible) {
-            if !visible { self.voice_gain_saved(cx); }
             self.sync_route();
             self.voice_kick(cx);
             cx.notify();
@@ -417,7 +584,7 @@ impl SettingsScreen {
         if self.voice.sent(tag, result, Instant::now()) { cx.notify(); cx.emit(SettingsEvent::VoiceChanged); }
         self.voice_kick(cx);
     }
-    /// The live monitor as every surface draws it (Settings, player strip, title-bar chip).
+    /// The live monitor as the Voice track and the title-bar chip draw it.
     pub fn voice_view(&self) -> crate::voice_monitor_ui::View {
         let (input, output) = self.voice_names();
         self.voice.monitor.view(input.as_deref(), output.as_deref())
@@ -634,11 +801,12 @@ impl SettingsScreen {
     pub fn set_voice_fixture(&mut self, on: Option<bool>, longest_reason: Option<crate::voice_monitor_ui::Reason>, cx: &mut Context<Self>) {
         self.voice.fixture(on, longest_reason);
         cx.notify();
+        cx.emit(SettingsEvent::VoiceChanged);
     }
-    /// Where every voice and buffer line was laid out, against the page's own viewport.
+    /// Where each buffer line was laid out, against the page's own viewport.
     #[cfg(feature = "ui-tests")]
-    pub fn voice_fit(&self) -> serde_json::Value {
-        let ids = VOICE_FIT_IDS;
+    pub fn buffer_fit(&self) -> serde_json::Value {
+        let ids = BUFFER_FIT_IDS;
         let viewport = self.scroll.bounds();
         let rows: Vec<_> = ids.iter().filter_map(|id| self.field_bounds(id).map(|b| serde_json::json!({
             "id": id, "left": f32::from(b.left()), "right": f32::from(b.right()), "top": f32::from(b.top()), "bottom": f32::from(b.bottom()),
@@ -835,14 +1003,22 @@ impl SettingsScreen {
     /// A production modal mounts fresh when reopened: reset transient scroll/menu state,
     /// retaining the host-owned audio draft preferences.
     pub fn on_open(&mut self, cx: &mut Context<Self>) {
+        self.card_bounds.set(None);
+        self.entrance = DialogEntrance::new();
+        self.mic_meter = MicMeter::default();
+        self.mic_peak_wake = None;
         self.open_field = None;
         self.menu_index = None;
         self.typeahead.clear();
         self.pending_focus = true;
         self.pending_output_focus = false;
+        self.diagnostics_open = false;
         self.scroll.set_offset(point(px(0.), px(0.)));
         self.graph_scroll.set_offset(point(px(0.), px(0.)));
         cx.notify();
+    }
+    pub fn card_contains(&self, position: Point<Pixels>) -> bool {
+        self.card_bounds.get().is_none_or(|bounds| bounds.contains(&position))
     }
     pub fn request_output_focus(&mut self, cx: &mut Context<Self>) {
         self.pending_output_focus = true;
@@ -1007,6 +1183,7 @@ impl SettingsScreen {
         match id {
             "settings-close" => cx.emit(SettingsEvent::Close),
             "settings-quick-start" => cx.emit(SettingsEvent::QuickStart),
+            "settings-diagnostics" => self.diagnostics_open = !self.diagnostics_open,
             "settings-enable-microphone" => cx.emit(SettingsEvent::EnableMicrophone),
             "settings-retry" => {
                 if !self.route_busy {
@@ -1017,7 +1194,6 @@ impl SettingsScreen {
                 }
             }
             "settings-native" => self.native_playback = !self.native_playback,
-            "settings-voice-monitor" => self.voice_toggle(cx),
             "settings-tab-audio" => {}
             "settings-update-check" => cx.emit(SettingsEvent::CheckUpdates),
             "settings-update-install" => cx.emit(SettingsEvent::InstallUpdate),
@@ -1294,7 +1470,7 @@ impl SettingsScreen {
         let enabled = !(self.native && id == "settings-native");
         self.control(id, row, enabled, cx)
     }
-    fn mic(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn mic(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let failed = self.native
             && matches!(
                 self.microphone.phase,
@@ -1317,8 +1493,39 @@ impl SettingsScreen {
         } else {
             -72.
         };
-        let level = (((db + 72.) / 72.).clamp(0., 1.)) as f32;
-        let peak_level = (((peak + 72.) / 72.).clamp(0., 1.)) as f32;
+        let meter_enabled = !failed || shared.is_some();
+        let now = cx.background_executor().now();
+        let dt = self.mic_meter.last.map_or(0., |last| (now - last).as_secs_f32() * 1000.);
+        self.mic_meter.last = Some(now);
+        let target = (db as f32).clamp(-60., 0.);
+        let peak_target = (peak as f32).clamp(-60., 0.);
+        if meter_enabled {
+            let reduced = cx.reduce_motion();
+            let moving = self.mic_meter.step(target, peak_target, dt, reduced);
+            if reduced && moving {
+                // Schedule the expiry once, without running a display loop. If a newer
+                // reading extended the hold, the next render schedules its remainder.
+                if self.mic_peak_wake.is_none() {
+                    let remaining = Duration::from_millis(self.mic_meter.hold.ceil() as u64);
+                    self.mic_peak_wake = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(remaining).await;
+                        let _ = this.update(cx, |this, cx| {
+                            this.mic_peak_wake = None;
+                            cx.notify();
+                        });
+                    }));
+                }
+            } else {
+                self.mic_peak_wake = None;
+            }
+            if moving && !reduced && window.is_visible() {
+                window.request_animation_frame();
+            }
+        } else {
+            self.mic_meter = MicMeter::default();
+            self.mic_peak_wake = None;
+        }
+        let meter = self.mic_meter;
         let channel = (self.microphone.channel + 1).to_string();
         let status = if let Some(shared_db) = shared {
             crate::i18n::tv("settings.mic.sharedWithVoice", &[("dbfs", format!("{}", shared_db.max(-72.).round()))])
@@ -1415,93 +1622,22 @@ impl SettingsScreen {
                     .aria_value(status.clone())
                     .relative()
                     .mt(px(7.))
-                    .h(px(22.))
-                    .rounded(px(5.))
+                    .h(px(16.))
+                    .rounded(px(3.))
                     .overflow_hidden()
-                    .bg(rgb(0x0c0b09))
-                    .when(cfg!(feature = "ui-tests"), |meter| {
-                        #[cfg(feature = "ui-tests")]
-                        let meter = {
+                    .bg(rgb(PANEL_DEEP))
+                    .when(!meter_enabled, |bar| bar.opacity(0.6))
+                    .child(canvas(
+                        {
+                            #[cfg(feature = "ui-tests")]
                             let probe = self.field_bounds.clone();
-                            meter.child(
-                                canvas(
-                                    move |bounds, _, _| {
-                                        probe.borrow_mut().insert("settings-meter", bounds);
-                                        bounds
-                                    },
-                                    |_, _, _, _| {},
-                                )
-                                .absolute()
-                                .inset_0(),
-                            )
-                        };
-                        meter
-                    })
-                    .border_1()
-                    .border_color(rgba(LINE_STRONG))
-                    .child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .bottom_0()
-                            .left(relative(0.6666))
-                            .right(relative(0.1667))
-                            .bg(rgb(0xffb44b).alpha(0.06)),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .bottom_0()
-                            .left(relative(0.8333))
-                            .right_0()
-                            .bg(rgb(0xff624c).alpha(0.08)),
-                    )
-                    .when(self.native, |meter| {
-                        meter.child(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .top_0()
-                                .bottom_0()
-                                .w(relative(level))
-                                .bg(rgb(ACCENT).alpha(0.7)),
-                        )
-                    })
-                    .children([(0.3333, "−48"), (0.6666, "−24"), (0.8333, "−12")].map(
-                        |(x, label)| {
-                            Self::mono(label)
-                                .absolute()
-                                .top(px(2.))
-                                .bottom(px(2.))
-                                .left(relative(x))
-                                .pl(px(2.))
-                                .text_size(px(8.))
-                                .line_height(px(18.))
-                                .text_color(rgba(0xf3e6cd61))
-                                .border_l_1()
-                                .border_color(rgba(0xffffff14))
+                            move |bounds, _, _| {
+                                #[cfg(feature = "ui-tests")]
+                                probe.borrow_mut().insert("settings-meter", bounds);
+                            }
                         },
-                    ))
-                    .child(
-                        div()
-                            .absolute()
-                            .when(!self.native, |peak| peak.left_0())
-                            .when(self.native, |peak| peak.left(relative(peak_level)))
-                            .top(px(3.))
-                            .bottom(px(3.))
-                            .w(px(1.))
-                            .bg(rgb(0xf6dca9).alpha(0.9)),
-                    )
-                    .child(
-                        Self::mono("0")
-                            .text_color(rgba(0xf3e6cd61))
-                            .absolute()
-                            .top(px(2.))
-                            .right(px(2.))
-                            .text_size(px(8.))
-                            .line_height(px(18.)),
-                    ),
+                        move |bounds, (), window, _| meter.paint(bounds, target >= -1., window),
+                    ).absolute().inset_0()),
             )
             .child(
                 Self::mono(if shared.is_some() {
@@ -1674,76 +1810,13 @@ impl SettingsScreen {
         let mut section = div().w_full()
             .child(Self::label(view.label.clone()))
             .child(self.field("settings-buffer-size", &[], 0, cx));
-        section = section.child(self.measured("settings-buffer-hint", Self::hint(view.hints.join(" ")).mt(px(6.)).text_size(px(12.)).line_height(px(16.))));
+        for (id, text) in ["settings-buffer-hint", "settings-buffer-change-hint"].into_iter().zip(&view.hints) {
+            section = section.child(self.measured(id, Self::hint(text.clone()).mt(px(8.)).text_size(px(12.)).line_height(px(17.4))));
+        }
         for note in &view.notes {
             section = section.child(self.voice_note(note.id.into(), note.id, note.text.clone(), note.warn));
         }
         section
-    }
-    /// The Speaker, its level and its delay pill (Electron's `VoiceMonitorChip` and the monitor
-    /// part of `VoiceStrip`), with typed reasons instead of raw helper text.
-    fn voice_row(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let view = self.voice_view();
-        let on = view.on;
-        let toggle = {
-            let icon = crate::voice_monitor_ui::speaker_icon(on, view.enabled);
-            let pill = ghost_pill("settings-voice-monitor", view.state.clone())
-                .aria_label(view.label.clone())
-                .aria_toggled(if on { Toggled::True } else { Toggled::False })
-                .gap(px(8.)).px(px(12.)).py(px(7.))
-                .when(on, |p| p.border_color(rgb(ACCENT)))
-                .child(icon);
-            self.control("settings-voice-monitor", pill, Self::voice_enabled() && view.enabled && !view.pending, cx)
-        };
-        let gain_enabled = self.voice.monitor.supported();
-        let slider = {
-            let weak = cx.entity().downgrade();
-            let focus = self.register_control("settings-voice-gain", gain_enabled, cx);
-            self.probe_control("settings-voice-gain", singz_uikit::settings_range_slider_with_focus(
-                "settings-voice-gain", view.gain_db as f32, crate::voice_monitor_ui::GAIN_MIN_DB as f32, crate::voice_monitor_ui::GAIN_MAX_DB as f32, 1., focus, gain_enabled,
-                move |value, _window, cx| {
-                    let _ = weak.update(cx, |this, cx| this.voice_set_gain(f64::from(value.round()), cx));
-                },
-            ).aria_label(view.gain_label.clone()).aria_value(view.gain_text.clone()).flex_1().min_w(px(100.)))
-        };
-        let badge = view.badge.clone().map(|(text, tip, delayed)| {
-            let tip_text: SharedString = tip.clone().into();
-            let pill = crate::a11y::text_region("settings-voice-latency", format!("{text}. {tip}"))
-                .flex_none().px(px(9.)).py(px(4.)).rounded_full().border_1()
-                .border_color(if delayed { rgb(DANGER) } else { rgba(LINE_STRONG) })
-                .font_family("SingZ Mono 400").text_size(px(11.)).line_height(px(14.))
-                .text_color(if delayed { rgb(DANGER) } else { rgb(DIM) })
-                .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip_text.clone()).build(w, cx))
-                .child(text);
-            #[cfg(feature = "ui-tests")]
-            let pill = {
-                let bounds = self.field_bounds.clone();
-                pill.relative().child(canvas(move |b, _, _| { bounds.borrow_mut().insert("settings-voice-latency", b); b }, |_, _, _, _| {}).absolute().inset_0())
-            };
-            pill
-        });
-        let mut column = Self::strip(12.)
-            .child(div().flex().items_center().justify_between().gap(px(12.)).flex_wrap()
-                .child(div().flex_shrink_0().child(toggle))
-                .children(badge))
-            .child(div().mt(px(12.)).flex().items_center().gap(px(12.))
-                .child(self.measured("settings-voice-gain-label", div().flex_none().text_size(px(12.)).text_color(rgb(DIM)).child(view.gain_label.clone())))
-                .child(slider)
-                .child(self.measured("settings-voice-gain-value", div().flex_none().min_w(px(52.)).text_right().font_family("SingZ Mono 400").text_size(px(11.)).text_color(rgb(DIM)).child(view.gain_text.clone()))));
-        if let Some(text) = view.reason_text.clone() {
-            column = column.child(self.voice_note("settings-voice-reason".into(), "settings-voice-reason", text, false));
-        }
-        for (index, text) in view.warnings.iter().enumerate() {
-            let key = ["settings-voice-warning-0", "settings-voice-warning-1", "settings-voice-warning-2", "settings-voice-warning-3"][index.min(3)];
-            column = column.child(self.voice_note(format!("settings-voice-warning-{index}").into(), key, text.clone(), false));
-        }
-        if let Some(text) = view.high_gain.clone() {
-            column = column.child(self.voice_note("settings-voice-high-gain".into(), "settings-voice-high-gain", text, true));
-        }
-        if let Some(text) = view.hint.clone() {
-            column = column.child(self.voice_note("settings-voice-hint".into(), "settings-voice-hint", text, false));
-        }
-        column
     }
     /// The slider moved: the level is saved once it has rested for a moment.
     fn voice_gain_changed(&mut self, cx: &mut Context<Self>) {
@@ -1754,14 +1827,19 @@ impl SettingsScreen {
             let _ = this.update(cx, |s, cx| if s.gain_seq == seq { s.voice_gain_saved(cx); });
         }).detach();
     }
-    fn audio(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn audio(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let mut route = Vec::new();
+        if !self.route_device.is_empty() { route.push(self.route_device.clone()); }
+        if let Some(rate) = self.route_sample_rate { route.push(format!("{} kHz", rate / 1000.)); }
+        if let Some(frames) = self.route_buffer_frames {
+            route.push(crate::i18n::tv("settings.route.buffer", &[("frames", frames.to_string())]));
+        }
+        if let Some(latency) = self.route_latency_ms { route.push(format!("≈{latency} ms")); }
         div().w_full()
             .child(div().text_size(px(15.)).font_family(DISPLAY_650).child(crate::i18n::t("settings.route.title")))
             .child(Self::label(crate::i18n::t("settings.output.label")).mt(px(2.)))
             .child(self.field("settings-output",OUTPUTS,self.output,cx))
-            .when_some(self.route_buffer_frames, |view, frames| {
-                view.child(Self::hint(crate::i18n::tv("settings.route.buffer", &[("frames", frames.to_string())])))
-            })
+            .when(!route.is_empty(), |view| view.child(Self::hint(route.join(" · "))))
             .when(self.native && self.route_unloaded, |view| {
                 let status = crate::i18n::t("settings.route.notOpen");
                 view.child(Self::hint(status.clone()).id("settings-output-unloaded")
@@ -1799,16 +1877,14 @@ impl SettingsScreen {
                     });
                     view.child(Self::hint(status.clone()).id("settings-output-confirming")
                         .role(Role::Status).aria_label(status))
-                })
-                .child(div().opacity(0.45).child(self.check_row("settings-native",crate::i18n::t("settings.playback.useNativeLabel"),true,cx)))
-                .child(Self::hint(crate::i18n::t("settings.dsp.alwaysOn"))))
+                }))
             .when(self.windows_provider(),|view|view
                 .child(Self::label(crate::i18n::t("settings.windows.providerLabel")))
                 .child(self.field("settings-provider",&["System audio (WASAPI)","ASIO"],0,cx))
                 .when_some(self.provider.as_ref().and_then(|s|s.availability.as_ref().and_then(|a|a.providers.iter().find(|p|p.id==s.selected))).map(|p|(p.detail.clone(),p.available)),|view,(detail,available)|
                     view.child(Self::hint(detail).when(!available,|hint|hint.text_color(rgb(DANGER)))))
                 .when_some(self.provider_error.clone(),|view,error|view.child(Self::hint(error).text_color(rgb(DANGER)))))
-            .child(self.mic(cx))
+            .child(self.mic(window, cx))
             .when_some(self.input_pref_error.clone(), |view, error| {
                 let notice = Self::hint(error).text_color(rgb(DANGER)).id("settings-input-pref-error");
                 #[cfg(feature = "ui-tests")]
@@ -1821,8 +1897,6 @@ impl SettingsScreen {
                 };
                 view.child(notice)
             })
-            .child(self.voice_row(cx))
-            .when_some(self.playback_graph.as_ref(), |view, graph| view.child(self.playback_graph(graph, cx)))
     }
 }
 fn retain_saved_output(options: &mut Vec<(String, String)>, saved: &str) {
@@ -1893,9 +1967,11 @@ impl Render for SettingsScreen {
             self.option_bounds.borrow_mut().clear();
             self.field_labels.borrow_mut().clear();
             self.field_bounds.borrow_mut().remove("settings-input-pref-error");
-            for id in VOICE_FIT_IDS { self.field_bounds.borrow_mut().remove(id); }
+            for id in BUFFER_FIT_IDS { self.field_bounds.borrow_mut().remove(id); }
         }
         let updates = self.update.clone().map(|update| self.updates(&update, cx));
+        let card_bounds = self.card_bounds.clone();
+        let entrance = self.entrance;
         let content = div()
             .id("settings-keyboard-scope")
             .key_context("SingZSettings")
@@ -1914,14 +1990,16 @@ impl Render for SettingsScreen {
             .font_weight(FontWeight::NORMAL)
             .text_size(px(13.))
             .text_color(rgb(TEXT))
-            .child(
-                modal_card()
+            .child(entrance.card(
+                modal_card().id("settings-card")
+                    .relative()
                     .w_full()
                     .max_w(px(960.))
-                    .h_full()
-                    .min_h(px(0.))
+                    .max_h((self.window_height - px(48.)).max(px(0.)))
                     .flex()
                     .flex_col()
+                    .child(canvas(move |bounds, _, _| card_bounds.set(Some(bounds)), |_, _, _, _| {})
+                        .absolute().inset_0())
                     .child(
                         div()
                             .flex_shrink_0()
@@ -1937,8 +2015,8 @@ impl Render for SettingsScreen {
                     )
                     .child(
                         div()
-                            .flex_1()
-                            .min_h(px(0.))
+                            .flex_auto()
+                            .min_h(px(220.).min((self.window_height - px(220.)).max(px(0.))))
                             .flex()
                             .gap(px(20.))
                             .mt(px(6.))
@@ -1959,17 +2037,30 @@ impl Render for SettingsScreen {
                                     .relative()
                                     .flex_1()
                                     .min_w(px(0.))
-                                    .h_full()
+                                    .min_h(px(0.))
+                                    .flex()
+                                    .flex_col()
                                     .child(
                                         div()
                                             .id("settings-scroll")
-                                            .size_full()
+                                            .flex_auto()
+                                            .min_h(px(0.))
+                                            .w_full()
                                             .overflow_y_scroll()
                                             .track_scroll(&self.scroll)
                                             .pr(px(10.))
-                                            .child(self.audio(cx))
+                                            .child(self.audio(window, cx))
                                             .children(updates)
-                                            .when(crate::migrate::imported_count() > 0, |view| view.child(div().mt(px(16.)).text_size(px(11.)).text_color(rgb(DIM)).child(crate::i18n::tv("settings.migration.summary", &[("count", crate::migrate::imported_count().to_string())])))),
+                                            .when(crate::migrate::imported_count() > 0, |view| view.child(div().mt(px(16.)).text_size(px(11.)).text_color(rgb(DIM)).child(crate::i18n::tv("settings.migration.summary", &[("count", crate::migrate::imported_count().to_string())]))))
+                                            .when_some(self.playback_graph.as_ref(), |view, graph| {
+                                                view.child(div().mt(px(16.)).flex().child(self.control(
+                                                    "settings-diagnostics",
+                                                    ghost_pill("settings-diagnostics", crate::i18n::t("player.dspGraph.runtimeGraph"))
+                                                        .aria_expanded(self.diagnostics_open),
+                                                    true, cx,
+                                                )))
+                                                .when(self.diagnostics_open, |view| view.child(self.playback_graph(graph, cx)))
+                                            }),
                                     )
                                     .child(production_scrollbar(&self.scroll)),
                             ),
@@ -1982,7 +2073,8 @@ impl Render for SettingsScreen {
                             .gap(px(10.))
                             .child(self.control("settings-close", ghost_pill("settings-close", crate::i18n::t("settings.action.close")), true, cx)),
                     ),
-            );
+                window, cx,
+            ));
         // A route apply can disable a select, or a refreshed mono inventory can
         // remove its channel picker. Recover before its old focus node leaves
         // the tree, so the modal keeps receiving Tab and Escape. This is local

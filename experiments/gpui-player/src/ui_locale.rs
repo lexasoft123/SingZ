@@ -278,19 +278,49 @@ pub fn run(handle:AnyWindowHandle,view:Entity<Player>,out:PathBuf,cx:&mut App){l
     })??;
     handle.update(cx,|_,w,cx|header(&view,w,cx,"settings"))??;wait!(p,w,app=>p.screen==Screen::Settings);
     handle.update(cx,|_,w,cx|shot(&view,w,cx,&out,&format!("{}-settings-{}",prefix,language.as_str())))??;
-    // The monitor and buffer lines in their longest states: every note on, then the longest typed reason.
-    handle.update(cx,|_,w,cx|->anyhow::Result<()>{
-     let longest=crate::voice_monitor_ui::Reason::ALL.into_iter().max_by_key(|r|r.text().chars().count()).unwrap();
-     for (kind,on,reason) in [("on",Some(true),None),("reason",None,Some(longest))] {
-      view.read(cx).settings.clone().update(cx,|s,cx|s.set_voice_fixture(on,reason,cx));
-      draw(w,cx);draw(w,cx);
-      let mut fit=view.read(cx).settings.read(cx).voice_fit();fit["state"]=kind.into();fit["longestReason"]=longest.token().into();
-      std::fs::write(out.join(format!("{prefix}-voice-{kind}-{}.json",language.as_str())),serde_json::to_vec_pretty(&fit)?)?;
-      if matches!(language.as_str(),"en"|"ru"|"de"|"ja") {w.render_to_image()?.save(out.join(format!("{prefix}-voice-{kind}-{}.png",language.as_str())))?;}
-     }
-     view.read(cx).settings.clone().update(cx,|s,cx|s.set_voice_fixture(None,None,cx));Ok(())
-    })??;
+    let longest = crate::voice_monitor_ui::Reason::ALL.into_iter().max_by_key(|r| r.text().chars().count()).unwrap();
+    let states = [("on", Some(true), None), ("reason", None, Some(longest))];
+    let buffer_fits = handle.update(cx, |_, w, cx| {
+        states.map(|(_, on, reason)| {
+            view.read(cx).settings.clone().update(cx, |s, cx| s.set_voice_fixture(on, reason, cx));
+            draw(w, cx);
+            view.read(cx).settings.read(cx).buffer_fit()
+        })
+    })?;
     handle.update(cx,|_,w,cx|key(w,cx,"escape"))?;wait!(p,w,app=>p.screen==Screen::Player);
+    handle.update(cx, |_, w, cx| -> anyhow::Result<()> {
+        view.update(cx, |p, cx| p.open_voice_settings_for_test(w, cx));
+        for ((kind, on, reason), buffer) in states.into_iter().zip(buffer_fits) {
+            view.read(cx).settings.clone().update(cx, |s, cx| s.set_voice_fixture(on, reason, cx));
+            view.read(cx).track_bounds.borrow_mut().retain(|id, _| !id.starts_with("voice-settings-"));
+            draw(w, cx);
+            let player = view.read(cx);
+            let bounds = player.track_bounds.borrow();
+            let card = bounds.get("voice-settings-card").ok_or_else(|| anyhow::anyhow!("Voice settings card missing"))?;
+            let rows: Vec<_> = bounds.iter().filter(|(id, _)| id.starts_with("voice-settings-") && *id != "voice-settings-card").map(|(id, b)| serde_json::json!({
+                "id": id, "left": f32::from(b.left()), "top": f32::from(b.top()), "right": f32::from(b.right()), "bottom": f32::from(b.bottom()),
+                "width": f32::from(b.size.width), "height": f32::from(b.size.height),
+            })).collect();
+            let monitor = player.settings.read(cx).voice_view();
+            let mut texts: Vec<_> = Player::voice_settings_warnings(&monitor).into_iter().enumerate()
+                .filter_map(|(i, text)| bounds.contains_key(&format!("voice-settings-warning-{i}")).then_some(text))
+                .collect();
+            if bounds.contains_key("voice-settings-route") { texts.push(monitor.route); }
+            let fit = serde_json::json!({
+                "buffer": buffer, "rows": rows, "state": kind, "longestReason": longest.token(),
+                "reasonText": reason.map(crate::voice_monitor_ui::Reason::text), "routeAndWarnings": texts,
+                "viewport": [f32::from(card.left()), f32::from(card.top()), f32::from(card.right()), f32::from(card.bottom())],
+            });
+            std::fs::write(out.join(format!("{prefix}-voice-{kind}-{}.json", language.as_str())), serde_json::to_vec_pretty(&fit)?)?;
+            if matches!(language.as_str(), "en" | "ru" | "de" | "ja") {
+                w.render_to_image()?.save(out.join(format!("{prefix}-voice-{kind}-{}.png", language.as_str())))?;
+            }
+        }
+        view.read(cx).settings.clone().update(cx, |s, cx| s.set_voice_fixture(None, None, cx));
+        key(w, cx, "escape");
+        draw(w, cx);
+        Ok(())
+    })??;
     handle.update(cx,|_,w,cx|header(&view,w,cx,"catalog"))??;wait!(p,w,app=>p.screen==Screen::Library);
     handle.update(cx,|_,w,cx|shot(&view,w,cx,&out,&format!("{}-library-{}",prefix,language.as_str())))??;
     handle.update(cx,|_,w,cx|header(&view,w,cx,"catalog"))??;wait!(p,w,app=>p.screen==Screen::Player);

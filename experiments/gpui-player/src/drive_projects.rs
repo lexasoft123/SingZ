@@ -1,6 +1,4 @@
-//! Native port of DriveProjects.tsx from the read-only tv-drive-sign-in source
-//! checkout at 669ba5a0. It is absent from this branch's Electron route inventory;
-//! source-backed composition is not current Electron capture parity.
+//! Native composition of the desktop Drive projects dialog.
 use crate::{drive_restore::Row, i18n::t};
 use crate::a11y::ButtonSurface;
 use crate::a11y::DialogSurface;
@@ -363,7 +361,9 @@ impl Render for Dialog {
                 .id("drive-projects-search")
                 .w_full()
                 .flex_none()
-                .child(ui::drive_projects_search(&self.search, self.state.busy).accessibility_id("drive-projects-search").aria_label(crate::i18n::t("library.drive.search"))),
+                .child(ui::drive_projects_search(&self.search, self.state.busy)
+                    .cleanable(true)
+                    .accessibility_id("drive-projects-search").aria_label(crate::i18n::t("library.drive.search"))),
         );
         let rows = if self.state.rows.is_none() {
             ui::project_picker_paragraph(t("library.drive.loading")).into_any_element()
@@ -457,7 +457,7 @@ impl Render for Dialog {
             .child(rows);
         if self.pending_focus && crate::overlay_gate::may_focus(crate::overlay_gate::Layer::DriveProjects) {
             self.pending_focus = false;
-            self.focus("drive-projects-close", window, cx);
+            self.scope.focus(window, cx);
         } else if previous
             .as_ref()
             .is_some_and(|focus| focus.is_focused(window))

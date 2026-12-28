@@ -342,6 +342,7 @@ def validate_output(folder, expected, offline):
         assert entry['explicitGraph'] == (entry['id'] == 'project-custom'), entry
     wanted = {f'{name}-{width}' for width in (1280, 1060)
               for name in ('browser', 'search-miss', 'search-stem', 'native-default', 'native-custom', 'native-empty')}
+    wanted.add('browser-close-first-tab-1060')
     if not offline:
         wanted.update({'download-held-1060', 'download-cancelled-1060', 'integrity-refused-1060',
                        'native-integrity-1280', 'native-integrity-1060'})
@@ -353,7 +354,9 @@ def validate_output(folder, expected, offline):
         assert state['viewport'] in ([1280, 800], [1060, 640]), state
         assert Image.open(path).size == tuple(round(value * state['scale']) for value in state['viewport']), state
         browser = state['browser']
-        if path.stem.startswith('search-miss-'):
+        if path.stem == 'browser-close-first-tab-1060':
+            assert state['browserOpen'] is True and state['keyboardModality'] is True and browser['focusedControl'] == 'drive-projects-close', state
+        elif path.stem.startswith('search-miss-'):
             assert state['browserOpen'] is True and browser['query'] == browser['searchValue'] == 'No matching fixture' and browser['visibleRows'] == [], state
         elif path.stem.startswith('search-stem-'):
             assert state['browserOpen'] is True and browser['query'] == browser['searchValue'] == 'Stem', state

@@ -65,7 +65,7 @@ def validate_output(out):
     result = json.loads((out / 'result.json').read_text())
     for flag in ('passed', 'actualHeaderSettingsKeys', 'ordinaryAndCustomNativeSnapshots',
                  'actualGenerationReplacements', 'allSuppliedNodesAndConnections',
-                 'keyboardHorizontalEnd', 'keyboardConnectionPageDown', 'customGraphSaveAndReopen', 'unloadedMonitorFallback',
+                 'keyboardHorizontalEnd', 'keyboardConnectionPageDown', 'customGraphSaveAndReopen', 'unloadedAudioControls', 'diagnosticsClosedOnOpen',
                  'hidden', 'muted'):
         assert result[flag] is True, (flag, result)
     assert result['physicalInput'] is False and result['captureCount'] == 23, result

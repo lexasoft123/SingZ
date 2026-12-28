@@ -6635,21 +6635,13 @@ impl Render for Player {
             .when(self.voice_settings_open(), |root| root.child(self.voice_track_dialog(cx)))
             .when(self.screen == Screen::Settings, |root| {
                 root.child(
-                    singz_uikit::modal_scrim()
+                    self.settings.read(cx).entrance.scrim(cx)
                         .id("settings-scrim")
                         .a11y_dialog(i18n::t("settings.title"))
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                                let viewport = window.viewport_size();
-                                let width = (f32::from(viewport.width) - 48.).min(960.);
-                                let left = (f32::from(viewport.width) - width) / 2.;
-                                if f32::from(event.position.x) < left
-                                    || f32::from(event.position.x) > left + width
-                                    || f32::from(event.position.y) < 24.
-                                    || f32::from(event.position.y)
-                                        > f32::from(viewport.height) - 24.
-                                {
+                            cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                                if !this.settings.read(cx).card_contains(event.position) {
                                     this.screen = this.previous_screen;
                                     cx.notify();
                                     cx.stop_propagation();
@@ -6747,6 +6739,7 @@ struct Assets;
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
         Ok(Some(Cow::Borrowed(match path {
+            "icons/close.svg" => return gpui_kit::assets::Assets.load(path),
             "voice-speaker" => include_bytes!("../assets/icons/voice-speaker.svg"),
             "voice-settings" => include_bytes!("../assets/icons/voice-settings.svg"),
             "voice-reset" => include_bytes!("../assets/icons/voice-reset.svg"),

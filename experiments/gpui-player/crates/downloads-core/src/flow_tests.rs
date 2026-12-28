@@ -148,6 +148,48 @@ fn page_name(page: Page) -> &'static str {
 }
 
 #[test]
+fn opening_clears_the_previous_search_and_sign_in_warning_but_keeps_the_queue() {
+    let task = job();
+    let mut flow = TorrentFlow::new(Fake {
+        connected: true,
+        queue: Queue { paused: true, downloads: vec![task.clone()] },
+        ..Fake::default()
+    });
+    flow.state.page = Page::Account;
+    flow.state.kind = SearchKind::Releases;
+    flow.state.format = Format::Mp3;
+    flow.state.sign_in_unfinished = true;
+    flow.state.restarted = true;
+    flow.state.searched = true;
+    flow.state.releases.push(release(7));
+    flow.state.listing = Some((release(7), Inspection { name: "Fixture".into(), files: vec![], total: 0 }));
+    flow.state.selected = Some(0);
+    flow.query = "old query".into();
+    flow.offset = 10;
+
+    flow.dispatch(Action::Initialize { downloads: false }, &Cancellation::default(), |_| {});
+
+    assert_eq!(flow.state.page, Page::Downloads);
+    assert_eq!(flow.state.queue.downloads, [task]);
+    assert!(flow.state.queue.paused && flow.state.connected);
+    assert!(flow.state.restarted, "Reopening hid the engine restart notice");
+    assert!(!flow.state.sign_in_unfinished && !flow.state.searched);
+    assert_eq!(flow.state.kind, SearchKind::Songs);
+    assert_eq!(flow.state.format, Format::All);
+    assert!(flow.state.listing.is_none() && flow.state.releases.is_empty() && flow.state.selected.is_none());
+    assert!(flow.query.is_empty());
+    assert_eq!(flow.offset, 0);
+
+    flow.transport.connected = false;
+    let mut before_account = None;
+    flow.dispatch(Action::Initialize { downloads: false }, &Cancellation::default(), |state| {
+        before_account = Some((state.connected, state.restarted));
+    });
+    assert_eq!(before_account, Some((true, true)), "The queue snapshot lost the known account or restart state");
+    assert!(!flow.state.connected, "The account reply did not replace the previous sign-in state");
+}
+
+#[test]
 fn shared_song_names() {
     for input in cases().song_names {
         assert_eq!(

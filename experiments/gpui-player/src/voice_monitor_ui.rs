@@ -8,8 +8,8 @@
 //!
 //! Nothing here touches GPUI or the helper. [`Model`] is a plain state machine: it hands out
 //! at most one voice command at a time (`next`), takes the helper's reply back (`complete`)
-//! and says what to draw (`View`). The host (Settings today, a voice strip tomorrow) sends
-//! the commands on the integration actor and polls the replies off the UI thread.
+//! and says what to draw (`View`). The shared audio settings state sends the commands on
+//! the integration actor and polls the replies off the UI thread for the Voice strip.
 use crate::audio_buffer;
 use crate::i18n::{t, tv};
 use crate::voice::protocol::Command;
@@ -251,9 +251,6 @@ impl Model {
         }
     }
 
-    pub fn supported(&self) -> bool {
-        self.supported
-    }
     pub fn on(&self) -> bool {
         self.on
     }
@@ -732,16 +729,6 @@ pub fn buffer_view(
         placeholder,
         hints: vec![t("settings.buffer.hint"), t("settings.buffer.applyHint")],
         notes,
-    }
-}
-
-/// The Speaker glyph: crossed out while monitoring is off or cannot be turned on.
-pub fn speaker_icon(on: bool, enabled: bool) -> singz_uikit::NativeIcon {
-    use singz_uikit::{tokens::{ACCENT, DIM, FAINT}, TransportIcon};
-    if on {
-        singz_uikit::colored_icon(TransportIcon::Speaker, ACCENT)
-    } else {
-        singz_uikit::colored_icon(TransportIcon::SpeakerMuted, if enabled { DIM } else { FAINT })
     }
 }
 

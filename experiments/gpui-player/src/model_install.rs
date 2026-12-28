@@ -738,6 +738,29 @@ pub(super) fn command_observe_with_stderr(
     );
     Ok(std::mem::take(&mut stdout.bytes))
 }
+/// Read only the final response. Redirects and preliminary replies can
+/// declare a length for their own bodies.
+fn declared_length(headers: &str) -> Option<u64> {
+    let response = headers.trim_end().rsplit("\r\n\r\n").next()?;
+    let mut lines = response.lines();
+    let status = lines.next()?.split_ascii_whitespace().nth(1)?;
+    if status != "200" { return None; }
+    lines.filter_map(|line| line.split_once(':')).find_map(|(name, value)| {
+        name.eq_ignore_ascii_case("content-length")
+            .then(|| value.trim().parse::<u64>().ok().filter(|length| *length > 0))
+            .flatten()
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn progress_uses_only_the_successful_response_length() {
+    let redirect = "HTTP/1.1 302 Found\r\ncontent-length: 20\r\n\r\n";
+    assert_eq!(declared_length(&format!("{redirect}HTTP/2 200\r\nContent-Length: 1000000\r\n\r\n")), Some(1_000_000));
+    assert_eq!(declared_length(&format!("{redirect}HTTP/2 200\r\nTransfer-Encoding: chunked\r\n\r\n")), None);
+    assert_eq!(declared_length("HTTP/2 200\r\nContent-Length: 0\r\n\r\n"), None);
+}
+
 fn fetch(
     part: &Part,
     destination: &Path,
@@ -768,6 +791,8 @@ fn fetch_part(
     crate::diagnostics::info("models", format!("downloading {}", part.file.display()));
     let parent = destination.parent().context("Invalid model destination")?;
     fs::create_dir_all(parent)?;
+    let headers = sibling(destination, &token(), "headers");
+    OpenOptions::new().write(true).create_new(true).open(&headers)?;
     let mut curl = Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
     curl.args([
         "--location",
@@ -789,9 +814,12 @@ fn fetch_part(
         "--output",
     ])
     .arg(destination)
+    .arg("--dump-header")
+    .arg(&headers)
     .args(["--write-out", "%{http_code}", "--url"])
     .arg(&part.url);
     let maximum = (part.mb * 1_000_000 * 3).max(part.min_bytes);
+    let estimate = (part.mb * 1_000_000).max(1);
     let mut status = None;
     let result = command_observe_with_stderr(curl, serial, generation, Duration::from_secs(7250), || {
         let bytes = fs::metadata(destination).map_or(0, |m| m.len());
@@ -799,7 +827,12 @@ fn fetch_part(
             bytes <= maximum,
             "Model download exceeded its expected size"
         );
-        progress((bytes as f64 / (part.mb as f64 * 1e6) * 99.).min(99.) as f32);
+        let total = if bytes == 0 { None } else {
+            let mut raw = String::new();
+            File::open(&headers).and_then(|file| file.take(64 * 1024).read_to_string(&mut raw))
+                .ok().and_then(|_| declared_length(&raw))
+        }.unwrap_or(estimate);
+        progress((bytes as f64 / total as f64 * 100.).min(99.) as f32);
         Ok(())
     }, |stdout, _| {
         status = std::str::from_utf8(stdout).ok().and_then(|code| code.parse::<u16>().ok());
@@ -811,7 +844,9 @@ fn fetch_part(
         } else {
             error
         }
-    })?;
+    });
+    let _ = remove(&headers);
+    let result = result?;
     ensure!(
         result == b"200",
         match status {

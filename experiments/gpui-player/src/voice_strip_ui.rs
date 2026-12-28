@@ -848,6 +848,16 @@ impl Player {
         ))
     }
 
+    pub(crate) fn voice_settings_warnings(view: &crate::voice_monitor_ui::View) -> Vec<String> {
+        let mut warnings = view.warnings.clone();
+        if let Some(reason) = view.reason_text.as_ref().filter(|reason| !view.route.contains(reason.as_str())) {
+            warnings.push(reason.clone());
+        }
+        let mut seen = std::collections::HashSet::new();
+        warnings.retain(|warning| seen.insert(warning.clone()));
+        warnings
+    }
+
     pub(crate) fn voice_track_dialog(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let takes = &self.voice_takes;
         let view = self.settings.read(cx).voice_view();
@@ -864,8 +874,10 @@ impl Player {
         let field = |id: &'static str, label: String, value: String, slider: Stateful<Div>, focus: FocusHandle, unity: bool| {
             div().flex().flex_col().mb(px(4.))
                 .child(div().h(px(22.)).flex().items_center().justify_between().gap(px(12.))
-                    .text_size(px(12.)).text_color(rgb(DIM)).child(label.clone())
-                    .child(div().font_family("SingZ Mono 600").text_color(rgb(ACCENT)).child(value.clone())))
+                    .text_size(px(12.)).text_color(rgb(DIM))
+                    .child(self.track_probe(format!("{id}-label"), div().id(format!("{id}-label")).child(label.clone())))
+                    .child(self.track_probe(format!("{id}-value"), div().id(format!("{id}-value"))
+                        .font_family("SingZ Mono 600").text_color(rgb(ACCENT)).child(value.clone()))))
                 .child(self.track_probe(id.into(), div().id(id).w_full().child(hint_for_focus(slider, label, Some(focus)))))
                 .when(unity, |d| d.child(div().h(px(14.)).relative()
                     .child(div().absolute().left(relative(0.5)).top(px(-3.)).w(px(1.)).h(px(4.)).bg(rgb(DIM).alpha(0.7)))
@@ -970,18 +982,18 @@ impl Player {
             takes.strip.formants_focus.clone(),
             model::EffectEdit::PreserveFormants,
         );
-        let mut warnings = view.warnings.clone();
-        if let Some(reason) = view.reason_text.as_ref().filter(|reason| !view.route.contains(reason.as_str())) {
-            warnings.push(reason.clone());
-        }
-        if let Some(badge) = view.badge.as_ref().filter(|badge| badge.2) {
-            warnings.push(badge.1.clone());
-        }
-        if let Some(note) = &view.hint {
-            warnings.push(note.clone());
-        }
-        let mut seen = std::collections::HashSet::new();
-        warnings.retain(|warning| seen.insert(warning.clone()));
+        let warnings = Self::voice_settings_warnings(&view);
+        let note = |id: String, text: String| {
+            self.track_probe(id.clone(), a11y::text_region(id, text.clone())
+                .text_size(px(11.)).text_color(rgb(0xd9822b)).mb(px(4.)).child(text))
+        };
+        let route = self.track_probe("voice-settings-route".into(), a11y::text_region("voice-settings-route", view.route.clone())
+            .font_family("SingZ Mono 400").text_size(px(13.5)).line_height(px(22.275))
+            .mt(px(4.)).mb(px(14.)).text_color(rgb(DIM)).child(view.route.clone()));
+        let route = match view.badge.as_ref() {
+            Some((_, tip, false)) => hint(route.aria_label(format!("{}. {tip}", view.route)), tip.clone()),
+            _ => route,
+        };
         let speaker = {
             let weak = cx.entity().downgrade();
             let color: Hsla = rgb(if view.on { BG } else { DIM }).into();
@@ -1050,7 +1062,7 @@ impl Player {
                 true,
             ))
             .children(view.high_gain.clone().map(|warning| {
-                a11y::text_region("voice-settings-high-gain", warning.clone()).text_size(px(11.)).text_color(rgb(0xd9822b)).mb(px(4.)).child(warning)
+                note("voice-settings-high-gain".into(), warning)
             }))
             .child(field(
                 "voice-settings-level",
@@ -1060,14 +1072,10 @@ impl Player {
                 takes.strip.dialog_level_focus.clone(),
                 false,
             ))
-            .child(
-                a11y::text_region("voice-settings-route", view.route.clone())
-                    .font_family("SingZ Mono 400").text_size(px(13.5)).line_height(px(22.275))
-                    .mt(px(4.)).mb(px(14.)).text_color(rgb(DIM)).child(view.route.clone()),
-            )
-            .children(warnings.into_iter().map(|warning| {
-                div().text_size(px(11.)).text_color(rgb(0xd9822b)).mb(px(4.)).child(warning)
-            }))
+            .child(route)
+            .children(warnings.into_iter().enumerate().map(|(index, warning)| note(format!("voice-settings-warning-{index}"), warning)))
+            .children(view.badge.as_ref().filter(|badge| badge.2).map(|badge| note("voice-settings-latency".into(), badge.1.clone())))
+            .children(view.hint.clone().map(|hint| note("voice-settings-hint".into(), hint)))
             .child(
                 div()
                     .flex()
@@ -1107,7 +1115,7 @@ impl Player {
                     cx.stop_propagation();
                 }),
             )
-            .child(card.with_animation(
+            .child(self.track_probe("voice-settings-card".into(), card).with_animation(
                 "voice-settings-rise",
                 Animation::new(Duration::from_millis(250)).with_easing(|t| 1. - (1. - t).powi(3)),
                 |d, t| d.mt(px(32. * (1. - t))).opacity(t),

@@ -1,4 +1,4 @@
-//! Live voice monitoring and buffer sizes through Settings (ADR 0019, WP5).
+//! Live monitoring through the Voice track and buffer sizes through Settings.
 //!
 //! One hidden process over a fake-host audio helper that the harness wraps in a logging proxy
 //! (`SINGZ_GPUI_AUDIO_HELPER`), so the helper's stdin is a witness: the driver reads the proxy's
@@ -71,6 +71,22 @@ fn playback(view: &Entity<Player>, cx: &App) -> Value {
         "notice": p.notice.is_some(),
     })
 }
+fn voice_control(view: &Entity<Player>, w: &mut Window, cx: &mut App, id: &str) -> anyhow::Result<Bounds<Pixels>> {
+    draw_settings(w, cx);
+    let bounds = view.read(cx).track_bounds.borrow().get(id).copied()
+        .ok_or_else(|| anyhow::anyhow!("Missing Voice track control {id}"))?;
+    anyhow::ensure!(Bounds::new(point(px(0.), px(0.)), w.viewport_size()).contains(&bounds.center()),
+        "Voice track control {id} is outside the viewport: {bounds:?}");
+    Ok(bounds)
+}
+
+fn close_voice_dialog(w: &mut Window, cx: &mut App) {
+    let stroke = Keystroke::parse("escape").unwrap();
+    w.dispatch_keystroke(stroke.clone(), cx);
+    w.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke: stroke }), cx);
+    draw_settings(w, cx);
+}
+
 fn open_settings(handle: AnyWindowHandle, view: &Entity<Player>, cx: &mut AsyncApp) -> anyhow::Result<()> {
     handle.update(cx, |_, w, cx| {
         w.resize(size(px(1280.), px(800.)));
@@ -157,6 +173,11 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
                 }
                 open_settings(handle, &view, cx)?;
                 let shown = until(handle, &view, cx, 15, "saved size shown", |s| s["buffer"]["status"]["ok"] == true && s["buffer"]["busy"] == false && s["buffer"]["view"]["selected"] == 2).await?;
+                let saved: Value = serde_json::from_slice(&before)?;
+                let expected = saved["voiceMonitorGainDb"].as_f64();
+                let loaded = shown["monitor"]["gainDb"].as_f64();
+                anyhow::ensure!(expected.is_some() && loaded == expected,
+                    "The saved Voice track gain did not load: saved {expected:?}, loaded {loaded:?}");
                 cx.background_executor().timer(Duration::from_millis(300)).await;
                 result["shown"] = shown["buffer"].clone();
                 result["audioUnchanged"] = (std::fs::read(config.join("audio.json"))? == before).into();
@@ -325,7 +346,12 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
                 cx.background_executor().timer(Duration::from_millis(1200)).await;
                 result["switched"] = observe(handle, cx, &view)?;
                 let _ = handle.update(cx, |_, w, _| w.render_to_image().map(|i| i.save(out.join("strip-switched.png"))));
-                // The title chip takes over only when the lane is unmounted.
+                // Both pages outside the player retain the running monitor and
+                // surface its stop action in the title bar.
+                handle.update(cx, |_, w, cx| super::ui_training_run::header_control(&view, w, cx, "training"))??;
+                let training = observe(handle, cx, &view)?;
+                anyhow::ensure!(training["chip"]["visible"] == true && training["voice"]["monitor"]["on"] == true,
+                    "The training page lost the running monitor: {training}");
                 handle.update(cx, |_, _, cx| view.update(cx, |p, cx| p.enter_desktop_catalog(cx)))?;
                 result["catalog"] = observe(handle, cx, &view)?;
                 handle.update(cx, |_, w, cx| super::ui_training_run::header_control(&view, w, cx, "voice-monitor"))??;
@@ -360,8 +386,17 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
             result["availability"] = ready["monitor"]["availability"].clone();
             let generation_before = ready["monitor"]["generation"].clone();
 
+            handle.update(cx, |_, w, cx| -> anyhow::Result<()> {
+                view.update(cx, |p, cx| { p.screen = Screen::Player; cx.notify(); });
+                let gear = voice_control(&view, w, cx, "take-settings")?;
+                click(w, cx, gear.center());
+                draw_settings(w, cx);
+                anyhow::ensure!(view.read(cx).voice_settings_open(), "The Voice track gear did not open its settings");
+                Ok(())
+            })??;
+
             // Speaker on, while the song plays.
-            handle.update(cx, |_, w, cx| -> anyhow::Result<()> { let b = field(&view, w, cx, "settings-voice-monitor")?; click(w, cx, b.center()); Ok(()) })??;
+            handle.update(cx, |_, w, cx| -> anyhow::Result<()> { let b = voice_control(&view, w, cx, "voice-settings-speaker")?; click(w, cx, b.center()); Ok(()) })??;
             let on = until(handle, &view, cx, 15, "monitor on", |s| s["monitor"]["on"] == true).await?;
             let monitor_generation = on["monitor"]["generation"].clone();
             anyhow::ensure!(monitor_generation != generation_before || generation_before == 0, "Monitor generation was not assigned");
@@ -375,7 +410,7 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
             // Level: a real click on the slider; the same monitor generation answers.
             let gain_before = on["monitor"]["gainDb"].as_f64().unwrap_or(0.);
             handle.update(cx, |_, w, cx| -> anyhow::Result<()> {
-                let b = field(&view, w, cx, "settings-voice-gain")?;
+                let b = voice_control(&view, w, cx, "voice-settings-monitor")?;
                 click(w, cx, point(b.left() + b.size.width * 0.2, b.center().y));
                 Ok(())
             })??;
@@ -392,18 +427,20 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
                     w.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
                 };
                 let settings = view.read(cx).settings.clone();
+                let monitor = view.read(cx).voice_dialog_focus_order()[0].clone();
                 for _ in 0..32 {
-                    if settings.read(cx).focused_control(w, cx) == Some("settings-voice-gain") { break; }
+                    if monitor.is_focused(w) { break; }
                     key(w, cx, "tab");
                     draw_settings(w, cx);
                 }
-                anyhow::ensure!(settings.read(cx).focused_control(w, cx) == Some("settings-voice-gain"),
-                    "Tab could not reach the live voice level");
+                anyhow::ensure!(monitor.is_focused(w), "Tab could not reach the live voice level");
                 let gain = |cx: &App| settings.read(cx).voice_snapshot()["monitor"]["gainDb"].as_f64();
                 key(w, cx, "end");
                 anyhow::ensure!(gain(cx) == Some(36.), "End did not select the maximum voice level");
-                for _ in 0..4 { key(w, cx, "left"); }
-                anyhow::ensure!(gain(cx) == Some(32.), "Repeated Left lost voice level steps");
+                for expected in [35.5, 35., 34., 33.5] {
+                    key(w, cx, "left");
+                    anyhow::ensure!(gain(cx) == Some(expected), "Repeated Left lost a voice level step");
+                }
                 key(w, cx, "home");
                 anyhow::ensure!(gain(cx) == Some(-60.), "Home did not select the minimum voice level");
                 Ok(())
@@ -414,12 +451,23 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
             result["keyboardGain"] = true.into();
 
             // Speaker off.
-            handle.update(cx, |_, w, cx| -> anyhow::Result<()> { let b = field(&view, w, cx, "settings-voice-monitor")?; click(w, cx, b.center()); Ok(()) })??;
+            handle.update(cx, |_, w, cx| -> anyhow::Result<()> { let b = voice_control(&view, w, cx, "voice-settings-speaker")?; click(w, cx, b.center()); Ok(()) })??;
             let off = until(handle, &view, cx, 15, "monitor off", |s| s["monitor"]["on"] == false && s["monitor"]["stopping"] == false).await?;
             result["viewOff"] = off["view"].clone();
             result["afterOff"] = handle.update(cx, |_, _, cx| playback(&view, cx))?;
             std::fs::write(out.join("monitor.json"), serde_json::to_vec_pretty(&result)?)?;
 
+            handle.update(cx, |_, w, cx| close_voice_dialog(w, cx))?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let persisted = std::fs::read(config.join("audio.json")).ok()
+                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                    .and_then(|prefs| prefs["voiceMonitorGainDb"].as_f64());
+                if persisted == Some(-60.) { break; }
+                anyhow::ensure!(Instant::now() < deadline, "Voice gain was not saved: {persisted:?}");
+                cx.background_executor().timer(Duration::from_millis(25)).await;
+            }
+            open_settings(handle, &view, cx)?;
             // Buffer size: pick 256 frames (index 4 of 16..4096).
             anyhow::ensure!(cfg!(target_os = "macos"), "The run stage needs CoreAudio semantics");
             let initial = until(handle, &view, cx, 15, "buffer status", |s| s["buffer"]["status"]["ok"] == true && s["buffer"]["busy"] == false).await?;

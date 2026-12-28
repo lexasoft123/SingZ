@@ -23,6 +23,28 @@ pub enum Event {
     Mode(bool),
 }
 impl EventEmitter<Event> for ModelsScreen {}
+
+struct ProgressMotion {
+    from: f32,
+    target: f32,
+    started: Instant,
+}
+
+impl ProgressMotion {
+    fn value(&self, now: Instant) -> f32 {
+        let blend = crate::settings::css_ease((now - self.started).as_secs_f32() / 0.4);
+        self.from + (self.target - self.from) * blend
+    }
+
+    fn retarget(&mut self, target: f32, now: Instant) {
+        if self.target != target {
+            self.from = self.value(now);
+            self.target = target;
+            self.started = now;
+        }
+    }
+}
+
 pub struct ModelsScreen {
     pub origin: Origin,
     pub snapshot: Arc<crate::model_service::Snapshot>,
@@ -37,6 +59,8 @@ pub struct ModelsScreen {
     focus_order: RefCell<Vec<String>>,
     pending_focus: bool,
     bounds: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+    entrance: crate::settings::DialogEntrance,
+    progress_motion: HashMap<String, ProgressMotion>,
 }
 impl ModelsScreen {
     pub fn new(cx: &mut Context<Self>) -> Self {
@@ -57,10 +81,14 @@ impl ModelsScreen {
             focus_order: Default::default(),
             pending_focus: false,
             bounds: Default::default(),
+            entrance: crate::settings::DialogEntrance::new(),
+            progress_motion: HashMap::new(),
         }
     }
     pub fn on_open(&mut self, origin: Origin, cx: &mut Context<Self>) {
         self.origin = origin;
+        self.entrance = crate::settings::DialogEntrance::new();
+        self.progress_motion.clear();
         self.error = None;
         self.speech_offer = false;
         self.ready_since = None;
@@ -214,12 +242,33 @@ impl Render for ModelsScreen {
         // keeps it, and this runs again once the overlay is gone.
         if self.pending_focus && !crate::overlay_gate::owns_input() { self.pending_focus = false; self.scope.focus(window, cx); }
         let state = &self.snapshot;
+        let now = Instant::now();
+        let reduced = cx.reduce_motion();
+        self.progress_motion.retain(|id, _| state.running.contains(id));
+        if !reduced {
+            for id in &state.running {
+                let target = state.progress.get(id).copied().unwrap_or(0.);
+                if let Some(motion) = self.progress_motion.get_mut(id) {
+                    motion.retarget(target, now);
+                } else {
+                    self.progress_motion.insert(id.clone(), ProgressMotion { from: 0., target, started: now });
+                }
+            }
+            if self.progress_motion.values().any(|motion| {
+                motion.from != motion.target && now - motion.started < Duration::from_millis(400)
+            }) {
+                window.request_animation_frame();
+            }
+        } else {
+            self.progress_motion.clear();
+        }
         let busy = state.busy;
         let error = self.error.as_deref().or(state.error.as_deref());
         let rows = model_rows().children(state.rows.iter().map(|row| {
             let id = row.entry.id.clone();
             let running = state.running.contains(&id);
             let percent = state.progress.get(&id).copied().unwrap_or(0.);
+            let painted = self.progress_motion.get(&id).map_or(percent, |motion| motion.value(now));
             let action = if running {
                 Self::text(format!("{percent:.0}%"), 11., FAINT)
                     .font_family(MONO_400)
@@ -274,7 +323,7 @@ impl Render for ModelsScreen {
                         .mb(px(6.)),
                 )
                 .when(running || (!row.present && !row.entry.optional), |d| {
-                    d.child(model_progress(if row.present { 100. } else { percent }))
+                    d.child(model_progress(if running { painted } else if row.present { 100. } else { percent }))
                 })
         }));
         let mut card = modal_card()
@@ -367,14 +416,13 @@ impl Render for ModelsScreen {
             .child(
                 div()
                     .flex()
-                    .justify_end()
-                    .gap(px(8.))
-                    .mt(px(18.))
+                    .gap(px(10.))
+                    .mt(px(20.))
                     .when(error.is_some(), |d| {
                         d.child(
                             self.control(
                                 "model-retry",
-                                pill("model-retry", t("settings.wizard.tryAgainButton"), true),
+                                training_primary("model-retry", t("settings.wizard.tryAgainButton")),
                                 true, cx,
                             ),
                         )
@@ -401,7 +449,7 @@ impl Render for ModelsScreen {
             focus.is_focused(window) && !self.focus_order.borrow().contains(id)
         });
         if lost_control && !crate::overlay_gate::owns_input() { self.scope.focus(window, cx); }
-        modal_scrim().id("models-keyboard-scope").a11y_dialog(t(if self.origin == Origin::Auto { "settings.wizard.settingUpTitle" } else { "settings.wizard.aiModelsTitle" })).key_context("SingZModels").track_focus(&self.scope)
+        self.entrance.scrim(cx).id("models-keyboard-scope").a11y_dialog(t(if self.origin == Origin::Auto { "settings.wizard.settingUpTitle" } else { "settings.wizard.aiModelsTitle" })).key_context("SingZModels").track_focus(&self.scope)
             .on_action(cx.listener(|s, _: &NextFocus, w, cx| { if crate::overlay_gate::owns_input() { return; } s.move_focus(false, w, cx); cx.stop_propagation(); }))
             .on_action(cx.listener(|s, _: &PreviousFocus, w, cx| { if crate::overlay_gate::owns_input() { return; } s.move_focus(true, w, cx); cx.stop_propagation(); }))
             .capture_key_down(cx.listener(|s, event: &KeyDownEvent, w, cx| {
@@ -416,7 +464,7 @@ impl Render for ModelsScreen {
             }))
             .on_key_down(|_, _, cx| cx.stop_propagation())
             .on_key_up(|_, _, cx| cx.stop_propagation())
-            .child(card)
+            .child(self.entrance.card(card, window, cx))
     }
 }
 

@@ -67,6 +67,8 @@ fn status(seconds: f64, total: usize, per_bar: usize, pre: f64) -> Status {
         output_uid: "fake".into(),
         output_label: "Fake".into(),
         output_buffer_frames: None,
+        output_sample_rate: None,
+        presentation_latency_frames: None,
         rate: 1.,
         transpose: 0,
         seek_count: 0,
