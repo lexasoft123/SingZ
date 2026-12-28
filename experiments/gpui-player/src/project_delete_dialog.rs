@@ -389,7 +389,7 @@ impl Render for DeleteDialog {
             });
             w.request_animation_frame();
         }
-        ui::modal_scrim()
+        crate::dialog_scrim::modal()
             .id("project-delete-scrim")
             .a11y_dialog(tv("library.dropScreen.deleteHeading", &[("name", details.name.clone())]))
             .on_click(cx.listener(|s, _, _, cx| {

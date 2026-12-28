@@ -442,7 +442,7 @@ impl Render for EngineSetup {
             });
             w.request_animation_frame();
         }
-        ui::modal_scrim()
+        crate::dialog_scrim::modal()
             .id("engine-setup-scrim")
             .a11y_dialog(crate::i18n::t("settings.demucs.title"))
             .on_click(cx.listener(|s, _, _, cx| {

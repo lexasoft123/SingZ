@@ -5,14 +5,9 @@ use super::*;
 // reach the root's ExternalPaths handler.
 pub(super) fn overlay() -> impl IntoElement {
     let label = i18n::t("app.drop.release");
-    div()
+    crate::dialog_scrim::file_drop()
         .absolute()
         .inset_0()
-        .bg(rgba(if cfg!(target_os = "windows") {
-            0x0c0905bf
-        } else {
-            0x0c09058c
-        }))
         .flex()
         .p(px(16.))
         .child(

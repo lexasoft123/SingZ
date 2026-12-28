@@ -417,7 +417,7 @@ impl Render for WhatsNew {
             });
             w.request_animation_frame();
         }
-        ui::modal_scrim()
+        crate::dialog_scrim::modal()
             .id("whats-new-scrim")
             .a11y_dialog(crate::i18n::t("app.whatsNew.title"))
             .on_click(cx.listener(|s, _, _, cx| {

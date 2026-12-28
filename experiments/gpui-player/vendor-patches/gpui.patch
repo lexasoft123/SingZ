@@ -96,6 +96,125 @@ index f1a55cb..7b81ed8 100644
      /// Gets the cursor style of the currently active drag operation.
      pub fn active_drag_cursor_style(&self) -> Option<CursorStyle> {
          self.active_drag.as_ref().and_then(|drag| drag.cursor_style)
+diff --git a/src/backdrop_textures.rs b/src/backdrop_textures.rs
+new file mode 100644
+index 0000000..15b9710
+--- /dev/null
++++ b/src/backdrop_textures.rs
+@@ -0,0 +1,97 @@
++use std::{
++    sync::{Arc, Mutex},
++    time::Duration,
++};
++
++/// Keeps one set of scratch textures per renderer while a backdrop is in use.
++/// The renderer supplies its timer so expiration does not request another frame.
++pub struct BackdropTextureCache<T> {
++    state: Arc<Mutex<CacheState<T>>>,
++}
++
++struct CacheState<T> {
++    textures: Option<([u32; 2], T)>,
++    active: bool,
++    generation: u64,
++}
++
++impl<T> Default for BackdropTextureCache<T> {
++    fn default() -> Self {
++        Self {
++            state: Arc::new(Mutex::new(CacheState {
++                textures: None,
++                active: false,
++                generation: 0,
++            })),
++        }
++    }
++}
++
++impl<T: Clone + Send + 'static> BackdropTextureCache<T> {
++    /// Time to keep the scratch textures after the last scrim closes.
++    pub const IDLE_TIMEOUT: Duration = Duration::from_millis(400);
++
++    /// Reuse textures at the current size or replace the previous pair on resize.
++    pub fn acquire(&self, size: [u32; 2], create: impl FnOnce() -> Option<T>) -> Option<T> {
++        let mut state = self.state.lock().unwrap();
++        if state.textures.as_ref().map(|(size, _)| *size) != Some(size) {
++            state.textures = create().map(|textures| (size, textures));
++        }
++        let textures = state.textures.as_ref()?.1.clone();
++        if !state.active {
++            state.active = true;
++            state.generation += 1;
++        }
++        Some(textures)
++    }
++
++    /// Return one expiration callback on the transition to idle. A reopen
++    /// invalidates this callback, even if the scene closes again in the meantime.
++    pub fn begin_idle(&self) -> Option<impl FnOnce() + Send + 'static + use<T>> {
++        let mut state = self.state.lock().unwrap();
++        if !state.active {
++            return None;
++        }
++        state.active = false;
++        let generation = state.generation;
++        let weak = Arc::downgrade(&self.state);
++        Some(move || {
++            if let Some(state) = weak.upgrade() {
++                let mut state = state.lock().unwrap();
++                if !state.active && state.generation == generation {
++                    state.textures = None;
++                }
++            }
++        })
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn resize_replaces_textures_and_idle_expiration_survives_reopen() {
++        let cache = BackdropTextureCache::default();
++        let size = [800, 500];
++        let first = cache.acquire(size, || Some(Arc::new(()))).unwrap();
++        let reused = cache
++            .acquire(size, || panic!("duplicate allocation"))
++            .unwrap();
++        assert!(Arc::ptr_eq(&first, &reused));
++        let resized = cache.acquire([799, 501], || Some(Arc::new(()))).unwrap();
++        assert!(!Arc::ptr_eq(&first, &resized));
++
++        let first_idle = cache.begin_idle().unwrap();
++        assert!(cache.begin_idle().is_none());
++        let reopened = cache
++            .acquire([799, 501], || panic!("lost during grace"))
++            .unwrap();
++        assert!(Arc::ptr_eq(&resized, &reopened));
++        let second_idle = cache.begin_idle().unwrap();
++        first_idle();
++        assert_eq!(Arc::strong_count(&reopened), 3);
++        second_idle();
++        assert_eq!(Arc::strong_count(&reopened), 2);
++    }
++}
+diff --git a/src/bounds_tree.rs b/src/bounds_tree.rs
+index cdbc5ba..e75e80e 100644
+--- a/src/bounds_tree.rs
++++ b/src/bounds_tree.rs
+@@ -735,6 +735,11 @@ impl PageTree {
+ }
+ 
+ impl BoundsTree {
++    #[cfg(any(target_os = "macos", target_os = "linux"))]
++    pub(crate) fn max_order(&self) -> u32 {
++        self.max_leaf.map_or(0, |(_, key)| key.ordering())
++    }
++
+     /// Clears all bounds from the tree.
+     pub fn clear(&mut self) {
+         for tier in &mut self.tiers {
 diff --git a/src/elements/div.rs b/src/elements/div.rs
 index 7d67693..c1f30e4 100644
 --- a/src/elements/div.rs
@@ -218,7 +337,7 @@ index 096e304..364532d 100644
                  .line_height
                  .to_pixels(font_size.into(), window.rem_size()),
 diff --git a/src/gpui.rs b/src/gpui.rs
-index 012d6a1..2330d60 100644
+index 012d6a1..28fe22f 100644
 --- a/src/gpui.rs
 +++ b/src/gpui.rs
 @@ -56,6 +56,9 @@ mod subscription;
@@ -231,7 +350,19 @@ index 012d6a1..2330d60 100644
  mod text_system;
  mod util;
  mod view;
-@@ -144,6 +147,7 @@ pub use styled::*;
+@@ -137,6 +140,11 @@ pub use platform::*;
+ pub use profiler::*;
+ pub use refineable::*;
+ pub use scene::*;
++#[cfg(any(target_os = "macos", target_os = "linux"))]
++mod backdrop_textures;
++#[cfg(any(target_os = "macos", target_os = "linux"))]
++pub use backdrop_textures::*;
++
+ pub use shared_uri::*;
+ pub use spring::*;
+ pub use style::*;
+@@ -144,6 +152,7 @@ pub use styled::*;
  pub use subscription::*;
  pub use svg_renderer::*;
  pub use taffy::{AvailableSpace, LayoutId};
@@ -476,6 +607,446 @@ index 5607135..e7950bc 100644
              subpixel_rendering: false,
              dilation: 0,
          });
+diff --git a/src/scene.rs b/src/scene.rs
+index b9f2d82..021cac7 100644
+--- a/src/scene.rs
++++ b/src/scene.rs
+@@ -38,6 +38,7 @@ impl PaddedBool32 {
+     }
+ }
+ 
++#[derive(Default)]
+ struct Layer {
+     primitives: SmallVec<[Range<usize>; 1]>,
+     bounds: Bounds<ScaledPixels>,
+@@ -48,6 +49,10 @@ struct Layer {
+     has_native_view: bool,
+ }
+ 
++/// Receives one GPU duration per hidden Metal submission, in submission order.
++#[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
++pub type OffscreenGpuTimes = std::sync::Arc<std::sync::Mutex<Vec<Option<f64>>>>;
++
+ #[derive(Default)]
+ #[expect(missing_docs)]
+ pub struct Scene {
+@@ -64,7 +69,18 @@ pub struct Scene {
+     pub polychrome_sprites: Vec<PolychromeSprite>,
+     pub surfaces: Vec<PaintSurface>,
+     pub native_views: Vec<PaintNativeView>,
++    /// Explicit device-pixel dimensions for a hidden Metal renderer check.
++    #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
++    pub test_offscreen_size: Option<Size<crate::DevicePixels>>,
++    /// Optional GPU completion timestamps (milliseconds) for a hidden Metal submission.
++    #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
++    pub test_offscreen_gpu_times: Option<OffscreenGpuTimes>,
++
+     animations: Vec<SpriteAnimation>,
++    #[cfg(any(target_os = "macos", target_os = "linux"))]
++    pub backdrop_blurs: Vec<BackdropBlur>,
++    #[cfg(any(target_os = "macos", target_os = "linux"))]
++    order_offset: DrawOrder,
+ }
+ 
+ #[expect(missing_docs)]
+@@ -84,6 +100,11 @@ impl Scene {
+         self.surfaces.clear();
+         self.native_views.clear();
+         self.animations.clear();
++        #[cfg(any(target_os = "macos", target_os = "linux"))]
++        {
++            self.backdrop_blurs.clear();
++            self.order_offset = 0;
++        }
+     }
+ 
+     /// Inserts a sprite that [`Self::advance_animations`] keeps moving. The
+@@ -134,13 +155,7 @@ impl Scene {
+ 
+     pub fn push_layer(&mut self) {
+         self.layer_stack.push(self.layers.len());
+-        self.layers.push_back(Layer {
+-            primitives: SmallVec::new(),
+-            bounds: Bounds::default(),
+-            max_kind: PrimitiveKind::Shadow,
+-            max_shared_kind: PrimitiveKind::NativeView,
+-            has_native_view: false,
+-        });
++        self.layers.push_back(Self::empty_layer());
+         self.paint_operations.push(PaintOperation::StartLayer);
+     }
+ 
+@@ -154,6 +169,14 @@ impl Scene {
+         self.paint_operations.push(PaintOperation::EndLayer);
+     }
+ 
++    fn empty_layer() -> Layer {
++        Layer {
++            max_kind: PrimitiveKind::Shadow,
++            max_shared_kind: PrimitiveKind::NativeView,
++            ..Layer::default()
++        }
++    }
++
+     fn insert_layer(&mut self, layer: Layer) {
+         if layer.primitives.is_empty() {
+             return;
+@@ -228,6 +251,37 @@ impl Scene {
+             return false;
+         }
+ 
++        #[cfg(any(target_os = "macos", target_os = "linux"))]
++        if let Primitive::BackdropBlur(mut blur) = primitive {
++            // Flush the buffered prefix without closing any of its layers.
++            // Backdrop sampling can see beyond the clipped output rectangle,
++            // so this boundary orders even geometry that doesn't intersect it.
++            for index in 0..self.layers.len() {
++                let layer = std::mem::replace(&mut self.layers[index], Self::empty_layer());
++                self.insert_layer(layer);
++            }
++            self.order_offset += self.primitive_bounds.max_order() + 1;
++            self.primitive_bounds.clear();
++            blur.order = self.order_offset;
++            if let Some(tint) = blur.tint {
++                let order = self.primitive_bounds.insert(
++                    clipped_bounds,
++                    PrimitiveKind::Quad,
++                    PrimitiveKind::Quad,
++                );
++                self.push_primitive(Primitive::Quad(Quad {
++                    bounds: blur.bounds,
++                    content_mask: blur.content_mask,
++                    background: tint.dim(false).into(),
++                    ..Default::default()
++                }), order);
++            }
++            self.backdrop_blurs.push(blur);
++            self.paint_operations
++                .push(PaintOperation::Primitive(Primitive::BackdropBlur(blur)));
++            return true;
++        }
++
+         let kind = primitive.kind();
+         if let Some(&layer) = self.layer_stack.last()
+             && let Some(layer) = self.layers.get_mut(layer)
+@@ -253,7 +307,11 @@ impl Scene {
+     }
+ 
+     fn push_primitive(&mut self, primitive: Primitive, order: DrawOrder) {
++        #[cfg(any(target_os = "macos", target_os = "linux"))]
++        let order = order + self.order_offset;
+         match primitive {
++            #[cfg(any(target_os = "macos", target_os = "linux"))]
++            Primitive::BackdropBlur(_) => unreachable!("a blur is a scene boundary"),
+             Primitive::Shadow(shadow) => self.shadows.push(Shadow { order, ..shadow }),
+             Primitive::Quad(quad) => self.quads.push(Quad { order, ..quad }),
+             Primitive::Path(mut path) => {
+@@ -362,6 +420,20 @@ impl Scene {
+             .retain(|native_view| first_painted.contains(&(native_view.id, native_view.hitbox_id)));
+     }
+ 
++    /// Selects the app's scrim colors using the renderer's answer for this frame.
++    #[cfg(any(target_os = "macos", target_os = "linux"))]
++    pub fn quads_for_backdrop(&self, can_blur_now: bool) -> std::borrow::Cow<'_, [Quad]> {
++        let mut quads = std::borrow::Cow::Borrowed(self.quads.as_slice());
++        if can_blur_now {
++            for blur in &self.backdrop_blurs {
++                if let Some(tint) = blur.tint {
++                    quads.to_mut()[blur.quad_boundary(self)].background = tint.dim(true).into();
++                }
++            }
++        }
++        quads
++    }
++
+     #[cfg_attr(
+         all(
+             any(target_os = "linux", target_os = "freebsd"),
+@@ -387,6 +459,8 @@ impl Scene {
+             polychrome_sprites_iter: self.polychrome_sprites.iter().peekable(),
+             surfaces_start: 0,
+             surfaces_iter: self.surfaces.iter().peekable(),
++            #[cfg(any(target_os = "macos", target_os = "linux"))]
++            backdrop_blurs: self.backdrop_blurs.iter().enumerate().peekable(),
+             native_views_start: 0,
+             native_views_iter: self.native_views.iter().peekable(),
+         }
+@@ -463,6 +537,8 @@ pub(crate) enum PrimitiveKind {
+     PolychromeSprite,
+     Surface,
+     NativeView,
++    #[cfg(any(target_os = "macos", target_os = "linux"))]
++    BackdropBlur,
+ }
+ 
+ impl PrimitiveKind {
+@@ -500,6 +576,8 @@ pub enum Primitive {
+     PolychromeSprite(PolychromeSprite),
+     Surface(PaintSurface),
+     NativeView(PaintNativeView),
++    #[cfg(any(target_os = "macos", target_os = "linux"))]
++    BackdropBlur(BackdropBlur),
+ }
+ 
+ #[expect(missing_docs)]
+@@ -515,6 +593,8 @@ impl Primitive {
+             Primitive::PolychromeSprite(_) => PrimitiveKind::PolychromeSprite,
+             Primitive::Surface(_) => PrimitiveKind::Surface,
+             Primitive::NativeView(_) => PrimitiveKind::NativeView,
++            #[cfg(any(target_os = "macos", target_os = "linux"))]
++            Primitive::BackdropBlur(_) => PrimitiveKind::BackdropBlur,
+         }
+     }
+ 
+@@ -529,6 +609,8 @@ impl Primitive {
+             Primitive::PolychromeSprite(sprite) => &sprite.bounds,
+             Primitive::Surface(surface) => &surface.bounds,
+             Primitive::NativeView(native_view) => &native_view.bounds,
++            #[cfg(any(target_os = "macos", target_os = "linux"))]
++            Primitive::BackdropBlur(blur) => &blur.bounds,
+         }
+     }
+ 
+@@ -557,6 +639,8 @@ impl Primitive {
+             Primitive::PolychromeSprite(sprite) => &sprite.content_mask,
+             Primitive::Surface(surface) => &surface.content_mask,
+             Primitive::NativeView(native_view) => &native_view.content_mask,
++            #[cfg(any(target_os = "macos", target_os = "linux"))]
++            Primitive::BackdropBlur(blur) => &blur.content_mask,
+         }
+     }
+ }
+@@ -585,6 +669,8 @@ struct BatchIterator<'a> {
+     polychrome_sprites_iter: Peekable<slice::Iter<'a, PolychromeSprite>>,
+     surfaces_start: usize,
+     surfaces_iter: Peekable<slice::Iter<'a, PaintSurface>>,
++    #[cfg(any(target_os = "macos", target_os = "linux"))]
++    backdrop_blurs: Peekable<std::iter::Enumerate<slice::Iter<'a, BackdropBlur>>>,
+     native_views_start: usize,
+     native_views_iter: Peekable<slice::Iter<'a, PaintNativeView>>,
+ }
+@@ -629,6 +715,11 @@ impl<'a> Iterator for BatchIterator<'a> {
+                     .map(|native_view| native_view.order),
+                 PrimitiveKind::NativeView,
+             ),
++            #[cfg(any(target_os = "macos", target_os = "linux"))]
++            (
++                self.backdrop_blurs.peek().map(|(_, blur)| blur.order),
++                PrimitiveKind::BackdropBlur,
++            ),
+         ];
+         orders_and_kinds.sort_by_key(|(order, kind)| (order.unwrap_or(u32::MAX), *kind));
+ 
+@@ -641,6 +732,11 @@ impl<'a> Iterator for BatchIterator<'a> {
+         };
+ 
+         match batch_kind {
++            #[cfg(any(target_os = "macos", target_os = "linux"))]
++            PrimitiveKind::BackdropBlur => {
++                let (index, _) = self.backdrop_blurs.next().unwrap();
++                Some(PrimitiveBatch::BackdropBlur(index))
++            }
+             PrimitiveKind::Shadow => {
+                 let shadows_start = self.shadows_start;
+                 let mut shadows_end = shadows_start + 1;
+@@ -823,6 +919,8 @@ pub enum PrimitiveBatch {
+     },
+     Surfaces(Range<usize>),
+     NativeViews(Range<usize>),
++    #[cfg(any(target_os = "macos", target_os = "linux"))]
++    BackdropBlur(usize),
+ }
+ 
+ impl PrimitiveBatch {
+@@ -856,10 +954,88 @@ impl PrimitiveBatch {
+             }
+             Self::Surfaces(range) => format!("surfaces ({})", range.len()),
+             Self::NativeViews(range) => format!("native views ({})", range.len()),
++            #[cfg(any(target_os = "macos", target_os = "linux"))]
++            Self::BackdropBlur(_) => "backdrop blur".into(),
+         }
+     }
+ }
+ 
++/// A scene boundary that filters the GPU color already drawn in its rectangle.
++#[cfg(any(target_os = "macos", target_os = "linux"))]
++#[derive(Clone, Copy, Debug)]
++pub struct BackdropBlur {
++    /// Scene order assigned at insertion.
++    pub order: DrawOrder,
++    /// Output rectangle snapped to device pixels.
++    pub bounds: Bounds<ScaledPixels>,
++    /// Current element clipping.
++    pub content_mask: ContentMask<ScaledPixels>,
++    /// Gaussian standard deviation in device pixels.
++    pub radius: ScaledPixels,
++    /// Fraction of the filtered backdrop composited over the original prefix.
++    pub opacity: f32,
++    /// An optional dim painted over the result, with a renderer-selected color.
++    pub tint: Option<BackdropTint>,
++}
++
++/// The dim colors supplied by an app for one backdrop scrim.
++#[cfg(any(target_os = "macos", target_os = "linux"))]
++#[derive(Clone, Copy, Debug)]
++pub struct BackdropTint {
++    /// Dim shown when filtering cannot be done on the current GPU target.
++    pub fallback: Hsla,
++    /// Dim shown on top of the filtered backdrop.
++    pub blurred: Hsla,
++}
++
++#[cfg(any(target_os = "macos", target_os = "linux"))]
++impl BackdropTint {
++    /// Choose the dim from a single capability decision.
++    pub fn dim(self, can_blur_now: bool) -> Hsla {
++        if can_blur_now { self.blurred } else { self.fallback }
++    }
++}
++
++#[cfg(any(target_os = "macos", target_os = "linux"))]
++impl BackdropBlur {
++    /// Scratch textures contain one pixel per four device pixels per side.
++    pub const DOWNSAMPLE: u32 = 4;
++    /// Start of the opaque quad prepass after this boundary. Only quads in
++    /// the current segment may occlude draws feeding that segment's blur.
++    pub fn quad_boundary(&self, scene: &Scene) -> usize {
++        scene.quads.partition_point(|quad| quad.order < self.order)
++    }
++
++    /// The output scissor in the actual render target.
++    pub fn scissor(&self, width: u32, height: u32) -> Option<[u32; 4]> {
++        let bounds = self.bounds.intersect(&self.content_mask.bounds);
++        let x = (bounds.origin.x.0 as u32).min(width);
++        let y = (bounds.origin.y.0 as u32).min(height);
++        let right = (bounds.right().0 as u32).min(width);
++        let bottom = (bounds.bottom().0 as u32).min(height);
++        (x < right && y < bottom).then(|| [x, y, right - x, bottom - y])
++    }
++
++    /// Weight of the blurred color before the separately drawn tint. Together
++    /// they fade as one composited scrim.
++    pub fn composite_opacity(&self) -> f32 {
++        let dim = self.tint.map_or(0., |tint| tint.blurred.a);
++        if dim < 1. {
++            ((self.opacity - dim) / (1. - dim)).clamp(0., 1.)
++        } else {
++            self.opacity
++        }
++    }
++
++    /// Standard deviation in scratch pixels, compensating for the variance of
++    /// the downsample box and the bilinear reconstruction filter.
++    pub fn scratch_sigma(&self) -> f32 {
++        ((self.radius.0 / Self::DOWNSAMPLE as f32).powi(2) - 0.25)
++            .max(0.25)
++            .sqrt()
++    }
++}
++
+ #[derive(Default, Debug, Copy, Clone)]
+ #[repr(C)]
+ #[expect(missing_docs)]
+@@ -1473,3 +1649,99 @@ mod tests {
+         assert_eq!(batch_labels(&mut scene), ["underlines (1)", "quads (1)"]);
+     }
+ }
++
++#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
++mod backdrop_order_tests {
++    use super::*;
++    use crate::{point, size};
++
++    #[test]
++    fn one_render_capability_selects_the_dim() {
++        let bounds = Bounds {
++            origin: Point::default(),
++            size: size(ScaledPixels(80.), ScaledPixels(40.)),
++        };
++        let tint = BackdropTint {
++            fallback: crate::rgba(0x080603d1).into(),
++            blurred: crate::rgb(0x080603).alpha(0.62).into(),
++        };
++        let mut scene = Scene::default();
++        scene.push_layer();
++        scene.insert_primitive(Primitive::BackdropBlur(BackdropBlur {
++            order: 0,
++            bounds,
++            content_mask: ContentMask { bounds },
++            radius: ScaledPixels(16.),
++            opacity: 1.,
++            tint: Some(tint),
++        }));
++        scene.pop_layer();
++        scene.finish();
++        let mut replayed = Scene::default();
++        replayed.replay(0..scene.len(), &scene);
++        replayed.finish();
++
++        for scene in [scene, replayed] {
++            assert_eq!(scene.quads_for_backdrop(false).len(), 1);
++            assert_eq!(scene.quads_for_backdrop(false)[0].background.solid, tint.fallback);
++            assert_eq!(scene.quads_for_backdrop(true)[0].background.solid, tint.blurred);
++            assert_eq!(scene.quads[0].background.solid, tint.fallback);
++        }
++    }
++
++    #[test]
++    fn backdrop_splits_open_layers_and_survives_replay() {
++        let bounds = |x, width| Bounds {
++            origin: point(ScaledPixels(x), ScaledPixels(0.)),
++            size: size(ScaledPixels(width), ScaledPixels(40.)),
++        };
++        let quad = |x| Quad {
++            bounds: bounds(x, 12.),
++            content_mask: ContentMask { bounds: bounds(0., 80.) },
++            ..Default::default()
++        };
++        let blur = || Primitive::BackdropBlur(BackdropBlur {
++            order: 0,
++            bounds: bounds(12., 50.),
++            content_mask: ContentMask { bounds: bounds(0., 80.) },
++            radius: ScaledPixels(8.),
++                opacity: 1.,
++                tint: None,
++        });
++
++        let mut scene = Scene::default();
++        scene.push_layer();
++        scene.insert_primitive(quad(0.));
++        scene.push_layer();
++        scene.insert_primitive(quad(20.));
++        scene.insert_primitive(blur());
++        scene.insert_primitive(quad(35.));
++        scene.pop_layer();
++        scene.insert_primitive(blur());
++        scene.insert_primitive(quad(72.));
++        scene.pop_layer();
++        scene.finish();
++
++        let mut replayed = Scene::default();
++        replayed.replay(0..scene.len(), &scene);
++        replayed.finish();
++        for scene in [scene, replayed] {
++            let batches = scene.batches().collect::<Vec<_>>();
++            assert!(matches!(
++                batches.as_slice(),
++                [
++                    PrimitiveBatch::Quads(lower),
++                    PrimitiveBatch::BackdropBlur(0),
++                    PrimitiveBatch::Quads(middle),
++                    PrimitiveBatch::BackdropBlur(1),
++                    PrimitiveBatch::Quads(upper),
++                ] if *lower == (0..2) && *middle == (2..3) && *upper == (3..4)
++            ), "{batches:?}");
++            assert_eq!(scene.backdrop_blurs[0].quad_boundary(&scene), 2);
++            assert_eq!(scene.backdrop_blurs[1].quad_boundary(&scene), 3);
++            // The first and last quads don't overlap the blur rectangle.
++            assert_eq!(scene.quads[0].bounds.origin.x, ScaledPixels(0.));
++            assert_eq!(scene.quads[3].bounds.origin.x, ScaledPixels(72.));
++        }
++    }
++}
 diff --git a/src/singz_core_tests.rs b/src/singz_core_tests.rs
 new file mode 100644
 index 0000000..0905117
@@ -970,6 +1541,81 @@ index 0000000..0905117
 +    assert_eq!(breaks, [0, 12, 21, 33, 42]);
 +    let _ = size(px(0.), px(0.));
 +}
+diff --git a/src/style.rs b/src/style.rs
+index 7ec12d3..2c7dfca 100644
+--- a/src/style.rs
++++ b/src/style.rs
+@@ -278,6 +278,18 @@ pub struct Style {
+     /// The fill color of this element
+     pub background: Option<Fill>,
+ 
++    /// Gaussian standard deviation of the scene behind this rectangle.
++    #[cfg(any(target_os = "macos", target_os = "linux"))]
++    pub backdrop_blur: Option<Pixels>,
++    /// Opacity of the filtered layer, independent of the element's dim.
++    #[cfg(any(target_os = "macos", target_os = "linux"))]
++    pub backdrop_blur_opacity: Option<f32>,
++
++    /// Tint to use on the blur. The solid background provides the fallback.
++    #[cfg(any(target_os = "macos", target_os = "linux"))]
++    pub backdrop_blur_tint: Option<Hsla>,
++
++
+     /// The border color of this element
+     pub border_color: Option<Hsla>,
+ 
+@@ -711,7 +723,18 @@ impl Style {
+         window.paint_drop_shadows(bounds, corner_radii, &self.box_shadow);
+ 
+         let background_color = self.background.as_ref().and_then(Fill::color);
+-        if background_color.is_some_and(|color| !color.is_transparent()) {
++        #[cfg(any(target_os = "macos", target_os = "linux"))]
++        let scrim_painted = self.backdrop_blur.is_some_and(|radius| {
++            let tint = self.backdrop_blur_tint.and_then(|blurred| {
++                let fallback = background_color.filter(|bg| bg.tag == BackgroundTag::Solid)?.solid;
++                Some(crate::BackdropTint { fallback, blurred })
++            });
++            window.paint_backdrop_blur(bounds, radius, self.backdrop_blur_opacity.unwrap_or(1.), tint)
++                && tint.is_some()
++        });
++        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
++        let scrim_painted = false;
++        if !scrim_painted && background_color.is_some_and(|color| !color.is_transparent()) {
+             let mut border_color = match background_color {
+                 Some(color) => match color.tag {
+                     BackgroundTag::Solid
+@@ -802,6 +825,12 @@ impl Default for Style {
+             flex_shrink: 1.0,
+             flex_basis: Length::Auto,
+             background: None,
++            #[cfg(any(target_os = "macos", target_os = "linux"))]
++            backdrop_blur: None,
++            #[cfg(any(target_os = "macos", target_os = "linux"))]
++            backdrop_blur_opacity: None,
++            #[cfg(any(target_os = "macos", target_os = "linux"))]
++            backdrop_blur_tint: None,
+             border_color: None,
+             border_style: BorderStyle::default(),
+             corner_radii: Corners::default(),
+diff --git a/src/styled.rs b/src/styled.rs
+index b9c7cc8..1a8f7b2 100644
+--- a/src/styled.rs
++++ b/src/styled.rs
+@@ -742,6 +742,14 @@ pub trait Styled: Sized {
+         self
+     }
+ 
++    /// Blurs the GPU color behind this element's rectangle. The element's
++    /// ordinary background is painted over it and also works as a fallback.
++    #[cfg(any(target_os = "macos", target_os = "linux"))]
++    fn backdrop_blur(mut self, radius: crate::Pixels) -> Self {
++        self.style().backdrop_blur = Some(radius);
++        self
++    }
++
+     /// Sets the opacity of this element and its children.
+     fn opacity(mut self, opacity: f32) -> Self {
+         self.style().opacity = Some(opacity);
 diff --git a/src/taffy.rs b/src/taffy.rs
 index 35ee914..11a6bf2 100644
 --- a/src/taffy.rs
@@ -1699,7 +2345,7 @@ index e184c3f..3a8b867 100644
      // Numeric properties.
      if let Some(v) = node.numeric_value() {
 diff --git a/src/window.rs b/src/window.rs
-index 1e993e6..7aae38e 100644
+index 1e993e6..c2f551b 100644
 --- a/src/window.rs
 +++ b/src/window.rs
 @@ -13,8 +13,8 @@ use crate::{
@@ -1766,7 +2412,36 @@ index 1e993e6..7aae38e 100644
          &self.text_system
      }
  
-@@ -3900,6 +3916,55 @@ impl Window {
+@@ -3556,6 +3572,28 @@ impl Window {
+             .render_to_image(&self.rendered_frame.scene)
+     }
+ 
++    /// Captures the already-painted scene at its logical viewport and test scale.
++    #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
++    pub fn render_to_image_at_test_scale(&mut self) -> anyhow::Result<image::RgbaImage> {
++        self.rendered_frame.scene.test_offscreen_size =
++            Some(self.viewport_size.to_device_pixels(self.scale_factor));
++        let result = self.render_to_image();
++        self.rendered_frame.scene.test_offscreen_size = None;
++        result
++    }
++
++    /// Sends the already-painted scene through Metal to a reused offscreen
++    /// target for hidden timing and resource checks.
++    #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
++    pub fn submit_offscreen_for_test(&mut self, gpu_times: Option<crate::OffscreenGpuTimes>) {
++        self.rendered_frame.scene.test_offscreen_size =
++            Some(self.viewport_size.to_device_pixels(self.scale_factor));
++        self.rendered_frame.scene.test_offscreen_gpu_times = gpu_times;
++        self.platform_window.draw(&self.rendered_frame.scene);
++        self.rendered_frame.scene.test_offscreen_gpu_times = None;
++        self.rendered_frame.scene.test_offscreen_size = None;
++    }
++
+     /// Borrows the most recently rendered frame's scene, so benchmarks can validate their
+     /// output and report batch counts without cloning it.
+     #[cfg(feature = "bench-support")]
+@@ -3900,6 +3938,55 @@ impl Window {
          self.text_style().line_height_in_pixels(self.rem_size())
      }
  
@@ -1822,7 +2497,7 @@ index 1e993e6..7aae38e 100644
      /// Rounds a logical value to the nearest device pixel.
      #[inline]
      pub fn pixel_snap(&self, value: Pixels) -> Pixels {
-@@ -3940,7 +4005,8 @@ impl Window {
+@@ -3940,7 +4027,8 @@ impl Window {
              thickness
          };
          Bounds {
@@ -1832,7 +2507,7 @@ index 1e993e6..7aae38e 100644
              size: size(self.snap_stroke(width), height),
          }
      }
-@@ -4020,10 +4086,20 @@ impl Window {
+@@ -4020,10 +4108,20 @@ impl Window {
      #[inline]
      fn snap_bounds(&self, bounds: Bounds<Pixels>) -> Bounds<ScaledPixels> {
          let scale_factor = self.scale_factor();
@@ -1857,7 +2532,7 @@ index 1e993e6..7aae38e 100644
          Bounds::from_corners(
              point(ScaledPixels(left), ScaledPixels(top)),
              point(ScaledPixels(right), ScaledPixels(bottom)),
-@@ -4033,7 +4109,10 @@ impl Window {
+@@ -4033,7 +4131,10 @@ impl Window {
      /// Rounds half-to-zero but clamps any non-zero input up to 1 dp so thin strokes do not disappear.
      #[inline]
      fn snap_stroke(&self, value: Pixels) -> ScaledPixels {
@@ -1869,7 +2544,7 @@ index 1e993e6..7aae38e 100644
      }
  
      #[inline]
-@@ -4520,7 +4599,12 @@ impl Window {
+@@ -4520,7 +4621,12 @@ impl Window {
              active_drag_element = Some(element);
              cx.active_drag = Some(active_drag);
          } else {
@@ -1883,7 +2558,48 @@ index 1e993e6..7aae38e 100644
          }
  
          self.mouse_hit_test = self.next_frame.hit_test(self.mouse_position);
-@@ -5645,7 +5729,8 @@ impl Window {
+@@ -5481,6 +5587,40 @@ impl Window {
+         )
+     }
+ 
++    /// Filters the scene already drawn behind these bounds, where the GPU
++    /// render target supports sampling. Call during the paint phase.
++    #[cfg(any(target_os = "macos", target_os = "linux"))]
++    pub fn paint_backdrop_blur(
++        &mut self,
++        bounds: Bounds<Pixels>,
++        radius: Pixels,
++        progress: f32,
++        tint: Option<crate::BackdropTint>,
++    ) -> bool {
++        self.invalidator.debug_assert_paint();
++        let opacity = self.element_opacity();
++        let progress = progress.clamp(0., 1.) * opacity;
++        if !radius.0.is_finite() || radius.0 <= 0. || !progress.is_finite() || progress <= 0. {
++            return false;
++        }
++        let bounds = self.snap_bounds(bounds);
++        let content_mask = self.snapped_content_mask();
++        self.next_frame.scene.insert_primitive(crate::Primitive::BackdropBlur(
++            crate::BackdropBlur {
++                order: 0,
++                bounds,
++                content_mask,
++                radius: radius.scale(self.scale_factor()),
++                opacity: progress,
++                tint: tint.map(|tint| crate::BackdropTint {
++                    fallback: tint.fallback.opacity(opacity),
++                    blurred: tint.blurred.opacity(opacity),
++                }),
++            },
++        ));
++        true
++    }
++
+     /// Paint one or more quads into the scene for the next frame at the current stacking context.
+     /// Quads are colored rectangular regions with an optional background, border, and corner radius.
+     /// see [`fill`], [`outline`], and [`quad`] to construct this type.
+@@ -5645,7 +5785,8 @@ impl Window {
          let scale_factor = self.scale_factor();
          let height = style.thickness;
          let bounds = Bounds {
@@ -1893,7 +2609,7 @@ index 1e993e6..7aae38e 100644
              size: size(self.snap_stroke(width), self.snap_stroke(height)),
          };
          let opacity = self.element_opacity();
-@@ -5683,17 +5768,33 @@ impl Window {
+@@ -5683,17 +5824,33 @@ impl Window {
          let scale_factor = self.scale_factor();
          let glyph_origin = origin.scale(scale_factor);
  
@@ -1905,14 +2621,14 @@ index 1e993e6..7aae38e 100644
 -                / SUBPIXEL_VARIANTS_X as f32,
 -            round_half_toward_zero(glyph_origin.y.0 * SUBPIXEL_VARIANTS_Y as f32)
 -                / SUBPIXEL_VARIANTS_Y as f32,
--        );
--        let subpixel_variant = Point::new(
--            (quantized_origin.x.fract() * SUBPIXEL_VARIANTS_X as f32) as u8,
--            (quantized_origin.y.fract() * SUBPIXEL_VARIANTS_Y as f32) as u8,
 +            self.layout_precision.glyph_x_position(glyph_origin.x.0),
 +            self.layout_precision
 +                .glyph_y_position(glyph_origin.y.0, self.fractional_glyph_baselines),
          );
+-        let subpixel_variant = Point::new(
+-            (quantized_origin.x.fract() * SUBPIXEL_VARIANTS_X as f32) as u8,
+-            (quantized_origin.y.fract() * SUBPIXEL_VARIANTS_Y as f32) as u8,
+-        );
 -        let integer_origin = quantized_origin.map(|c| ScaledPixels(c.trunc()));
 +        let integer_origin = quantized_origin.map(|coordinate| {
 +            ScaledPixels(if self.layout_precision == LayoutPrecision::CssPixels {
@@ -1936,7 +2652,7 @@ index 1e993e6..7aae38e 100644
          let subpixel_rendering = self.should_use_subpixel_rendering(font_id, font_size);
          let dilation = self.text_system().glyph_dilation_for_color(color);
          let params = RenderGlyphParams {
-@@ -5703,6 +5804,7 @@ impl Window {
+@@ -5703,6 +5860,7 @@ impl Window {
              subpixel_variant,
              scale_factor,
              is_emoji: false,
@@ -1944,7 +2660,7 @@ index 1e993e6..7aae38e 100644
              subpixel_rendering,
              dilation,
          };
-@@ -5790,6 +5892,7 @@ impl Window {
+@@ -5790,6 +5948,7 @@ impl Window {
              subpixel_variant: Default::default(),
              scale_factor,
              is_emoji: true,
@@ -1952,7 +2668,7 @@ index 1e993e6..7aae38e 100644
              subpixel_rendering: false,
              dilation: 0,
          };
-@@ -6271,7 +6374,9 @@ impl Window {
+@@ -6271,7 +6430,9 @@ impl Window {
              .unwrap()
              .layout_bounds(layout_id, scale_factor)
              .map(Into::into);
@@ -1963,7 +2679,7 @@ index 1e993e6..7aae38e 100644
          bounds.origin += snapped_offset;
          bounds
      }
-@@ -8065,6 +8170,15 @@ impl Window {
+@@ -8065,6 +8226,15 @@ impl Window {
              .push((action, Box::new(listener)));
      }
  
@@ -1979,7 +2695,7 @@ index 1e993e6..7aae38e 100644
      #[cfg(not(target_family = "wasm"))]
      pub(crate) fn handle_a11y_action(&mut self, request: accesskit::ActionRequest, cx: &mut App) {
          // Take listeners out temporarily so the closures can borrow Window
-@@ -8853,10 +8967,19 @@ pub fn quad(
+@@ -8853,10 +9023,19 @@ pub fn quad(
      border_color: impl Into<Hsla>,
      border_style: BorderStyle,
  ) -> PaintQuad {
@@ -2001,7 +2717,7 @@ index 1e993e6..7aae38e 100644
          border_widths: border_widths.into(),
          border_color: border_color.into(),
          border_style,
-@@ -9788,6 +9911,7 @@ mod tests {
+@@ -9788,6 +9967,7 @@ mod tests {
              subpixel_variant: Point::default(),
              scale_factor: 2.0,
              is_emoji: false,
@@ -2009,7 +2725,7 @@ index 1e993e6..7aae38e 100644
              subpixel_rendering: false,
              dilation: 0,
          };
-@@ -12045,6 +12169,7 @@ mod tests {
+@@ -12045,6 +12225,7 @@ mod tests {
              subpixel_variant: Point::default(),
              scale_factor: initial_scale,
              is_emoji: false,

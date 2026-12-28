@@ -469,7 +469,7 @@ impl LogPanel {
         let viewport = window.viewport_size();
         let left = (f32::from(viewport.width) - width) / 2.;
         let top = (f32::from(viewport.height) - total_height) / 2.;
-        singz_uikit::modal_scrim()
+        crate::dialog_scrim::modal()
             .id("log-scrim")
             .a11y_dialog(crate::i18n::t("library.logPanel.title"))
             .on_mouse_down(
@@ -1113,7 +1113,7 @@ impl LogPanel {
             w.request_animation_frame();
           }
         }
-        ui::modal_scrim()
+        crate::dialog_scrim::modal()
             .id("log-scrim")
             .a11y_dialog(crate::i18n::t("library.logPanel.title"))
             .on_mouse_down(

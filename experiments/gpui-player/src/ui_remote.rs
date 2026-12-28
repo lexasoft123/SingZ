@@ -27,12 +27,13 @@ fn receipt(dir: &Path, action: &str, result: anyhow::Result<serde_json::Value>) 
     Ok(())
 }
 
-fn frame(window: &mut Window, app: &mut App) -> anyhow::Result<()> {
+fn frame(window: &mut Window, app: &mut App) -> anyhow::Result<bool> {
     anyhow::ensure!(!window.is_visible() && !window.is_window_active(), "the remote-controlled window became visible");
     let pending = window.simulate_next_frame(app);
     if pending > 0 { window.refresh(); }
-    if pending > 0 || window.is_dirty() { window.draw(app).clear(app); }
-    Ok(())
+    let redraw = pending > 0 || window.is_dirty();
+    if redraw { window.draw(app).clear(app); }
+    Ok(redraw)
 }
 
 fn number(command: &serde_json::Value, key: &str) -> anyhow::Result<f32> {
@@ -135,9 +136,127 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, dir: PathBuf, cx: &mut
                         "shot" => handle.update(cx, |_, window, app| {
                             let path = command["path"].as_str().ok_or_else(|| anyhow::anyhow!("missing path"))?;
                             frame(window, app)?;
+                            #[cfg(target_os = "macos")]
+                            let image = window.render_to_image_at_test_scale()?;
+                            #[cfg(not(target_os = "macos"))]
                             let image = window.render_to_image()?;
                             image.save(path)?;
                             Ok(serde_json::json!({"path": path, "pixels": [image.width(), image.height()], "scale": window.scale_factor()}))
+                        })?,
+                        #[cfg(target_os = "macos")]
+                        "scale" => handle.update(cx, |_, window, _| {
+                            let scale = number(&command, "scale")?;
+                            anyhow::ensure!(scale == 1. || scale == 2., "expected a scale of 1 or 2");
+                            window.set_scale_factor(scale);
+                            Ok(serde_json::json!({"scale": scale}))
+                        })?,
+                        #[cfg(target_os = "macos")]
+                        "blur-settings-layer" => handle.update(cx, |_, window, app| {
+                            // Delete owns keyboard navigation. Use test state to
+                            // exercise the renderer with both real dialogs mounted.
+                            let open = command["open"].as_bool().unwrap_or(true);
+                            view.update(app, |p, cx| {
+                                anyhow::ensure!(p.project_delete.read(cx).is_open(), "open the fixture delete dialog first");
+                                if open {
+                                    p.settings.update(cx, |settings, cx| settings.on_open(cx));
+                                    p.previous_screen = p.screen;
+                                    p.screen = Screen::Settings;
+                                } else {
+                                    p.screen = p.previous_screen;
+                                }
+                                cx.notify();
+                                Ok::<_, anyhow::Error>(())
+                            })?;
+                            frame(window, app)?;
+                            Ok(serde_json::json!({"settings": open, "delete": true}))
+                        })?,
+                        #[cfg(target_os = "macos")]
+                        "blur-file-drag" => handle.update(cx, |_, window, app| {
+                            let entered = command["open"].as_bool().unwrap_or(true);
+                            let event = if entered {
+                                FileDropEvent::Entered {
+                                    position: point(px(450.), px(300.)),
+                                    paths: ExternalPaths(vec![PathBuf::from("fixture.mp3")].into()),
+                                }
+                            } else {
+                                FileDropEvent::Exited
+                            };
+                            window.dispatch_event(PlatformInput::FileDrop(event), app);
+                            frame(window, app)?;
+                            Ok(serde_json::json!({"fileDrag": app.active_drag_is::<ExternalPaths>()}))
+                        })?,
+                        #[cfg(target_os = "macos")]
+                        "blur-notice" => handle.update(cx, |_, window, app| {
+                            let started = Instant::now();
+                            let open = command["open"].as_bool().unwrap_or(true);
+                            view.update(app, |p, cx| {
+                                p.notice = open.then(|| Notice::information("GPU backdrop check"));
+                                cx.notify();
+                            });
+                            frame(window, app)?;
+                            window.submit_offscreen_for_test(None);
+                            Ok(serde_json::json!({"uiMs": started.elapsed().as_secs_f64() * 1000.}))
+                        })?,
+                        #[cfg(target_os = "macos")]
+                        "blur-idle" => {
+                            let started = Instant::now();
+                            let mut redraws = 0;
+                            while started.elapsed() < Duration::from_secs(2) {
+                                redraws += usize::from(handle.update(cx, |_, window, app| frame(window, app))??);
+                                cx.background_executor().timer(TICK).await;
+                            }
+                            Ok(serde_json::json!({"redraws": redraws, "seconds": started.elapsed().as_secs_f64()}))
+                        }
+                        #[cfg(target_os = "macos")]
+                        "blur-animation" => {
+                            let requested = number(&command, "fps")?;
+                            anyhow::ensure!(requested == 60. || requested == 120., "expected 60 or 120 fps");
+                            let interval = Duration::from_secs_f64(1. / f64::from(requested));
+                            let start = Instant::now();
+                            let mut ui_max_ms = 0_f64;
+                            let mut missed = 0;
+                            let count = requested as u32 * 2;
+                            let gpu_times: Option<OffscreenGpuTimes> = command["gpu"].as_bool().unwrap_or(false)
+                                .then(|| std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(count as usize))));
+                            for index in 0..count {
+                                let timestamp = start + interval * index;
+                                let wait = timestamp.saturating_duration_since(Instant::now());
+                                if !wait.is_zero() { cx.background_executor().timer(wait).await; }
+                                let submitted = handle.update(cx, |_, window, app| {
+                                    let before = Instant::now();
+                                    let library = view.read(app).library.clone();
+                                    library.update(app, |library, cx| library.set_animation_time(index as f32 / requested, cx));
+                                    frame(window, app)?;
+                                    window.submit_offscreen_for_test(gpu_times.clone());
+                                    Ok::<_, anyhow::Error>(before.elapsed().as_secs_f64() * 1000.)
+                                })??;
+                                ui_max_ms = ui_max_ms.max(submitted);
+                                missed += usize::from(Instant::now() > timestamp + interval);
+                            }
+                            let elapsed = start.elapsed().as_secs_f64();
+                            let gpu_ms = if let Some(times) = gpu_times {
+                                let deadline = Instant::now() + Duration::from_secs(5);
+                                while times.lock().unwrap().len() < count as usize {
+                                    anyhow::ensure!(Instant::now() < deadline, "Metal GPU timing callbacks did not finish");
+                                    cx.background_executor().timer(TICK).await;
+                                }
+                                let samples = std::mem::take(&mut *times.lock().unwrap());
+                                Some(samples.into_iter().collect::<Option<Vec<f64>>>()
+                                    .ok_or_else(|| anyhow::anyhow!("Metal GPU timestamps unavailable"))?)
+                            } else {
+                                None
+                            };
+                            Ok(serde_json::json!({
+                                "requestedFps": requested, "submitted": count, "cpuDeadlineMisses": missed,
+                                "elapsedSeconds": elapsed, "uiMaxMs": ui_max_ms, "gpuFrameMs": gpu_ms,
+                            }))
+                        }
+                        #[cfg(target_os = "macos")]
+                        "blur-frame" => handle.update(cx, |_, window, app| {
+                            let started = Instant::now();
+                            frame(window, app)?;
+                            window.submit_offscreen_for_test(None);
+                            Ok(serde_json::json!({"uiMs": started.elapsed().as_secs_f64() * 1000.}))
                         })?,
                         "click" => handle.update(cx, |_, window, app| {
                             let at = target(&command, view.read(app), app)?;

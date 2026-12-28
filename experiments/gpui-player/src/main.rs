@@ -53,6 +53,7 @@ mod region_host;
 mod karaoke_host;
 mod analysis_host;
 mod backdrop_clock;
+mod dialog_scrim;
 #[cfg(feature = "ui-tests")]
 static UI_FRAME_REQUESTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg(feature = "ui-tests")]
@@ -6742,6 +6743,10 @@ impl Render for Player {
             .when(self.notice.is_none(), |root| root
                 .when(!self.rename_error.read(cx).visible(), |root| root.child(self.success_toast.clone()))
                 .child(self.rename_error.clone()))
+            // The desktop file-drop scrim sits below modal dialogs, as in Electron.
+            .when(cx.active_drag_is::<ExternalPaths>(), |root| {
+                root.child(desktop_drop::overlay())
+            })
             .when(self.whats_new.read(cx).is_open() && self.release_surface_available(cx),|root|{
                 root.child(self.whats_new.clone())
             })
@@ -6764,7 +6769,7 @@ impl Render for Player {
                 root.child(self.project_delete.clone())
             })
             .when(self.lyrics_editor_open, |root| {
-                root.child(singz_uikit::modal_scrim().id("lyrics-editor-scrim").a11y_dialog(i18n::t("lyrics.panel.edit.label")).absolute().inset_0().on_mouse_down(MouseButton::Left,cx.listener(|s,_,_,cx|{
+                root.child(crate::dialog_scrim::modal().id("lyrics-editor-scrim").a11y_dialog(i18n::t("lyrics.panel.edit.label")).absolute().inset_0().on_mouse_down(MouseButton::Left,cx.listener(|s,_,_,cx|{
                         s.lyrics_editor.update(cx,|editor,cx|editor.request_close(cx));cx.stop_propagation();
                     })).child(self.lyrics_editor.clone()))
             })
@@ -6805,7 +6810,7 @@ impl Render for Player {
         });
         let root = root.when_some(self.notice.as_ref(), |root, notice| {
                 let text = SharedString::from(notice.to_string());
-                let scrim = singz_uikit::modal_scrim().id("notice-scrim");
+                let scrim = crate::dialog_scrim::modal().id("notice-scrim");
                 let scrim = if notice.is_error() {
                     scrim.a11y_alert_dialog(text.clone())
                 } else {
@@ -6822,9 +6827,6 @@ impl Render for Player {
                     ),
                 )
             });
-        let root = root.when(cx.active_drag_is::<ExternalPaths>(), |root| {
-            root.child(desktop_drop::overlay())
-        });
         let root = root.when(
                 cfg!(any(target_os = "windows", target_os = "linux")),
                 |root| root.child(singz_uikit::window_buttons(window.is_maximized())),

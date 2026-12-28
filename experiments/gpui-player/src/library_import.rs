@@ -297,7 +297,7 @@ impl Render for ImportDialog {
                 f.focus(w, cx);
             }
         }
-        ui::modal_scrim()
+        crate::dialog_scrim::modal()
             .id("library-import-scrim")
             .a11y_dialog(crate::i18n::t("library.libraryImport.heading"))
             .on_click(cx.listener(|s, _, _, cx| {

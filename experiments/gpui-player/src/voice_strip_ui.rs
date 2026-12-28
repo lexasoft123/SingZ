@@ -1104,8 +1104,7 @@ impl Player {
                     ),
                 )
             }));
-        singz_uikit::modal_scrim()
-            .bg(rgba(0x0806039e))
+        crate::dialog_scrim::modal()
             .id("voice-settings-scrim")
             .a11y_dialog(title)
             .on_mouse_down(
@@ -1123,7 +1122,7 @@ impl Player {
             .with_animation(
                 "voice-settings-fade",
                 Animation::new(Duration::from_millis(180)).with_easing(|t| 1. - (1. - t).powi(2)),
-                |d, t| d.bg(rgb(0x080603).alpha(0.62 * t)),
+                |d, t| crate::dialog_scrim::fade(d, t),
             )
     }
 }

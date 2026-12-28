@@ -548,7 +548,7 @@ impl Render for Dialog {
                 f.focus(w, cx);
             }
         }
-        ui::modal_scrim()
+        crate::dialog_scrim::modal()
             .id("export-scrim")
             .a11y_dialog(crate::i18n::t("player.stack.export"))
             .on_click(cx.listener(|_, _, _, cx| {

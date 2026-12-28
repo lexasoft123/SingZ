@@ -46,10 +46,8 @@ impl DialogEntrance {
     }
 
     pub fn scrim(&self, cx: &App) -> Div {
-        let mut scrim = singz_uikit::modal_scrim();
-        let fade = (self.elapsed(cx) / 0.18).clamp(0., 1.);
-        let background = scrim.style().background.as_ref().and_then(Fill::color);
-        scrim.when_some(background, |scrim, background| scrim.bg(background.opacity(css_ease(fade))))
+        let progress = css_ease((self.elapsed(cx) / 0.18).clamp(0., 1.));
+        crate::dialog_scrim::fade(singz_uikit::modal_scrim(), progress)
     }
 }
 

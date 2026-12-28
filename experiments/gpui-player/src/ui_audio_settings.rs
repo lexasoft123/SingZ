@@ -327,7 +327,10 @@ fn run_preferences(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, 
                     let p=view.read(cx);
                     anyhow::ensure!(p.screen==Screen::Player && p.whats_new.read(cx).is_open()
                         && p.whats_new.read(cx).bounds("whats-new-card").is_some(), "Release dialog did not open over player");
-                    anyhow::ensure!(singz_uikit::modal_scrim().style().background == Some(rgba(0x080603d1).into()), "Unexpected modal dim colour");
+                    #[cfg(target_os = "windows")]
+                    anyhow::ensure!(crate::dialog_scrim::modal().style().background == Some(rgba(0x080603d1).into()), "Unexpected Windows modal dim colour");
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                    anyhow::ensure!(crate::dialog_scrim::modal().style().backdrop_blur == Some(px(8.)), "Unexpected modal blur radius");
                     window.render_to_image()?.save(out.join("whats-new-over-player.png"))?;
                     preferences_key(window, cx, "escape");
                     draw_preferences(window, cx);

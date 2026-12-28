@@ -465,7 +465,7 @@ impl Render for Dialog {
         {
             self.focus("drive-projects-close", window, cx);
         }
-        ui::modal_scrim()
+        crate::dialog_scrim::modal()
             .id("drive-projects-scrim")
             .a11y_dialog(crate::i18n::t("library.drive.title"))
             .on_click(cx.listener(|s, _, _, cx| {

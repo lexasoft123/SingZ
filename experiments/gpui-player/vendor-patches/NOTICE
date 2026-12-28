@@ -23,21 +23,24 @@ and copyright notices. The six archives have no separate upstream NOTICE.
 SingZ modifies gpui 0.3.0. The changes in gpui.patch cover fractional layout,
 CSS text scaling and baselines, glyph masks, dictionary line breaks, pinch
 hit testing, tooltips of covered controls, border-only pill outlines, typed
-active drag inspection, repaint and accessibility test hooks, and public
-control identifiers and live-region metadata in the accessibility dump.
+active drag inspection, repaint and accessibility test hooks, a scene
+boundary and texture lifetime for GPU-only backdrop blur, and public control
+identifiers and live-region metadata in the accessibility dump.
 
-  Added: FRACTIONAL_LAYOUT.md, src/layout_precision.rs, src/singz_core_tests.rs.
-  Modified: src/app.rs, src/elements/div.rs, src/elements/text.rs, src/gpui.rs,
-  src/platform.rs, src/taffy.rs, src/text_system.rs, src/text_system/line.rs,
+  Added: FRACTIONAL_LAYOUT.md, src/backdrop_textures.rs,
+  src/layout_precision.rs, src/singz_core_tests.rs.
+  Modified: src/app.rs, src/bounds_tree.rs, src/elements/div.rs,
+  src/elements/text.rs, src/gpui.rs, src/platform.rs, src/scene.rs, src/style.rs,
+  src/styled.rs, src/taffy.rs, src/text_system.rs, src/text_system/line.rs,
   src/text_system/line_layout.rs, src/text_system/line_wrapper.rs, src/window.rs,
   src/window/a11y/debug.rs.
 
 SingZ modifies gpui_platform_apple 0.3.0. The changes in
-gpui_platform_apple.patch cover GPU grain, drawable presentation observations,
-and CoreText rasterization and scaling for CSS text.
+gpui_platform_apple.patch cover GPU grain and backdrop blur, drawable
+presentation observations, and CoreText rasterization and scaling for CSS text.
 
   Added: GRAIN_EXTENSION.md, PRESENT_OBSERVER.md, src/grain_effect.rs,
-  src/present_observer.rs.
+  src/metal_backdrop.rs, src/present_observer.rs.
   Modified: src/gpui_platform_apple.rs, src/metal_renderer.rs, src/shaders.metal,
   src/text_system.rs.
 
@@ -61,10 +64,11 @@ frames without a compositor.
 
 SingZ modifies gpui_renderer_wgpu 0.3.0. The changes in
 gpui_renderer_wgpu.patch add the offscreen capture and texture readback that the
-Linux tests use.
+Linux tests use and the GPU-only backdrop blur used by dialogs and file drag.
 
-  Added: OFFSCREEN_CAPTURE.md.
-  Modified: src/cosmic_text_system.rs, src/wgpu_context.rs, src/wgpu_renderer.rs.
+  Added: OFFSCREEN_CAPTURE.md, src/backdrop.wgsl, src/wgpu_backdrop.rs.
+  Modified: src/cosmic_text_system.rs, src/gpui_renderer_wgpu.rs,
+  src/wgpu_context.rs, src/wgpu_renderer.rs.
 
 SingZ modifies gpui_platform_windows 0.3.0. The changes in
 gpui_platform_windows.patch keep position, order and focus when a window is

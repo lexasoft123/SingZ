@@ -24,8 +24,11 @@ const NAMED = { cmd: 'Meta', ctrl: 'Control', alt: 'Alt', shift: 'Shift', escape
 const chord = key => (key.endsWith('--') ? [...key.slice(0, -2).split('-'), '-'] : key.split('-')).map(part => NAMED[part] || part).join('+')
 async function main() {
   fs.mkdirSync(dir, { recursive: true })
+  const scale = process.env.VISUAL_DEVICE_SCALE
+  if (scale && scale !== '1' && scale !== '2') throw new Error('expected a scale of 1 or 2')
+  const scaleArgs = scale ? [`--force-device-scale-factor=${scale}`] : []
   const app = await _electron.launch({
-    executablePath: require('electron'), cwd: root, args: ['-r', path.join(__dirname, 'offline.cjs'), '--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE localhost , EXCLUDE 127.0.0.1', path.join(root, 'out/main/index.js')],
+    executablePath: require('electron'), cwd: root, args: [...scaleArgs, '--force-color-profile=srgb', '-r', path.join(__dirname, 'offline.cjs'), '--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE localhost , EXCLUDE 127.0.0.1', path.join(root, 'out/main/index.js')],
     env: {
       ...process.env, ...scratchProfileEnv({ dir: profile, projectsRoot: library, settings: { language: lang } }),
       SINGZ_MUTE: '1', SINGZ_NO_SYNC: '1', SINGZ_E2E_HOOKS: '1', SINGZ_E2E_HIDDEN: '1', SINGZ_FAKE_MIC: '1',
@@ -46,6 +49,7 @@ async function main() {
     })
     await quietLaunch(app)
     const win = await app.firstWindow()
+    await win.locator('.app').waitFor({ state: 'attached' })
     let picked = null
     win.on('filechooser', chooser => { const paths = picked; picked = null; chooser.setFiles(paths ? [].concat(paths) : []).catch(() => {}) })
     const resize = (width, height) => app.evaluate(({ BrowserWindow }, [w, h]) => BrowserWindow.getAllWindows()[0].setContentSize(w, h), [width, height])
@@ -84,7 +88,10 @@ async function main() {
         else if (c.action === 'type') await win.keyboard.type(c.text)
         else if (c.action === 'pick') { picked = c.paths || c.path || null; await app.evaluate((_, paths) => { globalThis.visualPick = paths }, picked) }
         else if (c.action === 'resize') await resize(c.width, c.height)
-        else if (c.action === 'eval') detail = await win.evaluate(c.js)
+        else if (c.action === 'release-version') {
+          if (!/^\d+\.\d+\.\d+$/.test(c.version)) throw new Error('expected a release version')
+          await app.evaluate(({ app }, version) => { app.getVersion = () => version }, c.version)
+        } else if (c.action === 'eval') detail = await win.evaluate(c.js)
         else if (c.action === 'state') {
           detail = await win.evaluate(() => ({
             viewport: [innerWidth, innerHeight], phase: window.__test?.phase, showCatalog: window.__test?.showCatalog, duration: window.__test?.engine?.duration,

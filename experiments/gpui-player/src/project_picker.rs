@@ -646,7 +646,7 @@ impl Render for Picker {
             // never pull focus back from another control or outside the picker.
             self.scope.focus(w, cx);
         }
-        ui::modal_scrim()
+        crate::dialog_scrim::modal()
             .id("picker-scrim")
             .a11y_dialog(crate::i18n::t("library.common.yourProjects"))
             .on_click(cx.listener(|_, _, _, cx| {

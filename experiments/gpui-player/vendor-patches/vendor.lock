@@ -7,14 +7,14 @@
       "version": "0.3.0",
       "archive_sha256": "92c8921628e3982138048a3f759d156040a440ca299c99977a8472e4c311035c",
       "patch": "gpui.patch",
-      "patch_sha256": "036f09217158ce1112aa99a8c23cee4a9f12b57a5ce8bdbf62324a8af2bce474"
+      "patch_sha256": "cd7258b98c3ddadb8914ebf98f8390204dc9836b2e5ce73ffb2af004b7c06d2b"
     },
     {
       "name": "gpui_platform_apple",
       "version": "0.3.0",
       "archive_sha256": "40c66e5c761edd470af0006b280667165bc660767e4baf1f426eed6315ee7c52",
       "patch": "gpui_platform_apple.patch",
-      "patch_sha256": "d35102209c7fb01a0c78704bc93eaced87e999191ecf6c121e99a83cef084f0b"
+      "patch_sha256": "1563ca7b24c1edf1355aaee7cfd83e7be9ddcb95d546935ac02ad6d6d47db80b"
     },
     {
       "name": "gpui_platform_linux",
@@ -28,7 +28,7 @@
       "version": "0.3.0",
       "archive_sha256": "4e18c61ed6fc8c58788a14d847138a601f80e35298c7a51c03e5063624ab1a60",
       "patch": "gpui_renderer_wgpu.patch",
-      "patch_sha256": "672b3c9afac7fab7abadbd7adfeb13bb6359f87ab809431f6b2345f1770c9e38"
+      "patch_sha256": "50b9cd1083a5fa4aadd12af670754fbc22606cc47839ada1a9d5735b8a84aa1c"
     },
     {
       "name": "gpui_platform_windows",

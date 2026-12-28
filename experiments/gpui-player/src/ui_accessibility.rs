@@ -173,7 +173,7 @@ impl Render for Controls {
                 "a11y-disabled-gain",-18.,-60.,0.,1.,self.disabled_focus.clone(),false,
                 move |_,_,cx|owner.update(cx,|p,cx|{p.changed+=100;cx.notify();}))
                 .aria_label("Unavailable monitoring gain")))
-            .when(self.modal,|root|root.child(singz_uikit::modal_scrim().child(
+            .when(self.modal,|root|root.child(crate::dialog_scrim::modal().child(
                 singz_uikit::modal_card().w(px(300.)).child("Modal blocks background controls"))))
     }
 }
