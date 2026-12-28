@@ -26,6 +26,10 @@ describe('iOS internal download build boundary', () => {
   it('rejects a new direct import bypassing the feature boundary', () => {
     const context = { dev: false, resolveRequest: () => ({ type: 'sourceFile', filePath: path.join(root, 'mobile/src/ui/TorrentScreen.tsx') }) }
     expect(() => resolveTorrentModule(context, './TorrentScreen', 'ios')).toThrow('disabled iOS build')
+    for (const file of ['mobile/src/i18n/ru/torrent.ts', 'src/shared/i18n/ru/torrent.ts']) {
+      const dictionary = { dev: false, resolveRequest: () => ({ type: 'sourceFile', filePath: path.join(root, file) }) }
+      expect(() => resolveTorrentModule(dictionary, './torrent', 'ios'), file).toThrow('disabled iOS build')
+    }
   })
   it('accepts a clean store artifact but rejects dormant native code and resources', () => {
     expect(() => assertTorrentContents(clean, false)).not.toThrow()

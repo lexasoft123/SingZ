@@ -16,7 +16,7 @@ export const torrent: Translation<typeof en> = {
 
   // ── RuTracker account ──
   'torrent.account.connectedTitle': "Đã kết nối với RuTracker",
-  'torrent.account.connectedBody': "Tìm kiếm và tải xuống như bình thường. Nếu RuTracker báo phiên đã hết hạn, hãy đăng nhập lại; đăng xuất để chuyển tài khoản.",
+  'torrent.account.connectedBody': "Tìm kiếm và tải xuống như bình thường. Đăng xuất để chuyển tài khoản.",
   'torrent.account.signInTitle': "Đăng nhập vào RuTracker",
   'torrent.account.signInBody': "SingZ mở trang web RuTracker trong một cửa sổ riêng. Hãy đăng nhập ở đó, kể cả bước kiểm tra mà trang yêu cầu. Mật khẩu của bạn chỉ nằm ở trang web.",
   'torrent.account.notFinished': "Chưa đăng nhập xong. Hãy thử lại khi bạn sẵn sàng.",
@@ -24,6 +24,11 @@ export const torrent: Translation<typeof en> = {
   'torrent.account.signInAgain': "Đăng nhập lại",
   'torrent.account.back': "Quay lại tìm kiếm",
   'torrent.account.signOut': "Đăng xuất",
+  'torrent.account.openCheck': "Mở bước kiểm tra",
+  'torrent.account.checkTitle': "Kiểm tra RuTracker",
+  'torrent.account.checkNotFinished': "Bước kiểm tra chưa hoàn tất. Hãy mở lại khi bạn sẵn sàng.",
+  'torrent.account.unconfirmedTitle': "Chưa xác nhận được phiên RuTracker",
+  'torrent.account.unconfirmedBody': "SingZ chưa thể xác nhận phiên lúc này. Tìm kiếm vẫn hoạt động nếu bạn đã đăng nhập.",
 
   // ── the two switches above every search ──
   'torrent.search.kindLabel': "Loại tìm kiếm",
@@ -110,6 +115,7 @@ export const torrent: Translation<typeof en> = {
 
   // ── what went wrong, in words ──
   'torrent.error.sessionExpired': "Phiên RuTracker của bạn đã hết hạn. Hãy đăng nhập lại để tiếp tục tải xuống.",
+  'torrent.error.challenge': "RuTracker muốn kiểm tra xem có phải bạn không trước khi trả lời.",
   'torrent.error.unfamiliarPage': "RuTracker trả về một trang mà SingZ không nhận ra. Hãy thử lại sau.",
   'torrent.error.unreachable': "Không thể kết nối với RuTracker. Hãy kiểm tra kết nối và thử lại.",
   'torrent.error.redirected': "RuTracker chuyển hướng sang trang web khác nên yêu cầu đã bị dừng.",

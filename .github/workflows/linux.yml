@@ -228,3 +228,193 @@ jobs:
         with:
           path: ${{ runner.temp }}/singz-linux-cache/npm
           key: ${{ steps.npm-cache.outputs.cache-primary-key }}
+
+  box-image:
+    needs: debian
+    # GitHub exposes matrix dependencies by job ID. A failed amd64 leg must
+    # not block a qualified arm64 artifact from the same run.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-26.04-arm
+    permissions:
+      contents: read
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          name: SingZ-linux-arm64
+          path: ${{ runner.temp }}/box-installers
+
+      - name: Install image tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends podman minisign zstd
+
+      - name: Select Box image account
+        env:
+          BOX_USER: ${{ vars.BOX_IMAGE_USER }}
+          BOX_UID: ${{ vars.BOX_IMAGE_UID }}
+        run: |
+          if [[ $GITHUB_REF == refs/tags/v* ]]; then
+            : "${BOX_USER:?Repository variable BOX_IMAGE_USER is required on version tags}"
+            : "${BOX_UID:?Repository variable BOX_IMAGE_UID is required on version tags}"
+          else
+            BOX_USER=${BOX_USER:-boxtest}
+            BOX_UID=${BOX_UID:-1000}
+            echo '::notice::This is a CI test Box image.'
+          fi
+          [[ $BOX_USER =~ ^[a-z_][a-z0-9_-]{0,30}$ && $BOX_UID =~ ^[1-9][0-9]{0,9}$ ]] ||
+            { echo 'Invalid Box image account variables' >&2; exit 1; }
+          printf 'BOX_USER=%s\nBOX_UID=%s\n' "$BOX_USER" "$BOX_UID" >> "$GITHUB_ENV"
+
+      - name: Test Box image signatures with minisign
+        run: node --test tools/box-image/tests/verify-minisign.test.cjs
+
+      - name: Build, sign and load the Box image
+        env:
+          ARTIFACT_DIR: ${{ runner.temp }}/box-image
+          INSTALLER_DIR: ${{ runner.temp }}/box-installers
+        run: |
+          shopt -s nullglob
+          installers=("$INSTALLER_DIR"/box/SingZ-Box-*-linux-arm64.deb)
+          [[ ${#installers[@]} == 1 ]] || { echo 'Expected exactly one Box arm64 .deb' >&2; exit 1; }
+          deb=${installers[0]}
+          test "$(dpkg-deb -f "$deb" Architecture)" = arm64
+          version_args=()
+          [[ $GITHUB_REF != refs/tags/v* ]] || version_args+=(--version-check)
+          start=$SECONDS
+          tools/box-image/build.sh --deb "$deb" --out "$ARTIFACT_DIR" "${version_args[@]}"
+          built=$SECONDS
+
+          key_dir=$(mktemp -d)
+          trap 'rm -rf -- "$key_dir"' EXIT
+          minisign -G -W -p "$ARTIFACT_DIR/dev-key.pub" -s "$key_dir/dev-key" >/dev/null
+          manifest="$ARTIFACT_DIR/singz-box-app.json"
+          version=$(jq -er .version "$ARTIFACT_DIR/image-facts.json")
+          node tools/box-image/manifest.cjs --facts "$ARTIFACT_DIR/image-facts.json" \
+            --channel dev --board orangepi5plus --out "$manifest"
+          minisign -S -s "$key_dir/dev-key" -m "$manifest" \
+            -t "singz-box-update schema=1 kind=app version=$version"
+          tools/box-image/verify.sh --dir "$ARTIFACT_DIR" --pubkey "$ARTIFACT_DIR/dev-key.pub" --board orangepi5plus --load
+          tools/box-image/verify-negative.sh "$ARTIFACT_DIR" "$ARTIFACT_DIR/dev-key.pub" "$key_dir/dev-key"
+          {
+            echo '### Box app image'
+            jq -r '"- Archive \(.archive.sizeBytes) bytes (1.0 GiB target, 1.9 GiB limit)\n- Image \(.image.sizeBytes) bytes (3 GiB target, 4 GiB limit)\n- Bundled pitch model \(.bundled.pitchModelBytes) bytes\n- Bundled GPU splitter pack \(.bundled.gpuSplitterPackBytes) bytes"' "$ARTIFACT_DIR/image-facts.json"
+            echo "- Build and archive $((built - start)) s"
+            echo "- Sign, load and run verification controls $((SECONDS - built)) s"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SingZ-Box-image-arm64
+          path: ${{ runner.temp }}/box-image
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
+
+  box-image-publish:
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && vars.BOX_UPDATE_PUBLISH == '1' }}
+    needs: box-image
+    runs-on: ubuntu-26.04
+    environment: box-release
+    permissions:
+      contents: write
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Require production public keys
+        run: |
+          shopt -s nullglob
+          keys=(tools/box-image/keys/*.pub)
+          ((${#keys[@]} > 0)) || { echo 'No production Box update public keys are committed' >&2; exit 1; }
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          name: SingZ-Box-image-arm64
+          path: ${{ runner.temp }}/box-image
+      - name: Install image verification tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends podman minisign zstd
+
+      - name: Verify the build and prepare release assets
+        env:
+          ARTIFACT_DIR: ${{ runner.temp }}/box-image
+          RELEASE_DIR: ${{ runner.temp }}/box-release
+          BOX_USER: ${{ vars.BOX_IMAGE_USER }}
+          BOX_UID: ${{ vars.BOX_IMAGE_UID }}
+        run: |
+          : "${BOX_USER:?Repository variable BOX_IMAGE_USER is required for publishing}"
+          : "${BOX_UID:?Repository variable BOX_IMAGE_UID is required for publishing}"
+          tools/box-image/verify.sh --dir "$ARTIFACT_DIR" --pubkey "$ARTIFACT_DIR/dev-key.pub" \
+            --board orangepi5plus --load --user "$BOX_USER" --uid "$BOX_UID"
+          version=$(jq -er .version "$ARTIFACT_DIR/image-facts.json")
+          [[ $GITHUB_REF == "refs/tags/v$version" ]] || { echo 'Release tag and Box image version differ' >&2; exit 1; }
+          [[ $(jq -er .source.commit "$ARTIFACT_DIR/image-facts.json") == "$GITHUB_SHA" ]] ||
+            { echo 'Box image was built from a different commit' >&2; exit 1; }
+          channel='stable'
+          [[ $version != *-test* ]] || channel='test'
+          archive="singz-box-app-$version-orangepi5plus-arm64.tar.zst"
+          inventory="singz-box-app-$version-packages.txt"
+          mkdir "$RELEASE_DIR"
+          mv "$ARTIFACT_DIR/$archive" "$ARTIFACT_DIR/$inventory" "$RELEASE_DIR/"
+          manifest="$RELEASE_DIR/singz-box-app.json"
+          node tools/box-image/manifest.cjs --facts "$ARTIFACT_DIR/image-facts.json" \
+            --channel "$channel" --board orangepi5plus --out "$manifest"
+
+      - name: Sign release manifest
+        env:
+          RELEASE_DIR: ${{ runner.temp }}/box-release
+          BOX_UPDATE_SIGNING_KEY: ${{ secrets.BOX_UPDATE_SIGNING_KEY }}
+          BOX_UPDATE_SIGNING_PASSWORD: ${{ secrets.BOX_UPDATE_SIGNING_PASSWORD }}
+        run: tools/box-image/sign-release.sh "$RELEASE_DIR/singz-box-app.json" "${GITHUB_REF#refs/tags/v}"
+
+      - name: Verify the release signature
+        env:
+          RELEASE_DIR: ${{ runner.temp }}/box-release
+        run: |
+          shopt -s nullglob
+          keys=(tools/box-image/keys/*.pub)
+          matched=false
+          for key in "${keys[@]}"; do
+            if tools/box-image/verify.sh --dir "$RELEASE_DIR" --pubkey "$key" --board orangepi5plus; then
+              matched=true
+              break
+            fi
+          done
+          "$matched" || { echo 'No committed production public key verified the release artifact' >&2; exit 1; }
+
+      - name: Wait for the release and upload Box assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_DIR: ${{ runner.temp }}/box-release
+        run: |
+          tag=${GITHUB_REF#refs/tags/}
+          version=${tag#v}
+          found=false
+          deadline=$((SECONDS + 3600))
+          while ((SECONDS < deadline)); do
+            remaining=$((deadline - SECONDS))
+            ((remaining > 0)) || break
+            if [[ $(timeout "$((remaining < 30 ? remaining : 30))" gh release view "$tag" --json isDraft --jq '.isDraft' 2>/dev/null) == false ]]; then
+              found=true
+              break
+            fi
+            remaining=$((deadline - SECONDS))
+            ((remaining > 0)) || break
+            sleep "$((remaining < 30 ? remaining : 30))"
+          done
+          "$found" || { echo 'The release did not appear within 60 minutes' >&2; exit 1; }
+          gh release upload "$tag" "$RELEASE_DIR/singz-box-app-$version-orangepi5plus-arm64.tar.zst"
+          gh release upload "$tag" "$RELEASE_DIR/singz-box-app-$version-packages.txt"
+          gh release upload "$tag" "$RELEASE_DIR/singz-box-app.json.minisig"
+          gh release upload "$tag" "$RELEASE_DIR/singz-box-app.json"

@@ -1,0 +1,40 @@
+FROM docker.io/library/debian:13-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+
+ARG BOX_USER
+ARG BOX_UID
+ARG ALLOW_MISSING_LEVELS=0
+
+# Build mounts keep the installer out of the image layers. APT verifies signed
+# Debian metadata and package hashes against the base image's archive keyring.
+RUN --mount=type=bind,source=payload.deb,target=/tmp/box.deb \
+    --mount=type=bind,source=box-levels.json,target=/tmp/box-levels.json \
+    set -eu; \
+    snapshot=20261123T000000Z; \
+    printf '%s\n' \
+        "deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/$snapshot/ trixie main" \
+        "deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/$snapshot/ trixie-updates main" \
+        "deb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/$snapshot/ trixie-security main" \
+        > /etc/apt/sources.list; \
+    rm /etc/apt/sources.list.d/debian.sources; \
+    apt-get -o Acquire::Retries=3 update; \
+    DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+        /tmp/box.deb wayvnc alsa-utils ca-certificates fonts-dejavu-core fonts-noto-cjk fontconfig dbus-bin \
+        libegl1 libegl-mesa0 libgles2 libgbm1 libgl1-mesa-dri mesa-utils-bin mesa-vulkan-drivers python3 tini; \
+    levels=/opt/singz-box/resources/box-audio/box-levels.json; \
+    if [ -e "$levels" ]; then \
+        cmp "$levels" /tmp/box-levels.json; \
+    elif [ "$ALLOW_MISSING_LEVELS" != 1 ]; then \
+        echo 'Box installer lacks box-levels.json' >&2; exit 1; \
+    fi; \
+    install -d /usr/local/share/singz-box-image; \
+    install -m 0644 /tmp/box-levels.json /usr/local/share/singz-box-image/box-levels.json; \
+    LC_ALL=C dpkg-query -W > /usr/local/share/singz-box-image/packages.txt; \
+    rm -rf /var/lib/apt/lists/*; \
+    groupadd --gid "${BOX_UID:?BOX_UID is required}" "${BOX_USER:?BOX_USER is required}"; \
+    useradd --uid "$BOX_UID" --gid "$BOX_UID" --create-home --shell /bin/bash --no-log-init "$BOX_USER"
+
+ENV HOME=/home/${BOX_USER} XDG_RUNTIME_DIR=/run/user/${BOX_UID} XDG_CACHE_HOME=/data/cache/singz
+USER ${BOX_USER}
+WORKDIR /home/${BOX_USER}
+ENTRYPOINT ["/usr/bin/tini","--","/opt/singz-box/singz-box"]
+CMD ["--ozone-platform=wayland","--use-gl=angle","--use-angle=gles"]
