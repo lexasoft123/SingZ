@@ -56,6 +56,12 @@ const artifacts = require('../../scripts/capture-artifact.cjs') as {
 const captureBuilder = require('../../scripts/build-capture-addon.cjs') as {
   captureBuildDirectory(root: string, target: string, override?: string): string
   findAddon(buildDir: string): string | null
+  run(command: string, args: string[], cwd?: string): void
+  spawnFailure(
+    command: string,
+    result: { status: number | null; signal: string | null; error?: Error & { code?: string } },
+    hostPlatform?: string
+  ): string | null
 }
 const dist = require('../../scripts/dist.cjs') as {
   electronBuilderArgs(args: string[]): string[]
@@ -143,6 +149,57 @@ describe('capture CMake build reuse', () => {
       rmSync(checkout, { recursive: true, force: true })
       rmSync(sibling, { recursive: true, force: true })
     }
+  })
+})
+
+describe('capture builder tool failures', () => {
+  const enoent = (command: string) =>
+    Object.assign(new Error(`spawnSync ${command} ENOENT`), { code: 'ENOENT' })
+
+  it('names a missing tool instead of reporting exit status null', () => {
+    // Issue #156: a fresh macOS clone without CMake printed only
+    // "cmake exited with null", which read as a crash inside the build.
+    expect(() => captureBuilder.run('singz-tool-that-is-not-installed', [])).toThrow(
+      /^singz-tool-that-is-not-installed was not found on PATH\. .*README's Develop section/
+    )
+    for (const [host, hint] of [
+      ['darwin', /brew install cmake/],
+      ['win32', /winget install Kitware\.CMake/],
+      ['linux', /cmake package/]
+    ] as const) {
+      const message = captureBuilder.spawnFailure(
+        'cmake', { status: null, signal: null, error: enoent('cmake') }, host
+      )
+      expect(message).toMatch(/^cmake was not found on PATH\. Install /)
+      expect(message).toMatch(hint)
+      expect(message).toContain('npm run capture:addon')
+      expect(message).not.toMatch(/exited with/)
+    }
+  })
+
+  it('checks the toolchain before downloading or configuring, and prints its report without a stack', () => {
+    const source = read('scripts/build-capture-addon.cjs')
+    const main = source.slice(source.indexOf('async function main()'), source.indexOf('if (runningAsScript)'))
+    const cacheMiss = main.slice(main.indexOf('console.log(`cached:'))
+    const preflight = cacheMiss.indexOf('assertNativeToolchain()')
+    expect(preflight).toBeGreaterThan(0)
+    for (const later of ['downloadHeaderFile(', "run('cmake'"])
+      expect(cacheMiss.indexOf(later)).toBeGreaterThan(preflight)
+    // Broken Mac developer tools fail Apple's git shim inside the fingerprint first.
+    expect(main).toMatch(/^ {2}const fingerprint = initialSourceFingerprint\(\)$/m)
+    expect(source).toContain('console.error(error instanceof ToolchainError ? error.message : error)')
+  })
+
+  it('reports signals and exit codes as they happened', () => {
+    expect(captureBuilder.spawnFailure('cmake', { status: null, signal: 'SIGKILL' }))
+      .toBe('cmake was killed by SIGKILL')
+    expect(captureBuilder.spawnFailure('cmake', { status: 1, signal: null })).toBe('cmake exited with 1')
+    expect(captureBuilder.spawnFailure('cmake', {
+      status: null, signal: null, error: Object.assign(new Error('spawnSync cmake EACCES'), { code: 'EACCES' })
+    })).toBe('cmake could not be started: spawnSync cmake EACCES')
+    expect(captureBuilder.spawnFailure('cmake', { status: 0, signal: null })).toBeNull()
+    expect(() => captureBuilder.run(process.execPath, ['-e', 'process.exit(3)'])).toThrow(/exited with 3$/)
+    expect(() => captureBuilder.run(process.execPath, ['-e', ''])).not.toThrow()
   })
 })
 
