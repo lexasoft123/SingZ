@@ -15,7 +15,12 @@ test('kernel CEC follower honors adapter ownership, protocol filtering and shutd
   const result = run()
   assert.equal(result.error, undefined)
   assert.equal(result.status, 0, result.stderr + result.stdout)
-  assert.match(result.stderr, /Ran 27 tests/)
+  assert.match(result.stderr, /Ran 46 tests/)
+  assert.match(result.stdout, /50 cycles: helper live allocation growth=0 bytes; descriptors=1/)
+  assert.match(result.stdout, /fake-kernel recovery latency: 199 ms/)
+  assert.match(result.stdout, /real 200 ms poll, fake-kernel valid-address-to-key: [0-9.]+ ms/)
+  assert.match(result.stdout, /multi-output discovery recovery: 200 ms/)
+  assert.match(result.stdout, /50 multi-output cycles: helper live allocation growth=0 bytes; selected descriptors=1/)
 })
 test('foreign-initiator negative control is rejected by the behavior suite', unixOnly, () => {
   const result = run(['--negative-control'])

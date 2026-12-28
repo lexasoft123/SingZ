@@ -24,7 +24,7 @@ export const torrent = {
 
   // ── RuTracker account ──
   'torrent.account.connectedTitle': 'Connected to RuTracker',
-  'torrent.account.connectedBody': 'Search and download as usual. If RuTracker says your session expired, sign in again; sign out to switch accounts.',
+  'torrent.account.connectedBody': 'Search and download as usual. Sign out to switch accounts.',
   'torrent.account.signInTitle': 'Sign in to RuTracker',
   'torrent.account.signInBody': 'SingZ opens the RuTracker website in its own window. Sign in there, including any check it asks for. Your password stays with the site.',
   'torrent.account.notFinished': 'Sign-in was not finished. Try again when you are ready.',
@@ -32,6 +32,13 @@ export const torrent = {
   'torrent.account.signInAgain': 'Sign in again',
   'torrent.account.back': 'Back to search',
   'torrent.account.signOut': 'Sign out',
+  // RuTracker asked for a browser check (Cloudflare) before it would answer: the person finishes it in a window
+  'torrent.account.openCheck': 'Open the check',
+  'torrent.account.checkTitle': 'RuTracker check',
+  'torrent.account.checkNotFinished': 'The check was not finished. Open it again when you are ready.',
+  // shown when no page could confirm the session; searching can still work
+  'torrent.account.unconfirmedTitle': 'RuTracker session not confirmed',
+  'torrent.account.unconfirmedBody': 'SingZ could not confirm the session just now. Searching still works if you are signed in.',
 
   // ── the two switches above every search ──
   'torrent.search.kindLabel': 'Search type',
@@ -133,6 +140,7 @@ export const torrent = {
 
   // ── what went wrong, in words (the engine's and the site's own wording is English) ──
   'torrent.error.sessionExpired': 'Your RuTracker session has expired. Sign in again to keep downloading.',
+  'torrent.error.challenge': 'RuTracker wants to check it’s you before it answers.',
   'torrent.error.unfamiliarPage': 'RuTracker returned a page SingZ does not recognize. Try again later.',
   'torrent.error.unreachable': 'Could not reach RuTracker. Check your connection and try again.',
   'torrent.error.redirected': 'RuTracker redirected to another site, so the request was stopped.',
@@ -141,6 +149,11 @@ export const torrent = {
   'torrent.error.noMp3': 'This release has no MP3 files. Choose another release or switch to All formats.',
   'torrent.error.selectOne': 'Select one song first.',
   'torrent.error.engineMissing': 'Song downloads are not available in this build of SingZ.',
+  'torrent.error.savedDataBroken': "SingZ could not read this download's saved data. Cancel it and add the song again.",
+  'torrent.error.fileMissing': 'The downloaded file is missing or incomplete. Cancel it and download the song again.',
+  'torrent.error.diskSpace': 'SingZ could not write the song. Free up some disk space, then resume.',
+  'torrent.error.transferFailed': 'The download stopped. Check your connection and free disk space, then resume.',
+  'torrent.error.cannotStart': 'SingZ could not start this download. Try again later.',
   // {error}: the engine's or site's own message, kept in English so it can be quoted in a report
   'torrent.error.generic': 'Something went wrong: {error}'
 }

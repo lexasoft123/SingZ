@@ -16,7 +16,7 @@ export const torrent: Translation<typeof en> = {
 
   // ── RuTracker account ──
   'torrent.account.connectedTitle': '已连接 RuTracker',
-  'torrent.account.connectedBody': '像往常一样搜索和下载即可。如果 RuTracker 提示会话已过期，请重新登录；想切换账号，请先退出登录。',
+  'torrent.account.connectedBody': '像往常一样搜索和下载即可。想切换账号，请先退出登录。',
   'torrent.account.signInTitle': '登录 RuTracker',
   'torrent.account.signInBody': 'SingZ 会在单独的窗口中打开 RuTracker 网站。请在那里登录，包括它要求的任何验证。你的密码只会交给该网站。',
   'torrent.account.notFinished': '登录尚未完成。准备好后请再试一次。',
@@ -24,6 +24,11 @@ export const torrent: Translation<typeof en> = {
   'torrent.account.signInAgain': '重新登录',
   'torrent.account.back': '返回搜索',
   'torrent.account.signOut': '退出登录',
+  'torrent.account.openCheck': '打开验证',
+  'torrent.account.checkTitle': 'RuTracker 验证',
+  'torrent.account.checkNotFinished': '验证尚未完成。准备好后请再次打开。',
+  'torrent.account.unconfirmedTitle': '未能确认 RuTracker 会话',
+  'torrent.account.unconfirmedBody': 'SingZ 暂时无法确认会话。如果你已登录，搜索仍可使用。',
 
   // ── the two switches above every search ──
   'torrent.search.kindLabel': '搜索类型',
@@ -110,6 +115,7 @@ export const torrent: Translation<typeof en> = {
 
   // ── what went wrong, in words ──
   'torrent.error.sessionExpired': 'RuTracker 会话已过期。请重新登录以继续下载。',
+  'torrent.error.challenge': 'RuTracker 在响应前想先确认是你本人。',
   'torrent.error.unfamiliarPage': 'RuTracker 返回了 SingZ 无法识别的页面。请稍后再试。',
   'torrent.error.unreachable': '无法连接 RuTracker。请检查网络连接后重试。',
   'torrent.error.redirected': 'RuTracker 重定向到了其他网站，因此请求已被中止。',
@@ -118,5 +124,10 @@ export const torrent: Translation<typeof en> = {
   'torrent.error.noMp3': '此发行版没有 MP3 文件。请选择其他发行版，或切换到“所有格式”。',
   'torrent.error.selectOne': '请先选择一首歌曲。',
   'torrent.error.engineMissing': '此版本的 SingZ 不支持歌曲下载。',
+  'torrent.error.savedDataBroken': 'SingZ 无法读取此下载保存的数据。请取消此下载，然后重新添加这首歌。',
+  'torrent.error.fileMissing': '已下载的文件缺失或不完整。请取消此下载，然后重新下载这首歌。',
+  'torrent.error.diskSpace': 'SingZ 无法写入这首歌。请释放一些磁盘空间，然后继续。',
+  'torrent.error.transferFailed': '下载已停止。请检查网络连接和磁盘可用空间，然后继续。',
+  'torrent.error.cannotStart': 'SingZ 无法开始此下载。请稍后重试。',
   'torrent.error.generic': '出了点问题：{error}'
 }

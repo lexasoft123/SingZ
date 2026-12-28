@@ -16,7 +16,7 @@ export const torrent: Translation<typeof en> = {
 
   // ── RuTracker account ──
   'torrent.account.connectedTitle': 'Подключено к RuTracker',
-  'torrent.account.connectedBody': 'Ищите и скачивайте как обычно. Если RuTracker сообщит, что сессия истекла, войдите снова; чтобы сменить аккаунт, выйдите.',
+  'torrent.account.connectedBody': 'Ищите и скачивайте как обычно. Чтобы сменить аккаунт, выйдите.',
   'torrent.account.signInTitle': 'Вход в RuTracker',
   'torrent.account.signInBody': 'SingZ откроет сайт RuTracker в отдельном окне. Войдите там, включая любые проверки, которые он потребует. Ваш пароль остаётся у сайта.',
   'torrent.account.notFinished': 'Вход не завершён. Попробуйте снова, когда будете готовы.',
@@ -24,6 +24,11 @@ export const torrent: Translation<typeof en> = {
   'torrent.account.signInAgain': 'Войти снова',
   'torrent.account.back': 'Назад к поиску',
   'torrent.account.signOut': 'Выйти',
+  'torrent.account.openCheck': 'Открыть проверку',
+  'torrent.account.checkTitle': 'Проверка RuTracker',
+  'torrent.account.checkNotFinished': 'Проверка не завершена. Откройте её снова, когда будете готовы.',
+  'torrent.account.unconfirmedTitle': 'Сессия RuTracker не подтверждена',
+  'torrent.account.unconfirmedBody': 'SingZ не смог сейчас подтвердить сессию. Поиск по-прежнему работает, если вы вошли.',
 
   // ── the two switches above every search ──
   'torrent.search.kindLabel': 'Тип поиска',
@@ -110,6 +115,7 @@ export const torrent: Translation<typeof en> = {
 
   // ── what went wrong, in words ──
   'torrent.error.sessionExpired': 'Сессия RuTracker истекла. Войдите снова, чтобы продолжить скачивание.',
+  'torrent.error.challenge': 'Прежде чем ответить, RuTracker хочет проверить, что это вы.',
   'torrent.error.unfamiliarPage': 'RuTracker вернул страницу, которую SingZ не распознаёт. Попробуйте позже.',
   'torrent.error.unreachable': 'Не удалось связаться с RuTracker. Проверьте подключение и повторите попытку.',
   'torrent.error.redirected': 'RuTracker перенаправил на другой сайт, поэтому запрос остановлен.',
@@ -118,5 +124,10 @@ export const torrent: Translation<typeof en> = {
   'torrent.error.noMp3': 'В этом релизе нет файлов MP3. Выберите другой релиз или переключитесь на «Все форматы».',
   'torrent.error.selectOne': 'Сначала выберите одну песню.',
   'torrent.error.engineMissing': 'В этой сборке SingZ скачивание песен недоступно.',
+  'torrent.error.savedDataBroken': 'SingZ не смог прочитать сохранённые данные этой загрузки. Отмените её и добавьте песню снова.',
+  'torrent.error.fileMissing': 'Скачанный файл отсутствует или неполный. Отмените загрузку и скачайте песню снова.',
+  'torrent.error.diskSpace': 'SingZ не смог записать песню. Освободите место на диске и возобновите загрузку.',
+  'torrent.error.transferFailed': 'Загрузка остановилась. Проверьте подключение и свободное место на диске, затем возобновите её.',
+  'torrent.error.cannotStart': 'SingZ не смог начать эту загрузку. Повторите попытку позже.',
   'torrent.error.generic': 'Что-то пошло не так: {error}'
 }

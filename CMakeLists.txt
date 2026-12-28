@@ -326,13 +326,14 @@ endforeach()
 set(_monitor_source_leaf "${CMAKE_CURRENT_BINARY_DIR}/voice-monitor-source-rt.cpp")
 set(_monitor_source_api "${CMAKE_CURRENT_BINARY_DIR}/voice-monitor-source-rt-api.h")
 file(WRITE "${_monitor_source_leaf}"
-  "#include <algorithm>\n#include <cmath>\n#include \"${SINGZ_REPO_ROOT}/native/playback/voice_monitor_source.h\"\nnamespace singz {\n${_monitor_source_rt_cpp}\n}\n")
+  "#include <algorithm>\n#include <cmath>\n#include \"native/playback/voice_monitor_source.h\"\nnamespace singz {\n${_monitor_source_rt_cpp}\n}\n")
 file(WRITE "${_monitor_source_api}" "${_monitor_source_rt_header}")
 set(_monitor_source_manifest "${CMAKE_CURRENT_BINARY_DIR}/voice-monitor-source-realtime.cmake")
 file(WRITE "${_monitor_source_manifest}"
   "set(SINGZ_ZDSP_RT_FILES [==[${_monitor_source_leaf}]==] [==[${_monitor_source_api}]==])\n")
 add_library(singz_voice_monitor_source_rt OBJECT "${_monitor_source_leaf}")
 target_compile_features(singz_voice_monitor_source_rt PRIVATE cxx_std_20)
+target_include_directories(singz_voice_monitor_source_rt PRIVATE "${SINGZ_REPO_ROOT}")
 target_link_libraries(singz_voice_monitor_source_rt PRIVATE zCore::routing SingZ::zcore_device)
 singz_configure_realtime_target(singz_voice_monitor_source_rt)
 add_custom_target(singz_check_voice_monitor_source_realtime

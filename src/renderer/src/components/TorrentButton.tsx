@@ -53,7 +53,8 @@ export function TorrentButton({
       className="pill ghost small torrent-btn"
       data-state={summary.kind}
       title={text}
-      aria-label={idle ? undefined : text}
+      // The label is hidden at narrow widths; the name must not fall back to the long tooltip.
+      aria-label={idle ? t('app.titlebar.getSongs') : text}
       onClick={() => onOpen(idle ? 'search' : 'downloads')}
     >
       <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden>

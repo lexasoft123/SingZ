@@ -16,7 +16,7 @@ export const torrent: Translation<typeof en> = {
 
   // ── RuTracker account ──
   'torrent.account.connectedTitle': "RuTracker से जुड़ गए हैं",
-  'torrent.account.connectedBody': "पहले की तरह खोजें और डाउनलोड करें। अगर RuTracker कहे कि आपका सेशन समाप्त हो गया है, तो फिर से साइन इन करें; खाता बदलने के लिए साइन आउट करें।",
+  'torrent.account.connectedBody': "पहले की तरह खोजें और डाउनलोड करें। खाता बदलने के लिए साइन आउट करें।",
   'torrent.account.signInTitle': "RuTracker में साइन इन करें",
   'torrent.account.signInBody': "SingZ RuTracker की वेबसाइट को अपनी अलग विंडो में खोलता है। वहीं साइन इन करें, और जो भी जाँच वह माँगे उसे पूरा करें। आपका पासवर्ड साइट के पास ही रहता है।",
   'torrent.account.notFinished': "साइन इन पूरा नहीं हुआ। तैयार होने पर फिर से कोशिश करें।",
@@ -24,6 +24,11 @@ export const torrent: Translation<typeof en> = {
   'torrent.account.signInAgain': "फिर से साइन इन करें",
   'torrent.account.back': "खोज पर वापस",
   'torrent.account.signOut': "साइन आउट करें",
+  'torrent.account.openCheck': "जाँच खोलें",
+  'torrent.account.checkTitle': "RuTracker की जाँच",
+  'torrent.account.checkNotFinished': "जाँच पूरी नहीं हुई। तैयार होने पर उसे फिर से खोलें।",
+  'torrent.account.unconfirmedTitle': "RuTracker सेशन की पुष्टि नहीं हुई",
+  'torrent.account.unconfirmedBody': "SingZ अभी सेशन की पुष्टि नहीं कर सका। अगर आप साइन इन हैं, तो खोज फिर भी काम करती है।",
 
   // ── the two switches above every search ──
   'torrent.search.kindLabel': "खोज का प्रकार",
@@ -110,6 +115,7 @@ export const torrent: Translation<typeof en> = {
 
   // ── what went wrong, in words ──
   'torrent.error.sessionExpired': "आपका RuTracker सेशन समाप्त हो गया है। डाउनलोड जारी रखने के लिए फिर से साइन इन करें।",
+  'torrent.error.challenge': "जवाब देने से पहले RuTracker यह जाँचना चाहता है कि आप वही हैं।",
   'torrent.error.unfamiliarPage': "RuTracker ने ऐसा पेज भेजा जिसे SingZ पहचान नहीं पाया। बाद में फिर कोशिश करें।",
   'torrent.error.unreachable': "RuTracker तक नहीं पहुँचा जा सका। अपना कनेक्शन जाँचें और फिर कोशिश करें।",
   'torrent.error.redirected': "RuTracker ने किसी दूसरी साइट पर भेज दिया, इसलिए अनुरोध रोक दिया गया।",
@@ -118,5 +124,10 @@ export const torrent: Translation<typeof en> = {
   'torrent.error.noMp3': "इस रिलीज़ में कोई MP3 फ़ाइल नहीं है। कोई दूसरी रिलीज़ चुनें या सभी फ़ॉर्मैट पर स्विच करें।",
   'torrent.error.selectOne': "पहले एक गीत चुनें।",
   'torrent.error.engineMissing': "SingZ के इस संस्करण में गीत डाउनलोड करना उपलब्ध नहीं है।",
+  'torrent.error.savedDataBroken': 'SingZ इस डाउनलोड का सहेजा गया डेटा नहीं पढ़ सका। इसे रद्द करें और गीत दोबारा जोड़ें।',
+  'torrent.error.fileMissing': 'डाउनलोड की गई फ़ाइल गायब या अधूरी है। इसे रद्द करें और गीत फिर से डाउनलोड करें।',
+  'torrent.error.diskSpace': 'SingZ गाना नहीं लिख सका। डिस्क पर जगह खाली करें, फिर जारी रखें।',
+  'torrent.error.transferFailed': 'डाउनलोड रुक गया। अपना कनेक्शन और डिस्क की खाली जगह जाँचें, फिर जारी रखें।',
+  'torrent.error.cannotStart': 'SingZ यह डाउनलोड शुरू नहीं कर सका। कुछ देर बाद फिर कोशिश करें।',
   'torrent.error.generic': "कुछ गड़बड़ हो गई: {error}"
 }

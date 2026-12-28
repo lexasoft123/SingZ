@@ -16,7 +16,7 @@ export const torrent: Translation<typeof en> = {
 
   // ── RuTracker account ──
   'torrent.account.connectedTitle': "Conectado a RuTracker",
-  'torrent.account.connectedBody': "Busca y descarga como siempre. Si RuTracker indica que tu sesión caducó, inicia sesión de nuevo; cierra sesión para cambiar de cuenta.",
+  'torrent.account.connectedBody': "Busca y descarga como siempre. Cierra sesión para cambiar de cuenta.",
   'torrent.account.signInTitle': "Inicia sesión en RuTracker",
   'torrent.account.signInBody': "SingZ abre el sitio web de RuTracker en su propia ventana. Inicia sesión allí, incluida cualquier verificación que te pida. Tu contraseña se queda en el sitio.",
   'torrent.account.notFinished': "No se completó el inicio de sesión. Inténtalo de nuevo cuando estés listo.",
@@ -24,6 +24,11 @@ export const torrent: Translation<typeof en> = {
   'torrent.account.signInAgain': "Iniciar sesión de nuevo",
   'torrent.account.back': "Volver a la búsqueda",
   'torrent.account.signOut': "Cerrar sesión",
+  'torrent.account.openCheck': "Abrir la verificación",
+  'torrent.account.checkTitle': "Verificación de RuTracker",
+  'torrent.account.checkNotFinished': "No se completó la verificación. Ábrela de nuevo cuando estés listo.",
+  'torrent.account.unconfirmedTitle': "Sesión de RuTracker sin confirmar",
+  'torrent.account.unconfirmedBody': "SingZ no pudo confirmar la sesión en este momento. La búsqueda sigue funcionando si iniciaste sesión.",
 
   // ── the two switches above every search ──
   'torrent.search.kindLabel': "Tipo de búsqueda",
@@ -110,6 +115,7 @@ export const torrent: Translation<typeof en> = {
 
   // ── what went wrong, in words ──
   'torrent.error.sessionExpired': "Tu sesión de RuTracker caducó. Inicia sesión de nuevo para seguir descargando.",
+  'torrent.error.challenge': "RuTracker quiere comprobar que eres tú antes de responder.",
   'torrent.error.unfamiliarPage': "RuTracker devolvió una página que SingZ no reconoce. Inténtalo de nuevo más tarde.",
   'torrent.error.unreachable': "No se pudo conectar con RuTracker. Revisa tu conexión e inténtalo de nuevo.",
   'torrent.error.redirected': "RuTracker redirigió a otro sitio, así que se detuvo la solicitud.",
@@ -118,5 +124,10 @@ export const torrent: Translation<typeof en> = {
   'torrent.error.noMp3': "Este lanzamiento no tiene archivos MP3. Elige otro lanzamiento o cambia a Todos los formatos.",
   'torrent.error.selectOne': "Primero selecciona una canción.",
   'torrent.error.engineMissing': "Las descargas de canciones no están disponibles en esta versión de SingZ.",
+  'torrent.error.savedDataBroken': 'SingZ no pudo leer los datos guardados de esta descarga. Cancélala y vuelve a agregar la canción.',
+  'torrent.error.fileMissing': 'El archivo descargado falta o está incompleto. Cancela la descarga y vuelve a descargar la canción.',
+  'torrent.error.diskSpace': 'SingZ no pudo escribir la canción. Libera espacio en el disco y reanuda.',
+  'torrent.error.transferFailed': 'La descarga se detuvo. Revisa tu conexión y el espacio libre en disco, y luego reanuda.',
+  'torrent.error.cannotStart': 'SingZ no pudo iniciar esta descarga. Inténtalo de nuevo más tarde.',
   'torrent.error.generic': "Algo salió mal: {error}"
 }

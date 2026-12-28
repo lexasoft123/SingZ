@@ -60,6 +60,28 @@ describe('summarizing the queue', () => {
     expect(torrentQueueIsActive(queue([job({ state: 'complete' }), job({ release: '2', state: 'error' })]))).toBe(false)
     expect(torrentQueueIsActive(null)).toBe(false)
   })
+  // A Resume that fails (saved torrent data unreadable) used to leave the engine
+  // reporting the queue as running with a paused song in front of a waiting one.
+  const stuck = queue([job({ state: 'paused', done: 390, name: 'a.mp3' }), job({ release: '2', name: 'b.mp3' })])
+  it('reads a paused song with another waiting behind it as paused, not as a download at its percent', () => {
+    expect(summarizeTorrentQueue(stuck)).toMatchObject({ kind: 'paused', name: 'a.mp3', percent: 0, total: 2 })
+    // ...but a song that really is moving still wins over a paused one
+    expect(
+      summarizeTorrentQueue(queue([job({ state: 'paused' }), job({ release: '2', state: 'downloading', done: 250 })]))
+    ).toMatchObject({ kind: 'downloading', percent: 25 })
+  })
+  it('does not poll for a queued song that is stuck behind a paused or failed one', () => {
+    expect(torrentQueueIsActive(stuck)).toBe(false)
+    expect(torrentQueueIsActive(queue([job({ state: 'error' }), job({ release: '2', state: 'queued' })]))).toBe(false)
+    // behind a finished song the next one is about to start: keep looking
+    expect(torrentQueueIsActive(queue([job({ state: 'complete' }), job({ release: '2', state: 'queued' })]))).toBe(true)
+    // a finished song whose file went missing is listed AFTER the queue and holds nothing up
+    expect(
+      torrentQueueIsActive(queue([job({ state: 'queued' }), job({ release: '2', state: 'complete' }), job({ release: '3', state: 'error' })]))
+    ).toBe(true)
+    // and a song that is moving always counts, whatever is waiting
+    expect(torrentQueueIsActive(queue([job({ state: 'verifying' }), job({ release: '2', state: 'paused' })]))).toBe(true)
+  })
 })
 
 describe('the shared queue store', () => {
@@ -150,6 +172,17 @@ describe('the shared queue store', () => {
     expect(listener).not.toHaveBeenCalled()
     await vi.advanceTimersByTimeAsync(5000)
     expect(asked).toHaveLength(1)
+    off()
+  })
+  it('shows Paused and stops polling when a failed resume leaves a song paused with another waiting', async () => {
+    reply = () => ok(queue([job({ state: 'paused', done: 390 }), job({ release: '2', name: 'b.mp3' })]))
+    const store = make()
+    const off = store.subscribe(() => {})
+    await vi.advanceTimersByTimeAsync(100)
+    expect(store.getSummary().kind).toBe('paused')
+    const looks = asked.length
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(asked).toHaveLength(looks)
     off()
   })
   it('a rejected request is treated the same as a refusal', async () => {

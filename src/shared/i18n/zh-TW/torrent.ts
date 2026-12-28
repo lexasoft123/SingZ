@@ -16,7 +16,7 @@ export const torrent: Translation<typeof en> = {
 
   // ── RuTracker account ──
   'torrent.account.connectedTitle': "已連線至 RuTracker",
-  'torrent.account.connectedBody': "照常搜尋與下載即可。如果 RuTracker 提示工作階段已過期，請重新登入；若要切換帳號，請先登出。",
+  'torrent.account.connectedBody': "照常搜尋與下載即可。若要切換帳號，請先登出。",
   'torrent.account.signInTitle': "登入 RuTracker",
   'torrent.account.signInBody': "SingZ 會在獨立視窗中開啟 RuTracker 網站。請在該處登入，包含網站要求的任何驗證。你的密碼只會交給該網站。",
   'torrent.account.notFinished': "尚未完成登入。準備好後請再試一次。",
@@ -24,6 +24,11 @@ export const torrent: Translation<typeof en> = {
   'torrent.account.signInAgain': "重新登入",
   'torrent.account.back': "返回搜尋",
   'torrent.account.signOut': "登出",
+  'torrent.account.openCheck': "開啟驗證",
+  'torrent.account.checkTitle': "RuTracker 驗證",
+  'torrent.account.checkNotFinished': "尚未完成驗證。準備好後請再次開啟。",
+  'torrent.account.unconfirmedTitle': "未能確認 RuTracker 工作階段",
+  'torrent.account.unconfirmedBody': "SingZ 暫時無法確認工作階段。如果你已登入，搜尋仍可使用。",
 
   // ── the two switches above every search ──
   'torrent.search.kindLabel': "搜尋類型",
@@ -110,6 +115,7 @@ export const torrent: Translation<typeof en> = {
 
   // ── what went wrong, in words ──
   'torrent.error.sessionExpired': "RuTracker 工作階段已過期。請重新登入以繼續下載。",
+  'torrent.error.challenge': "RuTracker 在回應前想先確認是你本人。",
   'torrent.error.unfamiliarPage': "RuTracker 回傳了 SingZ 無法辨識的頁面。請稍後再試。",
   'torrent.error.unreachable': "無法連線至 RuTracker。請檢查網路連線後再試一次。",
   'torrent.error.redirected': "RuTracker 重新導向至其他網站，因此已中止此請求。",
@@ -118,5 +124,10 @@ export const torrent: Translation<typeof en> = {
   'torrent.error.noMp3': "此發行版沒有 MP3 檔案。請選擇其他發行版，或切換為“所有格式”。",
   'torrent.error.selectOne': "請先選擇一首歌曲。",
   'torrent.error.engineMissing': "此版本的 SingZ 不支援歌曲下載。",
+  'torrent.error.savedDataBroken': 'SingZ 無法讀取此下載儲存的資料。請取消此下載，然後重新加入這首歌。',
+  'torrent.error.fileMissing': '已下載的檔案遺失或不完整。請取消此下載，然後重新下載這首歌。',
+  'torrent.error.diskSpace': 'SingZ 無法寫入這首歌。請釋出一些磁碟空間，然後繼續。',
+  'torrent.error.transferFailed': '下載已停止。請檢查網路連線和磁碟可用空間，然後繼續。',
+  'torrent.error.cannotStart': 'SingZ 無法開始此下載。請稍後再試。',
   'torrent.error.generic': "發生問題：{error}"
 }

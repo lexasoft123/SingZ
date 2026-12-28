@@ -16,7 +16,7 @@ export const torrent: Translation<typeof en> = {
 
   // ── RuTracker account ──
   'torrent.account.connectedTitle': "RuTracker に接続済み",
-  'torrent.account.connectedBody': "いつもどおり検索してダウンロードできます。RuTracker からセッションの有効期限が切れたと表示されたら、もう一度ログインしてください。アカウントを切り替えるにはログアウトします。",
+  'torrent.account.connectedBody': "いつもどおり検索してダウンロードできます。アカウントを切り替えるにはログアウトします。",
   'torrent.account.signInTitle': "RuTracker にログイン",
   'torrent.account.signInBody': "SingZ は RuTracker のサイトを専用のウィンドウで開きます。確認が求められた場合も含め、そこでログインしてください。パスワードはサイトにだけ渡されます。",
   'torrent.account.notFinished': "ログインが完了しませんでした。準備ができたらもう一度お試しください。",
@@ -24,6 +24,11 @@ export const torrent: Translation<typeof en> = {
   'torrent.account.signInAgain': "もう一度ログイン",
   'torrent.account.back': "検索に戻る",
   'torrent.account.signOut': "ログアウト",
+  'torrent.account.openCheck': "確認を開く",
+  'torrent.account.checkTitle': "RuTracker の確認",
+  'torrent.account.checkNotFinished': "確認が完了しませんでした。準備ができたらもう一度開いてください。",
+  'torrent.account.unconfirmedTitle': "RuTracker のセッションを確認できません",
+  'torrent.account.unconfirmedBody': "SingZ は今回セッションを確認できませんでした。ログイン済みであれば、検索は引き続き使えます。",
 
   // ── the two switches above every search ──
   'torrent.search.kindLabel': "検索の種類",
@@ -110,6 +115,7 @@ export const torrent: Translation<typeof en> = {
 
   // ── what went wrong, in words ──
   'torrent.error.sessionExpired': "RuTracker のセッションが切れました。ダウンロードを続けるには、もう一度ログインしてください。",
+  'torrent.error.challenge': "RuTracker は応答する前に、本人かどうかを確認しようとしています。",
   'torrent.error.unfamiliarPage': "RuTracker が SingZ で認識できないページを返しました。しばらくしてからもう一度お試しください。",
   'torrent.error.unreachable': "RuTracker に接続できませんでした。接続を確認して、もう一度お試しください。",
   'torrent.error.redirected': "RuTracker が別のサイトにリダイレクトしたため、リクエストを中止しました。",
@@ -118,5 +124,10 @@ export const torrent: Translation<typeof en> = {
   'torrent.error.noMp3': "このリリースに MP3 ファイルはありません。別のリリースを選ぶか、「すべてのフォーマット」に切り替えてください。",
   'torrent.error.selectOne': "先に曲を 1 つ選択してください。",
   'torrent.error.engineMissing': "このビルドの SingZ では曲のダウンロードを利用できません。",
+  'torrent.error.savedDataBroken': 'SingZ はこのダウンロードの保存データを読み取れませんでした。キャンセルしてから、曲をもう一度追加してください。',
+  'torrent.error.fileMissing': 'ダウンロードしたファイルが見つからないか、不完全です。キャンセルしてから、曲をもう一度ダウンロードしてください。',
+  'torrent.error.diskSpace': 'SingZ は曲を書き込めませんでした。ディスクの空き容量を確保してから、再開してください。',
+  'torrent.error.transferFailed': 'ダウンロードが停止しました。接続とディスクの空き容量を確認してから、再開してください。',
+  'torrent.error.cannotStart': 'SingZ はこのダウンロードを開始できませんでした。しばらくしてからもう一度お試しください。',
   'torrent.error.generic': "問題が発生しました: {error}"
 }

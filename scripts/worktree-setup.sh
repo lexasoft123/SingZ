@@ -221,8 +221,9 @@ done
 
 echo "Desktop deps (npm ci; postinstall bakes gdrive-config + checks patches):"
 (cd "$WT" && npm ci)
-# npm sometimes restores electron from cache without running its postinstall;
-# the app then dies with "Electron failed to install correctly".
+# Electron 42+ has no install script, so npm ci never downloads its binary.
+# `require('electron')` fetches it on first use but electron-vite does not
+# (#156: "Electron uninstall"); fetch it here so a provisioned tree is complete.
 if [ ! -f "$WT/node_modules/electron/path.txt" ]; then
   echo "electron binary missing — running its install script"
   (cd "$WT/node_modules/electron" && node install.js)

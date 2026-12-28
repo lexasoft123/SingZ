@@ -16,7 +16,7 @@ export const torrent: Translation<typeof en> = {
 
   // ── RuTracker account ──
   'torrent.account.connectedTitle': "Đã kết nối với RuTracker",
-  'torrent.account.connectedBody': "Tìm kiếm và tải xuống như bình thường. Nếu RuTracker báo phiên đã hết hạn, hãy đăng nhập lại; đăng xuất để chuyển tài khoản.",
+  'torrent.account.connectedBody': "Tìm kiếm và tải xuống như bình thường. Đăng xuất để chuyển tài khoản.",
   'torrent.account.signInTitle': "Đăng nhập vào RuTracker",
   'torrent.account.signInBody': "SingZ mở trang web RuTracker trong một cửa sổ riêng. Hãy đăng nhập ở đó, kể cả bước kiểm tra mà trang yêu cầu. Mật khẩu của bạn chỉ nằm ở trang web.",
   'torrent.account.notFinished': "Chưa đăng nhập xong. Hãy thử lại khi bạn sẵn sàng.",
@@ -24,6 +24,11 @@ export const torrent: Translation<typeof en> = {
   'torrent.account.signInAgain': "Đăng nhập lại",
   'torrent.account.back': "Quay lại tìm kiếm",
   'torrent.account.signOut': "Đăng xuất",
+  'torrent.account.openCheck': "Mở bước kiểm tra",
+  'torrent.account.checkTitle': "Kiểm tra RuTracker",
+  'torrent.account.checkNotFinished': "Bước kiểm tra chưa hoàn tất. Hãy mở lại khi bạn sẵn sàng.",
+  'torrent.account.unconfirmedTitle': "Chưa xác nhận được phiên RuTracker",
+  'torrent.account.unconfirmedBody': "SingZ chưa thể xác nhận phiên lúc này. Tìm kiếm vẫn hoạt động nếu bạn đã đăng nhập.",
 
   // ── the two switches above every search ──
   'torrent.search.kindLabel': "Loại tìm kiếm",
@@ -110,6 +115,7 @@ export const torrent: Translation<typeof en> = {
 
   // ── what went wrong, in words ──
   'torrent.error.sessionExpired': "Phiên RuTracker của bạn đã hết hạn. Hãy đăng nhập lại để tiếp tục tải xuống.",
+  'torrent.error.challenge': "RuTracker muốn kiểm tra xem có phải bạn không trước khi trả lời.",
   'torrent.error.unfamiliarPage': "RuTracker trả về một trang mà SingZ không nhận ra. Hãy thử lại sau.",
   'torrent.error.unreachable': "Không thể kết nối với RuTracker. Hãy kiểm tra kết nối và thử lại.",
   'torrent.error.redirected': "RuTracker chuyển hướng sang trang web khác nên yêu cầu đã bị dừng.",
@@ -118,5 +124,10 @@ export const torrent: Translation<typeof en> = {
   'torrent.error.noMp3': "Bản phát hành này không có tệp MP3. Hãy chọn bản phát hành khác hoặc chuyển sang “Tất cả định dạng”.",
   'torrent.error.selectOne': "Hãy chọn một bài hát trước.",
   'torrent.error.engineMissing': "Bản dựng SingZ này không hỗ trợ tải bài hát.",
+  'torrent.error.savedDataBroken': 'SingZ không đọc được dữ liệu đã lưu của lượt tải này. Hãy hủy nó rồi thêm lại bài hát.',
+  'torrent.error.fileMissing': 'Tệp đã tải bị thiếu hoặc chưa đầy đủ. Hãy hủy nó rồi tải lại bài hát.',
+  'torrent.error.diskSpace': 'SingZ không ghi được bài hát. Hãy giải phóng dung lượng ổ đĩa rồi tiếp tục.',
+  'torrent.error.transferFailed': 'Lượt tải đã dừng. Hãy kiểm tra kết nối và dung lượng ổ đĩa trống rồi tiếp tục.',
+  'torrent.error.cannotStart': 'SingZ không bắt đầu được lượt tải này. Hãy thử lại sau.',
   'torrent.error.generic': "Đã xảy ra sự cố: {error}"
 }

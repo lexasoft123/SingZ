@@ -16,7 +16,7 @@ export const torrent: Translation<typeof en> = {
 
   // ── RuTracker account ──
   'torrent.account.connectedTitle': "RuTracker에 연결됨",
-  'torrent.account.connectedBody': "평소처럼 검색하고 다운로드하세요. RuTracker에서 세션이 만료되었다고 하면 다시 로그인하세요. 계정을 바꾸려면 로그아웃하세요.",
+  'torrent.account.connectedBody': "평소처럼 검색하고 다운로드하세요. 계정을 바꾸려면 로그아웃하세요.",
   'torrent.account.signInTitle': "RuTracker에 로그인",
   'torrent.account.signInBody': "SingZ가 RuTracker 웹사이트를 별도의 창에서 엽니다. 요구하는 확인 절차를 포함해 그곳에서 로그인하세요. 비밀번호는 사이트에만 전달됩니다.",
   'torrent.account.notFinished': "로그인이 완료되지 않았습니다. 준비되면 다시 시도하세요.",
@@ -24,6 +24,11 @@ export const torrent: Translation<typeof en> = {
   'torrent.account.signInAgain': "다시 로그인",
   'torrent.account.back': "검색으로 돌아가기",
   'torrent.account.signOut': "로그아웃",
+  'torrent.account.openCheck': "확인 절차 열기",
+  'torrent.account.checkTitle': "RuTracker 확인 절차",
+  'torrent.account.checkNotFinished': "확인 절차가 완료되지 않았습니다. 준비되면 다시 여세요.",
+  'torrent.account.unconfirmedTitle': "RuTracker 세션을 확인하지 못했습니다",
+  'torrent.account.unconfirmedBody': "SingZ가 지금 세션을 확인하지 못했습니다. 로그인되어 있다면 검색은 계속 작동합니다.",
 
   // ── the two switches above every search ──
   'torrent.search.kindLabel': "검색 유형",
@@ -110,6 +115,7 @@ export const torrent: Translation<typeof en> = {
 
   // ── what went wrong, in words ──
   'torrent.error.sessionExpired': "RuTracker 세션이 만료되었습니다. 계속 다운로드하려면 다시 로그인하세요.",
+  'torrent.error.challenge': "RuTracker가 응답하기 전에 본인인지 확인하려 합니다.",
   'torrent.error.unfamiliarPage': "RuTracker가 SingZ에서 인식하지 못하는 페이지를 반환했습니다. 나중에 다시 시도하세요.",
   'torrent.error.unreachable': "RuTracker에 연결할 수 없습니다. 연결 상태를 확인하고 다시 시도하세요.",
   'torrent.error.redirected': "RuTracker가 다른 사이트로 리디렉션하여 요청을 중단했습니다.",
@@ -118,5 +124,10 @@ export const torrent: Translation<typeof en> = {
   'torrent.error.noMp3': "이 릴리스에는 MP3 파일이 없습니다. 다른 릴리스를 선택하거나 “모든 형식”으로 전환하세요.",
   'torrent.error.selectOne': "먼저 노래를 하나 선택하세요.",
   'torrent.error.engineMissing': "이 SingZ 빌드에서는 노래 다운로드를 사용할 수 없습니다.",
+  'torrent.error.savedDataBroken': 'SingZ가 이 다운로드의 저장된 데이터를 읽지 못했습니다. 취소한 뒤 노래를 다시 추가하세요.',
+  'torrent.error.fileMissing': '다운로드한 파일이 없거나 불완전합니다. 취소한 뒤 노래를 다시 다운로드하세요.',
+  'torrent.error.diskSpace': 'SingZ가 곡을 쓰지 못했습니다. 디스크 공간을 확보한 뒤 다시 시작하세요.',
+  'torrent.error.transferFailed': '다운로드가 중단되었습니다. 연결 상태와 디스크 여유 공간을 확인한 뒤 다시 시작하세요.',
+  'torrent.error.cannotStart': 'SingZ가 이 다운로드를 시작하지 못했습니다. 나중에 다시 시도하세요.',
   'torrent.error.generic': "문제가 발생했습니다: {error}"
 }

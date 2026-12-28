@@ -3695,6 +3695,9 @@ export default function App(): React.JSX.Element {
                 ? t('app.titlebar.catalogBack')
                 : t('app.titlebar.catalogBrowse')
             }
+            // The label is hidden at narrow widths; keep the button's name "Catalog"
+            // rather than letting it fall back to the tooltip.
+            aria-label={t('app.titlebar.catalog')}
             aria-pressed={showCatalog}
             onClick={toggleCatalog}
           >
