@@ -22,6 +22,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <chrono>
+#include <filesystem>
 #include <numeric>
 #include <string>
 #include <thread>
@@ -511,6 +512,199 @@ void checkJumpsNeverStarve(uint32_t sourceRate, uint32_t outputRate) {
   std::remove(path.c_str());
 }
 
+void restartStagesAtTail() {
+  streaming_test::HangWatchdog watchdog("restartStagesAtTail");
+  const auto path = encodeFlac(kFrames, 44100, 2);
+  singz::DecodedAudioPrepareOptions decode;
+  decode.requiredSampleRate = 48000;
+  const auto reference = singz::prepareDecodedAudio(openRead(path), decode);
+  check(reference.ok(), "restart reference decodes");
+  if (!reference.ok()) return;
+  constexpr size_t count = 3;
+  // Each variant starts from the same real, resampled tail, outside the head
+  // window. No decoder thread or scheduler decides how many rounds it takes.
+  for (const int variant : {0, 1, 2, 3, 4}) {
+    singz::StreamingLaneGroup group;
+    singz::StreamingLaneOptions options;
+    options.disableRestartStaging = variant == 1;
+    group.setOptions(options);
+    for (size_t i = 0; i < count; ++i)
+      check(group.addLane(openRead(path), {}, 48000) == singz::DecodedAudioStatus::Ok,
+            "restart lane opens");
+    const uint64_t total = group.outputFrames(0);
+    check(total == 435374, "400000 frames at 44100 round to exactly 435374 at 48000");
+    check(group.prime(total - 8192) == singz::DecodedAudioStatus::Ok,
+          "restart lanes prime at their tails");
+    const auto tail = group.stats(0);
+    if (!options.disableRestartStaging) {
+      for (size_t round = 0; round < count; ++round) {
+        check(group.serviceOnceForTesting(), "one speculative lane per round");
+        for (size_t i = 0; i < count; ++i) {
+          const auto stats = group.stats(i);
+          check(stats.stages == (i <= round ? 1u : 0u), "exact per-round stage count");
+          check(stats.restartStages == stats.stages, "all these stages are speculative");
+          check(stats.ended, "the LIVE tail remains complete while the standby stages the head");
+          check(stats.framesDecoded == tail.framesDecoded + (i <= round ? 32768u : 0u),
+                "one exact 32768-frame head decode per lane");
+        }
+      }
+      check(!group.serviceOnceForTesting(), "fourth round is idle");
+    }
+    uint64_t target = 0;
+    if (variant == 2) target = 100000;  // seek elsewhere abandons every head
+    if (variant == 3) {
+      target = 100000;
+      group.setLoop(target, 200000);
+      for (size_t i = 0; i < count; ++i)
+        check(group.serviceOnceForTesting(), "parked loop edit restages one lane");
+      check(!group.serviceOnceForTesting(), "parked loop edit settles");
+    }
+    if (variant == 4) {
+      target = 160;
+      group.setRestartBase(target);
+      for (size_t i = 0; i < count; ++i)
+        check(group.serviceOnceForTesting(), "cue restart base restages one lane");
+    }
+    std::vector<singz::StreamingLaneStats> before;
+    for (size_t i = 0; i < count; ++i) before.push_back(group.stats(i));
+    const auto superseded = group.requestJump(target);
+    const auto token = group.requestJump(target);
+    check(!group.commitJump(superseded, target), "coalesced older token cannot commit");
+    group.serviceOnceForTesting();
+    if (variant == 1 || variant == 2) {
+      check(!group.commitJump(token, target), "one fresh decode cannot arm all three lanes");
+      group.serviceOnceForTesting();
+      check(!group.commitJump(token, target), "two fresh decodes cannot arm all three lanes");
+      group.serviceOnceForTesting();
+    }
+    check(group.commitJump(token, target), "all lanes commit in the exact required round");
+    group.serviceOnceForTesting();  // adopt each swap, ignore pre-jump demand
+    for (size_t i = 0; i < count; ++i) {
+      const auto stats = group.stats(i);
+      const bool decoded = variant == 1 || variant == 2;
+      check(stats.stages == before[i].stages + (decoded ? 1u : 0u),
+            "retag adds no stage, a miss adds exactly one");
+      check(stats.framesDecoded == before[i].framesDecoded + (decoded ? 32768u : 0u),
+            "retag does no decode, a miss decodes exactly 32768");
+      check(stats.swaps == before[i].swaps + 1, "exactly one adopted swap per lane");
+      check(!stats.ended, "adopting the restart clears the LIVE tail diagnostic");
+      check(stats.stagesAbandoned == (variant >= 2 ? 1u : 0u),
+            "only a changed parked target abandons one stage per lane");
+      check(stats.starvedBlocks == 0, "no restart starvation");
+      for (uint32_t c = 0; c < 2; ++c)
+        for (uint64_t frame = target; frame < target + 32768; ++frame) {
+          float sample = 0;
+          check(group.sampleAt(i, c, frame, &sample) &&
+                    sample == reference.audio->channelData(c)[frame],
+                "every staged sample equals the continuous reference exactly");
+        }
+    }
+  }
+  std::remove(path.c_str());
+}
+
+void restartWithUnequalStems() {
+  streaming_test::HangWatchdog watchdog("restartWithUnequalStems");
+  const auto longPath = encodeFlac(400000, 48000, 2);
+  const auto shortPath = encodeFlac(40000, 48000, 2);
+  singz::StreamingLaneGroup group;
+  check(group.addLane(openRead(longPath), {}, 48000) == singz::DecodedAudioStatus::Ok,
+        "long unequal lane opens");
+  check(group.addLane(openRead(shortPath), {}, 48000) == singz::DecodedAudioStatus::Ok,
+        "short unequal lane opens");
+  check(group.prime(400000 - 8192) == singz::DecodedAudioStatus::Ok,
+        "a short stem primes from zero when the project starts beyond it");
+  check(group.serviceOnceForTesting(), "long restart stages after short tail refill");
+  check(group.stats(0).restartStages == 1 && group.stats(1).restartStages == 0,
+        "one restart per round even with different lengths");
+  check(group.serviceOnceForTesting(), "short whole-lane restart stages second");
+  check(group.stats(1).restartStages == 1, "short stem reaches the tail gate without end demand");
+  check(!group.serviceOnceForTesting(), "unequal parked lanes settle");
+  // A cancelled, retagged stage can be reused; a cancelled different target
+  // is revalidated against the current restart base.
+  const auto cancelled = group.requestJump(1000);
+  group.serviceOnceForTesting();
+  group.cancelJump(cancelled);
+  group.serviceOnceForTesting();
+  check(group.stats(0).restartStages == 2, "cancelled non-head stage is replaced by the head");
+  const auto token = group.requestJump(0);
+  group.serviceOnceForTesting();
+  check(group.commitJump(token, 0), "long and short head retag together");
+  group.serviceOnceForTesting();
+  for (size_t i = 0; i < 2; ++i)
+    check(group.stats(i).swaps == 1 && group.stats(i).starvedBlocks == 0,
+          "both unequal stems adopt exactly once without starvation");
+  std::remove(longPath.c_str());
+  std::remove(shortPath.c_str());
+}
+
+void loopHeadStillStagesAtAShorterLanesTail() {
+  streaming_test::HangWatchdog watchdog("loopHeadStillStagesAtAShorterLanesTail");
+  const auto longPath = encodeFlac(400000, 48000, 2);
+  const auto shortPath = encodeFlac(300000, 48000, 2);
+  singz::StreamingLaneGroup group;
+  check(group.addLane(openRead(longPath), {}, 48000) == singz::DecodedAudioStatus::Ok,
+        "long loop lane opens");
+  check(group.addLane(openRead(shortPath), {}, 48000) == singz::DecodedAudioStatus::Ok,
+        "shorter loop lane opens");
+  check(group.prime(291808) == singz::DecodedAudioStatus::Ok, "unequal loop tails prime");
+  group.setLoop(10000, 300000);
+  check(group.serviceOnceForTesting(), "loop heads stage from each lane's wrap tail");
+  check(group.stats(0).stages == 1 && group.stats(1).stages == 1,
+        "a lane's completed tail never suppresses its ordinary loop head");
+  group.transportJumped(10000);
+  group.serviceOnceForTesting();
+  for (size_t i = 0; i < 2; ++i) {
+    float value = 0;
+    check(group.stats(i).swaps == 1 && group.sampleAt(i, 0, 10000, &value),
+          "both unequal loop lanes swap to resident heads");
+  }
+  std::remove(longPath.c_str());
+  std::remove(shortPath.c_str());
+}
+
+// A lane that fits its ring is staged whole from frame zero for any target.
+// When its decoder ends before the declared length (a truncated file), that
+// stage ends early; a restart target past zero must still accept it, or the
+// feeder reclaims and re-decodes it every round without ever waiting.
+void truncatedWholeLaneRestartSettles() {
+  streaming_test::HangWatchdog watchdog("truncatedWholeLaneRestartSettles");
+  const auto path = encodeFlac(100000, 48000, 2);
+  std::error_code error;
+  const auto bytes = std::filesystem::file_size(path, error);
+  check(!error, "the short fixture has a size");
+  std::filesystem::resize_file(path, bytes * 4 / 10, error);
+  check(!error, "the short fixture is truncated");
+  singz::StreamingLaneGroup group;
+  check(group.addLane(openRead(path), {}, 48000) == singz::DecodedAudioStatus::Ok,
+        "the truncated whole lane opens");
+  check(group.outputFrames(0) == 100000, "its header still declares 100000 frames");
+  check(group.prime(0) == singz::DecodedAudioStatus::Ok, "the truncated lane primes");
+  group.setRestartBase(160);
+  for (int round = 0; round < 64; round++)
+    if (!group.serviceOnceForTesting()) break;
+  const auto settled = group.stats(0);
+  check(settled.ended, "the live ring holds the truncated end");
+  check(settled.stages == 1 && settled.restartStages == 1,
+        "exactly one whole-lane restart stage");
+  check(settled.stagesAbandoned == 0, "the short whole-lane stage is never reclaimed");
+  check(!group.serviceOnceForTesting(), "the feeder stays idle");
+  const auto token = group.requestJump(160);
+  check(!group.serviceOnceForTesting(), "the restart retags without decoding");
+  check(group.commitJump(token, 160), "the restart lands on the whole-lane stage");
+  const auto landed = group.stats(0);
+  check(landed.stages == 1 && landed.stagesAbandoned == 0,
+        "the landing decoded nothing more");
+  std::remove(path.c_str());
+}
+
+void restartRegressions() {
+  restartStagesAtTail();
+  restartWithUnequalStems();
+  loopHeadStillStagesAtAShorterLanesTail();
+  truncatedWholeLaneRestartSettles();
+}
+
 void checkResidentRequestSupersedesPendingStage() {
   const auto path = encodeFlac(40000, kRate, 2);
   singz::StreamingLaneGroup group;
@@ -581,6 +775,10 @@ void streamingControlCallsReturnWhileDecoderHeld() {
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (std::getenv("SINGZ_RESTART_REGRESSION_ONLY")) {
+    restartRegressions();
+    return failures ? 1 : 0;
+  }
   streamingControlCallsReturnWhileDecoderHeld();
   if (std::getenv("SINGZ_STREAMING_STAGE_REGRESSION_ONLY")) return failures ? 1 : 0;
   checkResidentRequestSupersedesPendingStage();
@@ -718,6 +916,7 @@ int main(int argc, char** argv) {
   checkSeekPhase(44100, 44100);
   checkJumpsNeverStarve(44100, 44100);
   checkJumpsNeverStarve(44100, 48000);
+  restartRegressions();
 
   const std::string wav = tempPath(".wav");
   const std::string flac = encodeFlac(kFrames, kRate, 2);

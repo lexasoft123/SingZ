@@ -861,6 +861,127 @@ void decodedSeekThenStopKeepsItsTimePitchBoundaryPrepared() {
   std::remove(path.c_str());
 }
 
+void streamedRestartAfterEndLandsInOneCallback(bool disabled = false, uint64_t target = 0) {
+  streaming_test::HangWatchdog watchdog(disabled ? "restart disabled control"
+                                                : "streamedRestartAfterEndLandsInOneCallback");
+  streaming_test::StageGate gate;
+  singz::NativePlaybackTestHooks hooks{};
+  hooks.context = &gate;
+  hooks.beforeStreamingStageDecode = streaming_test::StageGate::beforeDecode;
+  hooks.observeStreamingStage = streaming_test::StageGate::observe;
+  hooks.disableStreamingRestartStaging = disabled;
+  // Longer than the ring. Refill observations pace the manual callbacks by
+  // resident audio, never by the host's scheduling or elapsed time.
+  std::vector<float> tone(192000);
+  for (size_t i = 0; i < tone.size(); ++i)
+    tone[i] = 0.1F * std::sin(static_cast<double>(i) * 0.013);
+  const auto path = writeWav("restart-stage.wav", 1, tone, 48000);
+  auto backend = std::make_unique<ManualOutputBackend>();
+  auto* fake = backend.get();
+  singz::NativePlaybackSession session(std::move(backend), &hooks);
+  auto request = config();
+  request.streamLanes = true;
+  std::vector<singz::NativePlaybackLaneSource> lanes;
+  for (const char* id : {"lead", "bass", "drums"}) lanes.push_back(lane(id, path));
+  CHECK(session.prepare(std::move(request), std::move(lanes), 1).ok);
+  CHECK(session.openOutput(1).ok && session.start(1).ok);
+  CHECK(fake->drive(256));
+  const std::vector<float> firstLeft(fake->left.begin(), fake->left.begin() + 256);
+  const std::vector<float> firstRight(fake->right.begin(), fake->right.begin() + 256);
+  uint64_t watermark = 0;
+  watchdog.phase("wait for Start adoption");
+  for (int i = 0; i < 3; ++i) watermark = gate.waitEvent(2, 0, watermark);
+  // Exactly 750 callbacks of 256 frames span this 192000-frame song.
+  for (int i = 1; i < 750; ++i) {
+    watchdog.phase("wait for live tail progress");
+    gate.waitLiveExtent(std::min<uint64_t>((i + 1u) * 256u + 1u, 192000), watermark);
+    CHECK(fake->drive(256));
+  }
+  CHECK(session.status().transportState == singz::NativePlaybackTransportState::Completed);
+  CHECK(session.pause(1).ok && fake->drive(256));
+  CHECK(session.status().renderedProjectFrame == 192000);
+  if (!disabled) {
+    watchdog.phase("wait for restart Armed events past Start adoption");
+    for (int i = 0; i < 3; ++i) watermark = gate.waitEvent(1, 0, watermark);
+  }
+  if (target == 10000) {
+    CHECK(session.setLoop(1, 10000, 150000).ok);
+    watchdog.phase("wait for edited loop restart stages");
+    for (int i = 0; i < 3; ++i) watermark = gate.waitEvent(1, target, watermark);
+  }
+  const auto before = session.status().seekCount;
+  gate.arm();
+  CHECK(session.seek(1, static_cast<int64_t>(target)).ok);
+  const bool needsDecode = disabled || target == 100000;
+  if (needsDecode) {
+    watchdog.phase("negative control enters decoder gate");
+    gate.waitEntered();
+    CHECK(fake->drive(256));
+    CHECK(session.status().seekCount == before);
+    CHECK(session.status().renderedProjectFrame == 192000);
+    CHECK(gate.entryCount() == 1);
+    gate.release();
+    watchdog.phase("negative control finishes three decodes");
+    for (int i = 0; i < 3; ++i) watermark = gate.waitEvent(1, target, watermark);
+  } else {
+    watchdog.phase("wait for three retags without decoding");
+    for (int i = 0; i < 3; ++i) watermark = gate.waitEvent(3, target, watermark);
+  }
+  CHECK(fake->drive(256));
+  auto landed = session.status();
+  CHECK(landed.seekCount == before + 1);
+  CHECK(landed.renderedProjectFrame == static_cast<int64_t>(target));
+  CHECK(gate.entryCount() == (needsDecode ? 1u : 0u));
+  // The no-decode proof ends here. Later ordinary loop-head staging is legal
+  // and must not leave the feeder blocked when this test unloads the graph.
+  gate.release();
+  CHECK(session.resume(1).ok && fake->drive(256));
+  landed = session.status();
+  CHECK(landed.transportState == singz::NativePlaybackTransportState::Playing);
+  CHECK(landed.renderedProjectFrame == static_cast<int64_t>(target + 256));
+  if (target == 0) {
+    CHECK(std::equal(firstLeft.begin(), firstLeft.end(), fake->left.begin()));
+    CHECK(std::equal(firstRight.begin(), firstRight.end(), fake->right.begin()));
+  }
+  CHECK(landed.loopEnabled == (target == 10000));
+  for (const auto& item : landed.lanes) CHECK(item.starvedBlocks == 0);
+  watchdog.phase("wait for restart adoption");
+  for (int i = 0; i < 3; ++i) watermark = gate.waitEvent(2, target, watermark);
+  for (int i = 0; i < 300; ++i) {
+    watchdog.phase("wait for live progress after restart");
+    gate.waitLiveExtent(target + (i + 2u) * 256u + 1u, watermark);
+    CHECK(fake->drive(256));
+  }
+  for (const auto& item : session.status().lanes) CHECK(item.starvedBlocks == 0);
+  watchdog.phase("unload after restart");
+  CHECK(session.unload(1).ok);
+  std::remove(path.c_str());
+}
+
+void decodedRestartAfterEndIsUnchanged() {
+  streaming_test::HangWatchdog watchdog("decodedRestartAfterEndIsUnchanged");
+  auto backend = std::make_unique<ManualOutputBackend>();
+  auto* fake = backend.get();
+  singz::NativePlaybackSession session(std::move(backend));
+  const auto path = writeWav("decoded-restart.wav", 1, std::vector<float>(96000, 0.1F));
+  auto request = config();
+  request.streamLanes = false;
+  std::vector<singz::NativePlaybackLaneSource> lanes;
+  lanes.push_back(lane("lead", path));
+  CHECK(session.prepare(std::move(request), std::move(lanes), 1).ok);
+  CHECK(session.openOutput(1).ok && session.start(1).ok);
+  for (int i = 0; i < 375; ++i) CHECK(fake->drive(256));
+  CHECK(session.status().transportState == singz::NativePlaybackTransportState::Completed);
+  CHECK(session.pause(1).ok && fake->drive(256));
+  CHECK(session.seek(1, 0).ok && fake->drive(256));
+  CHECK(session.status().seekCount == 1 && session.status().renderedProjectFrame == 0);
+  CHECK(session.resume(1).ok && fake->drive(256));
+  CHECK(session.status().renderedProjectFrame == 256);
+  CHECK(!session.status().lanes[0].streamed && session.status().lanes[0].starvedBlocks == 0);
+  CHECK(session.unload(1).ok);
+  std::remove(path.c_str());
+}
+
 void streamingSeekReturnsBeforeDecoder(bool delayed = false) {
   streaming_test::HangWatchdog watchdog(
       delayed ? "streamingSeekReturnsBeforeDecoder (1500 ms)"
@@ -8621,6 +8742,15 @@ void idleMeterDoesNotCarryClipsIntoTheNextSong() {
 } // namespace
 
 int main() {
+  if (const char* only = std::getenv("SINGZ_RESTART_REGRESSION_ONLY")) {
+    if (std::string(only) == "disabled") streamedRestartAfterEndLandsInOneCallback(true);
+    else if (std::string(only) == "loop") streamedRestartAfterEndLandsInOneCallback(false, 10000);
+    else if (std::string(only) == "elsewhere") streamedRestartAfterEndLandsInOneCallback(false, 100000);
+    else if (std::string(only) == "decoded") decodedRestartAfterEndIsUnchanged();
+    else streamedRestartAfterEndLandsInOneCallback();
+    std::puts("restart regressions: ok");
+    return 0;
+  }
   if (const char* only = std::getenv("SINGZ_STREAMING_STAGE_REGRESSION_ONLY")) {
     const std::string selection(only);
     if (selection != "timeout") {
@@ -8675,6 +8805,11 @@ int main() {
     std::puts("native playback quarantined swap tests: ok");
     return 0;
   }
+  streamedRestartAfterEndLandsInOneCallback();
+  streamedRestartAfterEndLandsInOneCallback(true);
+  streamedRestartAfterEndLandsInOneCallback(false, 10000);
+  streamedRestartAfterEndLandsInOneCallback(false, 100000);
+  decodedRestartAfterEndIsUnchanged();
   serviceMasterMeterReportsDeviceOutput();
   idleMeterDoesNotCarryClipsIntoTheNextSong();
   hotSongIsLimitedAfterTheServiceMaster();

@@ -78,9 +78,13 @@ struct StreamingLaneOptions {
   // Test-only decoder latency seam; invoked off the render thread.
   void (*beforeStageDecode)(void*) noexcept {nullptr};
   void* stageDecodeContext{nullptr};
-  // Test-only stage events: 1 = Armed, 2 = Adopted. Runs on the staging
+  // Test-only events: 1 = Armed, 2 = Adopted, 3 = Retagged,
+  // 4 = minimum live resident end across the group after a service round.
+  // Runs on the staging
   // thread with the decoder mutex held; must not call into the session.
   void (*observeStage)(void*, uint32_t event, uint64_t frame) noexcept {nullptr};
+  // Test-only negative control for speculative restart staging.
+  bool disableRestartStaging{false};
 };
 
 // Diagnostics. Every one of these is a thing that would otherwise be invisible
@@ -92,6 +96,8 @@ struct StreamingLaneStats {
   uint64_t framesDecoded{0};
   uint64_t starvedBlocks{0};
   uint64_t waitedForGuard{0};
+  // The LIVE ring holds the lane's end. Speculative standby decoding does
+  // not change this diagnostic; adoption/reposition/prime clear it.
   bool ended{false};
   // Jump targets decoded into the standby ring, how many of them the render
   // thread actually swapped in, and how many were taken back unused (the jump
@@ -133,6 +139,7 @@ struct StreamingLaneStats {
   // than inside the loop — so it keeps climbing after the loop stops, which
   // is the whole point of it.
   uint64_t waveformSinceStartMs{0};
+  uint64_t restartStages{0};
 };
 
 class StreamingLaneGroup {
@@ -192,6 +199,8 @@ class StreamingLaneGroup {
   // loop fits the ring, staged in the standby ring when it does not.
   void setLoop(uint64_t startFrame, uint64_t endFrame);
   void clearLoop();
+  // Source frame corresponding to project frame zero (a cue may offset it).
+  void setRestartBase(uint64_t sourceFrame);
   // RENDER domain: the transport has just moved the source position to
   // `sourceFrame` (applied seek, loop wrap, count-in landing). Lock-free,
   // allocation-free, bounded by the lane count: each lane whose staged target
@@ -307,6 +316,12 @@ class StreamingLaneGroup {
     // renders no block to replace it), so it is not chased while unchanged.
     bool staleDemandValid{false};
     uint64_t staleDemand{0};
+    bool liveTailComplete{false};
+    // Cross-thread diagnostic mirror of the feeder-private tail flag.
+    // Unlike ended below, this describes the LIVE ring, not decoder position.
+    std::atomic<bool> liveTailEnded{false};
+    bool restartStageFailed{false};
+    uint64_t failedRestartTarget{0};
     zdsp::StreamingWindow window{};
     // The ring this lane actually got: the option, clamped down to the song
     // when the song is shorter than it.
@@ -340,16 +355,19 @@ class StreamingLaneGroup {
       std::atomic<uint64_t> waveformElapsedMs{0};
       std::atomic<int32_t> waveformQos{-1};
       std::atomic<int32_t> waveformIoPolicy{-1};
+      std::atomic<uint64_t> restartStages{0};
     } stats;
-    // Atomic for the same reason the counters above are: it is written by the
-    // feeder under mutex_ and read by stats() without it, for the diagnostic.
-    // One flip per lane rather than one per refill, so the window is narrow —
-    // narrow is not absent, and a race that only shows up on a busy phone is
-    // the worst kind to leave in.
+    // Decoder EOF, used by prime/fillLane for resampler draining. Staging can
+    // move this shared decoder back to the head while the LIVE ring still
+    // holds its tail; stats().ended therefore reads liveTailEnded instead.
     std::atomic<bool> ended{false};
   };
 
   bool serviceJumpRequest();
+  bool serviceRestartStage();
+  void observeLiveExtent();
+  static void setLiveTailComplete(Lane& lane, bool complete) noexcept;
+  static bool holdsWholeLaneStage(const Lane& lane) noexcept;
   bool serviceLane(Lane& lane);
   bool seekLane(Lane& lane, uint64_t outputFrame);
   bool repositionDecoder(Lane& lane, uint64_t outputFrame);
@@ -383,6 +401,7 @@ class StreamingLaneGroup {
   bool loopEnabled_{false};
   uint64_t loopStart_{0};
   uint64_t loopEnd_{0};
+  std::atomic<uint64_t> restartBase_{0};
   mutable std::mutex mutex_;
   mutable std::mutex loopMutex_;
   // Guards every lane's waveformBuckets, independent of decoder ownership.

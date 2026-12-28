@@ -718,7 +718,12 @@ The deadline advances while paused, because the host still renders callbacks.
 
 Desktop `AudioEngine.play()` and mobile `startHandle()` both replay an ended
 song with seek-to-top (or loop A), then resume, so that path uses the same
-asynchronous staging. Fresh Start, restored mid-song starts and count-in
+asynchronous staging. Once every lane's live ring holds its own end, the
+feeder pre-stages that restart target into each lane's standby ring, one lane
+per round and only while no jump is outstanding; the restart's seek then
+retags those stages instead of decoding and lands in one callback. Mobile Play
+waits on a seek to the same target that is still in flight rather than
+issuing a second one. Fresh Start, restored mid-song starts and count-in
 landings are primed AND staged during prepare, before any host callback;
 start itself performs no decoding. Setting a loop while already past B stages
 its implicit folded entry before enabling that loop, and the feeder stages A
