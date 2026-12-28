@@ -422,8 +422,8 @@ Reports (`type: "report"`). `instance` is a UUID the app main process creates on
 
 | Event | Extra fields | Sent when | Updater action |
 | --- | --- | --- | --- |
-| `ready` | `surface` (`"catalog"` \| `"setup"`), `audio` (`true`) | Once per app start, see E.1 | Records `last-ready.json`. In a trial: starts the stable window if the version matches; a wrong version fails the trial at once |
-| `alive` | `seq` (integer from 1) | Every 10 s while the last response contained a `trial` block | Trial heartbeat |
+| `ready` | `surface` (`"catalog"` \| `"setup"`), `audio` (`true`) | Once per app start, repeated until the updater accepts it, see E.1 | Records `last-ready.json`. In a trial: starts the stable window if the version matches; a wrong version fails the trial at once |
+| `alive` | `seq` (integer from 1) | Every 9 s while the page runs (10 s nominal); a refused or lost one is retried after 1 s. From the moment `ready` was accepted, in every phase | Trial heartbeat. Outside a trial, or from another instance, the updater ignores it |
 | `busy` | `reason` (`"session"` \| `"input"` \| `"download"`), `ttlMs` (1000 to 900000) | When a song session loads; renewed every 5 min while it lasts | Sets a busy lease until `now + ttlMs` |
 | `idle` | none | When the session unloads | Clears the lease |
 
@@ -443,7 +443,7 @@ The table lists request errors (`code` in a failed response). The four recorded 
 | `postponed` | Automatic install before `postponedUntil` or outside install hours |
 | `failed-version` | Automatic install of a version marked failed |
 | `no-previous` | Rollback without a kept previous version |
-| `load-failed` | A kept image for install or rollback is missing. The updater reloads it from its archive |
+| `load-failed` | A kept image for install or rollback is missing (the updater reloads it from its archive), or the image store cannot be used yet (E.2) |
 
 An automatic `update-install` for a version whose pre-stop failure is still recorded (C.3e) is refused with that failure's code (`low-disk`, `snapshot-too-large`, `load-failed` or `internal`). A user install is not refused for this.
 
@@ -467,7 +467,7 @@ The app has EN, RU and ZH text for every code in this section. Unknown codes fal
 2. The renderer has presented the first interactive screen: the catalog, or first setup when setup is not complete. The trigger is the second `requestAnimationFrame` callback after that screen mounted, sent from the renderer through IPC. A frozen or black renderer therefore never reports.
 3. The audio host answered a snapshot request on its socket (`audio: true`). If it has not, the app does not send `ready`.
 
-`alive` comes from the same renderer path, so a renderer that hangs after `ready` stops the heartbeat. The app sends `ready` at every start, not only in a trial. The app never declares an update good; only the updater does.
+`alive` comes from the same renderer path, so a renderer that hangs after `ready` stops the heartbeat. The app sends `ready` at every start, not only in a trial, and `alive` from the moment `ready` is accepted. It does not have to notice that a trial began. The app never declares an update good; only the updater does.
 
 ### E.2 Install transaction (updater, in this order)
 
@@ -486,6 +486,8 @@ The app has EN, RU and ZH text for every code in this section. Unknown codes fal
 Rollback (same code path at run time and at boot): stop both units (skipped at boot); if `snapshot` is true, restore it; write `image.env` to the old image; write `state.json` (`failed` entry, `lastRollback`); delete `trial.json`; start both units (skipped at boot); remove the `/run` flag. Every step can be repeated, so a death in the middle is fixed by running it again.
 
 At boot the rollback needs only files. It does not call Podman or the network. After the units are up, the updater checks that the current image exists and has the recorded ID; if not, it reloads it from `archives/`.
+
+Work that needs the image store waits until the runtime user's systemd user manager is running. The updater must not depend on lingering, and the file-only rollback above never waits. A user manager that is not running yet uses up no try; after 10 min the updater reports `load-failed` and looks for it once a minute. Any other store failure reports `load-failed` at once and gets at most three tries; if the user manager itself is at fault, the updater then keeps looking for it once a minute. Each try cleans up an interrupted load, rebuilds a missing state and checks the current image independently, so a cleanup that keeps failing cannot prevent the repair of a missing image. Release checks go on meanwhile, in a sandboxed unit that fetches and verifies only the signed release metadata and cannot reach the image store. While store work has failed or is still waiting, the end of any manual check, also a failed one, starts a new round of tries; scheduled checks do not, and the 10 min wait does not start again. No such failure may need a file to be deleted by hand.
 
 ### E.3 Trial rules
 
@@ -580,8 +582,8 @@ The app reads the three numbers from the snapshot; it has no constants of its ow
 
 1. The snapshot shows `staged`, no `deferred`, and the app is idle.
 2. The app shows a notice on the TV: "Version X will be installed in 60 s", actions **Later** (focused) and **Install now**. It does not wake the TV through CEC.
-3. **Later** sends `update-postpone`. Any other input closes the notice and resets the idle time. **Install now** continues at once with `source: "user"`.
-4. After `policy.countdownMs` the app checks idle again in the main process and sends `update-install` with `source: "auto"` and the measured `idleMs`.
+3. **Later** sends `update-postpone`. The app holds the version at once, then saves the choice and sends it side by side, and keeps the hold until the updater confirms it. The choice survives a restart once it is saved or the updater has recorded it; if the app dies before both, it is lost and the notice can start again with a full countdown. If the saved choices cannot be read, the staged version does not install by itself (a person can still install it). A separate notice offers **Try again**, which only reads the file again (a saved choice that it finds is delivered), and **Later** as a new choice. On the countdown notice, moving between the two actions stops the countdown and leaves the notice as a prompt that never installs by itself. Any other input closes the notice and resets the idle time. **Install now** continues at once with `source: "user"`.
+4. After `policy.countdownMs` the main process connects to the updater, asks the screen a last time whether anybody touched it, checks idle and the newest snapshot again, and writes `update-install` with `source: "auto"` and the measured `idleMs` in the same step. The screen's answer is the point of no return for the screen: a key or press it receives after answering is too late, like input during the install. Unknown or missing information at any of these points means busy, and nothing is sent.
 5. After a confirmed update the next screen shows a one-time line "Updated to version X". After a rollback S25 opens at the next input and stays until acknowledged.
 
 Policy `confirm`: no notice and no automatic command. S23 shows "Update ready" (`deferred.reason = "confirm"`) and S24 installs after a confirmation dialog, with `source: "user"`.
@@ -604,7 +606,7 @@ The host cannot see whether a song plays. The app's claim is therefore bounded:
 | `ready` received from this `instance`, and the app unit active for 10 min | yes | `ready` only |
 | At most one automatic install attempt per version | yes | no |
 
-The app keeps today's checks too: no install, rollback or restart while `playing` or `starting`, and the committed lock while `installing` or `rollback`.
+The app keeps today's checks too: no install, rollback or restart while `playing` or `starting`, and the committed lock while `installing` or `rollback`. The main process owns that one lock; keys, the pointer and the phone all follow it. The app that is itself the version being installed is not locked by `installing`, though update commands stay refused. The lock has no age limit while the updater keeps giving valid answers, and it is released after 60 s without one, so a dead updater cannot leave the screen locked. A newly loaded screen (first start or reload) takes no input until it knows the lock, for at most 10 s.
 
 ## G. Image recipe contract
 
@@ -749,9 +751,9 @@ Part 2, on an x86 Debian 13 rehearsal VM with real Podman and systemd. The arm64
 | 2.2 | Unit: an answer above `contractMax` or below `contractMin` is `invalid-response` |
 | 2.3 | The hard refusal of `update-install` and `rollback` is replaced by capability, state and playback guards. NC: with `playing` or `starting` the command is not sent; with `installing` or `rollback` every command is locked; `report` still goes out |
 | 2.4 | E2E against a fake socket: A20 complete: invalid image shows the localised error; an active song defers (no command sent, S23 shows deferred); idle install shows the countdown, then progress, then the new version |
-| 2.5 | E2E: `ready` is sent once per start after the catalog (or setup) rendered and the audio host answered; not sent when the renderer is blocked (NC: a renderer held before first paint sends nothing); `alive` every 10 s only while a `trial` block is present |
+| 2.5 | E2E: `ready` is accepted once per start (retried until then) after the catalog (or setup) rendered and the audio host answered; not sent when the renderer is blocked (NC: a renderer held before first paint sends nothing); `alive` about every 9 s (nominally 10 s), in every phase, once `ready` was accepted |
 | 2.6 | E2E: `busy` on song load, renewed, `idle` on unload |
-| 2.7 | E2E: idle rules of F.1, one test per row, with low policy values from the fake host. Later sends `update-postpone`; any other key cancels and resets |
+| 2.7 | E2E: idle rules of F.1, one test per row, with low policy values from the fake host. Later sends `update-postpone`; any other key cancels and resets; moving between the two actions stops the countdown and leaves a prompt |
 | 2.8 | E2E: S25 after a rollback snapshot: reason text, restored version, acknowledge, Try again sends `update-retry`. Policy switch sends `set-install-policy` |
 | 2.9 | Text: EN, RU and ZH have a string for every state, step, deferred reason and code in D.7; a test fails on a missing key. Wording says "version", not "system" (I.4). ZH renders with the CJK font in a 3840x2160 capture |
 | 2.10 | Remote only: every action on S23-S25 and the countdown is reachable by directions, OK and Back from the default focus |
