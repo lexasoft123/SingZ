@@ -234,6 +234,11 @@ impl Connection {
 
     pub(super) fn sample_voice(&mut self) -> Result<()> {
         if !self.voice_recording() { return Ok(()); }
+        // The helper can finish its writer on input loss while the song keeps
+        // playing. Finalize the take without waiting for a transport boundary.
+        if self.ownership["takeCompleted"] == true {
+            return self.finish_stored_voice_take();
+        }
         let transport = if self.voice_service.as_ref().is_some_and(Service::has_finish_receipt) {
             // A closed writer needs only a store retry, even without telemetry.
             None

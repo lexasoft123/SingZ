@@ -63,12 +63,11 @@ impl Player {
         } else if self.save_in_flight() {
             if now < pending.deadline { return; }
             if self.source_saving && let (Some(job), Some(source)) = (self.source_job, &self.source_service) {
-                if self.source_working && let Some(project) = &self.project
-                    && let Err(error) = source_jobs::retain_interrupted_save(&project.dir, self.source_target.as_ref())
-                {
+                let recovery = self.project.as_ref().filter(|_| self.source_working)
+                    .map(|project| (project.dir.as_path(), self.source_target.as_ref()));
+                if let Err(error) = source.interrupt_save(job, recovery) {
                     diagnostics::failure("projects", diagnostics::Level::Warn, "Could not mark working copy for reopening", &error);
                 }
-                source.cancel();
                 pending.cancelled_job = Some(job);
                 pending.deadline = now + SAVE_EXIT_CLEANUP_WAIT;
                 self.exit_after_save = Some(pending);

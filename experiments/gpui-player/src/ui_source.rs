@@ -116,6 +116,14 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
  }};}
  if std::env::var("SINGZ_GPUI_SOURCE_SAVE_EXIT_TEST").as_deref() == Ok("reopen") {
      wait!(|p: &Player| p.source_working && !p.loading && p.project.as_ref().is_some_and(|s| !s.original && s.lanes.len() == 7));
+     handle.update(cx, |_, _, cx| -> anyhow::Result<()> {
+         let p = view.read(cx);
+         anyhow::ensure!(p.song_title.as_str() == "Recovered snapshot" && p.gain[0] == 57 && p.muted[0]
+             && (p.master_volume - 0.64).abs() < 0.001
+             && p.project.as_ref().unwrap().lane_specs.iter().any(|lane| lane.custom && lane.label == "Recovered backing"),
+             "Recovering the interrupted first Save lost the accepted name, mix, or track label");
+         Ok(())
+     })??;
      std::fs::write(out.join("reopened"), b"seven retained lanes reopened")?;
      return Ok(());
  }
@@ -123,6 +131,42 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
  wait!(|p:&Player|p.source_job.is_none()&&!p.loading&&p.project.is_some());
  let original=handle.update(cx,|_,_,cx|->anyhow::Result<PathBuf>{let p=view.read(cx);anyhow::ensure!(p.source_working&&p.project.as_ref().unwrap().original&&p.edit_seq>p.saved_seq,"Dropped source was not an unsaved original mix");Ok(p.project.as_ref().unwrap().dir.clone())})??;
  capture!("original-1280.png");
+ if std::env::var_os("SINGZ_GPUI_SOURCE_SAVE_TRAINING_TEST").is_some() {
+     let writer = PathBuf::from(std::env::var_os("SINGZ_GPUI_SOURCE_SAVE_PREPARE_GATE").context("Missing training Save gate")?);
+     std::fs::write(&writer, b"hold first Save until exercise cue")?;
+     handle.update(cx, |_, _, cx| view.update(cx, |p, cx| p.save_project(cx)))?;
+     wait!(|p: &Player| p.source_saving && writer.with_extension("ready").is_file());
+     handle.update(cx, |_, w, cx| super::ui_training_run::header_control(&view, w, cx, "training"))??;
+     wait!(|p: &Player| p.screen == Screen::Training);
+     handle.update(cx, |_, w, cx| {
+         view.read(cx).training.clone().update(cx, |s, cx| s.practice_fixture(true, cx));
+         super::ui_training_run::button(&view, w, cx, "training-start")
+     })??;
+     wait!(|p: &Player| p.training_last.as_ref().is_some_and(|s| s.active && Some(s.generation) == p.training_test));
+     let cue = handle.update(cx, |_, _, cx| view.read(cx).training_test.unwrap())?;
+     std::fs::remove_file(&writer)?;
+     wait!(|p: &Player| p.source_publication.is_some() || !p.source_working);
+     let deadline = Instant::now() + Duration::from_secs(8);
+     loop {
+         let responding = handle.update(cx, |_, _, cx| -> anyhow::Result<bool> {
+             let p = view.read(cx);
+             anyhow::ensure!(p.source_working && p.source_publication.is_some() && p.audio_recovery.is_none()
+                 && p.training_test == Some(cue), "Publication rebound the song before training cue {cue} finished");
+             let run = p.practice.as_ref().context("Publication dropped the exercise")?;
+             anyhow::ensure!(run.error.is_none(), "Publication failed the exercise: {:?}", run.error);
+             Ok(run.phase == training_run::Phase::Respond
+                 && p.training_last.as_ref().is_some_and(|s| s.generation == cue && !s.active))
+         })??;
+         if responding { break; }
+         anyhow::ensure!(Instant::now() < deadline, "Training cue did not finish during deferred first Save");
+         cx.background_executor().timer(Duration::from_millis(25)).await;
+     }
+     handle.update(cx, |_, w, cx| super::ui_training_run::button(&view, w, cx, "training-run-exit"))??;
+     wait!(|p: &Player| p.practice.is_none() && !p.source_working && p.source_publication.is_none()
+         && p.audio_recovery.is_none() && !p.tracks_audio_failed);
+     std::fs::write(out.join("training-save.json"), br#"{"cueCompleted":true,"reboundAfterExercise":true}"#)?;
+     return Ok(());
+ }
  if let Ok(case) = std::env::var("SINGZ_GPUI_SOURCE_SAVE_VOICE_TEST") {
      wait!(|p: &Player| p.voice_take_status()["fake"] == true && p.voice_take_status()["song"].is_string());
      if case == "stop" {
@@ -136,15 +180,27 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
          (p.native_epoch, p.native_graph, p.voice_take_status()["song"].clone())
      })?;
      handle.update(cx, |_, _, cx| view.update(cx, |p, cx| p.save_project(cx)))?;
-     wait!(|p: &Player| p.publication_waiting_for_take());
+     wait!(|p: &Player| p.deferred_publication_save_seq().is_some() && p.voice_capture_in_progress());
      anyhow::ensure!(integration::library_root().read_dir()?.filter_map(|entry| entry.ok())
          .any(|entry| entry.path().join("project.json").is_file()), "First Save did not publish while recording");
      handle.update(cx, |_, w, cx| -> anyhow::Result<()> {
+         draw(w, cx);
          let p = view.read(cx);
          anyhow::ensure!(p.voice_take_status()["recording"] == true && p.native_graph == graph && p.native_epoch == epoch
              && p.audio_recovery.is_none(), "First Save interrupted the recording graph");
+         anyhow::ensure!(p.header.read(cx).save_label_for_test() == i18n::t("app.save.saved"),
+             "The completed first Save was not shown as Saved during deferred rebind");
          capture_current(w, cx, &out.join("recording-after-save.png"))
      })??;
+     if case == "stop" {
+         handle.update(cx, |_, _, cx| view.update(cx, |p, cx| p.native_transport(transport::TransportEvent::Volume(0.73), cx)))?;
+         handle.update(cx, |_, w, cx| -> anyhow::Result<()> {
+             draw(w, cx);
+             anyhow::ensure!(view.read(cx).header.read(cx).save_label_for_test() == i18n::t("app.save.save"),
+                 "A newer mix edit was shown as saved during deferred rebind");
+             capture_current(w, cx, &out.join("recording-edited-after-save.png"))
+         })??;
+     }
      match case.as_str() {
          "quit" => {
              std::fs::write(out.join("voice-save.json"), serde_json::to_vec_pretty(&serde_json::json!({"case": case, "song": song}))?)?;
@@ -159,10 +215,31 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
                  && !p.tracks_audio_failed && p.voice_take_status()["song"].is_string() && p.voice_take_status()["song"] != song);
          }
          "input-loss" => {
+             wait!(|p: &Player| p.last_playback_status.as_ref().is_some_and(|s| s.playing && s.audible_current));
+             let uid = "singz:fake-new-default";
              handle.update(cx, |_, _, cx| view.read(cx).backend.as_ref().unwrap()
-                 .control(epoch, "test-voice-input-loss".into()))??;
+                 .control(epoch, "test-default alternate".into()))??;
+             handle.update(cx, |_, w, cx| view.update(cx, |p, cx| -> anyhow::Result<()> {
+                 anyhow::ensure!(p.last_playback_status.as_ref().unwrap().output_uid != uid,
+                     "The fixture must select a different output");
+                 p.open_desktop_settings(w, cx);
+                 anyhow::ensure!(p.screen == Screen::Settings, "Settings was unavailable during deferred rebind");
+                 p.select_output(uid.into(), cx);
+                 Ok(())
+             }))??;
+             wait!(|p: &Player| p.voice_take_status()["recording"] == true && p.deferred_publication_save_seq().is_some()
+                 && p.audio_recovery.is_none() && p.last_playback_status.as_ref().is_some_and(|s| s.output_uid != uid));
+             // The voice command has a voice receipt, not a playback status.
+             // A generic control request would fault playback while decoding it.
+             let loss = handle.update(cx, |_, _, cx| view.read(cx).backend.as_ref().unwrap()
+                 .voice(voice::Request::Native(voice::protocol::Command::TestInputLoss)))??;
+             let receipt = cx.background_executor().spawn(async move { loss.recv_timeout(Duration::from_secs(4)) }).await?
+                 .map_err(|error| anyhow::anyhow!(error))?;
+             anyhow::ensure!(matches!(receipt, voice::Response::Native(value) if value["ok"] == true),
+                 "The fake voice input did not acknowledge the loss fixture");
              wait!(|p: &Player| !p.source_working && p.source_publication.is_none() && p.audio_recovery.is_none()
-                 && !p.tracks_audio_failed && p.voice_take_status()["recording"] == false);
+                 && !p.tracks_audio_failed && p.voice_take_status()["recording"] == false
+                 && p.last_playback_status.as_ref().is_some_and(|s| s.output_uid == uid && s.playing && s.audible_current));
          }
          _ => {
              press!("transport-record");
@@ -238,19 +315,37 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
      return Ok(());
  }
  if let Ok(case) = std::env::var("SINGZ_GPUI_SOURCE_SAVE_EXIT_TEST") {
-     let gate = if case == "hanging-quit" { "SINGZ_GPUI_SOURCE_SAVE_STAGING_GATE" }
+     let gate = if matches!(case.as_str(), "hanging-quit" | "late-quit") { "SINGZ_GPUI_SOURCE_SAVE_STAGING_GATE" }
          else { "SINGZ_GPUI_SOURCE_SAVE_PREPARE_GATE" };
-     let writer = PathBuf::from(std::env::var_os(gate).context("Missing exit writer gate")?);
+     let mut writer = PathBuf::from(std::env::var_os(gate).context("Missing exit writer gate")?);
+     let mut ready = writer.with_extension("ready");
+     if case == "late-quit" {
+         ready = writer.with_extension("publish-ready");
+         writer.set_extension("publish");
+     }
+     let mut working = original.clone();
      let reader = PathBuf::from(std::env::var_os("SINGZ_GPUI_PUBLICATION_READ_GATE").context("Missing exit reader gate")?);
      if case == "hanging-quit" {
          split!("split-combined");
          wait!(|p: &Player| p.source_working && !p.loading && p.source_job.is_none()
              && p.project.as_ref().is_some_and(|s| !s.original && s.lanes.len() == 7));
+         working = handle.update(cx, |_, w, cx| view.update(cx, |p, cx| -> anyhow::Result<PathBuf> {
+             p.rename_title("Recovered snapshot".into(), cx);
+             p.native_transport(transport::TransportEvent::Volume(0.64), cx);
+             p.set_lane_mix(0, 57, true, false, cx);
+             let project = p.project.as_ref().unwrap();
+             let custom = project.lane_specs.iter().find(|lane| lane.custom).context("Missing split backing lane")?.slot;
+             let path = project.dir.clone();
+             p.begin_track_name(custom, w, cx);
+             p.track_name_input.update(cx, |input, cx| input.set_value("Recovered backing", w, cx));
+             p.commit_track_name(cx);
+             Ok(path)
+         }))??;
      }
      std::fs::write(&writer, b"hold exit fixture save")?;
      if case == "complete" { std::fs::write(&reader, b"hold exit fixture read")?; }
      handle.update(cx, |_, _, cx| view.update(cx, |p, cx| p.save_project(cx)))?;
-     wait!(|p: &Player| p.source_saving && writer.with_extension("ready").is_file());
+     wait!(|p: &Player| p.source_saving && ready.is_file());
      if case == "hanging-quit" {
          anyhow::ensure!(std::fs::read_dir(integration::library_root())?.filter_map(|entry| entry.ok())
              .any(|entry| entry.file_name().to_string_lossy().starts_with(".native-import-")
@@ -285,6 +380,16 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
              Ok(())
          })??;
          std::fs::remove_file(&reader)?;
+     }
+     if case == "late-quit" {
+         wait!(|_: &Player| working.join(".singz-native-source-interrupted-save").is_file());
+         // Exercise the writer-owned cleanup even when the window can no
+         // longer adopt the receipt from its source job.
+         handle.update(cx, |_, _, cx| view.update(cx, |p, _| {
+             p.source_job = None;
+             p.source_saving = false;
+         }))?;
+         std::fs::remove_file(&writer)?;
      }
      if case == "hanging" {
          // Closing the last window may leave a desktop app alive for reopen.

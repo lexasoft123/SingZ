@@ -367,6 +367,10 @@ impl Header {
     pub fn save_enabled(&self) -> bool {
         self.save_enabled
     }
+    #[cfg(feature = "ui-tests")]
+    pub(super) fn save_label_for_test(&self) -> String {
+        self.save_label()
+    }
     pub fn set_output_label(&mut self, label: String, cx: &mut Context<Self>) {
         if self.output_label != label {
             self.output_label = label;
@@ -643,6 +647,7 @@ fn save_label_key(
 ) -> &'static str {
     match status {
         1 => "app.save.saving",
+        3 => "app.save.saved",
         2 if opened_saved || feedback.is_some_and(|(epoch, expires_at)| epoch == project_epoch && now < expires_at) => "app.save.saved",
         _ => "app.save.save",
     }

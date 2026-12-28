@@ -3412,6 +3412,7 @@ impl Player {
                     if self.source_working {
                         let split = resume.as_ref().is_some_and(|resume| resume.mode.is_some());
                         source_jobs::adopt_working_copy_with_value(&project.dir, split);
+                        source_jobs::accept_interrupted_save(&project.dir);
                     }
                     self.saving = false;
                     // A replacement of this song is not navigation. In particular,
@@ -4433,9 +4434,14 @@ impl Player {
         }
         self.cancel_training_cue(cx);
     }
+    fn training_owns_audio(&self) -> bool {
+        self.training_test.is_some() || self.practice.as_ref().is_some_and(|run| {
+            !matches!(run.phase, training_run::Phase::Paused | training_run::Phase::Summary)
+        })
+    }
     fn training_output_ready(&self) -> bool {
         self.project.is_none() || (!self.tracks_audio_failed && self.audio_recovery.is_none()
-            && self.source_publication.is_none())
+            && (self.source_publication.is_none() || self.training_owns_audio()))
     }
     fn continue_practice(&mut self, cx: &mut Context<Self>) {
         if !self.training_output_ready() || self.loading || self.notice.is_some() {
@@ -4449,13 +4455,14 @@ impl Player {
         cx.notify();
     }
     fn poll_practice(&mut self, cx: &mut Context<Self>) {
+        let output_ready = self.training_output_ready();
         let Some(mut run) = self.practice.take() else {
             return;
         };
         if self.screen == Screen::Training
             && self.notice.is_none()
             && !self.loading
-            && self.training_output_ready()
+            && output_ready
         {
             match run.tick(&self.mic_view) {
                 Ok(Some(plan)) => {
@@ -6152,6 +6159,8 @@ impl Render for Player {
             (view.on && !(player_mounted && self.voice_lane_mounted()))
                 .then(|| (i18n::t("player.voice.monitorChip"), view.badge.map(|badge| badge.0)))
         };
+        let published_seq = self.deferred_publication_save_seq();
+        let displayed_save_seq = published_seq.unwrap_or(self.saved_seq);
         self.header.update(cx, |header, cx| {
             header.set_overlay_open(modal_open, cx);
             header.set_voice_monitor(voice_chip,cx);
@@ -6171,16 +6180,16 @@ impl Render for Player {
             );
             header.set_save_enabled(save_enabled,cx);
             header.set_project_status(
-                self.project.is_some() && (!self.source_working || self.source_target.is_some()),
-                self.edit_seq != self.saved_seq,
+                self.project.is_some() && (!self.source_working || self.source_target.is_some() || published_seq.is_some()),
+                self.edit_seq != displayed_save_seq,
                 self.native_epoch,
                 cx,
             );
             header.set_save_status(
                 if self.save_in_flight() || self.transport_flight.native_rate_save_requested || self.metronome_flight.metronome_save_requested || self.metronome_flight.metronome_save_waiting {
                     1
-                } else if self.edit_seq == self.saved_seq && !self.rate_busy() {
-                    2
+                } else if self.edit_seq == displayed_save_seq && !self.rate_busy() {
+                    if published_seq.is_some() { 3 } else { 2 }
                 } else {
                     0
                 },

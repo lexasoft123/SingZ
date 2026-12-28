@@ -191,6 +191,7 @@ enum Request {
 pub struct Service {
     serial: Arc<AtomicU64>,
     retired: Arc<AtomicU64>,
+    published_save: Arc<AtomicU64>,
     tx: SyncSender<Request>,
     view: Arc<Mutex<Arc<Snapshot>>>,
     worker: Option<thread::JoinHandle<()>>,
@@ -227,6 +228,8 @@ impl Service {
         let output = view.clone();
         let retired = Arc::new(AtomicU64::new(0));
         let worker_retired = retired.clone();
+        let published_save = Arc::new(AtomicU64::new(0));
+        let worker_published_save = published_save.clone();
         let worker = thread::spawn(move || {
             start();
             let config = Config::source();
@@ -314,6 +317,10 @@ impl Service {
                     &mut engine_status,
                     &mut engine_revision,
                     &mut engine_probe_started,
+                    |dir| {
+                        worker_published_save.fetch_max(id, Ordering::SeqCst);
+                        clear_interrupted_save(dir);
+                    },
                     |status, revision, started| {
                         let mut state = state_updates.borrow_mut();
                         publish_discovery(&mut state, &output, &generation, id, status, revision, started);
@@ -382,6 +389,7 @@ impl Service {
         let service = Self {
             serial,
             retired,
+            published_save,
             tx,
             view,
             worker: Some(worker),
@@ -404,6 +412,17 @@ impl Service {
     }
     pub fn cancel(&self) {
         self.serial.fetch_add(1, Ordering::AcqRel);
+    }
+    pub fn interrupt_save(&self, id: u64, recovery: Option<(&Path, Option<&Target>)>) -> Result<()> {
+        self.cancel();
+        if let Some((path, target)) = recovery {
+            let result = retain_interrupted_save(path, target);
+            if self.published_save.load(Ordering::SeqCst) >= id {
+                clear_interrupted_save(path);
+            }
+            result?;
+        }
+        Ok(())
     }
     pub fn snapshot(&self) -> Arc<Snapshot> {
         self.view.lock().unwrap().clone()
@@ -520,6 +539,70 @@ fn cache_values() -> &'static Mutex<Vec<CopyValue>> {
 }
 const RETAINED: &str = ".singz-native-source-retained";
 const SAVE_INTERRUPTED: &str = ".singz-native-source-interrupted-save";
+const SAVE_SNAPSHOT: &str = ".singz-native-source-save-snapshot";
+const SAVE_SNAPSHOT_LIMIT: u64 = 8 * 1024 * 1024;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct InterruptedSnapshot {
+    expected: String,
+    raw: Value,
+}
+
+fn write_interrupted_snapshot(dir: &Path, raw: &Value, custom: &[crate::tracks::Lane]) -> Result<()> {
+    match fs::remove_file(dir.join(SAVE_SNAPSHOT)) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let (_, expected) = crate::project_store::read(dir, "project.json")?;
+    let mut raw = raw.clone();
+    // Track files are already in the working copy. Keep their relative paths
+    // and capture live labels without materializing another set of media.
+    if let Some(entries) = raw["settings"]["custom"].as_array_mut() {
+        for entry in entries {
+            if let Some(lane) = custom.iter().find(|lane| entry["id"].as_str() == Some(lane.id.as_str())) {
+                entry["label"] = json!(lane.label);
+            }
+        }
+    }
+    let bytes = serde_json::to_vec(&InterruptedSnapshot { expected, raw })?;
+    ensure!(bytes.len() as u64 <= SAVE_SNAPSHOT_LIMIT, "Working copy recovery snapshot is too large");
+    let temp = dir.join(format!("{SAVE_SNAPSHOT}-{}", token()));
+    let mut pending = PendingFile(temp.clone());
+    let mut file = OpenOptions::new().write(true).create_new(true).open(&temp)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    drop(file);
+    crate::project_store::replace(&temp, &dir.join(SAVE_SNAPSHOT))?;
+    pending.0.clear();
+    Ok(())
+}
+
+struct PendingFile(PathBuf);
+impl Drop for PendingFile {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() { let _ = fs::remove_file(&self.0); }
+    }
+}
+
+fn restore_interrupted_snapshot(dir: &Path) -> Result<()> {
+    let path = dir.join(SAVE_SNAPSHOT);
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(meta.is_file() && meta.len() <= SAVE_SNAPSHOT_LIMIT, "Invalid working copy recovery snapshot");
+    let mut bytes = Vec::new();
+    File::open(path)?.take(SAVE_SNAPSHOT_LIMIT + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= SAVE_SNAPSHOT_LIMIT, "Working copy recovery snapshot is too large");
+    let snapshot: InterruptedSnapshot = serde_json::from_slice(&bytes)?;
+    let (current, _) = crate::project_store::read(dir, "project.json")?;
+    if current != snapshot.raw {
+        crate::project_store::commit(dir, "project.json", &snapshot.expected, &snapshot.raw)?;
+    }
+    Ok(())
+}
 pub(crate) fn report_split_failure(tag: &str, error: &anyhow::Error) {
     crate::diagnostics::failure(tag, crate::diagnostics::Level::Error, "split failed", error);
 }
@@ -668,7 +751,7 @@ pub(crate) fn retain_edited_working_copy(path: &Path) {
     }
 }
 
-pub(crate) fn retain_interrupted_save(path: &Path, target: Option<&Target>) -> Result<()> {
+fn retain_interrupted_save(path: &Path, target: Option<&Target>) -> Result<()> {
     retain_edited_working_copy(path);
     let bytes = serde_json::to_vec(&target)?;
     let marker = path.join(SAVE_INTERRUPTED);
@@ -681,11 +764,17 @@ pub(crate) fn retain_interrupted_save(path: &Path, target: Option<&Target>) -> R
 }
 
 pub(crate) fn clear_interrupted_save(path: &Path) {
-    if let Err(error) = fs::remove_file(path.join(SAVE_INTERRUPTED))
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        cache_skip("clear interrupted Save marker for", path, error);
+    for member in [SAVE_INTERRUPTED, SAVE_SNAPSHOT] {
+        if let Err(error) = fs::remove_file(path.join(member))
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            cache_skip("clear interrupted Save data for", path, error);
+        }
     }
+}
+
+pub(crate) fn accept_interrupted_save(path: &Path) {
+    if path.join(SAVE_INTERRUPTED).is_file() { clear_interrupted_save(path); }
 }
 
 pub(crate) fn interrupted_save() -> Result<Option<Output>> {
@@ -716,6 +805,9 @@ pub(crate) fn interrupted_save() -> Result<Option<Output>> {
             .and_then(|bytes| serde_json::from_slice::<Option<Target>>(&bytes).map_err(Into::into));
         match result {
             Ok(target) => {
+                if let Err(error) = restore_interrupted_snapshot(&path) {
+                    cache_skip("restore interrupted Save snapshot for", &path, error);
+                }
                 cache_leases().lock().unwrap_or_else(|e| e.into_inner()).push((path.clone(), owner));
                 return Ok(Some(Output { publication_hash: None, path, working: true, target }));
             }
@@ -1854,6 +1946,7 @@ fn execute(
         &mut status,
         &mut 0,
         &mut None,
+        |_| {},
         |_, _, _| {},
         progress,
     );
@@ -1868,6 +1961,7 @@ fn execute_with_engine(
     engine_status: &mut crate::engine_status::EngineStatus,
     engine_revision: &mut u64,
     engine_probe_started: &mut Option<Instant>,
+    save_published: impl FnOnce(&Path),
     mut engine_changed: impl FnMut(&crate::engine_status::EngineStatus, u64, Option<Instant>),
     mut progress: impl FnMut(&str, f32),
 ) -> Result<Output> {
@@ -1921,13 +2015,18 @@ fn execute_with_engine(
             Job::Open(path)
         }
         Job::Save { dir: source, mut raw, custom, target } => {
+            if let Err(error) = write_interrupted_snapshot(&source, &raw, &custom) {
+                cache_skip("write interrupted Save snapshot for", &source, error);
+            }
             progress(&crate::i18n::t("library.progress.savingProject"), 0.);
             // Only the log of the working copies needs to know that this song was downloaded.
             raw.as_object_mut().context("Project must be an object")?.remove("privateDownloadSource");
             #[cfg(feature = "ui-tests")]
             hold_save_fixture("SINGZ_GPUI_SOURCE_SAVE_PREPARE_GATE", serial, id)?;
             if let Some(target) = target {
-                return publish_target(&source, &mut raw, target, &custom, serial, id);
+                let output = publish_target(&source, &mut raw, target, &custom, serial, id)?;
+                save_published(&source);
+                return Ok(output);
             }
             Job::Save { dir: source, raw, custom, target: None }
         }
@@ -2197,6 +2296,8 @@ fn execute_with_engine(
             let mut suffix = 1;
             let destination = loop {
                 cancelled(serial, id)?;
+                #[cfg(feature = "ui-tests")]
+                hold_fixture_after_save_cancel_check()?;
                 let candidate = folder_name(name, suffix);
                 validate_component(std::ffi::OsStr::new(&candidate))?;
                 let p = root.join(candidate);
@@ -2207,6 +2308,7 @@ fn execute_with_engine(
                     Err(error) => return Err(error).context(crate::project_publish::publish_error(&p)),
                 }
             };
+            save_published(&source);
             // Publication already succeeded. A directory flush failure must not
             // turn the real saved destination into an apparent failed Save.
             #[cfg(unix)]
@@ -2240,6 +2342,21 @@ fn hold_save_fixture(name: &str, serial: &AtomicU64, id: u64) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(8);
         while gate.exists() && Instant::now() < deadline {
             cancelled(serial, id)?;
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "ui-tests")]
+fn hold_fixture_after_save_cancel_check() -> Result<()> {
+    if let Some(gate) = std::env::var_os("SINGZ_GPUI_SOURCE_SAVE_STAGING_GATE").map(PathBuf::from)
+        .map(|path| path.with_extension("publish")).filter(|path| path.exists())
+    {
+        fs::write(gate.with_extension("publish-ready"), b"passed cancel check")?;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while gate.exists() {
+            ensure!(Instant::now() < deadline, "Final Save fixture gate timed out");
             thread::sleep(Duration::from_millis(10));
         }
     }

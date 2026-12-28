@@ -8,15 +8,17 @@ from pathlib import Path
 p=argparse.ArgumentParser()
 p.add_argument('app',type=Path);p.add_argument('out',type=Path)
 p.add_argument('--real',action='store_true')
-p.add_argument('--save-exit',choices=('complete','hanging','hanging-quit'),help='Exercise desktop exit and update refusal with a held first Save')
+p.add_argument('--save-exit',choices=('complete','hanging','hanging-quit','late-quit'),help='Exercise desktop exit and update refusal with a held first Save')
 p.add_argument('--rebind',action='store_true',help='Exercise Pause, Songs, and Space while first Save is rebinding')
 p.add_argument('--voice-save',choices=('stop','quit','open','input-loss'),help='Record with fake input while saving the working song')
+p.add_argument('--training-save',action='store_true',help='Complete a native training cue during first Save with the fake output provider')
 p.add_argument('--phase-parity',action='store_true',help='Run isolated split-stage, cancellation and native-load ownership faults')
 p.add_argument('--fresh-models',action='store_true',help='With --real, install the actual released host splitter pack into private empty caches before splitting')
 args=p.parse_args()
 if args.save_exit and (args.real or args.phase_parity):p.error('--save-exit uses the local first Save fixture')
 if args.rebind and (args.real or args.phase_parity or args.save_exit):p.error('--rebind uses the isolated first Save fixture')
 if args.voice_save and (args.real or args.phase_parity or args.save_exit or args.rebind):p.error('--voice-save uses the isolated fake-input fixture')
+if args.training_save and (args.real or args.phase_parity or args.save_exit or args.rebind or args.voice_save):p.error('--training-save uses the isolated fake-output fixture')
 if args.phase_parity and (args.real or args.fresh_models):p.error('--phase-parity uses only the explicit fault-injection fixture')
 if args.fresh_models and not args.real:p.error('--fresh-models requires --real; fixture installs cannot qualify released models')
 app=args.app.resolve();out=args.out.resolve();out.mkdir(parents=True,exist_ok=True);(out/'result.json').unlink(missing_ok=True)
@@ -46,13 +48,15 @@ with tempfile.TemporaryDirectory(prefix='singz-native-source-') as temp:
  if not args.real and not args.phase_parity:
   env.update(SINGZ_GPUI_SOURCE_SAVE_PREPARE_GATE=str(root/'first-save-writer'), SINGZ_GPUI_PUBLICATION_READ_GATE=str(root/'first-save-reader'))
  if args.save_exit:env['SINGZ_GPUI_SOURCE_SAVE_EXIT_TEST']=args.save_exit
- if args.save_exit=='hanging-quit':env['SINGZ_GPUI_SOURCE_SAVE_STAGING_GATE']=str(root/'first-save-staging')
+ if args.save_exit in ('hanging-quit','late-quit'):env['SINGZ_GPUI_SOURCE_SAVE_STAGING_GATE']=str(root/'first-save-staging')
  if args.rebind:env['SINGZ_GPUI_SOURCE_REBIND_GATE']=str(root/'first-save-rebind')
- if args.voice_save:
+ if args.voice_save or args.training_save:
   wrapper=root/'fake-voice-audio'
   wrapper.write_text(f'#!{sys.executable}\nimport os,sys\nhelper={str(helper)!r}\nargs=sys.argv[1:]\nif not args or args[0] in ("--output", "--provider", "--devices"): args=["--test-fake-host",*args]\nos.execv(helper,[helper,*args])\n')
   wrapper.chmod(0o700)
-  env.update(SINGZ_GPUI_AUDIO_HELPER=str(wrapper),SINGZ_GPUI_SOURCE_SAVE_VOICE_TEST=args.voice_save)
+  env['SINGZ_GPUI_AUDIO_HELPER']=str(wrapper)
+  if args.voice_save:env['SINGZ_GPUI_SOURCE_SAVE_VOICE_TEST']=args.voice_save
+  else:env['SINGZ_GPUI_SOURCE_SAVE_TRAINING_TEST']='1'
  if args.phase_parity:env.update(SINGZ_GPUI_SOURCE_PHASE_PARITY_TEST='1',SINGZ_GPUI_SPLIT_LOAD_GATE=str(root/'split-load-gate'))
  pack_fixture=None
  if args.fresh_models:
@@ -176,6 +180,12 @@ else:
   assert sha(source)==original
   print('PASS: Pause, Songs and Space supersede first Save rebind playback')
   sys.exit(0)
+ if args.training_save:
+  assert result.returncode==0 and (out/'training-save.json').is_file(),(out/'source.log').read_text()
+  assert json.loads((out/'training-save.json').read_text())=={'cueCompleted':True,'reboundAfterExercise':True}
+  assert sha(source)==original and len(list((root/'library').glob('*/project.json')))==1
+  print('PASS: first Save lets the active native training cue finish before rebinding')
+  sys.exit(0)
  if args.voice_save:
   evidence=out/'voice-save.json'
   assert result.returncode==0 and evidence.is_file(),(out/'source.log').read_text()
@@ -187,6 +197,7 @@ else:
   with wave.open(str(audio[0]),'rb') as wav:assert wav.getnframes()>0
   assert sidecar['songId']==record['song'] and sidecar['durationSec']>0,sidecar
   if args.voice_save=='stop':assert sidecar['status']=='complete',sidecar
+  if args.voice_save=='input-loss':assert sidecar['status']=='partial-device-lost' and sidecar['durationSec']<12,sidecar
   evidence.write_text(json.dumps({**record,'durationSeconds':sidecar['durationSec'],'takeStatus':sidecar['status']},indent=2))
   print('PASS: first Save with active recording, '+args.voice_save)
   sys.exit(0)
@@ -202,6 +213,10 @@ else:
    saved=json.loads(projects[0].read_text()); assert (projects[0].parent/saved['songFile']).is_file(),saved
   elif args.save_exit=='hanging':
    assert (out/'close-complete').is_file() and elapsed>=2 and not projects, (elapsed,projects)
+  elif args.save_exit=='late-quit':
+   assert elapsed>=2 and len(projects)==1, (elapsed,projects)
+   assert not list((root/'prefs'/'source-work').glob('*/.singz-native-source-interrupted-save')), 'The durable publication still has an interrupted Save marker'
+   result.update(latePublicationMarkerCleared=True)
   if args.save_exit=='hanging-quit':
    library=root/'library';assert elapsed>=2 and not projects and not list(library.glob('.native-import-*')),(elapsed,projects)
    copies=[marker.parent for marker in (root/'prefs'/'source-work').glob('*/.singz-native-source-interrupted-save')]
@@ -211,8 +226,12 @@ else:
    with (out/'reopen.log').open('w') as log:
     resumed=subprocess.run([str(app)],env={**env,'SINGZ_GPUI_SOURCE_SAVE_EXIT_TEST':'reopen'},stdout=log,stderr=subprocess.STDOUT,timeout=25)
    assert resumed.returncode==0 and (out/'reopened').is_file(),(out/'reopen.log').read_text()
+   assert not (copies[0]/'.singz-native-source-interrupted-save').exists(), 'The reopened copy was queued for another startup'
+   assert (copies[0]/'.singz-native-source-retained').is_file(), 'Reopening removed the retained working copy mark'
+   snapshot=json.loads((copies[0]/'project.json').read_text())
+   assert snapshot['name']=='Recovered snapshot' and any(lane['label']=='Recovered backing' for lane in snapshot['settings']['custom']),snapshot
    assert not dead.exists() and live.is_dir(),'Startup staging cleanup removed a live folder or kept a dead one'
-   result.update(stagingRemoved=True,liveStagingPreserved=True,workingSplitReopened=True)
+   result.update(stagingRemoved=True,liveStagingPreserved=True,workingSplitReopened=True,reopenMarkerConsumed=True,acceptedSnapshotRestored=True)
   (out/'desktop-exit.json').write_text(json.dumps({**result,'elapsedAfterRequestSeconds':elapsed,'publishedProjects':len(projects)},indent=2))
   print('PASS: update refusal and bounded desktop exit with first Save '+args.save_exit)
   sys.exit(0)

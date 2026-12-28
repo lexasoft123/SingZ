@@ -47,6 +47,8 @@ pub enum Command {
     Buffers,
     #[cfg(feature = "ui-tests")]
     TestClick(u32),
+    #[cfg(feature = "ui-tests")]
+    TestInputLoss,
 }
 fn generation(n: u64) -> Result<u64> {
     if n == 0 {
@@ -140,6 +142,8 @@ impl Command {
             Self::Buffers => "buffers".into(),
             #[cfg(feature = "ui-tests")]
             Self::TestClick(milliseconds) => format!("test-voice-click {milliseconds}"),
+            #[cfg(feature = "ui-tests")]
+            Self::TestInputLoss => "test-voice-input-loss".into(),
         })
     }
 }

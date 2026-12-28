@@ -43,19 +43,18 @@ impl Player {
 
     pub(super) fn save_in_flight(&self) -> bool {
         self.saving || self.source_saving
-            || self.source_publication.as_ref().is_some_and(|pending| pending.reading)
-                && !self.publication_waiting_for_take()
+            || self.source_publication.as_ref().is_some_and(|pending| pending.reading && pending.completed.is_none())
     }
 
-    pub(super) fn publication_waiting_for_take(&self) -> bool {
-        self.source_publication.as_ref().is_some_and(|pending| pending.completed.is_some())
-            && self.voice_capture_in_progress()
+    pub(super) fn deferred_publication_save_seq(&self) -> Option<u64> {
+        self.source_publication.as_ref().filter(|pending| pending.completed.is_some()).map(|pending| pending.save_seq)
     }
 
     fn publication_audio_pending(&self) -> bool {
         self.rate_busy() || self.region_busy() || self.metronome_flight.metronome.is_some()
             || self.transport_flight.native_play.is_some() || self.transport_flight.counting_in
             || self.playhead.pending_seek().is_some() || self.voice_capture_in_progress()
+            || self.training_owns_audio()
     }
 
     pub(super) fn finish_source_publication(&mut self, cx: &mut Context<Self>) {
@@ -322,7 +321,9 @@ impl Player {
                 if self.notice == pending.notice {
                     self.notice = recovered.preference_error.map(Notice::error);
                 }
-                if self.screen == Screen::Player && let Some(playback) = pending.publication_playback {
+                let player_open = self.screen == Screen::Player
+                    || self.screen == Screen::Settings && self.previous_screen == Screen::Player;
+                if player_open && let Some(playback) = pending.publication_playback {
                     match playback.requested {
                         Some(true) => self.native_transport(transport::TransportEvent::Play, cx),
                         None if playback.was_playing && playback.play_serial == self.transport_flight.native_play.serial() => {
@@ -393,10 +394,13 @@ impl Player {
         self.read_source_publication(cx);
     }
     pub(super) fn retry_source_publication(&mut self, uid: String, cx: &mut Context<Self>) {
-        if let Some(pending) = &mut self.source_publication {
-            pending.route = Some(uid);
+        let Some(pending) = &mut self.source_publication else { return; };
+        pending.route = Some(uid);
+        let needs_read = pending.completed.is_none();
+        self.settings.update(cx, |settings, cx| settings.route_applying(cx));
+        if needs_read {
+            self.read_source_publication(cx);
         }
-        self.read_source_publication(cx);
     }
     fn read_source_publication(&mut self, cx: &mut Context<Self>) {
         let Some(pending) = &mut self.source_publication else {
@@ -447,7 +451,7 @@ impl Player {
             return;
         }
         // The writer is durable. Keep the current graph and take owner until
-        // capture and native edits settle before binding the published media.
+        // capture, training and native edits settle before binding the published media.
         if result.is_ok() && (self.source_job.is_some() || self.publication_audio_pending()) {
             pending.completed = result.ok().map(Box::new);
             self.source_publication = Some(pending);
@@ -518,9 +522,9 @@ impl Player {
                 } else if pending.recover {
                     let uid = self.settings.read(cx).output_uid();
                     self.begin_audio_recovery(uid, true, cx);
-                    if let Some(recovery) = &mut self.audio_recovery {
-                        recovery.publication_playback = Some(playback);
-                    }
+                }
+                if let Some(recovery) = &mut self.audio_recovery {
+                    recovery.publication_playback = Some(playback);
                 }
             }
             Err(error) => {
