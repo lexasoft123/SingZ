@@ -12,9 +12,24 @@ import { loadLocale, setLocale } from '../../src/shared/i18n'
 import TorrentDialog from '../../src/renderer/src/components/TorrentDialog'
 import { loadTorrentStrings } from '../../src/renderer/src/components/torrent-strings'
 import { torrentQueue } from '../../src/renderer/src/torrent-queue'
+import { KNOWN_TORRENT_ERRORS } from '../../src/renderer/src/components/torrent-errors'
+import { matchTorrentError } from '../../src/shared/torrent-errors'
 import { ru } from '../../src/shared/i18n/ru'
 import { torrent as ruTorrent } from '../../src/shared/i18n/ru/torrent'
-import type { TorrentImport, TorrentJob, TorrentQueue, TorrentRequest, TorrentResult } from '../../src/shared/torrent'
+import { torrent as enTorrent } from '../../src/shared/i18n/en/torrent'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import {
+  RUTRACKER_CHALLENGE_MESSAGE,
+  RUTRACKER_EXPIRED_MESSAGE,
+  RUTRACKER_WAIT_CHALLENGE,
+  RUTRACKER_WAIT_LOADING,
+  type TorrentImport,
+  type TorrentJob,
+  type TorrentQueue,
+  type TorrentRequest,
+  type TorrentResult
+} from '../../src/shared/torrent'
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
@@ -245,6 +260,19 @@ describe('when something goes wrong', () => {
     expect(engine.asked.filter((r) => r.op === 'connect')).toHaveLength(1)
   })
 
+  it('says RuTracker wants to check, and offers no sign-in, when a challenge stopped the search (C8)', async () => {
+    engine.reply.search = () => ({ ok: false, error: RUTRACKER_CHALLENGE_MESSAGE })
+    await open()
+    await searchFor('Joe Cocker', 'First We Take Manhattan')
+    await vi.waitFor(() => expect(document.querySelector('[role="alert"].torrent-error')).not.toBeNull())
+    const alert = document.querySelector('[role="alert"].torrent-error')!
+    expect(alert.textContent).toContain(enTorrent['torrent.error.challenge'])
+    expect(alert.textContent).not.toContain('Sign in again')
+    expect(alert.textContent).not.toContain('Something went wrong')
+    expect(alert.querySelector('button')).toBeNull()
+    expect(engine.asked.filter((r) => r.op === 'connect')).toHaveLength(0)
+  })
+
   it('keeps an unknown technical message, under a sentence in the reader\'s language', async () => {
     engine.reply.search = () => ({ ok: false, error: 'Cannot read the saved download queue' })
     await open()
@@ -300,5 +328,38 @@ describe('language', () => {
       expect(document.body.textContent, english).not.toContain(english)
     }
     expect(buttons().find((b) => b.getAttribute('aria-label') === ru['library.common.close'])).toBeDefined()
+  })
+})
+
+describe('the error table the site scripts are pinned to (C8)', () => {
+  const source = readFileSync(resolve(__dirname, '../../src/shared/torrent.ts'), 'utf8')
+
+  it('maps the challenge message to the check, and the expired session to signing in again', () => {
+    expect(matchTorrentError(RUTRACKER_CHALLENGE_MESSAGE)).toEqual({ key: 'torrent.error.challenge', signIn: false, action: 'check' })
+    expect(matchTorrentError(RUTRACKER_EXPIRED_MESSAGE)).toEqual({ key: 'torrent.error.sessionExpired', signIn: true, action: 'signIn' })
+    expect(matchTorrentError('RuTracker returned an unfamiliar search page. Try again later.')).toMatchObject({ key: 'torrent.error.unfamiliarPage', signIn: false, action: null })
+    expect(matchTorrentError('RuTracker returned a page instead of the torrent file. Try again later.')).toMatchObject({ key: 'torrent.error.unfamiliarPage', action: null })
+    expect(matchTorrentError('Something nobody wrote down')).toBeNull()
+  })
+
+  it('knows the words of both wait sentinels, so a site browser that gives up shows a sentence, not JSON', () => {
+    for (const sentinel of [RUTRACKER_WAIT_LOADING, RUTRACKER_WAIT_CHALLENGE]) {
+      const { error } = JSON.parse(sentinel) as { error: string }
+      expect(matchTorrentError(error), error).not.toBeNull()
+    }
+  })
+
+  it('has no entry for a message the scripts no longer raise', () => {
+    expect(matchTorrentError('Your RuTracker session may have expired. Sign in again.')).toBeNull()
+    expect(matchTorrentError('RuTracker did not return the torrent file. Sign in again or try later.')).toBeNull()
+    expect(source).not.toContain('may have expired')
+    expect(source).not.toContain('did not return the torrent file')
+  })
+
+  it('pins every message the shared scripts raise to a literal that is still in the source', () => {
+    const raised = KNOWN_TORRENT_ERRORS.filter((e) => /RuTracker/.test(e.match) && !e.prefix).map((e) => e.match)
+    for (const message of raised.filter((m) => !/Could not load RuTracker|redirected to another site\. The request/.test(m)))
+      expect(source, message).toContain(message)
+    expect(Object.keys(enTorrent)).toEqual(expect.arrayContaining(KNOWN_TORRENT_ERRORS.map((e) => e.key)))
   })
 })

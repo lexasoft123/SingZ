@@ -169,7 +169,10 @@ describe('error wording', () => {
     'src/shared/torrent.ts',
     'src/main/torrent.ts',
     'src/shared/torrent-song-search.ts',
-    'native/torrent/torrent_engine.cpp'
+    'mobile/src/torrent.ts',
+    'native/torrent/torrent_engine.cpp',
+    // the phones' site browsers raise "Could not load RuTracker." themselves
+    'mobile/android/app/src/main/java/com/singzplayer/TorrentSiteWait.kt'
   ]
     .map(read)
     .join('\n')

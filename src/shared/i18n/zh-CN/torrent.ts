@@ -16,7 +16,7 @@ export const torrent: Translation<typeof en> = {
 
   // ── RuTracker account ──
   'torrent.account.connectedTitle': '已连接 RuTracker',
-  'torrent.account.connectedBody': '像往常一样搜索和下载即可。如果 RuTracker 提示会话已过期，请重新登录；想切换账号，请先退出登录。',
+  'torrent.account.connectedBody': '像往常一样搜索和下载即可。想切换账号，请先退出登录。',
   'torrent.account.signInTitle': '登录 RuTracker',
   'torrent.account.signInBody': 'SingZ 会在单独的窗口中打开 RuTracker 网站。请在那里登录，包括它要求的任何验证。你的密码只会交给该网站。',
   'torrent.account.notFinished': '登录尚未完成。准备好后请再试一次。',
@@ -24,6 +24,11 @@ export const torrent: Translation<typeof en> = {
   'torrent.account.signInAgain': '重新登录',
   'torrent.account.back': '返回搜索',
   'torrent.account.signOut': '退出登录',
+  'torrent.account.openCheck': '打开验证',
+  'torrent.account.checkTitle': 'RuTracker 验证',
+  'torrent.account.checkNotFinished': '验证尚未完成。准备好后请再次打开。',
+  'torrent.account.unconfirmedTitle': '未能确认 RuTracker 会话',
+  'torrent.account.unconfirmedBody': 'SingZ 暂时无法确认会话。如果你已登录，搜索仍可使用。',
 
   // ── the two switches above every search ──
   'torrent.search.kindLabel': '搜索类型',
@@ -110,6 +115,7 @@ export const torrent: Translation<typeof en> = {
 
   // ── what went wrong, in words ──
   'torrent.error.sessionExpired': 'RuTracker 会话已过期。请重新登录以继续下载。',
+  'torrent.error.challenge': 'RuTracker 在响应前想先确认是你本人。',
   'torrent.error.unfamiliarPage': 'RuTracker 返回了 SingZ 无法识别的页面。请稍后再试。',
   'torrent.error.unreachable': '无法连接 RuTracker。请检查网络连接后重试。',
   'torrent.error.redirected': 'RuTracker 重定向到了其他网站，因此请求已被中止。',

@@ -115,3 +115,12 @@ The main build maps its `index` entry to `src/main/bootstrap.ts`. Consequently t
 ### Linux font fallback
 
 The Box Debian package depends on `fonts-noto-cjk` for Chinese labels and lyrics. The appliance runtime image must include that font as well: host font installation alone does not supply fonts inside a container. UIKit remains the primary font; CJK glyphs use the installed fallback. Qualify actual rendered Chinese text in the packaged app.
+
+## Box app image
+
+The Linux workflow builds `SingZ-Box-image-arm64` from its Box Debian package
+and a pinned Debian base and snapshot. The workflow artifact includes an OCI
+archive, inventory, image facts, and a dev-signed manifest with its public key.
+The protected release job can sign and publish that same archive for the
+appliance. See the [Box update contract](updates.md) and
+[local build and verification commands](../../../tools/box-image/README.md).

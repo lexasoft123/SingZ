@@ -1,16 +1,15 @@
 #include "NavigationPolicy.h"
 #include "SessionCookie.h"
+#include "SiteWait.h"
 #include "rutracker_scripts.h"
 #import <React/RCTBridgeModule.h>
+#import <React/RCTInvalidating.h>
 #import <UIKit/UIKit.h>
 #import <WebKit/WebKit.h>
+#include <memory>
 #include <torrent_engine.h>
+#include <vector>
 
-static NSError *SZError(NSString *text) {
-  return [NSError errorWithDomain:@"SingzTorrent"
-                             code:1
-                         userInfo:@{NSLocalizedDescriptionKey : text}];
-}
 static NSString *SZFailure(NSString *text) {
   NSData *data = [NSJSONSerialization dataWithJSONObject:@{
     @"ok" : @NO,
@@ -70,22 +69,130 @@ static NSString *SZConsume(NSString *root, NSString *release, NSInteger index) {
                                                    error:nil];
   return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
 }
-typedef void (^SZCompletion)(id, NSError *);
+typedef void (^SZCompletion)(NSString *);
+
+// Clock and timers for the drivers: the main queue, in seconds of uptime.
+class SZMainHost : public SZSite::Host {
+public:
+  double now() override { return NSProcessInfo.processInfo.systemUptime; }
+  void after(double seconds, std::function<void()> fn) override {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(seconds * (double)NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+                     fn();
+                   });
+  }
+};
+
+// The site's web view as the drivers see it. The delegate raises the events.
+class SZWebPage : public SZSite::Page {
+public:
+  explicit SZWebPage(WKWebView *web) : web_(web) {}
+  void stamp(std::function<void()> done) override {
+    [web_ evaluateJavaScript:@"window.__szStale=1"
+           completionHandler:^(id, NSError *) {
+             done();
+           }];
+  }
+  void navigate(const std::string &url) override {
+    ownCommitted_ = false;
+    own_ = [web_
+        loadRequest:[NSURLRequest
+                        requestWithURL:[NSURL URLWithString:SZSite::NS(url)]]];
+  }
+  void stop() override { [web_ stopLoading]; }
+  void evaluate(const std::string &script, SZSite::Reply done) override {
+    [web_ evaluateJavaScript:SZSite::NS(script)
+           completionHandler:^(id result, NSError *error) {
+             bool ok = !error && [result isKindOfClass:NSString.class];
+             done(ok, ok ? SZSite::Std(result) : std::string());
+           }];
+  }
+  void runAsync(const std::string &body, const std::string &argsJSON,
+                SZSite::Reply done) override {
+    [web_ callAsyncJavaScript:SZSite::NS(body)
+        arguments:SZSite::ParseObject(argsJSON) ?: @{}
+        inFrame:nil
+        inContentWorld:WKContentWorld.pageWorld
+        completionHandler:^(id result, NSError *error) {
+          bool ok = !error && [result isKindOfClass:NSString.class];
+          done(ok, ok ? SZSite::Std(result) : std::string());
+        }];
+  }
+  // The first commit that counts is the one of the navigation `navigate`
+  // started; later ones are the page navigating itself. If that navigation
+  // was superseded (a popup opened here), any commit stands in for it: the
+  // stamp keeps the previous page unreadable either way.
+  void started() {
+    if (onNavigationStart)
+      onNavigationStart();
+  }
+  void committed(WKNavigation *navigation) {
+    if (!ownCommitted_) {
+      if (own_ && navigation != own_)
+        return;
+      ownCommitted_ = true;
+    }
+    if (onCommit)
+      onCommit();
+  }
+  void finished() {
+    if (onFinish)
+      onFinish();
+  }
+  void refused() {
+    if (onRefused)
+      onRefused();
+  }
+  void failed(WKNavigation *navigation, bool cancelled, bool policy) {
+    if (cancelled) {
+      if (navigation == own_)
+        own_ = nil;
+      return;
+    }
+    if (onFail)
+      onFail(policy);
+  }
+
+private:
+  WKWebView *web_;
+  WKNavigation *own_ = nil;
+  bool ownCommitted_ = true;
+};
+
 @interface SZTorrentSite : NSObject <WKNavigationDelegate, WKUIDelegate,
                                      UIAdaptivePresentationControllerDelegate>
 @property(nonatomic, strong) WKWebView *web;
-@property(nonatomic, copy) SZCompletion pending;
-@property(nonatomic, copy) NSString *script;
-@property(nonatomic, copy) void (^auth)(BOOL);
+@property(nonatomic, copy) SZCompletion auth;
 @property(nonatomic, strong) UINavigationController *browser;
-@property(nonatomic) NSUInteger sequence;
-- (void)page:(NSString *)url
-        script:(NSString *)script
+// `args` is a JSON object of the body's arguments.
+- (void)ask:(NSString *)body
+          args:(NSString *)args
+        verify:(BOOL)verify
+         quiet:(BOOL)quiet
     completion:(SZCompletion)completion;
-- (void)connect:(void (^)(BOOL))completion;
-- (void)metadata:(NSString *)topic completion:(SZCompletion)completion;
+- (void)connect:(SZSite::Purpose)purpose
+          title:(NSString *)title
+     completion:(SZCompletion)completion;
+// Main queue, idempotent: answers everything still waiting, closes the sheet
+// and lets go of the web view.
+- (void)close;
 @end
-@implementation SZTorrentSite
+@implementation SZTorrentSite {
+  // Declared in this order so the site, which watches the others, goes first.
+  std::unique_ptr<SZMainHost> _host;
+  std::unique_ptr<SZWebPage> _page;
+  std::unique_ptr<SZSite::Site> _site;
+  std::shared_ptr<SZSite::Sheet> _sheet;
+  SZSite::Purpose _purpose;
+  std::vector<std::string> _blocked;
+  NSUInteger _epoch; // one per sheet; stale callbacks compare against it
+  BOOL _closed;
+  UIActivityIndicatorView *_spinner;
+  UIBarButtonItem *_doneItem;
+  UIBarButtonItem *_spinnerItem;
+  UIViewController *_content;
+}
 - (instancetype)init {
   if ((self = [super init])) {
     WKWebViewConfiguration *config = [WKWebViewConfiguration new];
@@ -94,38 +201,61 @@ typedef void (^SZCompletion)(id, NSError *);
                               configuration:config];
     _web.navigationDelegate = self;
     _web.UIDelegate = self;
+    SZSite::Config settings;
+    settings.recoveryURL = SZSite::kRecoveryURL;
+    settings.held = sz_held_script;
+    settings.anchor = sz_anchor_script;
+    settings.gate = sz_gate_script;
+    settings.waitChallenge = sz_wait_challenge;
+    settings.unreachable = sz_wait_loading;
+    settings.busy = SZSite::Std(
+        SZSite::FailureJSON(@"Another RuTracker request is in progress"));
+    settings.redirected = SZSite::Std(
+        SZSite::FailureJSON(@"RuTracker redirected to another site."));
+    settings.closed =
+        SZSite::Std(SZSite::FailureJSON(@"Torrent browser closed"));
+    _host = std::make_unique<SZMainHost>();
+    _page = std::make_unique<SZWebPage>(_web);
+    _site = std::make_unique<SZSite::Site>(*_host, *_page, settings);
   }
   return self;
 }
-- (void)finish:(id)value error:(NSError *)error {
-  SZCompletion callback = self.pending;
-  self.pending = nil;
-  self.script = nil;
-  ++self.sequence;
-  if (callback)
-    callback(value, error);
+- (void)dealloc {
+  // Nothing may read the web view or its page after this object is gone.
+  if (_sheet)
+    _sheet->stop();
 }
-- (void)page:(NSString *)url
-        script:(NSString *)script
+- (void)close {
+  if (_closed)
+    return;
+  _closed = YES;
+  _site->close(); // answers every request still waiting, then stops the view
+  if (self.auth)
+    [self completeAuthWithState:@"unknown"];
+  [self stopSpinner];
+  _web.navigationDelegate = nil;
+  _web.UIDelegate = nil;
+}
+- (void)ask:(NSString *)body
+          args:(NSString *)args
+        verify:(BOOL)verify
+         quiet:(BOOL)quiet
     completion:(SZCompletion)completion {
-  if (self.pending || self.auth) {
-    completion(nil, SZError(@"Another RuTracker request is in progress"));
+  // The sign-in sheet owns the web view while it is up.
+  if (self.auth) {
+    completion(quiet ? @(SZSite::QuietUnknown())
+                     : SZSite::NS(SZSite::Std(SZSite::FailureJSON(
+                           @"Another RuTracker request is in progress"))));
     return;
   }
-  self.pending = completion;
-  self.script = script;
-  NSUInteger ticket = ++self.sequence;
-  [self.web
-      loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:url]]];
-  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 40 * NSEC_PER_SEC),
-                 dispatch_get_main_queue(), ^{
-                   if (ticket == self.sequence && self.pending) {
-                     [self.web stopLoading];
-                     [self finish:nil
-                            error:SZError(@"Could not reach RuTracker. Check "
-                                          @"your connection and try again.")];
-                   }
-                 });
+  SZSite::Request request;
+  request.body = SZSite::Std(body);
+  request.argsJSON = SZSite::Std(args);
+  request.verify = verify;
+  request.quiet = quiet;
+  _site->ask(std::move(request), [completion](const std::string &value) {
+    completion(SZSite::NS(value));
+  });
 }
 - (void)webView:(WKWebView *)web
     requestMediaCapturePermissionForOrigin:(WKSecurityOrigin *)origin
@@ -135,52 +265,108 @@ typedef void (^SZCompletion)(id, NSError *);
                                (void (^)(WKPermissionDecision))decision {
   decision(WKPermissionDecisionDeny);
 }
-- (void)navigationFailed:(NSError *)error {
-  if (error.code == NSURLErrorCancelled)
-    return;
+- (void)recordBlocked:(NSURL *)url {
+  if (self.auth)
+    SZSite::AddBlocked(_blocked, url);
+}
+- (void)stopSpinner {
+  [self setLoading:NO];
+}
+// The loading indicator sits in the sheet's bar. The bar draws a capsule for
+// every item, even when its view is hidden, so a stopped spinner left an
+// empty white circle: the item is only in the bar while something loads.
+- (void)setLoading:(BOOL)loading {
+  if (loading)
+    [_spinner startAnimating];
+  else
+    [_spinner stopAnimating];
+  if (_doneItem)
+    _content.navigationItem.rightBarButtonItems =
+        loading ? @[ _doneItem, _spinnerItem ] : @[ _doneItem ];
+}
+// Error 102 is the policy refusing a navigation; the sheet notes the host
+// (recorded where the policy decided) and stays open.
+- (void)navigationFailed:(NSError *)error
+              navigation:(WKNavigation *)navigation {
+  BOOL cancelled = error.code == NSURLErrorCancelled;
+  BOOL policy =
+      error.code == 102 && [error.domain isEqual:@"WebKitErrorDomain"];
+  if (!cancelled)
+    [self stopSpinner];
   if (self.auth) {
-    [self cancelAuth];
+    if (!cancelled && !policy)
+      [self completeAuthWithState:@"unknown"];
     return;
   }
-  [self finish:nil
-         error:SZError(@"Could not load RuTracker. Check your connection and "
-                       @"try again.")];
+  _page->failed(navigation, cancelled, policy);
 }
 - (void)webView:(WKWebView *)web
     didFailNavigation:(WKNavigation *)navigation
             withError:(NSError *)error {
-  [self navigationFailed:error];
+  [self navigationFailed:error navigation:navigation];
 }
 - (void)webView:(WKWebView *)web
     didFailProvisionalNavigation:(WKNavigation *)navigation
                        withError:(NSError *)error {
-  [self navigationFailed:error];
+  [self navigationFailed:error navigation:navigation];
 }
 - (void)webView:(WKWebView *)web
     decidePolicyForNavigationAction:(WKNavigationAction *)action
                     decisionHandler:
                         (void (^)(WKNavigationActionPolicy))decision {
   NSURL *url = action.request.URL;
-  BOOL trusted = SZTorrentNavigationAllowed(url, action.targetFrame != nil,
-                                            action.targetFrame.isMainFrame);
+  // window.open and target=_blank have no target frame. WebKit asks here first
+  // and only then for a new web view, so an allowed address passes and
+  // createWebView loads it into this web view, in that one place.
+  BOOL popup = action.targetFrame == nil;
+  BOOL trusted = SZTorrentNavigationAllowed(
+      url, YES, popup ? YES : action.targetFrame.isMainFrame);
+  if (!trusted) {
+    [self recordBlocked:url];
+    // A load waiting for this page learns where it was sent. The sheet only
+    // notes the host and stays open; a refused supporting frame is no reason
+    // to give up the page.
+    if (SZSite::RefusalEndsLoad(popup, action.targetFrame.isMainFrame,
+                                self.auth != nil))
+      _page->refused();
+  }
   decision(trusted ? WKNavigationActionPolicyAllow
                    : WKNavigationActionPolicyCancel);
 }
+- (WKWebView *)webView:(WKWebView *)web
+    createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
+               forNavigationAction:(WKNavigationAction *)action
+                    windowFeatures:(WKWindowFeatures *)features {
+  NSURL *url = action.request.URL;
+  if (SZTorrentNavigationAllowed(url, YES, YES)) {
+    [web loadRequest:action.request];
+  } else {
+    [self recordBlocked:url];
+    if (SZSite::RefusalEndsLoad(YES, NO, self.auth != nil))
+      _page->refused();
+  }
+  return nil;
+}
+- (void)webView:(WKWebView *)web
+    didStartProvisionalNavigation:(WKNavigation *)navigation {
+  if (self.auth)
+    [self setLoading:YES];
+  _page->started();
+}
+- (void)webView:(WKWebView *)web
+    didCommitNavigation:(WKNavigation *)navigation {
+  if (self.auth) {
+    if (_sheet)
+      _sheet->committed();
+    return;
+  }
+  _page->committed(navigation);
+}
 - (void)webView:(WKWebView *)web
     didFinishNavigation:(WKNavigation *)navigation {
-  if (self.auth) {
-    [web evaluateJavaScript:@(sz_account_script)
-          completionHandler:^(id result, NSError *error) {
-            if ([result isEqual:@YES])
-              [self completeAuth:YES];
-          }];
-  } else if (self.pending) {
-    NSString *script = self.script;
-    [web evaluateJavaScript:script
-          completionHandler:^(id result, NSError *error) {
-            [self finish:result error:error];
-          }];
-  }
+  [self stopSpinner];
+  if (!self.auth)
+    _page->finished();
 }
 - (UIViewController *)presenter {
   for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
@@ -197,87 +383,141 @@ typedef void (^SZCompletion)(id, NSError *);
   }
   return nil;
 }
-- (void)connect:(void (^)(BOOL))completion {
-  if (self.pending || self.auth) {
-    completion(NO);
+
+// ------------------------------------------------------------ the sheet --
+
+- (void)connect:(SZSite::Purpose)purpose
+          title:(NSString *)title
+     completion:(SZCompletion)completion {
+  NSString *unfinished = SZSite::SheetResult("unknown", {});
+  if (_closed) {
+    completion(SZSite::FailureJSON(@"Torrent browser closed"));
+    return;
+  }
+  if (self.auth || _site->navigating()) {
+    completion(unfinished);
     return;
   }
   UIViewController *presenter = [self presenter];
   if (!presenter) {
-    completion(NO);
+    completion(unfinished);
     return;
   }
   self.auth = completion;
+  _site->setSheetOpen(true);
+  _purpose = purpose;
+  _blocked.clear();
+  if (_sheet)
+    _sheet->stop();
+  _sheet.reset();
+  ++_epoch;
   UIViewController *content = [UIViewController new];
-  content.title = @"Sign in to RuTracker";
+  _content = content;
+  content.title = title;
   content.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
       initWithBarButtonSystemItem:UIBarButtonSystemItemCancel
                            target:self
                            action:@selector(cancelAuth)];
+  // Every page takes about 20 s: show that something is loading.
+  _spinner = [[UIActivityIndicatorView alloc]
+      initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+  _spinner.hidesWhenStopped = YES;
+  // The default colour is the bar's tint, white on the glass bar: a spinner
+  // that cannot be seen on the sheet's light page. A dynamic grey is.
+  _spinner.color = UIColor.secondaryLabelColor;
+  _doneItem = [[UIBarButtonItem alloc]
+      initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+                           target:self
+                           action:@selector(doneAuth)];
+  _spinnerItem = [[UIBarButtonItem alloc] initWithCustomView:_spinner];
+  content.navigationItem.rightBarButtonItems = @[ _doneItem ];
   self.web.frame = content.view.bounds;
   self.web.autoresizingMask =
       UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
   [content.view addSubview:self.web];
   self.browser =
       [[UINavigationController alloc] initWithRootViewController:content];
-  [presenter
-      presentViewController:self.browser
-                   animated:YES
-                 completion:^{
-                   self.browser.presentationController.delegate = self;
-                   [self.web
-                       loadRequest:[NSURLRequest
-                                       requestWithURL:
-                                           [NSURL URLWithString:
-                                                      @"https://rutracker.org/"
-                                                      @"forum/login.php"]]];
-                 }];
+  NSUInteger epoch = _epoch;
+  [presenter presentViewController:self.browser
+                          animated:YES
+                        completion:^{
+                          if (epoch != self->_epoch || !self.auth)
+                            return;
+                          self.browser.presentationController.delegate = self;
+                          [self beginSheet:epoch];
+                        }];
 }
-- (void)completeAuth:(BOOL)connected {
-  void (^callback)(BOOL) = self.auth;
-  self.auth = nil;
+- (void)beginSheet:(NSUInteger)epoch {
+  SZSite::SheetConfig cfg;
+  cfg.pageScript = sz_page_script;
+  cfg.loginURL = SZSite::kSignInURL;
+  cfg.recoveryURL = SZSite::kRecoveryURL;
+  auto sheet = std::make_shared<SZSite::Sheet>(*_host, *_page, _site->life(),
+                                               _purpose, cfg);
+  __weak SZTorrentSite *weak = self;
+  sheet->onLeaving = [weak] {
+    SZTorrentSite *me = weak;
+    [me setLoading:YES];
+  };
+  _sheet = sheet;
+  sheet->start([weak, epoch](const std::string &state) {
+    SZTorrentSite *me = weak;
+    if (!me || epoch != me->_epoch)
+      return;
+    [me completeAuthWithState:SZSite::NS(state)];
+  });
+}
+// Nobody is held in the sheet, whatever the markers do: Done closes it with
+// whatever the page classifies as, or as unknown when it says nothing.
+- (void)doneAuth {
+  if (self.auth && _sheet)
+    _sheet->done();
+}
+- (void)completeAuthWithState:(NSString *)state {
+  SZCompletion callback = self.auth;
   if (!callback)
     return;
-  [self.browser dismissViewControllerAnimated:YES
-                                   completion:^{
-                                     [self.web removeFromSuperview];
-                                     self.browser = nil;
-                                     callback(connected);
-                                   }];
+  self.auth = nil;
+  _site->setSheetOpen(false);
+  ++_epoch;
+  if (_sheet)
+    _sheet->stop();
+  _sheet.reset();
+  [self setLoading:NO];
+  NSString *result = SZSite::SheetResult(SZSite::Std(state), _blocked);
+  UINavigationController *browser = self.browser;
+  void (^finish)(void) = ^{
+    [self.web removeFromSuperview];
+    self.browser = nil;
+    callback(result);
+  };
+  if (browser)
+    [browser dismissViewControllerAnimated:YES completion:finish];
+  else
+    finish();
 }
 - (void)cancelAuth {
-  [self completeAuth:NO];
+  [self completeAuthWithState:@"unknown"];
 }
 - (void)presentationControllerDidDismiss:
     (UIPresentationController *)controller {
-  void (^callback)(BOOL) = self.auth;
+  SZCompletion callback = self.auth;
+  if (!callback)
+    return;
   self.auth = nil;
+  _site->setSheetOpen(false);
+  ++_epoch;
+  if (_sheet)
+    _sheet->stop();
+  _sheet.reset();
+  [self setLoading:NO];
   [self.web removeFromSuperview];
   self.browser = nil;
-  if (callback)
-    callback(NO);
-}
-- (void)metadata:(NSString *)topic completion:(SZCompletion)completion {
-  // Authenticate the browser context before a same-origin bounded fetch.
-  [self page:@"https://rutracker.org/forum/index.php"
-          script:@(sz_account_script)
-      completion:^(id connected, NSError *error) {
-        if (error || ![connected isEqual:@YES]) {
-          completion(nil, error
-                              ?: SZError(@"Your RuTracker session has expired. "
-                                         @"Sign in again."));
-          return;
-        }
-        [self.web callAsyncJavaScript:@(sz_metadata_script)
-                            arguments:@{@"topic" : topic}
-                              inFrame:nil
-                       inContentWorld:WKContentWorld.pageWorld
-                    completionHandler:completion];
-      }];
+  callback(SZSite::SheetResult("unknown", _blocked));
 }
 @end
 
-@interface SingzTorrent : NSObject <RCTBridgeModule>
+@interface SingzTorrent : NSObject <RCTBridgeModule, RCTInvalidating>
 @property(nonatomic, strong) SZTorrentSite *site;
 @property(nonatomic, copy) NSString *root;
 @end
@@ -315,8 +555,26 @@ RCT_EXPORT_MODULE(SingzTorrent)
     SZCore(root, @"pause", @"", -1, nil);
   });
 }
+// The bridge is going away (a reload, or the app tearing the screen down).
+// Whatever the site browser still owes is answered, and the sheet is closed.
+- (void)invalidate {
+  SZTorrentSite *site = _site;
+  if (NSThread.isMainThread)
+    [site close];
+  else
+    dispatch_async(dispatch_get_main_queue(), ^{
+      [site close];
+    });
+}
 - (void)dealloc {
   [NSNotificationCenter.defaultCenter removeObserver:self];
+  SZTorrentSite *site = _site;
+  if (NSThread.isMainThread)
+    [site close];
+  else
+    dispatch_async(dispatch_get_main_queue(), ^{
+      [site close];
+    });
   singz_torrent_shutdown(_root.UTF8String);
 }
 RCT_EXPORT_METHOD(request : (NSString *)input resolver : (
@@ -359,10 +617,22 @@ RCT_EXPORT_METHOD(request : (NSString *)input resolver : (
   }
   dispatch_async(dispatch_get_main_queue(), ^{
     if ([op isEqual:@"connect"]) {
-      [self.site connect:^(BOOL connected) {
-        resolve(connected ? @"{\"ok\":true,\"data\":{\"connected\":true}}"
-                          : @"{\"ok\":true,\"data\":{\"connected\":false}}");
-      }];
+      SZSite::Purpose purpose;
+      if (!SZSite::ParsePurpose(request[@"purpose"], purpose)) {
+        resolve(SZFailure(@"Invalid torrent request"));
+        return;
+      }
+      // The title is translated by the screen; this only keeps a sheet that
+      // was asked for without one from showing a blank bar.
+      NSString *title = SZSite::ClampTitle(request[@"title"],
+                                           purpose == SZSite::Purpose::Check
+                                               ? @"RuTracker"
+                                               : @"Sign in to RuTracker");
+      [self.site connect:purpose
+                   title:title
+              completion:^(NSString *result) {
+                resolve(result);
+              }];
       return;
     }
     if ([op isEqual:@"logout"]) {
@@ -395,55 +665,47 @@ RCT_EXPORT_METHOD(request : (NSString *)input resolver : (
           }];
       return;
     }
-    if ([op isEqual:@"search"]) {
-      NSString *url = [request[@"url"] isKindOfClass:NSString.class]
-                          ? request[@"url"]
-                          : @"";
-      NSURL *parsed = [NSURL URLWithString:url];
-      if (![parsed.scheme isEqual:@"https"] ||
-          ![parsed.host isEqual:@"rutracker.org"] ||
-          ![parsed.path isEqual:@"/forum/tracker.php"]) {
-        resolve(SZFailure(@"Invalid RuTracker search"));
-        return;
-      }
-      [self.site page:url
-               script:@(sz_search_script)
-           completion:^(id value, NSError *error) {
-             resolve(error ? SZFailure(error.localizedDescription) : value);
-           }];
+    // search, searches, files, filesMany and verify are one request each: a
+    // single async body in the page the browser holds, however many fetches
+    // it carries.
+    SZSite::Plan plan = SZSite::PlanRequest(request);
+    if (plan.op == SZSite::Op::None) {
+      resolve(SZFailure(@(plan.error.c_str())));
       return;
     }
-    if ([op isEqual:@"files"]) {
-      NSString *release = [request[@"release"] isKindOfClass:NSString.class]
-                              ? request[@"release"]
-                              : @"";
-      if ([release rangeOfString:@"^[1-9][0-9]{0,11}$"
-                         options:NSRegularExpressionSearch]
-              .location == NSNotFound) {
-        resolve(SZFailure(@"Invalid RuTracker release"));
-        return;
-      }
-      [self.site
-            metadata:release
-          completion:^(id value, NSError *error) {
-            NSData *bytes =
-                [value isKindOfClass:NSString.class]
-                    ? [[NSData alloc] initWithBase64EncodedString:value
-                                                          options:0]
-                    : nil;
-            if (error || !bytes || bytes.length > 16 * 1024 * 1024) {
-              resolve(SZFailure(error.localizedDescription
-                                    ?: @"Invalid torrent metadata"));
-              return;
-            }
-            NSString *root = self.root;
+    NSString *script =
+        plan.op == SZSite::Op::Verify
+            ? @(sz_verify_script)
+            : (plan.op == SZSite::Op::Search || plan.op == SZSite::Op::Searches
+                   ? @(sz_searches_script)
+                   : @(sz_files_script));
+    NSString *root = self.root;
+    [self.site ask:script
+              args:@(plan.args.c_str())
+            verify:plan.op == SZSite::Op::Verify
+             quiet:plan.quiet
+        completion:^(NSString *body) {
+          switch (plan.op) {
+          case SZSite::Op::Search:
+            resolve(SZSite::SingleSearchResult(body));
+            return;
+          case SZSite::Op::Files:
+          case SZSite::Op::FilesMany: {
+            BOOL single = plan.op == SZSite::Op::Files;
+            // Each torrent goes through the engine, off the main thread.
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-              resolve(SZCore(root, @"inspect", release, -1, bytes));
+              resolve(SZSite::FilesResult(
+                  body, single, ^NSString *(NSString *release, NSData *bytes) {
+                    return SZCore(root, @"inspect", release, -1, bytes);
+                  }));
             });
-          }];
-      return;
-    }
-    resolve(SZFailure(@"Unknown torrent command"));
+            return;
+          }
+          default:
+            resolve(body);
+          }
+        }];
+    return;
   });
 }
 @end

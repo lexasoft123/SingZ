@@ -16,7 +16,7 @@ export const torrent: Translation<typeof en> = {
 
   // ── RuTracker account ──
   'torrent.account.connectedTitle': "RuTracker bağlantısı kuruldu",
-  'torrent.account.connectedBody': "Her zamanki gibi arayıp indirebilirsiniz. RuTracker oturumunuzun süresinin dolduğunu söylerse yeniden oturum açın; hesap değiştirmek için oturumu kapatın.",
+  'torrent.account.connectedBody': "Her zamanki gibi arayıp indirebilirsiniz. Hesap değiştirmek için oturumu kapatın.",
   'torrent.account.signInTitle': "RuTracker sitesinde oturum açın",
   'torrent.account.signInBody': "SingZ, RuTracker web sitesini kendi penceresinde açar. Orada oturum açın; istediği doğrulamaları da tamamlayın. Parolanız yalnızca sitede kalır.",
   'torrent.account.notFinished': "Oturum açma tamamlanmadı. Hazır olduğunuzda yeniden deneyin.",
@@ -24,6 +24,11 @@ export const torrent: Translation<typeof en> = {
   'torrent.account.signInAgain': "Yeniden oturum aç",
   'torrent.account.back': "Aramaya dön",
   'torrent.account.signOut': "Oturumu kapat",
+  'torrent.account.openCheck': "Doğrulamayı aç",
+  'torrent.account.checkTitle': "RuTracker doğrulaması",
+  'torrent.account.checkNotFinished': "Doğrulama tamamlanmadı. Hazır olduğunuzda yeniden açın.",
+  'torrent.account.unconfirmedTitle': "RuTracker oturumu onaylanamadı",
+  'torrent.account.unconfirmedBody': "SingZ oturumu şu anda onaylayamadı. Oturum açtıysanız arama yine de çalışır.",
 
   // ── the two switches above every search ──
   'torrent.search.kindLabel': "Arama türü",
@@ -110,6 +115,7 @@ export const torrent: Translation<typeof en> = {
 
   // ── what went wrong, in words ──
   'torrent.error.sessionExpired': "RuTracker oturumunuzun süresi doldu. İndirmeye devam etmek için yeniden oturum açın.",
+  'torrent.error.challenge': "RuTracker yanıt vermeden önce sizin olduğunuzu doğrulamak istiyor.",
   'torrent.error.unfamiliarPage': "RuTracker, SingZ tarafından tanınmayan bir sayfa döndürdü. Daha sonra tekrar deneyin.",
   'torrent.error.unreachable': "RuTracker sitesine ulaşılamadı. Bağlantınızı kontrol edip tekrar deneyin.",
   'torrent.error.redirected': "RuTracker başka bir siteye yönlendirdi, bu yüzden istek durduruldu.",

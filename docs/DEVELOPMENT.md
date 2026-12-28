@@ -1351,6 +1351,11 @@ SingZ › Language, Android 13+ Settings › Apps › SingZ › Language.
   pid, switched within seconds), iOS relaunches the app.
 - Phone strings are `t('phone.<area>.<name>')` over `mobile/src/i18n/en/*.ts`,
   typed and tested like the desktop's (`mobile/__tests__/i18n.test.ts`).
+- The RuTracker screen is the exception: its `torrent.phone.*` dictionaries
+  (`mobile/src/i18n/<lang>/torrent.ts`) and the desktop's `torrent.*` ones are
+  registered only by `mobile/src/ui/TorrentStrings.ts` and read with its `tt()`,
+  never from `i18n/index`, so store builds (which swap the feature out) carry
+  none of that text. `mobile/__tests__/torrent-i18n.test.ts` checks them.
 - The lookup runs on **gen/training-lib's copy of the core** — that bundle
   carries one for the shared training code, and a second copy in the app
   would be a second locale. `build-training.mjs` exports it; the phone also
