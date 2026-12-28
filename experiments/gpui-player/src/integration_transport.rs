@@ -946,7 +946,7 @@ pub(super) fn run(
                         let _ = events.send(Event::Opening(epoch, OpenStage::DrawingWaveforms));
                     }
                     let peaks = peaks_from(&value, true)?;
-                    let status = if let Some(carry) =
+                    let mut configured = if let Some(carry) =
                         open_carry_plan(&mut project, status.duration as f64)?
                     {
                         child.carry_with_arming(&carry, false).map_err(|failure| {
@@ -965,10 +965,11 @@ pub(super) fn run(
                         // released native state instead of issuing graph IPC.
                         child.command("status")?
                     };
+                    configured.waveform_sources = status.waveform_sources;
                     checked_delete_recovery(
                         &path,
                         confirmed.as_ref(),
-                        (project, status, peaks),
+                        (project, configured, peaks),
                     )
                 })();
                 match result {
@@ -1143,7 +1144,11 @@ pub(super) fn run(
                                 configure_fresh_graph(was_empty, &candidate, |commands| {
                                     child.metronome(commands)
                                 })?;
-                            Ok((configured.unwrap_or(status), peaks, vocal_duration))
+                            let status = if let Some(mut configured) = configured {
+                                configured.waveform_sources = status.waveform_sources;
+                                configured
+                            } else { status };
+                            Ok((status, peaks, vocal_duration))
                         });
                 let adopted = result.is_ok();
                 let adoption_error = result.as_ref().err().map(|failure| match failure {

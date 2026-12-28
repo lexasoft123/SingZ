@@ -183,6 +183,8 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, dir: PathBuf, cx: &mut
                             Ok(serde_json::json!({
                                 "viewport": [f32::from(viewport.width), f32::from(viewport.height)], "loading": player.loading, "playing": player.playing,
                                 "song": player.project.as_ref().map(|p| p.name.clone()), "position": player.playhead.position(), "duration": player.duration,
+                                "view": [player.view_start, player.view_end], "waveforms": waveform::peaks_report(),
+                                "waveformMetrics": waveform::metrics(),
                                 "notice": player.notice, "probes": probes,
                             }))
                         })?,

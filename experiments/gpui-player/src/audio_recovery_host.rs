@@ -241,16 +241,7 @@ impl Player {
                     project.vocal_duration = media.vocal_duration;
                     Arc::make_mut(&mut project.pitch)
                         .bind_duration_for_lane(status.duration, project.vocal_duration);
-                    let mut envelopes = std::array::from_fn(|_| vec![0.]);
-                    for (lane, (slot, _)) in project.lanes.iter().enumerate() {
-                        if let Some(peaks) = media.peaks.get(lane).filter(|p| !p.is_empty()) {
-                            envelopes[*slot] = peaks.clone();
-                        }
-                    }
-                    waveform::set_project_peaks(envelopes, waveform::ProjectPeakToken {
-                        epoch: self.native_epoch,
-                        graph_generation: status.graph_generation,
-                    });
+                    waveform::set_song_peaks(project, &status, media.peaks, self.native_epoch, cx);
                     self.pitch_strip
                         .update(cx, |p, cx| p.set_native(project.pitch.clone(), cx));
                 }

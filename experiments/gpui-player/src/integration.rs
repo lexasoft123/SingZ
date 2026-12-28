@@ -477,6 +477,9 @@ pub struct Status {
     /// Per-lane waveform envelopes that the native streaming feeder has
     /// finished measuring. Pending streamed lanes are empty until ready.
     pub waveform_peaks: Vec<Vec<f32>>,
+    // Opaque identities of the descriptors admitted by this prepare. Status
+    // polling still carries the original small RMS rows.
+    pub waveform_sources: Vec<String>,
 }
 #[cfg(feature="ui-tests")]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -630,7 +633,6 @@ impl Status {
             training_only: v["trainingOnly"] == true,
             empty_project,
             lane_revision,
-            lane_ids,
             carry_revision:v["carryRevision"].as_u64().unwrap_or(0),
             cue: crate::training_audio::Status::parse(v)?,
             graph_generation: v["graphGeneration"].as_u64().unwrap_or(0),
@@ -663,6 +665,12 @@ impl Status {
             duration,
             playing: v["playing"].as_bool().unwrap_or(false),
             waveform_peaks: peaks_from(v,allow_legacy_peaks)?,
+            waveform_sources: if allow_legacy_peaks {
+                v["waveformSources"].as_array().filter(|rows| rows.len() == lane_ids.len())
+                    .map(|rows| rows.iter().map(|row| row.as_str().filter(|s| s.len() <= 168)
+                        .unwrap_or_default().to_owned()).collect()).unwrap_or_default()
+            } else { Vec::new() },
+            lane_ids,
         })
     }
 }

@@ -54,7 +54,7 @@ def main():
             launches = out / 'helpers.jsonl'
             launches.write_text('')
             wrapper = root / 'audio-helper'
-            wrapper.write_text(f'#!{sys.executable}\nimport os,sys,json\nwith open({str(launches)!r},"a") as log: log.write(json.dumps({{"pid":os.getpid(),"probe":any(arg in ("--devices","--providers","--measure-input") for arg in sys.argv[1:])}})+"\\n")\nos.execv({str(helper)!r},[{str(helper)!r},*sys.argv[1:]])\n')
+            wrapper.write_text(f'#!{sys.executable}\nimport os,sys,json\nwith open({str(launches)!r},"a") as log: log.write(json.dumps({{"pid":os.getpid(),"probe":any(arg in ("--devices","--providers","--measure-input","--measure-waveform") for arg in sys.argv[1:])}})+"\\n")\nos.execv({str(helper)!r},[{str(helper)!r},*sys.argv[1:]])\n')
             wrapper.chmod(0o700)
             for cycle in range(50):
                 folder = out / f'{cycle:02}'

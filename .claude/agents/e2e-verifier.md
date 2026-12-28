@@ -359,6 +359,7 @@ drive_retirement 300 s, lyrics_live 1200 s, lyrics_real 3900 s, Qwen drivers 900
 | `test_native_voice_helper.py` | <helper> <out> | --baseline-helper, --master-only, --capture-contract-only, --file-contract-only | none (fake host) | 10 s per reply or file command, 750 ms for quit, 5 s per cleanup wait |
 | `test_native_voice_monitor_ui.py` | <app> <out> [run\|strip\|platform\|negative\|all] [legacy app] | - | hidden, muted, fake-host helper behind a logging proxy | 150 s per launch, 900 s overall |
 | `test_native_voice_takes_ui.py` | <app> <helper> <out> | --negative placement\|bypass, --locales-only | hidden, muted, fake host | 100 s per launch, 5 s to reap a timed-out launch |
+| `test_native_waveform_measure.py` | <helper> | - | no window, no audio device | 60 s per scan |
 | `test_native_whats_new.py` | <app> <out> | - | hidden | unmeasured |
 
 For ADR 0019 runtime wiring, also run the ignored Rust case

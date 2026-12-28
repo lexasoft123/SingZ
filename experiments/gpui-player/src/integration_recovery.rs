@@ -155,7 +155,7 @@ pub(super) fn prepare(
             u8::from(project.solo[*slot])
         ))?;
     }
-    let status = if project.has_audio() {
+    let mut status = if project.has_audio() {
         child.metronome(&crate::beat::commands(
             &project.metronome,
             project.beat.as_ref(),
@@ -187,6 +187,7 @@ pub(super) fn prepare(
         );
         status
     };
+    status.waveform_sources = initial.waveform_sources;
     if restore_saved_output {
         // The replacement starts with the saved preference; validate the
         // effective route against the inventory used by project prepare.

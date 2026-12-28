@@ -410,16 +410,7 @@ impl Player {
                 self.muted = project.muted;
                 self.solo = project.solo;
                 self.gain = project.gain.map(|v| (v * 100.).round() as u8);
-                let mut envelopes = std::array::from_fn(|_| vec![0.]);
-                for (lane, (slot, _)) in project.lanes.iter().enumerate() {
-                    if let Some(p) = peaks.get(lane).filter(|p| !p.is_empty()) {
-                        envelopes[*slot] = p.clone();
-                    }
-                }
-                waveform::set_project_peaks(envelopes, waveform::ProjectPeakToken {
-                    epoch,
-                    graph_generation: status.graph_generation,
-                });
+                waveform::set_song_peaks(&project, &status, peaks, epoch, cx);
                 self.transport
                     .update(cx, |t, cx| t.set_duration(status.duration, cx));
                 let added_message = (!added.is_empty()).then(|| {

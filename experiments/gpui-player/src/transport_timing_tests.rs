@@ -78,6 +78,7 @@ fn status(seconds: f64, total: usize, per_bar: usize, pre: f64) -> Status {
         duration: 10.,
         playing: true,
         waveform_peaks: vec![],
+        waveform_sources: vec![],
     }
 }
 #[test]

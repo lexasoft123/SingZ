@@ -36,6 +36,7 @@
 #include <cerrno>
 #include <atomic>
 #include <array>
+#include <bit>
 #include <stdexcept>
 #include <functional>
 #include <cctype>
@@ -197,6 +198,75 @@ bool measureInputStamp(int fd,MeasureInputStamp& out) {
 #endif
   return out.fields[2]>0 && out.fields[2]<=(uint64_t{2}<<30);
 }
+
+std::string waveformSourceStamp(int descriptor) {
+  MeasureInputStamp stamp;
+  if (!measureInputStamp(descriptor, stamp)) return {};
+  std::ostringstream text;
+  for (size_t i = 0; i < stamp.fields.size(); ++i) {
+    if (i) text << ':';
+    text << stamp.fields[i];
+  }
+  return text.str();
+}
+
+// Binary payload of the desktop lane-measure cache. The rendering app checks
+// the size and shape, adds the cache header, and scales its own drawing copy.
+int measureWaveform(const std::string& path, std::string_view expected) try {
+  using namespace singz;
+  auto file = openManifestSource(path);
+  if (!file.valid()) return 1;
+  const auto stamp = waveformSourceStamp(file.get());
+  if (stamp.empty() || (!expected.empty() && stamp != expected)) return 1;
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(45);
+  DecodeCancellation cancel{&deadline, [](void* context) noexcept {
+    if (std::chrono::steady_clock::now() >= *static_cast<decltype(deadline)*>(context))
+      return true;
+    // The parent holds the write end for this job. An application exit
+    // cancels the independent scan even when no Rust cleanup can run.
+#if defined(_WIN32)
+    const auto pipe = reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(stdin)));
+    return GetFileType(pipe) == FILE_TYPE_PIPE &&
+           !PeekNamedPipe(pipe, nullptr, 0, nullptr, nullptr, nullptr) &&
+           GetLastError() == ERROR_BROKEN_PIPE;
+#else
+    // Darwin reports a closed pipe only to a caller that asks for input.
+    pollfd input{STDIN_FILENO, POLLIN, 0};
+    return ::poll(&input, 1, 0) > 0 && (input.revents & (POLLHUP | POLLERR));
+#endif
+  }};
+  LaneMeasureRequest request;
+  request.descriptor = OwnedFileDescriptor(duplicateSource(file.get()));
+  const auto policy = request.policy;
+  auto result = measureLane(std::move(request), cancel);
+  if (!result.ok && result.status == DecodedAudioStatus::UnsupportedFormat) {
+    const auto decoded = prepareDecodedAudio(
+        OwnedFileDescriptor(duplicateSource(file.get())), {}, cancel);
+    if (decoded.ok()) result = measureDecodedLane(*decoded.audio, policy, cancel);
+  }
+  const auto current = openManifestSource(path);
+  if (!result.ok || cancel.isRequested() || !current.valid() ||
+      stamp != waveformSourceStamp(file.get()) || stamp != waveformSourceStamp(current.get()))
+    return 1;
+#if defined(_WIN32)
+  if (_setmode(_fileno(stdout), _O_BINARY) < 0) return 1;
+#endif
+  static_assert(std::endian::native == std::endian::little);
+  const auto write = [](const auto& value) {
+    std::cout.write(reinterpret_cast<const char*>(&value), sizeof(value));
+  };
+  write(result.sampleRate);
+  write(result.channels);
+  write(result.frameCount);
+  write(result.durationSeconds);
+  write(static_cast<double>(result.rms));
+  std::cout.write(reinterpret_cast<const char*>(result.peaks.data()), result.peaks.size() * sizeof(float));
+  std::cout.write(reinterpret_cast<const char*>(result.envelope.data()), result.envelope.size() * sizeof(float));
+  return std::cout.flush() ? 0 : 1;
+} catch (...) {
+  return 1;
+}
+
 int measureInput(const std::string& input) {
   using namespace singz;
   try {
@@ -703,6 +773,8 @@ int run(int argc, char** argv) {
   if(argc>1 && std::string(argv[1])=="--vocal-envelope")return argc==3?vocalEnvelope(argv[2]):2;
   if(argc>1 && std::string(argv[1])=="--render-lyrics-input")return argc==4?renderLyricsInput(argv[2],argv[3]):2;
   if(argc==3 && std::string(argv[1])=="--measure-input")return measureInput(argv[2]);
+  if ((argc == 3 || argc == 4) && std::string_view(argv[1]) == "--measure-waveform")
+    return measureWaveform(argv[2], argc == 4 ? argv[3] : "");
   if(argc==4 && std::string(argv[1])=="--render-input")return renderInput(argv[2],argv[3]);
   if(argc==4 && std::string(argv[1])=="--compact-stem") {
     const auto result=compactStem(argv[2],argv[3]);
@@ -880,6 +952,7 @@ int run(int argc, char** argv) {
   std::vector<OwnedFileDescriptor> pinned;
   std::vector<std::string> sourceKeys;
   std::vector<double> laneDurations;
+  std::string waveformStamps = "[]";
   std::string outputUid=output?output->uid:"",outputLabel=output?output->label:"";
   bool parked=false,physicalReleased=emptyProject;
   NativePlaybackStatus parkedStatus{};
@@ -1077,6 +1150,7 @@ int run(int argc, char** argv) {
     std::cout<<",\"cueNotes\":[";for(size_t i=0;i<cueNotes.size();++i){if(i)std::cout<<',';const auto& note=cueNotes[i];std::cout<<"{\"midi\":"<<note.midi<<",\"cueIndex\":"<<note.cueIndex<<",\"start\":"<<note.start<<",\"end\":"<<note.end<<'}';}std::cout<<']';
     if (emptyProject) std::cout << ",\"peaks\":[],\"peaksValid\":[]";
     else if (peaks) {
+      std::cout << ",\"waveformSources\":" << waveformStamps;
       const auto summaries = engine.lanePeaks(generation);
       std::vector<bool> peakIncluded(ids.size(),false);
       std::cout << ",\"peaks\":[";
@@ -1676,11 +1750,14 @@ int run(int argc, char** argv) {
       std::vector<NativePlaybackLaneSource> candidateSources;
       std::vector<std::string> candidateIds,candidateKeys;
       std::vector<double> candidateDurations;
+      std::string candidateWaveformStamps = "[";
       std::string failedLane;
       int64_t durationFrames=0;result.ok=true;
       for(const auto& entry:draft->sources){
         auto file=openManifestSource(entry.second);
         if(!file.valid()){result.ok=false;result.message="Cannot open ordinary bounded replacement audio source";break;}
+        if (!candidateIds.empty()) candidateWaveformStamps += ',';
+        candidateWaveformStamps += singz::tools::jsonString(waveformSourceStamp(file.get()));
         LaneMeasureRequest request;request.id=entry.first;request.descriptor=OwnedFileDescriptor(duplicateSource(file.get()));request.policy.minimumPeaks=2;request.policy.maximumPeaks=2;
         LaneMeasure measured;
         if(!projectApplying)measured=measureLane(std::move(request),cancellation);
@@ -1717,6 +1794,7 @@ int run(int argc, char** argv) {
         candidateIds.push_back(lane.id);candidateKeys.push_back(lane.sourceKey);candidateSources.push_back(std::move(lane));candidatePinned.push_back(std::move(file));
       }
       if(!result.ok){reply(result,false,false,failedLane);continue;}
+      candidateWaveformStamps += ']';
       auto replacement=baseConfig;replacement.playbackRate=emptyProject?config.playbackRate:before.playbackRate;replacement.transposeSemitones=emptyProject?config.transposeSemitones:before.transposeSemitones;
       if(target) setConfigOutput(replacement,*target);
       replacement.masterGain=muted?0.F:(emptyProject?config.masterGain:before.masterGain);
@@ -1747,6 +1825,7 @@ int run(int argc, char** argv) {
           recordIdleOutput(target);
           if(projectApplying)publishInventory=true;
           generation=candidate;ids=std::move(candidateIds);sourceKeys=std::move(candidateKeys);pinned=std::move(candidatePinned);laneDurations=std::move(candidateDurations);
+          waveformStamps = std::move(candidateWaveformStamps);
           emptyProject=false;emptyCleanup.reset();physicalReleased=false;parked=false;parkedBytes=0;
           started=false;songStarted=false;wantsPlaying=false;completionParked=false;
           if(carry && nextCarry && carry->laneIds!=nextCarry->laneIds)++carryRevision;
@@ -1778,6 +1857,7 @@ int run(int argc, char** argv) {
           // ownership now even if later retirement telemetry reports failure.
           generation=candidate;ids=std::move(candidateIds);sourceKeys=std::move(candidateKeys);pinned=std::move(candidatePinned);loopIntent=nextLoop;regionIntent=nextRegion;
           laneDurations=std::move(candidateDurations);
+          waveformStamps = std::move(candidateWaveformStamps);
           if(carry && nextCarry && carry->laneIds!=nextCarry->laneIds)++carryRevision;
           carry=std::move(nextCarry);baseConfig.trainingDuck=nativeCarry(carry,rate,ids);
           lanesCommitted=true;++laneSetRevision;

@@ -7,9 +7,10 @@ driver judges them against per-step budgets and checks, from outside the process
 
   * identity: the project the app reports is exactly the folder it was asked for;
   * no decode: every launch of the audio helper (a logging wrapper) is a device
-    query or a playback session streaming the stems from their files, never a
-    one-shot decode (--measure-input, --vocal-envelope, --render-*), and the beat
-    analyzer is never started;
+    query, the one playback process that streams the stems from their files, or a
+    background waveform scan; never a one-shot decode the open waits for
+    (--measure-input, --vocal-envelope, --render-*), and the beat analyzer is never
+    started. A stem is scanned once: the re-open reads its waveforms from the cache;
   * the fixtures are left byte for byte as found (opening is not an edit).
 
 Run on a qualify build: cargo build --profile qualify --features ui-tests
@@ -197,11 +198,17 @@ with tempfile.TemporaryDirectory(prefix='singz-open-steps-') as temporary, Step(
         launches = [line.split('\t')[1:] for line in helper_log.read_text().splitlines() if line.startswith('ARGV')]
         forbidden = ('--measure-input', '--vocal-envelope', '--render-lyrics-input', '--render', '--decode')
         decodes = [argv for argv in launches if any(a in forbidden or a.startswith('--render') for a in argv)]
-        sessions = [argv for argv in launches if '--output' in argv and any(a.endswith('.flac') for a in argv)]
+        sessions = [argv for argv in launches if len(argv) in (2, 4) and argv[-2] == '--output'
+                    and (len(argv) == 2 or argv[0] == '--provider')]
         queries = [argv for argv in launches if argv and set(argv) <= {'--devices', '--providers'}]
         assert not decodes, f'open decoded audio through the helper: {decodes}'
-        assert len(sessions) >= 3, f'expected a streaming playback session per open, saw {len(sessions)}: {launches}'
-        assert len(sessions) + len(queries) == len(launches), f'unclassified helper launches: {launches}'
+        assert len(sessions) == 1, f'expected one shared playback process across all opens, saw {len(sessions)}: {launches}'
+        scans = [Path(argv[1]).resolve() for argv in launches if len(argv) == 3 and argv[0] == '--measure-waveform']
+        stems = {stem.resolve() for folder in fixtures.values() for stem in (folder / 'stems').iterdir()}
+        assert scans and set(scans) <= stems, f'waveform scan of something else than a stem: {scans}'
+        # Each of the two song switches may interrupt one scan, which then runs again.
+        assert len(scans) - len(set(scans)) <= 2, f'stems scanned again although they are cached: {scans}'
+        assert len(sessions) + len(queries) + len(scans) == len(launches), f'unclassified helper launches: {launches}'
         assert not analyzer_log.read_text().strip(), 'open started the beat/pitch analyzer: ' + analyzer_log.read_text()
         # --- the library is left as found --------------------------------------------
         for key, folder in fixtures.items():

@@ -3283,16 +3283,7 @@ impl Player {
                     self.lyric_horizontal.set(false);
                     self.lyric_scroll_geometry.set(Default::default());
                     self.lyric_scroll_handle.set_offset(point(px(0.), px(0.)));
-                    let mut envelopes: [Vec<f32>; tracks::LANE_SLOTS] = std::array::from_fn(|_| vec![0.]);
-                    for (lane, (i, _)) in project.lanes.iter().enumerate() {
-                        if let Some(peaks) = peaks.get(lane).filter(|p| !p.is_empty()) {
-                            envelopes[*i] = peaks.clone();
-                        }
-                    }
-                    waveform::set_project_peaks(envelopes, waveform::ProjectPeakToken {
-                        epoch,
-                        graph_generation: status.graph_generation,
-                    });
+                    waveform::set_song_peaks(&project, &status, peaks, epoch, cx);
                     self.transport.update(cx, |transport, cx| {
                         transport.set_duration(status.duration, cx);
                         transport.set_audio_available(project.has_audio(),cx);
@@ -3689,6 +3680,10 @@ impl Player {
                         }
                     }
                     self.project = None;
+                    waveform::set_project_peaks(std::array::from_fn(|_| Vec::new()), waveform::ProjectPeakToken {
+                        epoch: self.native_epoch,
+                        graph_generation: 0,
+                    });
                     self.settings.update(cx, |settings, cx| settings.set_playback_status(None, cx));
                     self.lyric_document = Arc::default();
                     self.native_glows.borrow_mut().clear();
@@ -5469,7 +5464,7 @@ impl Player {
                             .when(editing,|row|row.child(singz_uikit::track_name_input(&self.track_name_input,color).accessibility_id("track-name").aria_label(i18n::tv("player.lane.nameOf", &[("track", lane_name.clone())]))))
                             .when(!editing,|row|row.child(
                                 singz_uikit::track_name_label(("lane-name",i),label,if fade>0.5{TEXT}else{FAINT})
-                                    .when(custom,|d|a11y::hint(d,i18n::t("player.lane.renameTitle")).cursor_text().on_click(cx.listener(move|this,event:&ClickEvent,w,cx|{
+                                    .when(custom,|d|d.aria_description(i18n::t("player.lane.renameTitle")).cursor_text().on_click(cx.listener(move|this,event:&ClickEvent,w,cx|{
                                         if event.click_count()==2{this.begin_track_name(i,w,cx);}
                                     }))),
                             ))

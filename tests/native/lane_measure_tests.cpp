@@ -307,6 +307,10 @@ void compareLane(const singz::LaneMeasure& lane, const std::string& path,
   what = std::string(label) + ": the bucket count is computePeaks' bucketsFor";
   check(lane.peaks.size() == buckets, what.c_str());
   const std::vector<float> peaks = referencePeaks(audio, buckets);
+  const auto fromDecoded = singz::measureDecodedLane(audio, {}, {});
+  check(fromDecoded.ok && fromDecoded.peaks == peaks &&
+            fromDecoded.envelope == lane.envelope && fromDecoded.rms == lane.rms,
+        "non-streaming inputs preserve the desktop and phone measurement policies");
   size_t peakMismatches = 0;
   for (size_t b = 0; b < std::min(peaks.size(), lane.peaks.size()); ++b)
     if (peaks[b] != lane.peaks[b]) ++peakMismatches;

@@ -1,5 +1,5 @@
-//! Fixture-backed production waveform envelope and cached bitmap layers.
-//! Peaks are exported by the real renderer's computePeaks, after AudioContext decoding.
+//! Native lane waveforms and cached bitmap layers. Review mode uses an
+//! embedded fixture exported by the renderer's computePeaks.
 //!
 //! Rendering model (D-02 4.1, stage a1):
 //! * One raster per lane covers the view plus up to one view-width of overscan on
@@ -15,11 +15,14 @@
 use gpui_kit::{prelude::FluentBuilder, *};
 use image::{GrayImage, Luma, Rgba, RgbaImage};
 #[cfg(feature = "ui-tests")]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::{
     cell::{Cell, RefCell},
-    sync::{Arc, OnceLock},
+    sync::{Arc, OnceLock, atomic::{AtomicBool, Ordering}},
 };
+
+#[path = "waveform_measure.rs"]
+mod measure;
 
 const PAD: f32 = 4.;
 /// Widest raster (device pixels) planned for one lane; keeps textures well under
@@ -74,11 +77,13 @@ pub fn metrics() -> Metrics {
 #[cfg(feature = "ui-tests")]
 pub fn peaks_report() -> serde_json::Value {
     PROJECT_PEAKS.with_borrow(|peaks| {
-        serde_json::Value::Array(peaks.iter().flatten().enumerate().filter(|(_, lane)| lane.len() > 1).map(|(slot, lane)| {
+        serde_json::Value::Array(peaks.iter().flatten().enumerate().filter_map(|(slot, fallback)| {
+            let lane = project_detail(slot).unwrap_or_else(|| fallback.clone());
+            if lane.len() <= 1 { return None; }
             let max = lane.iter().copied().fold(0f32, f32::max);
             let first = lane.iter().position(|v| *v >= max * 0.5).unwrap_or(0);
             let body = lane[..first].iter().copied().fold(0f32, f32::max);
-            serde_json::json!({"slot": slot, "len": lane.len(), "max": max, "bodyMax": body, "halfMaxFraction": first as f64 / lane.len() as f64})
+            Some(serde_json::json!({"slot": slot, "len": lane.len(), "max": max, "bodyMax": body, "halfMaxFraction": first as f64 / lane.len() as f64}))
         }).collect())
     })
 }
@@ -87,6 +92,9 @@ thread_local! {
     static PROJECT_PEAKS: RefCell<Option<[Arc<Vec<f32>>;crate::tracks::LANE_SLOTS]>> = const {RefCell::new(None)};
     static PROJECT_REVISION: Cell<u64> = const { Cell::new(0) };
     static PROJECT_PEAK_TOKEN: Cell<Option<ProjectPeakToken>> = const { Cell::new(None) };
+    static MEASUREMENT: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+    static DETAILED: RefCell<[Option<DetailedLane>; crate::tracks::LANE_SLOTS]> = const { RefCell::new([const { None }; crate::tracks::LANE_SLOTS]) };
+    static PEAK_REVISIONS: Cell<[u64; crate::tracks::LANE_SLOTS]> = const { Cell::new([0; crate::tracks::LANE_SLOTS]) };
     // One current raster per lane; pan, zoom, resize and fades cannot grow this.
     static LAYERS: RefCell<[Option<Layers>; crate::tracks::LANE_SLOTS]> = const { RefCell::new([const {None};crate::tracks::LANE_SLOTS]) };
     static PENDING: RefCell<[Option<Pending>; crate::tracks::LANE_SLOTS]> = const { RefCell::new([const {None};crate::tracks::LANE_SLOTS]) };
@@ -103,10 +111,79 @@ pub struct ProjectPeakToken {
     pub graph_generation: u64,
 }
 
+struct DetailedLane {
+    source: measure::Source,
+    duration: f64,
+    peaks: Arc<Vec<f32>>,
+}
+
 pub fn set_project_peaks(peaks: [Vec<f32>; crate::tracks::LANE_SLOTS], token: ProjectPeakToken) {
+    if let Some(cancelled) = MEASUREMENT.with_borrow_mut(Option::take) {
+        cancelled.store(true, Ordering::Release);
+    }
+    DETAILED.with_borrow_mut(|lanes| *lanes = [const { None }; crate::tracks::LANE_SLOTS]);
     PROJECT_PEAKS.with_borrow_mut(|p| *p = Some(peaks.map(Arc::new)));
     PROJECT_PEAK_TOKEN.set(Some(token));
     invalidate_project_peak_layers();
+}
+
+/// Electron's normalizePeaks drawing scale. Takes use it on their drawing
+/// copy so the silence test continues to see the measured signal.
+pub(crate) fn peak_scale(peaks: &[f32]) -> f64 {
+    let loudest = f64::from(peaks.iter().copied().fold(0., f32::max));
+    if loudest > 0. { 1. / loudest.max(0.35) } else { 1. }
+}
+
+pub(super) fn set_song_peaks(
+    project: &crate::integration::Project,
+    status: &crate::integration::Status,
+    peaks: Vec<Vec<f32>>,
+    epoch: u64,
+    cx: &mut Context<crate::Player>,
+) {
+    let lanes = project.lanes.iter().zip(&status.waveform_sources).filter_map(|((slot, path), stamp)| {
+        (!stamp.is_empty()).then(|| (*slot, measure::Source { path: path.clone(), stamp: stamp.clone() }))
+    }).collect::<Vec<_>>();
+    let mut envelopes = std::array::from_fn(|_| vec![0.]);
+    for ((slot, _), row) in project.lanes.iter().zip(peaks) {
+        if !row.is_empty() { envelopes[*slot] = row; }
+    }
+    let mut retained = DETAILED.with_borrow_mut(|lanes| std::mem::replace(lanes, [const { None }; crate::tracks::LANE_SLOTS]));
+    set_project_peaks(envelopes, ProjectPeakToken { epoch, graph_generation: status.graph_generation });
+    let pending = lanes.into_iter().filter(|(slot, source)| {
+        if retained[*slot].as_ref().is_some_and(|previous| &previous.source == source) {
+            DETAILED.with_borrow_mut(|lanes| lanes[*slot] = retained[*slot].take());
+            return false;
+        }
+        true
+    }).collect::<Vec<_>>();
+    if pending.is_empty() { return; }
+    let cancelled = Arc::new(AtomicBool::new(false));
+    MEASUREMENT.with_borrow_mut(|active| *active = Some(cancelled.clone()));
+    let readings = measure::schedule(pending, cancelled.clone());
+    cx.spawn(async move |owner, cx| {
+        while let Ok((slot, source, result)) = readings.recv().await {
+            if cancelled.load(Ordering::Acquire) { break; }
+            if owner.update(cx, |_player, cx| {
+                DETAILED.with_borrow_mut(|lanes| lanes[slot] = Some(DetailedLane {
+                    source,
+                    duration: result.duration,
+                    peaks: Arc::new(result.peaks),
+                }));
+                bump_peak_revision(slot);
+                cx.notify();
+            }).is_err() { break; }
+        }
+        cancelled.store(true, Ordering::Release);
+    }).detach();
+}
+
+fn bump_peak_revision(slot: usize) {
+    PEAK_REVISIONS.with(|revisions| {
+        let mut next = revisions.get();
+        next[slot] = next[slot].wrapping_add(1);
+        revisions.set(next);
+    });
 }
 
 /// Advance the current song's admitted native graph without replacing its
@@ -130,17 +207,17 @@ pub fn update_project_peaks(token: ProjectPeakToken, updates: impl IntoIterator<
         let Some(project) = project.as_mut() else { return false; };
         let mut changed = false;
         for (slot, peaks) in updates {
-            if slot >= project.len() || peaks.is_empty() || project[slot].as_ref() == &peaks {
+            if slot >= project.len() || peaks.is_empty() || project[slot].as_ref() == &peaks
+                || DETAILED.with_borrow(|lanes| lanes[slot].is_some())
+            {
                 continue;
             }
             project[slot] = Arc::new(peaks);
+            bump_peak_revision(slot);
             changed = true;
         }
         changed
     });
-    if changed {
-        invalidate_project_peak_layers();
-    }
     changed
 }
 
@@ -220,6 +297,10 @@ fn project_envelope(index: usize) -> Arc<Vec<f32>> {
     })
 }
 
+fn project_detail(index: usize) -> Option<Arc<Vec<f32>>> {
+    DETAILED.with_borrow(|lanes| lanes[index].as_ref().map(|lane| lane.peaks.clone()))
+}
+
 /// What a raster is valid for. The view range is deliberately absent.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct WaveformKey {
@@ -228,6 +309,7 @@ struct WaveformKey {
     dpr: u32,
     color: u32,
     project_revision: u64,
+    peak_revision: u64,
 }
 
 /// The song interval a raster covers and how many CSS columns it spans.
@@ -368,7 +450,7 @@ fn mask(
         let b0 = ((start + x as f64 / width as f64 * range) * envelope.len() as f64)
             .floor()
             .max(0.) as usize;
-        let b0 = b0.min(envelope.len() - 1);
+        let b0 = b0.min(envelope.len());
         let b1 = (((start + (x + 1) as f64 / width as f64 * range) * envelope.len() as f64).ceil()
             as usize)
             .max(b0 + 1)
@@ -418,9 +500,10 @@ fn build_layers(
     envelope: &[f32],
     key: WaveformKey,
     raster: Raster,
+    lane_scale: f64,
 ) -> Layers {
     let dpr = f32::from_bits(key.dpr);
-    let mask = mask(envelope, raster.cols, key.height, dpr, raster.start, raster.end);
+    let mask = mask(envelope, raster.cols, key.height, dpr, raster.start * lane_scale, raster.end * lane_scale);
     let blur = image::imageops::blur(&mask, 2. * dpr);
     Layers {
         key,
@@ -583,6 +666,7 @@ fn ensure_raster(lane: &Lane, view: (f64, f64), bounds: Bounds<Pixels>, dpr: f32
         dpr: dpr.to_bits(),
         color: lane.color,
         project_revision: PROJECT_REVISION.with(Cell::get),
+        peak_revision: PEAK_REVISIONS.with(|all| all.get()[index]),
     };
     LATEST.with_borrow_mut(|latest| latest[index] = Some((key, view)));
     let existing = LAYERS.with_borrow(|cache| cache[index].as_ref().map(|l| (l.key, l.raster)));
@@ -597,18 +681,23 @@ fn ensure_raster(lane: &Lane, view: (f64, f64), bounds: Bounds<Pixels>, dpr: f32
         old.project_revision == key.project_revision && old.color == key.color && old.dpr == key.dpr
     });
     let raster = plan_raster(view, key.width, dpr);
+    let detail = project_detail(index);
+    let lane_scale = DETAILED.with_borrow(|lanes| lanes[index].as_ref().map_or(1., |detail| lane.duration / detail.duration));
     if !can_defer {
         #[cfg(feature = "ui-tests")]
         {
             CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
             MAIN_RASTERS.fetch_add(1, Ordering::Relaxed);
         }
-        let layers = build_layers(project_envelope(index).as_slice(), key, raster);
+        // Even a warm cache must not add full-resolution work to the first
+        // paint. Display the small summary until the worker raster lands.
+        let warmup = WaveformKey { peak_revision: key.peak_revision.wrapping_sub(u64::from(detail.is_some())), ..key };
+        let layers = build_layers(project_envelope(index).as_slice(), warmup, raster, 1.);
         if let Some(previous) = LAYERS.with_borrow_mut(|cache| cache[index].replace(layers)) {
             queue_release(previous);
         }
         PENDING.with_borrow_mut(|pending| pending[index] = None);
-        return;
+        if detail.is_none() { return; }
     }
     if PENDING.with_borrow(|pending| pending[index].is_some()) {
         return; // one job in flight; the landing repaint re-evaluates the latest view
@@ -622,11 +711,11 @@ fn ensure_raster(lane: &Lane, view: (f64, f64), bounds: Bounds<Pixels>, dpr: f32
         values[index]
     });
     PENDING.with_borrow_mut(|pending| pending[index] = Some(Pending { key, view, generation }));
-    let envelope = project_envelope(index);
+    let envelope = detail.unwrap_or_else(|| project_envelope(index));
     let worker = cx.background_spawn(async move {
         #[cfg(feature = "ui-tests")]
         BACKGROUND_RASTERS.fetch_add(1, Ordering::Relaxed);
-        build_layers(envelope.as_slice(), key, raster)
+        build_layers(envelope.as_slice(), key, raster, lane_scale)
     });
     let owner = lane.owner.clone();
     cx.spawn(async move |cx| {
@@ -639,7 +728,8 @@ fn ensure_raster(lane: &Lane, view: (f64, f64), bounds: Bounds<Pixels>, dpr: f32
             if live {
                 PENDING.with_borrow_mut(|pending| pending[index] = None);
             }
-            if live && accept_landed((layers.key, layers.raster), latest) {
+            let current_peaks = PEAK_REVISIONS.with(|all| all.get()[index]) == key.peak_revision;
+            if live && current_peaks && accept_landed((layers.key, layers.raster), latest) {
                 if let Some(previous) = LAYERS.with_borrow_mut(|cache| cache[index].replace(layers)) {
                     queue_release(previous);
                 }
@@ -668,7 +758,7 @@ mod tests {
     use std::sync::Arc;
 
     fn key() -> WaveformKey {
-        WaveformKey { width: 800, height: 60, dpr: 2.0f32.to_bits(), color: 0xabcdef, project_revision: 0 }
+        WaveformKey { width: 800, height: 60, dpr: 2.0f32.to_bits(), color: 0xabcdef, project_revision: 0, peak_revision: 0 }
     }
 
     fn current(view: (f64, f64)) -> Option<(WaveformKey, Raster)> {

@@ -1480,13 +1480,14 @@ impl Player {
 }
 
 fn take_waveform(peaks: Arc<Vec<f32>>, color: u32) -> impl IntoElement {
+    let scale = crate::waveform::peak_scale(&peaks);
     canvas(
         |_, _, _| (),
         move |bounds, (), w, _| {
             let width = f32::from(bounds.size.width).max(1.);
             for (index, peak) in peaks.iter().enumerate() {
                 let x = width * index as f32 / peaks.len() as f32;
-                let height = (peak * 14.).max(1.);
+                let height = ((f64::from(*peak) * scale).min(1.) as f32 * 14.).max(1.);
                 w.paint_quad(fill(
                     Bounds::new(
                         point(bounds.left() + px(x), bounds.bottom() - px(height)),
