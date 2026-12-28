@@ -11,7 +11,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::{cell::{Cell, RefCell}, rc::Rc};
 const DEFAULT_PITCH_HEIGHT: f32 = 172.;
-const PITCH_TOOLBAR_HEIGHT: f32 = 34.;
 const INFO_LABEL_SIZE: f32 = 8.5;
 const INFO_LABEL_TRACKING: f32 = 1.02;
 #[cfg(feature = "ui-tests")]
@@ -403,7 +402,6 @@ impl Render for PitchStrip {
             .flex_shrink_1()
             .min_w_0()
             .h(px(24.))
-            .ml_auto()
             .overflow_hidden()
             .opacity(
                 if native && self.microphone.phase != crate::microphone::Phase::Starting {
@@ -471,6 +469,7 @@ impl Render for PitchStrip {
                 .map(|p| ("player.pitch.findingBeat", p)))
             .map(|(key, p)| (tv(key, &[("percent", (p * 100.).round().to_string())]), p));
         let owner = cx.weak_entity();
+        let hud_bounds = Rc::new(Cell::new(None));
         scene(
             self.height,
             self.data.clone(),
@@ -484,6 +483,7 @@ impl Render for PitchStrip {
             self.view_start,
             self.view_end,
             self.timeline_bounds.clone(),
+            hud_bounds.clone(),
             #[cfg(feature = "ui-tests")]
             &self.layout,
             window,
@@ -510,6 +510,7 @@ impl Render for PitchStrip {
             }
         }))
         .child(hud(
+            hud_bounds,
             progress,
             note,
             fit,
@@ -564,6 +565,9 @@ impl Render for PitchStrip {
                 }).absolute().inset_0()),
             t("player.pitch.resizeTitle"),
         ))
+        .with_animation("pitch-strip-entrance",
+            Animation::new(std::time::Duration::from_millis(250)).with_easing(crate::lyrics_view::css_ease),
+            |strip, progress| strip.opacity(progress))
     }
 }
 
@@ -593,6 +597,7 @@ fn scene(
     view_start: f64,
     view_end: f64,
     timeline_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    hud_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     #[cfg(feature = "ui-tests")] layout: &singz_uikit::GuideAnchors,
     window: &Window,
 ) -> Div {
@@ -601,12 +606,12 @@ fn scene(
         .map_or("G#m".to_owned(), |d| d.key_label(transpose));
     let original_key = data.as_ref().filter(|_| transpose != 0).map(|d| d.key_label(0)).filter(|key| key != "—");
     let tempo = beat_tempo
-        .map(|b| format!("{:.0}", b * rate as f64))
+        .map(|b| format!("{:.0} bpm", (b * rate as f64).round()))
         .unwrap_or_else(|| {
             data.as_ref().map_or("—".to_owned(), |d| {
                 d.tempo
                     .parse::<f32>()
-                    .map(|b| format!("{:.0}", b * rate))
+                    .map(|b| format!("{:.0} bpm", (b * rate).round()))
                     .unwrap_or_else(|_| d.tempo.clone())
             })
         });
@@ -633,7 +638,7 @@ fn scene(
     panel
         .relative()
         .flex_none()
-        .h(px(height + PITCH_TOOLBAR_HEIGHT))
+        .h(px(height))
         .w_full()
         .border_t_1()
         .border_color(rgba(LINE))
@@ -657,6 +662,7 @@ fn scene(
                             fit,
                             view_start,
                             view_end,
+                            hud_bounds.get(),
                             w,
                             cx,
                         )
@@ -666,14 +672,14 @@ fn scene(
             .absolute()
             .left(px(10.))
             .right(px(22.))
-            .top(px(34.))
+            .top_0()
             .bottom_0(),
         )
         .child(
             card
                 .absolute()
                 .left(px(10.))
-                .top(px(34.))
+                .top_0()
                 .bottom_0()
                 .w(px(154.))
                 .pt(px(14.))
@@ -699,6 +705,7 @@ fn scene(
         )
 }
 fn hud(
+    bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     progress: Option<(String, f32)>,
     note_button: Stateful<Div>,
     fit_button: Stateful<Div>,
@@ -707,14 +714,15 @@ fn hud(
 ) -> Div {
     div()
         .absolute()
-        .top(px(5.))
+        .top(px(10.))
         .right(px(24.))
-        .left(px(16.))
+        .max_w_full()
         .h(px(24.))
         .flex()
         .items_center()
         .gap(px(10.))
-        // A dedicated toolbar stays clear of the key readout and piano roll.
+        .child(canvas(move |b, _, _| bounds.set(Some(b)), |_, _, _, _| {})
+            .absolute().inset_0())
         .when_some(progress, |hud, (label, p)| hud.child(singz_uikit::analysis_progress_note(label, p)))
         .child(note_button.flex_none().whitespace_nowrap())
         .child(fit_button.flex_none())
@@ -975,6 +983,7 @@ fn paint_roll(
     fit: bool,
     view_start: f64,
     view_end: f64,
+    hud_bounds: Option<Bounds<Pixels>>,
     w: &mut Window,
     cx: &mut App,
 ) {
@@ -1063,8 +1072,8 @@ fn paint_roll(
     );
     if let Some(data) = data {
         paint_native_notes(
-            data, b, x0, roll_w, lo, hi, transpose, position, note_bars, view_start, view_end, w,
-            cx,
+            data, b, x0, roll_w, lo, hi, transpose, position, note_bars, view_start, view_end, hud_bounds,
+            w, cx,
         );
         let duration = data.duration.max(0.001);
         let radius = (row_h * 0.22).clamp(2.5, 4.5);
@@ -1142,7 +1151,7 @@ fn paint_roll(
                 top_right: if note_end <= view_end { radius } else { px(0.) },
                 bottom_right: if note_end <= view_end { radius } else { px(0.) },
             },
-            rgba(if note_bars { 0xffaa37d9 } else { 0xffa02899 }),
+            note_color(note_bars, note_end * DURATION, position),
             px(0.),
             rgba(0x00000000),
             BorderStyle::Solid,
@@ -1193,6 +1202,61 @@ fn paint_roll(
     }
 }
 
+fn clear_hud(
+    hud: Option<Bounds<Pixels>>,
+    x: Pixels,
+    width: Pixels,
+    baseline: Pixels,
+    ascent: Pixels,
+    descent: Pixels,
+) -> Pixels {
+    hud.filter(|hud| {
+        x + width > hud.left() && x < hud.right()
+            && baseline - ascent < hud.bottom() && baseline + descent > hud.top()
+    }).map_or(baseline, |hud| hud.bottom() + ascent)
+}
+
+fn note_color(note_bars: bool, end: f64, position: f64) -> Rgba {
+    rgba(match (note_bars, end < position) {
+        (true, false) => 0xffaa37d9,
+        (true, true) => 0xffaa3752,
+        (false, false) => 0xffa02899,
+        (false, true) => 0xffa0284d,
+    })
+}
+
+/// Inspect each source sample before decimating so a rest or octave flip
+/// cannot be bridged at a zoom where its frame falls between display columns.
+fn visit_trace(
+    samples: &[f32],
+    stride: usize,
+    transpose: i32,
+    lo: f32,
+    hi: f32,
+    mut emit: impl FnMut(usize, f32, bool),
+) {
+    let mut previous: Option<(usize, f32)> = None;
+    let mut last_emitted = 0;
+    for (index, hz) in samples.iter().copied().chain([0.]).enumerate() {
+        let midi = crate::project_pitch::midi(hz) + transpose as f32;
+        let voiced = (lo - 1. ..=hi + 1.).contains(&midi);
+        let continuing = voiced && previous.is_some_and(|(_, last)| (midi - last).abs() <= 2.5);
+        if !continuing {
+            if let Some((end, last)) = previous.filter(|(end, _)| *end != last_emitted) {
+                emit(end, last, true);
+            }
+            if voiced {
+                emit(index, midi, false);
+                last_emitted = index;
+            }
+        } else if index - last_emitted >= stride {
+            emit(index, midi, true);
+            last_emitted = index;
+        }
+        previous = voiced.then_some((index, midi));
+    }
+}
+
 fn paint_native_notes(
     data: &crate::project_pitch::Pitch,
     b: Bounds<Pixels>,
@@ -1205,6 +1269,7 @@ fn paint_native_notes(
     note_bars: bool,
     start: f64,
     end: f64,
+    hud_bounds: Option<Bounds<Pixels>>,
     w: &mut Window,
     cx: &mut App,
 ) {
@@ -1238,35 +1303,25 @@ fn paint_native_notes(
                     if cache.as_ref().map(|(cached, _)| cached) != Some(&key) {
                         TRACE_MISSES.fetch_add(1, Ordering::Relaxed);
                         let mut path = PathBuilder::stroke(px(1.));
-                        let mut connected = false;
-                        let mut points = 0;
-                        // Aggregate to display columns when zoomed out.
+                        let mut segments = false;
+                        // Keep the sample just beyond the viewport for clipping.
                         let first = ((start * duration / data.hop.max(0.001)).floor() as usize)
                             .min(data.f0.len());
-                        let last = ((end * duration / data.hop.max(0.001)).ceil() as usize)
+                        let last = ((end * duration / data.hop.max(0.001)).ceil() as usize).saturating_add(1)
                             .min(data.f0.len());
                         let stride = ((last - first) as f32 / f32::from(width).max(1.))
                             .floor()
                             .max(1.) as usize;
-                        for index in (first..last).step_by(stride) {
-                            let hz = data.f0[index];
-                            if hz <= 0. {
-                                connected = false;
-                                continue;
-                            }
-                            let point = point(
-                                x(index as f64 * data.hop),
-                                y(crate::project_pitch::midi(hz) + transpose as f32),
-                            );
+                        visit_trace(&data.f0[first..last], stride, transpose, lo, hi, |index, midi, connected| {
+                            let point = point(x((first + index) as f64 * data.hop), y(midi));
                             if connected {
                                 path.line_to(point);
+                                segments = true;
                             } else {
                                 path.move_to(point);
                             }
-                            connected = true;
-                            points += 1;
-                        }
-                        let built = if points > 1 { path.build().ok() } else { None };
+                        });
+                        let built = if segments { path.build().ok() } else { None };
                         *cache = Some((key, built));
                     }
                     if let Some((_, Some(path))) = cache.as_ref() {
@@ -1311,7 +1366,7 @@ fn paint_native_notes(
                         top_right: if z == note.end { radius } else { px(0.) },
                         bottom_right: if z == note.end { radius } else { px(0.) },
                     },
-                    rgba(if note_bars { 0xffaa37d9 } else { 0xffa02899 }),
+                    note_color(note_bars, note.end, position),
                     px(0.),
                     rgba(0),
                     BorderStyle::Solid,
@@ -1326,7 +1381,8 @@ fn paint_native_notes(
                         if !shifted || label_x + label_width <= ex {
                             let above = top - bar / 2. - px(2.);
                             let minimum = b.top() + px(seg_font + 2.);
-                            let label_y = if above > minimum { above } else { minimum };
+                            let label_y = clear_hud(hud_bounds, label_x - px(2.),
+                                label_width + px(4.), above.max(minimum), px(seg_font + 1.), px(2.));
                             w.paint_quad(quad(
                                 Bounds::new(
                                     point(label_x - px(2.), label_y - px(seg_font + 1.)),
@@ -1342,7 +1398,11 @@ fn paint_native_notes(
                             last_label_end = label_x + label_width;
                         }
                     } else if ex - sx >= px(34.) && sx - last_label_x >= px(30.) {
-                        text(w, cx, label, sx + px(3.), top - bar / 2. - px(2.), seg_font, 0xffd696d9, false);
+                        let label_x = sx + px(3.);
+                        let line = label_line(w, label, seg_font, 0xffd696d9);
+                        let label_y = clear_hud(hud_bounds, label_x, line.width,
+                            top - bar / 2. - px(2.), px(seg_font), px(0.));
+                        paint_line(w, cx, &line, label_x, label_y, false);
                         last_label_x = sx;
                     }
                 }
@@ -1389,6 +1449,24 @@ mod tests {
         assert_eq!(drag.height_at(px(100.)), 420.);
         assert_eq!(drag.height_at(px(520.)), DEFAULT_PITCH_HEIGHT);
         assert_eq!(pitch_height(f32::NAN), DEFAULT_PITCH_HEIGHT);
+    }
+
+    #[test]
+    fn pitch_dim_checks_original_end_in_both_modes() {
+        use super::{note_color, rgba};
+        assert_eq!(note_color(true, 36., 36.), rgba(0xffaa37d9));
+        assert_eq!(note_color(true, 35., 36.), rgba(0xffaa3752));
+        assert_eq!(note_color(false, 36., 36.), rgba(0xffa02899));
+        assert_eq!(note_color(false, 35., 36.), rgba(0xffa0284d));
+    }
+
+    #[test]
+    fn pitch_trace_breaks_before_subsampling_and_retains_short_runs() {
+        use super::visit_trace;
+        let mut points = Vec::new();
+        visit_trace(&[220., 221., 0., 219., 220., 440., 441., 442., 443.], 3, 0, 40., 80.,
+            |index, _, connected| points.push((index, connected)));
+        assert_eq!(points, [(0, false), (1, true), (3, false), (4, true), (5, false), (8, true)]);
     }
 
     use crate::project_pitch::{Pitch, note_name};

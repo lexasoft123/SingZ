@@ -178,9 +178,9 @@ pub fn training_windows(
         while j + 1 < lines.len() && (j + 1) % cycle >= hear as usize {
             j += 1;
         }
-        let s = (lines[i].start as f64 - 0.15).max(0.);
+        let s = (lines[i].start - 0.15).max(0.);
         let e = if j + 1 < lines.len() {
-            (lines[j + 1].start as f64 - 0.15).max(0.)
+            (lines[j + 1].start - 0.15).max(0.)
         } else {
             duration
         };

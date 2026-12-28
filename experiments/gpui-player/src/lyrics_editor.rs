@@ -14,6 +14,27 @@ fn row_tip(button: Stateful<Div>, label: String) -> Stateful<Div> {
         gpui_kit::component::tooltip::Tooltip::new(label.clone()).build(window, cx)
     })
 }
+fn row_input(input: &Entity<InputState>, id: u64, focused: bool, silent: bool) -> Div {
+    div().relative().flex_1().min_w_0().flex()
+        .child(ui::lyrics_editor_row_input(input, focused, false)
+            .when(silent, |input| input.text_color(rgb(DIM)))
+            .accessibility_id(format!("lyed-input-{id}")).aria_label(copy("row.placeholder")))
+        .when(silent, |row| {
+            let input = input.clone();
+            row.child(canvas(|_, _, _| (), move |_, _, w, cx| {
+                let input = input.read(cx);
+                let Some(clip) = input.text_bounds() else { return };
+                let Some(text) = input.range_to_bounds(&(0..input.text().len())) else { return };
+                let x = text.left() + input.scroll_offset().x;
+                let strike = Bounds::new(point(x, text.center().y - px(0.5)), size(text.size.width, px(1.)));
+                let visible = strike.intersect(&clip);
+                if visible.size.width > px(0.) {
+                    w.paint_quad(fill(visible, rgb(DIM)));
+                }
+            }).absolute().inset_0())
+        })
+}
+
 #[derive(Clone, Debug)]
 pub enum Event {
     Save(Vec<Line>,u64), Align(bool, bool), CancelAlign, Close, Play,
@@ -282,7 +303,7 @@ impl Editor {
             "lyed-play"=>Some(copy(if self.playing{"pause"}else{"play"})),"lyed-help"=>Some(copy("helpTitle")),
             "lyed-cancel"=>Some(copy("cancel")),"lyed-save"=>Some(copy(if self.saving{"save.saving"}else{"save.label"})),_=>None});
         let d=match name{Some(name)=>crate::a11y::ButtonSurface::a11y_button(d,name),None=>d};
-        self.probe(&id,d.track_focus(&focus).child(ui::guide_focus_ring(focus,self.keyboard.clone(),1.)).on_click(cx.listener(move|s,_,w,cx|{
+        self.probe(&id,d.track_focus(&focus).when(!id.starts_with("lyed-stamp-"), |d| d.child(ui::guide_focus_ring(focus,self.keyboard.clone(),1.))).on_click(cx.listener(move|s,_,w,cx|{
             s.keyboard.set(false);if enabled{s.activate(&click_id,w,cx);}cx.stop_propagation();
         })))
     }
@@ -390,7 +411,7 @@ impl Editor {
                 if let Some(fine)=&fine {let width=f32::from(b.size.width);for x in 0..width.ceil() as usize {
                     let a=win.t0+span*x as f64/width.max(1.) as f64;let z=win.t0+span*(x+1) as f64/width.max(1.) as f64;
                     let h=(edit::span_level(fine,a,z).min(1.) as f32*(f32::from(b.size.height)-8.)).max(1.);
-                    w.paint_quad(fill(Bounds::new(point(b.left()+px(x as f32),b.center().y-px(h/2.)),size(px(1.),px(h))),ui::canvas_color(rgb(ACCENT).alpha(0.6).into())));
+                    w.paint_quad(fill(Bounds::new(point(b.left()+px(x as f32),b.center().y-px(h/2.)),size(px(1.),px(h))),ui::canvas_color(rgb(ACCENT).alpha(0.6 * 0.45).into())));
                 }}
                 let moving=weak.clone();w.on_mouse_event(move|e:&MouseMoveEvent,phase,_,cx|{if phase==DispatchPhase::Capture{let _=moving.update(cx,|s,cx|if s.drag.is_some(){s.drag_move(e.position,cx);cx.stop_propagation();});}});
                 let ending=weak.clone();w.on_mouse_event(move|e:&MouseUpEvent,phase,_,cx|{if phase==DispatchPhase::Capture&&e.button==MouseButton::Left{let _=ending.update(cx,|s,cx|if s.drag.is_some(){s.drag_end(e.position,cx);cx.stop_propagation();});}});
@@ -472,12 +493,14 @@ impl Render for Editor {
                     crate::i18n::tv("lyrics.editor.row.stampTitleUntimed", &[("mod", if cfg!(target_os="macos") {"⌘Enter".into()} else {"Ctrl+Enter".into()})])
                 };
                 let print_tip = copy(if row.start.is_some() { "row.printTitleTimed" } else { "row.printTitleUntimed" });
-                let stamp_button = self.button(stamp.clone(),ui::lyrics_editor_stamp(stamp,edit::fmt_stamp(row.start),false,true),true,true,cx);
+                let stamp_focused = self.keyboard.get()
+                    && self.focus_controls.borrow().get(&stamp).is_some_and(|f| f.is_focused(w));
+                let stamp_button = self.button(stamp.clone(),ui::lyrics_editor_stamp(stamp,edit::fmt_stamp(row.start),stamp_focused,true),true,true,cx);
                 let print_button = self.button(print_id,print,row.start.is_some(),false,cx);
                 let line=ui::lyrics_editor_row(format!("lyed-row-{id}"),current==Some(i)).group(group.clone())
                     .child(row_tip(stamp_button, stamp_tip))
                     .child(row_tip(print_button, print_tip))
-                    .child(ui::lyrics_editor_row_input(&input,focused,silent.contains(&id)).accessibility_id(format!("lyed-input-{id}")).aria_label(copy("row.placeholder")))
+                    .child(row_input(&input,id,focused,silent.contains(&id)))
                     .child(row_tip(self.button(add.clone(),ui::lyrics_editor_row_action(add,false,false,add_focused,true).group_hover(group.clone(),|s|s.opacity(1.)),true,false,cx),copy("row.addTitle")))
                     .child(row_tip(self.button(remove.clone(),ui::lyrics_editor_row_action(remove,true,false,remove_focused,true).group_hover(group.clone(),|s|s.opacity(1.)),true,false,cx),copy("row.removeTitle")));
                 self.order.borrow_mut().push(format!("input-{id}"));list=list.child(self.probe(&format!("lyed-row-{id}"),line));
@@ -500,7 +523,8 @@ impl Render for Editor {
         } else {footer=footer.child(status.min_w_0());}
         footer=footer.child(div().flex_1());
         if self.discard {
-            footer=footer.child(ui::lyrics_editor_status(copy("discard.question"),false)).child(button(self,"lyed-keep",copy("discard.keep"),true,false,cx)).child(button(self,"lyed-discard",copy("discard.discard"),true,false,cx));
+            footer=footer.child(ui::lyrics_editor_status(copy("discard.question"),false)).child(button(self,"lyed-keep",copy("discard.keep"),true,false,cx)).child(self.button("lyed-discard".into(), ui::lyrics_editor_button("lyed-discard",copy("discard.discard"),false,true)
+                .text_color(rgb(DANGER)).border_color(rgb(DANGER).alpha(0.45)),true,true,cx));
         } else {
             footer=footer.child(button(self,"lyed-cancel",copy("cancel"),!self.busy&&!self.saving,false,cx)
                 .when(self.busy, |d| crate::a11y::hint(d, copy("footer.cancelBusyTitle")))).child(button(self,"lyed-save",copy(if self.saving{"save.saving"}else{"save.label"}),!blocked&&self.rows.iter().any(|r|!edit::trim_text(&r.text).is_empty()),true,cx));

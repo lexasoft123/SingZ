@@ -15,6 +15,133 @@ use std::{
     },
 };
 
+/// Evaluate the CSS cubic by solving its x coordinate for elapsed time.
+fn cubic_ease(time: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
+    if time <= 0. || time >= 1. {
+        return time.clamp(0., 1.);
+    }
+    let at = |t: f32, a: f32, b: f32| {
+        let v = 1. - t;
+        t * (3. * v * (a * v + b * t) + t * t)
+    };
+    let (mut lo, mut hi) = (0., 1.);
+    for _ in 0..14 {
+        let mid = (lo + hi) / 2.;
+        if at(mid, x1, x2) < time { lo = mid; } else { hi = mid; }
+    }
+    at((lo + hi) / 2., y1, y2)
+}
+
+pub(crate) fn css_ease(time: f32) -> f32 {
+    cubic_ease(time, 0.25, 0.1, 0.25, 1.)
+}
+
+pub(crate) fn panel_ease(time: f32) -> f32 {
+    cubic_ease(time, 0.2, 0.7, 0.2, 1.)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Centering {
+    from: f32,
+    pub to: f32,
+    started: std::time::Instant,
+    seconds: f32,
+}
+
+impl Centering {
+    pub fn new(from: f32, to: f32, started: std::time::Instant) -> Self {
+        // Chromium's smooth-scroll curve, measured against the hidden Electron
+        // reference for distances from 80 to 1000 logical pixels.
+        let seconds = (2. * (to - from).abs()).sqrt() / 60.;
+        Self { from, to, started, seconds }
+    }
+
+    pub fn at(self, now: std::time::Instant) -> (f32, bool) {
+        let fraction = now.saturating_duration_since(self.started).as_secs_f32() / self.seconds;
+        if self.seconds == 0. || fraction >= 1. {
+            return (self.to, false);
+        }
+        let eased = cubic_ease(fraction, 0.4, 0., 0., 1.);
+        (self.from + (self.to - self.from) * eased, true)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RowTransition {
+    incoming: Option<usize>,
+    outgoing: Option<usize>,
+    started: Option<std::time::Instant>,
+    from_in: f32,
+    from_out: f32,
+}
+
+impl RowTransition {
+    fn progress(self, now: std::time::Instant, seconds: f32) -> f32 {
+        self.started.map_or(1., |start| {
+            css_ease(now.saturating_duration_since(start).as_secs_f32() / seconds)
+        })
+    }
+
+    pub fn sample(&mut self, row: Option<usize>, now: std::time::Instant, seconds: f32, snap: bool) -> f32 {
+        if self.incoming != row {
+            let progress = self.progress(now, seconds);
+            let outgoing = self.incoming.or(self.outgoing);
+            self.from_in = row.map_or(0., |i| self.level(i, progress));
+            self.from_out = outgoing.map_or(0., |i| self.level(i, progress));
+            self.outgoing = outgoing;
+            self.incoming = row;
+            self.started = Some(now);
+        }
+        let progress = if snap { 1. } else { self.progress(now, seconds) };
+        if progress == 1. {
+            self.outgoing = None;
+            self.started = None;
+        }
+        progress
+    }
+
+    pub fn level(self, row: usize, progress: f32) -> f32 {
+        if self.incoming == Some(row) {
+            self.from_in + (1. - self.from_in) * progress
+        } else if self.outgoing == Some(row) {
+            self.from_out * (1. - progress)
+        } else {
+            0.
+        }
+    }
+}
+
+/// Interpolate the glyph advances and line geometry using the two cached
+/// raster sizes. The transition never creates a new set of atlas sizes per tick.
+pub(crate) fn paint_word(
+    line: &ShapedLine,
+    color: Hsla,
+    origin: gpui_kit::Point<gpui_kit::Pixels>,
+    scale: f32,
+    raster_scale: f32,
+    w: &mut Window,
+    cx: &mut gpui_kit::App,
+) {
+    use gpui_kit::{TextAlign, point};
+    let line_height = px(25.375 * scale);
+    if scale == raster_scale {
+        let _ = line.paint(origin, line_height, TextAlign::Left, None, w, cx);
+        return;
+    }
+    let baseline = origin + point(px(0.), w.text_baseline(line.ascent, line.descent, line_height));
+    let ratio = scale / raster_scale;
+    for run in &line.runs {
+        for glyph in &run.glyphs {
+            let origin = baseline + glyph.position * ratio;
+            if glyph.is_emoji {
+                let _ = w.paint_emoji(origin, run.font_id, glyph.id, line.font_size);
+            } else {
+                let _ = w.paint_glyph(origin, run.font_id, glyph.id, line.font_size, color);
+            }
+        }
+    }
+}
+
 /// Upper bound on cached shaped lines. A fully played 800-word song needs about
 /// 15 per word (three inactive/measure shapes, the active amber layer and the
 /// twelve feather slices); past the bound the cache starts over rather than
@@ -193,5 +320,47 @@ mod tests {
         }
         cache.clear();
         assert!(cache.bands.is_empty() && cache.len() == 0);
+    }
+}
+
+
+#[cfg(test)]
+mod motion_tests {
+    use super::{Centering, RowTransition};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn centering_matches_blink_at_fixed_times_and_stops_at_its_target() {
+        let start = Instant::now();
+        let center = Centering::new(0., 700., start);
+        let sample = |millis| center.at(start + Duration::from_millis(millis));
+        assert!((sample(167).0 - 332.5).abs() < 1.);
+        assert!((sample(250).0 - 534.).abs() < 1.5);
+        assert_eq!(sample(625), (700., false));
+        // Extra samples cannot affect the same absolute time.
+        for millis in (0..250).step_by(8) {
+            assert!(sample(millis).1);
+        }
+        assert!((sample(250).0 - 534.).abs() < 1.5);
+        assert_eq!(Centering::new(0., 80., start).at(start + Duration::from_millis(220)), (80., false));
+    }
+
+    #[test]
+    fn row_transition_reverses_from_its_current_level_and_stops() {
+        let start = Instant::now();
+        let mut transition = RowTransition::default();
+        let first = transition.sample(Some(5), start, 0.15, false);
+        assert_eq!(transition.level(5, first), 0.);
+        let middle = start + Duration::from_millis(75);
+        let progress = transition.sample(Some(5), middle, 0.15, false);
+        let level = transition.level(5, progress);
+        assert!((0.7..0.9).contains(&level));
+        let reversed = transition.sample(Some(6), middle, 0.15, false);
+        assert_eq!(transition.level(5, reversed), level);
+        assert_eq!(transition.level(6, reversed), 0.);
+        let settled = transition.sample(Some(6), middle + Duration::from_millis(150), 0.15, false);
+        assert_eq!(settled, 1.);
+        assert_eq!(transition.level(5, settled), 0.);
+        assert_eq!(transition.level(6, settled), 1.);
     }
 }

@@ -305,6 +305,7 @@ drive_retirement 300 s, lyrics_live 1200 s, lyrics_real 3900 s, Qwen drivers 900
 | `test_native_lyrics_qwen_real.py` | <app> <out> | --source-project --models --llama-server --crispasr --audio-helper --timeout | hidden | 900 s |
 | `test_native_lyrics_real.py` | <app> <out> | --source-project --qwen-models --pack --resume --timeout | hidden | 3900 s |
 | `test_native_lyrics_scroll.py` | <app> <out> | --timeout | hidden; 2x display (asserts deviceScale == 2) | 180 s |
+| `test_native_lyrics_tap.py` | <app> <helper> <out> | | hidden, muted, fake host | 100 s |
 | `test_native_lyrics_sidebar.py` | <app> <out> | - | hidden | unmeasured |
 | `test_native_metronome.py` | <helper> <out> | --hardware | hidden | unmeasured |
 | `test_native_metronome_gain.py` | <helper> <out> | - | hidden | unmeasured |

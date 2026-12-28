@@ -1,5 +1,5 @@
 use super::*;
-fn line(s: f32, e: f32) -> crate::project_lyrics::Line {
+fn line(s: f64, e: f64) -> crate::project_lyrics::Line {
     crate::project_lyrics::Line {
         text: "line".into(),
         start: s,

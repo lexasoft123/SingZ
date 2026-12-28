@@ -2,6 +2,8 @@
 use super::*;
 use std::{path::PathBuf, time::Duration};
 pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut App) {
+    // Following a line takes real time; ui_lyrics_review checks that motion.
+    cx.set_reduce_motion(true);
     cx.spawn(async move|cx|{
         let result:anyhow::Result<()>=async{
             std::fs::create_dir_all(&out)?;
@@ -47,6 +49,7 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
                 let (bytes,glow)=handle.update(cx,|_,window,cx|->anyhow::Result<_>{
                     view.read(cx).frame_stats.borrow_mut().advancing_glow_draws=0;
                     for _ in 0..90{window.simulate_next_frame(cx);window.refresh();let _=window.draw(cx);if !view.read(cx).lyric_scroll_active.get(){break;}}
+                    anyhow::ensure!(!view.read(cx).lyric_scroll_active.get(),"Lyric scroll did not settle before the capture");
                     let image=window.render_to_image()?;
                     let scale=window.scale_factor();
                     anyhow::ensure!(window.viewport_size()==size(px(1280.),px(800.))&&image.width()==(1280.*scale) as u32&&image.height()==(800.*scale) as u32,"Lyrics capture viewport does not match the 1280×800 contract");
@@ -61,15 +64,42 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
             }
             anyhow::ensure!(hashes.windows(2).any(|w|w[0]["sha256"]!=w[1]["sha256"]),"Native word paint did not advance");
             std::fs::write(out.join("frames.json"),serde_json::to_vec_pretty(&hashes)?)?;
-            // Exercise the actual lyrics tap target, then inspect native telemetry.
-            let target=handle.update(cx,|_,window,cx|->anyhow::Result<f32>{
-                let p=view.read(cx);let (index,bounds)=p.lyric_hits.borrow().iter().find(|(i,b)|*i==1 && b.top()>=px(160.)).copied().ok_or_else(||anyhow::anyhow!("Second lyric tap target missing"))?;
-                let target=p.lyric_document.start(index);let position=bounds.center();
-                window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent{position,button:MouseButton::Left,click_count:1,..Default::default()}),cx);
+            // A cross-row drag must leave the clock alone from press through
+            // release. A completed click on the same row must still seek.
+            let target=handle.update(cx,|_,window,cx|->anyhow::Result<f64>{
+                let (from, to, target, original)= {
+                    let p=view.read(cx);
+                    let rows=p.lyric_hits.borrow();
+                    let bounds=|index| rows.iter().find(|(i,b)|*i==index && b.top()>=px(160.))
+                        .map(|(_,b)|b.center()).ok_or_else(||anyhow::anyhow!("Lyric tap target {index} missing"));
+                    (bounds(0)?, bounds(1)?, p.lyric_document.start(1), p.playhead.position())
+                };
+                let down=|position| PlatformInput::MouseDown(MouseDownEvent{position,button:MouseButton::Left,click_count:1,..Default::default()});
+                let up=|position| PlatformInput::MouseUp(MouseUpEvent{position,button:MouseButton::Left,click_count:1,..Default::default()});
+                let moved=|position,pressed_button| PlatformInput::MouseMove(MouseMoveEvent{position,pressed_button,..Default::default()});
+                window.dispatch_event(moved(from,None),cx);
+                window.dispatch_event(down(from),cx);
+                anyhow::ensure!(view.read(cx).playhead.position()==original, "Lyric press sought before release");
+                window.dispatch_event(moved(to,Some(MouseButton::Left)),cx);
+                window.dispatch_event(up(to),cx);
+                anyhow::ensure!(view.read(cx).playhead.position()==original, "Lyric drag sought across rows");
+                // A drag that stays inside one row is no click either.
+                let far=point(to.x+px(12.),to.y);
+                window.dispatch_event(moved(to,None),cx);
+                window.dispatch_event(down(to),cx);
+                window.dispatch_event(moved(far,Some(MouseButton::Left)),cx);
+                window.dispatch_event(up(far),cx);
+                anyhow::ensure!(view.read(cx).playhead.position()==original, "Lyric drag sought inside its row");
+                // A hand is never quite still during a click.
+                let near=point(to.x+px(1.),to.y+px(1.));
+                window.dispatch_event(moved(to,None),cx);
+                window.dispatch_event(down(to),cx);
+                window.dispatch_event(moved(near,Some(MouseButton::Left)),cx);
+                window.dispatch_event(up(near),cx);
                 Ok(target)
             })??;
             cx.background_executor().timer(Duration::from_millis(150)).await;
-            handle.update(cx,|_,_,cx|->anyhow::Result<()>{anyhow::ensure!((view.read(cx).playhead.position()-target as f64).abs()<0.001,"Lyric tap failed to seek native transport");Ok(())})??;
+            handle.update(cx,|_,_,cx|->anyhow::Result<()>{anyhow::ensure!((view.read(cx).playhead.position()-target).abs()<0.001,"Lyric tap failed to seek native transport");Ok(())})??;
             Ok(())
         }.await;
         match result{Ok(())=>{eprintln!("NATIVE_LYRICS passed: saved text/timing, native masks, 120Hz partial-glyph sweep samples, advancing glow, lyric-tap seek");let _=cx.update(|cx|cx.quit());},Err(error)=>{eprintln!("NATIVE_LYRICS failed: {error:#}");let _=view.update(cx,|p,_|{p.backend.take();});std::process::exit(1);}}

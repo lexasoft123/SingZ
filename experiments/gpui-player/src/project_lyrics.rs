@@ -10,15 +10,29 @@ use std::{collections::HashMap, fs, path::Path, sync::Arc};
 #[derive(Clone, Debug)]
 pub struct Word {
     pub text: String,
-    pub start: f32,
-    pub end: f32,
+    pub start: f64,
+    pub end: f64,
+    sweep_end: f64,
 }
+
+impl Word {
+    fn new(text: String, start: f64, end: f64, next: f64) -> Self {
+        let gap = next - end;
+        let sweep_end = if gap > 0. && gap < 0.35 { next } else { end }.max(start + 0.05);
+        Self { text, start, end, sweep_end }
+    }
+
+    pub fn sweep_progress(&self, position: f64) -> f32 {
+        ((position - self.start) / (self.sweep_end - self.start)).clamp(0., 1.) as f32
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Line {
     /// Trimmed playback text. The editor keeps exact saved spelling separately.
     pub text: String,
-    pub start: f32,
-    pub end: f32,
+    pub start: f64,
+    pub end: f64,
     pub words: Vec<Word>,
 }
 #[derive(Clone, Debug, Default)]
@@ -29,12 +43,12 @@ pub struct Document {
     pub masks: HashMap<String, GrayImage>,
 }
 impl Document {
-    pub fn active(&self, position: f32) -> usize {
+    pub fn active(&self, position: f64) -> usize {
         self.lines
             .partition_point(|line| line.start <= position)
             .saturating_sub(1)
     }
-    pub fn start(&self, index: usize) -> f32 {
+    pub fn start(&self, index: usize) -> f64 {
         self.lines.get(index).map_or(0., |line| line.start)
     }
 }
@@ -104,11 +118,14 @@ fn normalized_lines(raw: &Value) -> Result<Vec<(usize, crate::lyrics_edit::Line)
 
 /// Parse an in-memory saved document before publishing it or preparing glyphs.
 pub fn from_value(raw: &Value) -> Result<Option<Document>> {
-    let lines = normalized_lines(raw)?.into_iter().map(|(_, line)| Line {
-        text: line.text, start: line.start as f32, end: line.end as f32,
-        words: line.words.into_iter().map(|word| Word {
-            text: word.w, start: word.s as f32, end: word.e as f32,
-        }).collect(),
+    let lines = normalized_lines(raw)?.into_iter().map(|(_, line)| {
+        let mut words = line.words.into_iter().peekable();
+        let mut playback_words = Vec::with_capacity(words.len());
+        while let Some(word) = words.next() {
+            let next = words.peek().map_or(line.end, |word| word.s);
+            playback_words.push(Word::new(word.w, word.s, word.e, next));
+        }
+        Line { text: line.text, start: line.start, end: line.end, words: playback_words }
     }).collect::<Vec<_>>();
     Ok((!lines.is_empty()).then(|| Document {
         lines,
@@ -143,16 +160,12 @@ pub fn fixture() -> Document {
             let start = i as f32 * 8. + before / total * 6.5;
             let end = start + text.chars().count() as f32 / total * 6.5;
             before += text.chars().count() as f32;
-            words.push(Word {
-                text: text.into(),
-                start,
-                end,
-            });
+            words.push(Word::new(text.into(), start as f64, end as f64, end as f64));
         }
         doc.lines.push(Line {
             text: text.into(),
-            start: i as f32 * 8.,
-            end: i as f32 * 8. + 6.5,
+            start: i as f64 * 8.,
+            end: i as f64 * 8. + 6.5,
             words,
         });
     }
@@ -401,8 +414,8 @@ mod tests {
             assert_eq!(word.e, original["e"].as_f64().unwrap());
         }
         let painted = from_value(&raw).unwrap().unwrap();
-        assert!((painted.lines[0].words[0].start as f64 - line.words[0].s).abs() > 0.000001,
-            "Regression fixture must expose the f32 widening loss");
+        assert_eq!(painted.lines[0].words[0].start, line.words[0].s);
+        assert_eq!(painted.start(0), line.start);
         let saved = serde_json::json!({"source":"edited","lines":lines});
         assert_eq!(editor_lines(&saved).unwrap(), editor_lines(&raw).unwrap());
     }
@@ -460,15 +473,15 @@ mod tests {
                     let editor = editor.unwrap();
                     assert_eq!(doc.lines.len(), editor.len(), "{}", case["name"]);
                     for (line, draft) in doc.lines.iter().zip(editor) {
-                        assert_eq!(line.start, draft.start as f32);
-                        assert_eq!(line.end, draft.end as f32);
+                        assert_eq!(line.start, draft.start);
+                        assert_eq!(line.end, draft.end);
                         assert_eq!(line.text, trim_text(&draft.text));
                         if !line.words.is_empty() {
                             assert_eq!(line.words.len(), draft.words.len());
                             for (word, draft) in line.words.iter().zip(draft.words) {
                                 assert_eq!(word.text, draft.w);
-                                assert_eq!(word.start, draft.s as f32);
-                                assert_eq!(word.end, draft.e as f32);
+                                assert_eq!(word.start, draft.s);
+                                assert_eq!(word.end, draft.e);
                             }
                         }
                     }
@@ -476,6 +489,31 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn word_sweep_bridges_short_gaps_and_floors_duration_without_changing_raw_times() {
+        let raw = serde_json::json!({"source":"edited","lines":[
+            {"start":7.2,"end":10.09,"text":"First second last","words":[
+                {"w":"First","s":7.2,"e":7.3},{"w":"second","s":7.5,"e":7.51},
+                {"w":"last","s":8.96,"e":9.75}
+            ]},
+            {"start":12.,"end":12.01,"text":"Short","words":[{"w":"Short","s":12.,"e":12.001}]}
+        ]});
+        let doc = from_value(&raw).unwrap().unwrap();
+        let words = &doc.lines[0].words;
+        assert_eq!(doc.start(0), 7.2);
+        assert_eq!((doc.start(0) * 10.).floor(), 72.);
+        assert_eq!(words[0].end, 7.3);
+        for (position, expected) in [(7.25, 1. / 6.), (7.31, 11. / 30.), (7.4, 2. / 3.)] {
+            assert!((words[0].sweep_progress(position) - expected).abs() < 0.0001);
+        }
+        // The large gap to the third word is not bridged, and neither its raw
+        // end nor the line's raw end is corrected to meet the 50 ms floor.
+        assert!((words[1].sweep_progress(7.525) - 0.5).abs() < 0.0001);
+        assert!((words[2].sweep_progress(9.84) - (0.88 / 1.13)).abs() < 0.0001);
+        assert_eq!(doc.lines[1].end, 12.01);
+        assert!((doc.lines[1].words[0].sweep_progress(12.025) - 0.5).abs() < 0.0001);
+    }
+
     #[test]
     fn fixture_timing_matches_the_approved_demo() {
         let doc = fixture();

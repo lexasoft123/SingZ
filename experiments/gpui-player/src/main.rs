@@ -753,11 +753,16 @@ struct Player {
     layout_cache: Rc<RefCell<Option<(i32, LyricLayout)>>>,
     lyric_scroll: Rc<Cell<f32>>,
     lyric_scroll_target: Rc<Cell<f32>>,
+    lyric_centering: Rc<Cell<Option<lyrics_view::Centering>>>,
     lyric_active: Rc<Cell<usize>>,
     lyric_countdown_clock: Rc<RefCell<lyrics_countdown::PulseClock>>,
     lyric_extent: Rc<Cell<f32>>,
     lyric_ai_note_top:Rc<Cell<f32>>,
-    lyric_jump_hover: bool,
+    lyric_ai_note_height: Rc<Cell<f32>>,
+    lyric_pressed: Option<(usize, Point<Pixels>)>,
+    lyric_hovered: Option<usize>,
+    lyric_hover_motion: Rc<Cell<lyrics_view::RowTransition>>,
+    lyric_active_motion: Rc<Cell<lyrics_view::RowTransition>>,
     lyric_view_height: Rc<Cell<f32>>,
     lyric_horizontal: Rc<Cell<bool>>,
     lyric_scroll_geometry: Rc<Cell<lyric_scroll_geometry::Geometry>>,
@@ -1396,6 +1401,11 @@ impl Player {
                     this.lyric_active.set(usize::MAX);
                     this.lyric_scroll.set(0.);
                     this.lyric_scroll_target.set(0.);
+                    this.lyric_centering.set(None);
+                    this.lyric_hovered = None;
+                    this.lyric_hover_motion.set(Default::default());
+                    this.lyric_active_motion.set(Default::default());
+                    this.lyric_pressed = None;
                     this.lyric_scroll_handle.set_offset(point(px(0.), px(0.)));
                 }
                 Tempo(value) => this.tempo = value,
@@ -1753,11 +1763,16 @@ impl Player {
             layout_cache: Rc::new(RefCell::new(None)),
             lyric_scroll: Rc::new(Cell::new(0.)),
             lyric_scroll_target: Rc::new(Cell::new(0.)),
+            lyric_centering: Rc::new(Cell::new(None)),
             lyric_active: Rc::new(Cell::new(usize::MAX)),
             lyric_countdown_clock: Rc::new(RefCell::new(lyrics_countdown::PulseClock::default())),
             lyric_extent: Rc::new(Cell::new(1280.)),
             lyric_ai_note_top:Rc::new(Cell::new(-1.)),
-            lyric_jump_hover: false,
+            lyric_ai_note_height: Rc::new(Cell::new(0.)),
+            lyric_pressed: None,
+            lyric_hovered: None,
+            lyric_hover_motion: Default::default(),
+            lyric_active_motion: Default::default(),
             lyric_view_height: Rc::new(Cell::new(0.)),
             lyric_horizontal: Rc::new(Cell::new(false)),
             lyric_scroll_geometry: Rc::new(Cell::new(Default::default())),
@@ -3392,7 +3407,10 @@ impl Player {
                     self.karaoke = false;
                     self.lyric_document = project.lyrics.clone().unwrap_or_default();
                     self.lyric_ai_note_top.set(-1.);
-                    self.lyric_jump_hover = false;
+                    self.lyric_hovered = None;
+                    self.lyric_pressed = None;
+                    self.lyric_hover_motion.set(Default::default());
+                    self.lyric_active_motion.set(Default::default());
                     self.native_glows.borrow_mut().clear();
                     *self.layout_cache.borrow_mut() = None;
                     self.shape_cache.borrow_mut().clear();
@@ -3401,6 +3419,7 @@ impl Player {
                     self.lyric_active.set(usize::MAX);
                     self.lyric_scroll.set(0.);
                     self.lyric_scroll_target.set(0.);
+                    self.lyric_centering.set(None);
                     self.lyric_horizontal.set(false);
                     self.lyric_scroll_geometry.set(Default::default());
                     self.lyric_scroll_handle.set_offset(point(px(0.), px(0.)));
@@ -3647,7 +3666,7 @@ impl Player {
                             self.lyric_horizontal.set(false);
                             self.lyric_scroll_geometry.set(Default::default());
                             self.native_glows.borrow_mut().clear();self.shape_cache.borrow_mut().clear();*self.layout_cache.borrow_mut()=None;
-                            self.lyric_active.set(0);self.lyric_scroll.set(0.);self.lyric_scroll_target.set(0.);self.lyric_scroll_handle.set_offset(point(px(0.),px(0.)));
+                            self.lyric_active.set(0);self.lyric_scroll.set(0.);self.lyric_scroll_target.set(0.);self.lyric_centering.set(None);self.lyric_scroll_handle.set_offset(point(px(0.),px(0.)));
                             self.lyrics_editor.update(cx,|s,cx|s.saved_revision(self.lyrics_editor_save_revision,None,cx));
                             self.sidebar_ready(None,cx);
                             self.start_beat_detection(false,cx);
@@ -4946,19 +4965,19 @@ impl Player {
     }
     fn lyric_countdown_cue(&self,playing:bool)->Option<lyrics_countdown::Cue> {
         let position=self.display_position()+0.15;
-        let next=self.lyric_document.lines.partition_point(|line|line.start as f64<=position);
+        let next=self.lyric_document.lines.partition_point(|line|line.start<=position);
         let start=self.lyric_document.lines.get(next)?.start;
-        lyrics_countdown::at_target(next,start as f64,next.checked_sub(1).map(|i|self.lyric_document.lines[i].end as f64),position as f64,playing)
+        lyrics_countdown::at_target(next,start,next.checked_sub(1).map(|i|self.lyric_document.lines[i].end),position,playing)
     }
     fn lyric_countdown_preload(&self)->Option<lyrics_countdown::Cue> {
         let position=self.display_position()+0.15;
-        let next=self.lyric_document.lines.partition_point(|line|line.start as f64<=position);
+        let next=self.lyric_document.lines.partition_point(|line|line.start<=position);
         let start=self.lyric_document.lines.get(next)?.start;
         let previous_end=next.checked_sub(1).map(|i|self.lyric_document.lines[i].end);
         // Prepare a gap's first label before the previous line ends. This is
         // only an asset key: the visible cue still uses the exact source policy.
-        let at=previous_end.map_or(position,|end|position.max(end as f64));
-        lyrics_countdown::at_target(next,start as f64,previous_end.map(|end|end as f64),at as f64,true)
+        let at=previous_end.map_or(position,|end|position.max(end));
+        lyrics_countdown::at_target(next,start,previous_end,at,true)
             .or_else(||(if next==0{start>=1.2}else{start-previous_end.unwrap_or(0.)>=3.})
                 .then_some(lyrics_countdown::Cue{line:next,kind:lyrics_countdown::Kind::Dots(3)}))
     }
@@ -4993,8 +5012,7 @@ impl Player {
                 .child(message)
                 .into_any_element();
         }
-        // Lyric documents and their paint interpolation retain their existing f32 API.
-        let position = (self.display_position() + 0.15) as f32;
+        let position = self.display_position() + 0.15;
         let document = self.lyric_document.clone();
         let active = document.active(position);
         let line_started = position >= document.lines[0].start;
@@ -5020,10 +5038,12 @@ impl Player {
         let scrolling = self.lyric_scroll.clone();
         let scroll_active = self.lyric_scroll_active.clone();
         let scroll_target = self.lyric_scroll_target.clone();
+        let centering = self.lyric_centering.clone();
         let carry_mask=self.carry_paint_mask();
         let active_line = self.lyric_active.clone();
         let extent = self.lyric_extent.clone();
         let ai_note_top=self.lyric_ai_note_top.clone();
+        let ai_note_height = self.lyric_ai_note_height.clone();
         let show_ai_note=self.backend.is_some()&&self.lyrics_sidebar.read(cx).is_whisper();
         let view_height = self.lyric_view_height.clone();
         let scroll_handle = self.lyric_scroll_handle.clone();
@@ -5034,19 +5054,31 @@ impl Player {
         let layout = self.lyric_hits.clone();
         let hits = layout.clone();
         let hover_hits = hits.clone();
+        let hovered = self.lyric_hovered.filter(|_| !suspended && !self.lyrics_editor_open);
+        let hover_motion = self.lyric_hover_motion.clone();
+        let active_motion = self.lyric_active_motion.clone();
+        let press_hits = hits.clone();
         div()
             .id("lyrics-body")
-            .when(self.lyric_jump_hover, |d| a11y::hint(d, i18n::t("lyrics.panel.lines.jumpHere")))
+            .when(hovered.is_some(), |d| a11y::hint(d, i18n::t("lyrics.panel.lines.jumpHere")))
             .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
-                let over_line = hover_hits.borrow().iter().any(|(_, bounds)| bounds.contains(&event.position));
-                if this.lyric_jump_hover != over_line {
-                    this.lyric_jump_hover = over_line;
+                if this.lyric_pressed.is_some_and(|(_, press)| {
+                    (event.position.x - press.x).abs() > px(4.)
+                        || (event.position.y - press.y).abs() > px(4.)
+                }) {
+                    this.lyric_pressed = None;
+                }
+                let over_line = hover_hits.borrow().iter()
+                    .find(|(_, bounds)| bounds.contains(&event.position)).map(|(row, _)| *row);
+                if this.lyric_hovered != over_line {
+                    this.lyric_hovered = over_line;
                     cx.notify();
                 }
             }))
             .on_hover(cx.listener(|this, inside: &bool, _, cx| {
-                if !inside && this.lyric_jump_hover {
-                    this.lyric_jump_hover = false;
+                // GPUI also reports "left" for the first move after a press, so the press itself
+                // ends only by distance above or by the click.
+                if !inside && this.lyric_hovered.take().is_some() {
                     cx.notify();
                 }
             }))
@@ -5054,8 +5086,9 @@ impl Player {
             .flex_1()
             .min_h_0()
             .overflow_hidden()
-            .cursor_pointer()
+            .when(hovered.is_some(), |d| d.cursor_pointer())
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+                this.lyric_pressed = None;
                 let mut delta = match event.delta {
                     ScrollDelta::Pixels(point) => point,
                     ScrollDelta::Lines(point) => point.map(|value| px(value * 25.375)),
@@ -5070,24 +5103,27 @@ impl Player {
                 ));
                 this.lyric_scroll.set(offset);
                 this.lyric_scroll_target.set(offset);
+                this.lyric_centering.set(None);
                 this.lyric_scroll_handle.set_offset(point(x, px(-offset)));
                 this.lyric_scroll_active.set(false);
                 cx.notify();
                 cx.stop_propagation();
             }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                    for (index, bounds) in hits.borrow().iter() {
-                        if bounds.contains(&e.position) {
-                            this.playhead.seek((this.lyric_document.start(*index) as f64).clamp(0., this.duration));
-                            this.seek_native(cx);
-                            cx.notify();
-                            break;
-                        }
-                    }
-                }),
-            )
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, e: &MouseDownEvent, _, _| {
+                this.lyric_pressed = press_hits.borrow().iter()
+                    .find(|(_, bounds)| bounds.contains(&e.position))
+                    .map(|(index, _)| (*index, e.position));
+            }))
+            .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                let Some((index, _)) = this.lyric_pressed.take() else { return };
+                if e.standard_click() && hits.borrow().iter().any(|(row, bounds)| {
+                    *row == index && bounds.contains(&e.position())
+                }) {
+                    this.playhead.seek(this.lyric_document.start(index).clamp(0., this.duration));
+                    this.seek_native(cx);
+                    cx.notify();
+                }
+            }))
             .child(
                 div()
                     .id("lyrics-scroll-extent")
@@ -5114,16 +5150,17 @@ impl Player {
                             stats: stats.clone(),
                         });
                         let mut cache = shapes.borrow_mut();
-                        // Warm the next caption and the finite dot vocabulary
-                        // while paused too. UIKit prepares masks off-thread; the
+                        // Warm the next numeric caption while paused too.
+                        // UIKit prepares masks off-thread; the
                         // prepared sprites are retained in `cache`, so a steady
                         // frame neither formats a caption nor builds UIKit's key.
-                        if let Some(cue)=countdown_preload {
-                            let _=cache.countdown_sprite(&cue.kind.text(),cue.kind.tracking(),w,cx);
-                            if let lyrics_countdown::Kind::Seconds(seconds)=cue.kind {
-                                if seconds>4 {let _=cache.countdown_sprite(&lyrics_countdown::Kind::Seconds(seconds-1).text(),1.,w,cx);}
+                        if let Some(cue) = countdown_preload
+                            && let lyrics_countdown::Kind::Seconds(seconds) = cue.kind
+                        {
+                            let _ = cache.countdown_sprite(&cue.kind.text(), 1., w, cx);
+                            if seconds > 4 {
+                                let _ = cache.countdown_sprite(&lyrics_countdown::Kind::Seconds(seconds - 1).text(), 1., w, cx);
                             }
-                            for text in ["● ● ●","● ●","●"] {let _=cache.countdown_sprite(text,5.,w,cx);}
                         }
                         let mut cached_layout = layouts.borrow_mut();
                         let width_key = f32::from(b.size.width).round() as i32;
@@ -5160,11 +5197,20 @@ impl Player {
                         let (active_top, active_height, _) = &lines[active];
                         let active_top=active_top+if countdown_line.is_some_and(|line|line<active){lyrics_countdown::CUE_HEIGHT}else{0.};
                         let active_height=active_height+if countdown_line==Some(active){lyrics_countdown::CUE_HEIGHT}else{0.};
+                        let now = Instant::now();
+                        let reduced_motion = cx.reduce_motion() || suspended;
+                        let mut hover = hover_motion.get();
+                        let hover_progress = hover.sample(hovered, now, 0.15, reduced_motion);
+                        hover_motion.set(hover);
+                        let mut activation = active_motion.get();
+                        let activation_progress = activation.sample(line_started.then_some(active), now, 0.25, reduced_motion);
+                        active_motion.set(activation);
+                        let scale_for = |row| 1. + 0.03 * activation.level(row, activation_progress);
                         // Measure the same shaped rows and active paragraph transform
                         // used below; the scroll extent must include offscreen long words.
                         let mut geometry = lyric_scroll_geometry::Geometry::new(f32::from(b.size.width));
                         for (i, (_, _, words)) in lines.iter().enumerate() {
-                            let scale = if i == active && line_started { 1.03 } else { 1. };
+                            let scale = scale_for(i);
                             geometry.add_paragraph(scale, words.iter().map(|(_, x, _, width)| (*x, *width)));
                         }
                         let geometry_changed = horizontal_geometry.replace(geometry) != geometry;
@@ -5177,26 +5223,25 @@ impl Player {
                                 let _ = owner.update(cx, |_, cx| cx.notify());
                             });
                         }
-                        if show_ai_note {
-                            let top=lines.last().map(|(top,height,_)|top+height).unwrap_or(0.)+if countdown.is_some(){lyrics_countdown::CUE_HEIGHT}else{0.};
-                            if (ai_note_top.replace(top)-top).abs()>0.5 {
-                                let owner=owner.clone();w.on_next_frame(move|_,cx|{let _=owner.update(cx,|_,cx|cx.notify());});
-                            }
+                        let rows_end = lines.last().map_or(0., |(top, height, _)| top + height)
+                            + if countdown.is_some() { lyrics_countdown::CUE_HEIGHT } else { 0. };
+                        let note_top = if show_ai_note { rows_end } else { -1. };
+                        let note_changed = ai_note_top.replace(note_top) != note_top;
+                        let note_height = if show_ai_note { ai_note_height.get() } else { 0. };
+                        let content_height = rows_end + note_height + f32::from(w.viewport_size().height) * 0.4;
+                        if (extent.replace(content_height) - content_height).abs() > 0.5 || note_changed {
+                            let owner = owner.clone();
+                            w.on_next_frame(move |_, cx| {
+                                let _ = owner.update(cx, |_, cx| cx.notify());
+                            });
                         }
                         view_height.set(f32::from(b.size.height));
-                        extent.set(
-                            lines
-                                .last()
-                                .map(|(top, height, _)| top + height)
-                                .unwrap_or(0.)
-                                + if countdown.is_some(){lyrics_countdown::CUE_HEIGHT}else{0.}
-                                + f32::from(w.viewport_size().height) * 0.4,
-                        );
                         let mut previous = scrolling.get();
                         let external_offset = -f32::from(scroll_handle.offset().y);
                         if (external_offset - previous).abs() > 0.5 {
                             previous = external_offset;
                             scroll_target.set(external_offset);
+                            centering.set(None);
                         }
                         if active_line.replace(active) != active {
                             let target = (active_top + active_height / 2.
@@ -5208,15 +5253,20 @@ impl Player {
                         let target = scroll_target
                             .get()
                             .min((extent.get() - f32::from(b.size.height)).max(0.));
-                        scroll_active.set((target - previous).abs() > 0.2);
-                        if scroll_active.get() && !suspended {
-                            w.request_animation_frame();
-                        }
-                        let offset = if scroll_active.get() {
-                            previous + (target - previous) * 0.16
+                        let (offset, animating) = if (target - previous).abs() > 0.2 && !cx.reduce_motion() {
+                            let motion = centering.get().filter(|motion| motion.to == target)
+                                .unwrap_or_else(|| lyrics_view::Centering::new(previous, target, now));
+                            let (offset, animating) = motion.at(now);
+                            centering.set(animating.then_some(motion));
+                            (offset, animating)
                         } else {
-                            target
+                            centering.set(None);
+                            (target, false)
                         };
+                        scroll_active.set(animating);
+                        if (animating || hover_progress < 1. || activation_progress < 1.) && !suspended {
+                            alloc_probe::exempt_animation(|| w.request_animation_frame());
+                        }
                         scrolling.set(offset);
                         scroll_handle.set_offset(point(scroll_handle.offset().x, px(-offset)));
                         layout.borrow_mut().clear();
@@ -5235,6 +5285,17 @@ impl Player {
                                 if f32::from(y - b.origin.y) + height + cue_height < 0. || y > b.bottom() {
                                     continue;
                                 }
+                                let scale = scale_for(i);
+                                let hover_alpha = hover.level(i, hover_progress) * 0.04;
+                                if hover_alpha > 0. {
+                                    let height = *height + cue_height;
+                                    let row = Bounds::new(
+                                        point(b.left() + scroll_handle.offset().x + px(6.), y - px(height * (scale - 1.) / 2.)),
+                                        size((b.size.width - px(12.)) * scale, px(height * scale)),
+                                    );
+                                    w.paint_quad(quad(row, px(10.), rgb(0xfff0d6).alpha(hover_alpha),
+                                        px(0.), transparent_black(), BorderStyle::Solid));
+                                }
                                 if carry_mask.as_ref().is_some_and(|mask|mask.get(i)==Some(&true)) {
                                     let bounds=Bounds::new(point(b.left()+scroll_handle.offset().x+px(6.),y),size(b.size.width-px(12.),px(*height+cue_height)));
                                     w.paint_quad(fill(bounds,rgba(if i==active&&line_started{0xffa02821}else{0xffa0280d})));
@@ -5242,16 +5303,23 @@ impl Player {
                                 }
                                 if let Some((cue,level))=countdown.filter(|(cue,_)|cue.line==i) {
                                     let origin=point(b.left()+scroll_handle.offset().x+px(20.),y+px(7.));
-                                    let sprite=cache.countdown_sprite(&cue.kind.text(),cue.kind.tracking(),w,cx);
-                                    let ready=sprite.is_some_and(|sprite|singz_uikit::paint_lyric_countdown(sprite,origin,if cfg!(target_os="windows"){0}else{level},w));
+                                    let level = if cfg!(target_os = "windows") { 0 } else { level };
+                                    let ready = match cue.kind {
+                                        lyrics_countdown::Kind::Dots(count) => {
+                                            lyrics_countdown::paint_dots(w, origin, count, level);
+                                            true
+                                        }
+                                        lyrics_countdown::Kind::Seconds(_) => cache.countdown_sprite(&cue.kind.text(), 1., w, cx)
+                                            .is_some_and(|sprite| singz_uikit::paint_lyric_countdown(sprite, origin, level, w)),
+                                    };
                                     {let mut clock=countdown_clock.borrow_mut();clock.bounds=Some((f32::from(origin.x),f32::from(origin.y),f32::from(b.size.width)-40.,11.));clock.sprite_ready=ready;}
                                     if ready {lyrics_view::note_countdown_paint();}
                                     if !countdown_suspended&&!cfg!(target_os="windows"){alloc_probe::exempt_animation(||w.request_animation_frame());}
                                 }
                                 let y=y+px(cue_height);
-                                let scale = if i == active && line_started { 1.03 } else { 1. };
-                                let baseline_adjustment = if i == active && line_started {
-                                    let metrics = cache.shape(" ", rgb(TEXT).into(), scale, w);
+                                let raster_scale = if scale >= 1.015 { 1.03 } else { 1. };
+                                let baseline_adjustment = if scale != 1. {
+                                    let metrics = cache.shape(" ", rgb(TEXT).into(), raster_scale, w);
                                     base_baseline * scale
                                         - w.text_baseline(
                                             metrics.ascent,
@@ -5316,30 +5384,16 @@ impl Player {
                                         }
                                     }
                                     if i != active || !line_started {
-                                        let _ = cache.shape(text, color.into(), scale, w).paint(
-                                            origin,
-                                            px(25.375 * scale),
-                                            TextAlign::Left,
-                                            None,
-                                            w,
-                                            cx,
-                                        );
+                                        let line = cache.shape(text, color.into(), raster_scale, w);
+                                        lyrics_view::paint_word(&line, color.into(), origin, scale, raster_scale, w, cx);
                                         continue;
                                     }
-                                    let p = ((if word_end <= word_start {
-                                        if position >= word_end { 1. } else { 0. }
-                                    } else {
-                                        (position - word_start) / (word_end - word_start)
-                                    })
-                                    .clamp(0., 1.)
-                                        * 200.)
-                                        .round()
-                                        / 200.;
+                                    let p = (timing.sweep_progress(position) * 200.).round() / 200.;
                                     let dpr = w.scale_factor();
                                     // Snap the transformed line's paint offset separately from
                                     // its local baseline, as Blink does for vector text. Word
                                     // advances retain their fractional positions inside the line.
-                                    let metrics = cache.shape(" ", color.into(), scale, w);
+                                    let metrics = cache.shape(" ", color.into(), raster_scale, w);
                                     let line_left = b.left() + scroll_handle.offset().x + px(6.);
                                     let local_baseline =
                                         px((7. + row) * scale - height * (scale - 1.) / 2.)
@@ -5360,15 +5414,10 @@ impl Player {
                                     // Approved native paint: readable base, amber feather, then
                                     // a continuous bright core and cached halo. Preserve these
                                     // alpha layers; Electron's flatter paint is not this baseline.
-                                    let _ = cache.shape(text, color.into(), scale, w).paint(
-                                        paint_origin,
-                                        px(25.375 * scale),
-                                        TextAlign::Left,
-                                        None,
-                                        w,
-                                        cx,
-                                    );
-                                    let amber = cache.shape(text, rgb(ACCENT).into(), scale, w);
+                                    let base = cache.shape(text, color.into(), raster_scale, w);
+                                    lyrics_view::paint_word(&base, color.into(), paint_origin, scale, raster_scale, w, cx);
+                                    let amber_color = rgb(ACCENT).into();
+                                    let amber = cache.shape(text, amber_color, raster_scale, w);
                                     let solid = (edge - feather).clamp(0., width * scale);
                                     if solid > 0. {
                                         w.with_content_mask(
@@ -5379,14 +5428,7 @@ impl Player {
                                                 ),
                                             }),
                                             |w| {
-                                                let _ = amber.paint(
-                                                    paint_origin,
-                                                    px(25.375 * scale),
-                                                    TextAlign::Left,
-                                                    None,
-                                                    w,
-                                                    cx,
-                                                );
+                                                lyrics_view::paint_word(&amber, amber_color, paint_origin, scale, raster_scale, w, cx);
                                             },
                                         );
                                     }
@@ -5401,8 +5443,8 @@ impl Player {
                                             continue;
                                         }
                                         let alpha = 1. - (slice as f32 + 0.5) / 12.;
-                                        let ink =
-                                            cache.shape(text, rgb(ACCENT).alpha(alpha).into(), scale, w);
+                                        let ink_color = rgb(ACCENT).alpha(alpha).into();
+                                        let ink = cache.shape(text, ink_color, raster_scale, w);
                                         w.with_content_mask(
                                             Some(ContentMask {
                                                 bounds: Bounds::new(
@@ -5411,14 +5453,7 @@ impl Player {
                                                 ),
                                             }),
                                             |w| {
-                                                let _ = ink.paint(
-                                                    paint_origin,
-                                                    px(25.375 * scale),
-                                                    TextAlign::Left,
-                                                    None,
-                                                    w,
-                                                    cx,
-                                                );
+                                                lyrics_view::paint_word(&ink, ink_color, paint_origin, scale, raster_scale, w, cx);
                                             },
                                         );
                                     }
@@ -5467,20 +5502,9 @@ impl Player {
                                                                 .advancing_glow_draws += 1;
                                                         }
                                                     }
-                                                    let leading = cache.shape(
-                                                        text,
-                                                        rgb(0xffdf9c).alpha(intensity).into(),
-                                                        scale,
-                                                        w,
-                                                    );
-                                                    let _ = leading.paint(
-                                                        paint_origin,
-                                                        px(25.375 * scale),
-                                                        TextAlign::Left,
-                                                        None,
-                                                        w,
-                                                        cx,
-                                                    );
+                                                    let light = rgb(0xffdf9c).alpha(intensity).into();
+                                                    let leading = cache.shape(text, light, raster_scale, w);
+                                                    lyrics_view::paint_word(&leading, light, paint_origin, scale, raster_scale, w, cx);
                                                 },
                                             );
                                         }
@@ -5500,6 +5524,11 @@ impl Player {
                 lyrics_sidebar::whisper_note()
                     .absolute().left(px(6.)).right(px(16.))
                     .top(px(self.lyric_ai_note_top.get()-self.lyric_scroll.get()))
+                    .child({
+                        let height = self.lyric_ai_note_height.clone();
+                        canvas(move |b, _, _| height.set(f32::from(b.size.height)), |_, _, _, _| {})
+                            .absolute().inset_0()
+                    })
                     .child(a11y::button(singz_uikit::lyrics_sidebar_link("lyrics-ai-fix", i18n::t("lyrics.panel.whisperNote.fix"), true),
                         i18n::t("lyrics.panel.whisperNote.fix"))
                         .focusable().tab_index(0)
@@ -6062,7 +6091,7 @@ impl Render for Player {
         self.last = now;
         let mut demand = frame_demand::FrameDemand::default();
         demand.set(frame_demand::Source::Startup, self.started.elapsed().as_secs_f32() < 1.1);
-        demand.set(frame_demand::Source::LyricsScroll, self.lyric_scroll_active.get());
+        demand.set(frame_demand::Source::LyricsScroll, self.karaoke && self.lyric_scroll_active.get());
         demand.set(frame_demand::Source::LaneEnter,
             self.project.as_ref().is_some_and(|project|project.lane_specs.iter().enumerate().any(|(ordinal,lane)|self.lane_entered.get(&lane.id).is_some_and(|entered|entered.elapsed().as_secs_f32()<0.55+ordinal as f32*0.07))));
         let solo = self.solo.iter().any(|s| *s);
@@ -6212,6 +6241,7 @@ impl Render for Player {
             s.context(self.playhead.position(), self.duration);
             s.set_can_detect(self.project.as_ref().is_some_and(|p|p.lanes.iter().any(|(i,_)|*i == 1)),cx);
         });
+        self.lyrics_sidebar.update(cx, |sidebar, cx| sidebar.set_covered(self.lyrics_editor_open, cx));
         if self.lyrics_editor_open {
             self.lyrics_editor.update(cx,|s,cx|s.context_playback(self.playhead.position() as f64,self.duration as f64,self.playing,if self.backend.is_some()&&!self.transport_flight.counting_in&&self.playhead.pending_seek().is_none()&&self.capture_file.is_none(){self.playhead.anchor().map(|(p,t)|(p as f64,t))}else{None},self.native_rate as f64,self.playhead.loop_range().map(|(s,e)|(s as f64,e as f64)),cx));
         }
@@ -6317,7 +6347,7 @@ impl Render for Player {
                                 ))
                             .child(div().id("stem-lane-scroll").track_scroll(&self.stem_scroll_handle).flex().flex_col().flex_1().min_h_0().overflow_y_scroll().children(self.project.as_ref().map(|p|p.lanes.iter().map(|(slot,_)|*slot).collect::<Vec<_>>()).unwrap_or_else(||(0..6).collect()).into_iter().map(|i|self.lane(i,cx))).when(self.voice_lane_mounted(), |d| d.child(self.voice_take_strip(modal_open,timeline_width,cx)))).when(self.audio_available(),|d|d.child(playhead)).when(self.voice_lane_mounted(),|d|d.child(self.voice_gutter_stripe())).child(zoom_controls))
                         .when(self.karaoke, |column| column.child(self.pitch_strip.clone())))
-                    .when(self.karaoke,|row|row.child(div().w(px(360.)).flex_shrink_0().border_l_1().border_color(rgba(0xfff0d614)).bg(rgba(0x1b181466)).flex().flex_col()
+                    .when(self.karaoke,|row|row.child(div().w(px(lyrics_sidebar::WIDTH)).flex_shrink_0().border_l_1().border_color(rgba(0xfff0d614)).bg(rgba(0x1b181466)).flex().flex_col()
                         .child(div().h(px(53.)).flex_shrink_0().when(true,|d|self.quick_start.read(cx).anchors.track_box(d,"lyrics",[0.,0.,0.,1.])).px(px(18.)).pt(px(14.)).pb(px(12.)).flex().items_center().justify_between().border_b_1().border_color(rgba(0xfff0d614))
                             .child(singz_uikit::tracked_text(i18n::t("lyrics.panel.title"),"SingZ Display 800",15.,0.3,TEXT))
                             .child(a11y::hint(pill("guide",i18n::t("lyrics.panel.guide.label"),!self.muted[0]), i18n::t(if self.muted[0] {"lyrics.panel.guide.titleOff"} else {"lyrics.panel.guide.titleOn"})).h(px(26.)).rounded(px(7.)).px(px(10.)).text_size(px(11.)).shadow(vec![]).bg(if self.muted[0]{rgba(0)}else{rgba(0xffa02821)}).border_color(if self.muted[0]{rgba(0xfff0d614)}else{rgba(0xffa0288c)}).on_click(cx.listener(|this,_,_,cx| { if (this.tracks_flight.tracks_pending.is_some()||this.carry_flight.carry.is_some())||this.tracks_audio_failed{return;}this.muted[0]=!this.muted[0];this.sync_lane(0,cx);cx.notify(); }))))
@@ -6330,7 +6360,11 @@ impl Render for Player {
                                 })).when(i==1,|d|d.relative().child(canvas(move|b,_,_|{bounds.set(Some(b));b},|_,_,_,_|{}).absolute().inset_0()))
                             })))))
                         .when(self.backend.is_some(),|sidebar|sidebar.child(self.lyrics_sidebar.clone()))
-                        .when(self.backend.is_none()||self.lyrics_sidebar.read(cx).shows_lyrics(),|sidebar|sidebar.child(self.lyrics(cx))))))
+                        .when(self.backend.is_none()||self.lyrics_sidebar.read(cx).shows_lyrics(),|sidebar|sidebar.child(self.lyrics(cx)))
+                        .relative()
+                        .with_animation("lyrics-panel-entrance",
+                            Animation::new(std::time::Duration::from_millis(300)).with_easing(lyrics_view::panel_ease),
+                            |panel, progress| panel.left(px(24. * (1. - progress))).opacity(progress)))))
                 .when(playback_failure.is_none() && self.settings.read(cx).output_uses_default_for_missing_device(), |player| {
                     player.child(div().id("player-output-fallback").flex_shrink_0().px(px(18.)).py(px(6.))
                         .text_size(px(12.)).text_color(rgb(DIM)).child(settings::SettingsScreen::output_fallback_message()))

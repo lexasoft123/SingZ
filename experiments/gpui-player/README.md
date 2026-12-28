@@ -269,9 +269,9 @@ corner hit tests retain resizing. Linux uses the same controls with client-side
 resize grips and an opt-in zero-padding component frame. X11 is verified on
 VM 403; Wayland runtime checks remain outstanding.
 
-The pitch strip uses a separate toolbar for Note bars, Fit and the compact
-microphone status. The key/piano roll stays below it, and short-window stem
-lanes scroll within their own clipped viewport rather than covering the pitch panel.
+The pitch strip places Note bars, Fit and microphone status in the upper-right
+corner of its saved height. Note labels clear the controls, and dense karaoke
+stems scroll within their own clipped viewport.
 
 Earlier manual Mac checks covered drag, zoom/restore, minimize/restore and resize. Hidden
 scene captures omit AppKit traffic lights and the OS shadow, so content parity does not

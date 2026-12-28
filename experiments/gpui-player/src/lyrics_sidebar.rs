@@ -55,6 +55,7 @@ pub struct Sidebar {
     pending_query: Option<String>,
     results: Option<Vec<Candidate>>,
     busy: bool,
+    covered: bool,
     controls: RefCell<HashMap<String, FocusHandle>>,
     bounds: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
     scroll: ScrollHandle,
@@ -82,7 +83,7 @@ fn check_text(c:&Check)->String {
         if !c.bad_lines.is_empty(){text.push_str(&tn("lyrics.panel.check.lineDiffers",c.bad_lines.len()as f64,&[]));}
         if c.extra_sung&&c.bad_lines.is_empty(){text.push_str(&t("lyrics.panel.check.missingWords"));}
     }
-    if c.method=="ctc"{text.push_str(" · precise");}text
+    if c.method=="ctc"{text.push_str(&t("lyrics.check.preciseSuffix"));}text
 }
 fn stage(stage: &str) -> String {
     match stage {
@@ -124,6 +125,7 @@ impl Sidebar {
             pending_query: None,
             results: None,
             busy: false,
+            covered: false,
             controls: Default::default(),
             bounds: Default::default(),
             scroll: ScrollHandle::new(),
@@ -387,6 +389,17 @@ impl Sidebar {
         self.query.update(cx,|input,cx|input.set_placeholder(t("lyrics.panel.variants.searchPlaceholder"),w,cx));
         cx.notify();
     }
+    pub fn set_covered(&mut self, covered: bool, cx: &mut Context<Self>) {
+        if self.covered != covered {
+            self.covered = covered;
+            cx.notify();
+        }
+    }
+
+    fn hint(&self, control: Stateful<Div>, label: String) -> Stateful<Div> {
+        if self.covered { control.aria_description(label) } else { crate::a11y::hint(control, label) }
+    }
+
     fn link(&self,id:&str,label:impl Into<SharedString>,cx:&mut Context<Self>)->Stateful<Div> {
         let link = self.control(id,ui::lyrics_sidebar_link(id.to_owned(),label,true),true,cx);
         let key = match id {
@@ -395,7 +408,7 @@ impl Sidebar {
             "lyrics-edit" => "lyrics.panel.edit.title",
             _ => return link,
         };
-        crate::a11y::hint(link, t(key))
+        self.hint(link, t(key))
     }
     fn button(&self,id:&str,label:impl Into<SharedString>,primary:bool,small:bool,enabled:bool,cx:&mut Context<Self>)->Stateful<Div> {
         self.control(id,ui::lyrics_sidebar_button(id.to_owned(),label,primary,small,enabled),enabled,cx)
@@ -438,6 +451,26 @@ pub(crate) fn whisper_note() -> Div {
             .child(format!("{} ", t("lyrics.panel.whisperNote.text"))))
 }
 
+pub(crate) const WIDTH: f32 = 360.;
+
+fn source_text_width(window: &Window, text: SharedString, font: &str, size: f32, tracking: f32) -> Pixels {
+    let line = window.text_system().shape_line(text.clone(), px(size), &[TextRun {
+        len: text.len(),
+        font: Font { family: font.into(), ..Default::default() },
+        color: rgb(ui::tokens::DIM).into(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    }], None);
+    if tracking == 0. {
+        return line.width;
+    }
+    let mut indices: Vec<_> = line.runs.iter().flat_map(|run| run.glyphs.iter().map(|glyph| glyph.index)).collect();
+    indices.sort_unstable();
+    indices.dedup();
+    line.width + px(indices.len() as f32 * tracking)
+}
+
 impl Render for Sidebar {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(query) = self.pending_query.take() {
@@ -474,12 +507,29 @@ impl Render for Sidebar {
                 } else {
                     t("lyrics.panel.credit.vocals").into()
                 };
+                let badge = t(match r.source.as_str() {
+                    "lrclib" => "lyrics.panel.source.synced",
+                    "edited" => "lyrics.panel.source.edited",
+                    _ => "lyrics.panel.source.aiTranscribed",
+                });
+                let credit: SharedString = format!("{credit}{}",
+                    if r.aligned { t("lyrics.panel.credit.aiAligned") } else { String::new() }).into();
+                let badge_width = source_text_width(w, badge.to_uppercase().into(), ui::tokens::DISPLAY_700, 10., 0.4)
+                    + px(18.); // 8px side padding and 1px border.
+                let credit_width = source_text_width(w, credit.clone(), ui::tokens::DISPLAY_400, 11.5, 0.);
+                // Keep the text, badge, and one 8px gap together. Flex wrapping
+                // measures the links against the remaining width on this row.
+                let available = (px(WIDTH - 1. - 36. - 8.) - badge_width).max(px(0.));
+                let truncated = credit_width > available;
+                let basis = if truncated { px(140.).min(available) } else { credit_width.max(px(140.)).min(available) };
                 let mut source = ui::lyrics_sidebar_source(w)
-                    .child(ui::lyrics_sidebar_badge_label(&r.source,t(match r.source.as_str(){"lrclib"=>"lyrics.panel.source.synced","edited"=>"lyrics.panel.source.edited",_=>"lyrics.panel.source.aiTranscribed"})))
-                    .child(ui::lyrics_sidebar_credit(format!(
-                        "{credit}{}",
-                        if r.aligned { t("lyrics.panel.credit.aiAligned") } else { String::new() }
-                    )));
+                    .child(ui::lyrics_sidebar_badge_label(&r.source, badge))
+                    .child(ui::lyrics_sidebar_credit(credit.clone())
+                        .id("lyrics-source-credit")
+                        .flex_basis(basis).min_w(basis)
+                        .when(truncated && !self.covered, |credit_node| {
+                            crate::a11y::hint(credit_node, credit)
+                        }));
                 if r.source != "whisper" {
                     source = source.child(self.link("lyrics-align", t("lyrics.panel.checkAlign.label"), cx));
                     if self.precise_cap {
@@ -522,7 +572,7 @@ impl Render for Sidebar {
                             ))
                             .child(self.control(
                                 "lyrics-transcribe",
-                                crate::a11y::hint(ui::lyrics_sidebar_chip("lyrics-transcribe", t("lyrics.panel.variants.aiTranscribeLabel")),
+                                self.hint(ui::lyrics_sidebar_chip("lyrics-transcribe", t("lyrics.panel.variants.aiTranscribeLabel")),
                                     t("lyrics.panel.variants.aiTranscribeTitle")),
                                 true,
                                 cx,
@@ -537,6 +587,7 @@ impl Render for Sidebar {
                                         &self.query,
                                         self.input_focused(w, cx),
                                     )
+                                    .focus_bordered(false)
                                     .accessibility_id("lyrics-search")
                                     .aria_label(t("lyrics.panel.variants.searchPlaceholder")),
                                 ),

@@ -3,6 +3,30 @@ use std::time::{Duration, Instant};
 
 pub const CUE_HEIGHT: f32 = 15.; // 11px line box + source 4px bottom margin.
 
+/// Match the filled-disc fallback used by the desktop pseudo-element.
+pub fn paint_dots(w: &mut gpui_kit::Window, origin: gpui_kit::Point<gpui_kit::Pixels>, count: u8, level: u8) {
+    use gpui_kit::*;
+    let opacity = 1. - 0.55 * f32::from(level.min(8)) / 8.;
+    let ink = rgb(singz_uikit::tokens::ACCENT);
+    let radius = px(4.5);
+    let corners = Corners::all(radius);
+    let shadow = BoxShadow {
+        color: ink.alpha(0.6 * opacity).into(),
+        offset: point(px(0.), px(0.)),
+        blur_radius: px(5.),
+        spread_radius: px(0.),
+        inset: false,
+    };
+    for index in 0..count {
+        let bounds = Bounds::new(
+            origin + point(px(23. * f32::from(index)), px(1.)),
+            size(radius * 2., radius * 2.),
+        );
+        w.paint_drop_shadows(bounds, corners, std::slice::from_ref(&shadow));
+        w.paint_quad(quad(bounds, corners, ink.alpha(opacity), px(0.), transparent_black(), BorderStyle::Solid));
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Dots(u8),
@@ -36,13 +60,7 @@ impl Kind {
             },
         }
     }
-    pub fn tracking(self) -> f32 {
-        if matches!(self, Self::Seconds(_)) {
-            1.
-        } else {
-            5.
-        }
-    }
+
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cue {

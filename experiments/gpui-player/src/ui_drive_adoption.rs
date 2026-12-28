@@ -152,7 +152,7 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
     anyhow::ensure!(p.lyric_document.credit=="Phone fixture credit","Adopted lyrics credit was not retained");
     anyhow::ensure!(p.lyric_document.lines.len()==24,"Adopted lyrics row count is {}, expected 24",p.lyric_document.lines.len());
     for (index,line) in p.lyric_document.lines.iter().enumerate() {
-     anyhow::ensure!(line.text=="A song brought home"&&line.start==index as f32*5.&&line.end==index as f32*5.+5.&&line.words.len()==4,
+     anyhow::ensure!(line.text=="A song brought home"&&line.start==index as f64*5.&&line.end==index as f64*5.+5.&&line.words.len()==4,
         "Adopted lyrics row {index} lost its fixture text/timing/words");
     }
     // Karaoke is a remembered global mode, default off in these private

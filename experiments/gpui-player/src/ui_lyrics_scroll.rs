@@ -82,6 +82,8 @@ fn fitting(p: &Player) -> anyhow::Result<()> {
 }
 
 pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut App) {
+    // Following a line takes real time; ui_lyrics_review checks that motion.
+    cx.set_reduce_motion(true);
     cx.spawn(async move |cx| {
         let result:anyhow::Result<()> = async {
             std::fs::create_dir_all(&out)?;

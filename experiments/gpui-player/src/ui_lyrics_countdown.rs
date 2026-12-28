@@ -107,7 +107,7 @@ pub fn run(
                 cx.background_executor().timer(Duration::from_millis(80)).await;
                 let value=handle.update(cx,|_,w,cx|->anyhow::Result<_>{super::ui_training_run::draw(w,cx);let p=view.read(cx);
                     anyhow::ensure!(!w.is_visible()&&!w.is_window_active()&&p.notice.is_none()&&p.playing&&p.native_epoch==epoch,"Countdown trace lost hidden native playback");Ok(state(p,w))})??;
-                let position=value["position"].as_f64().unwrap() as f32;
+                let position=value["position"].as_f64().unwrap();
                 if value["cue"]["kind"]=="dots" {
                     let count=value["cue"]["count"].as_u64().unwrap();
                     match value["cue"]["line"].as_u64() {Some(0)=>{intro.insert(count);},Some(1)=>{later.insert(count);},_=>{}}

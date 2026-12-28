@@ -3,6 +3,8 @@ use super::*;
 use std::{path::PathBuf, time::Duration};
 
 pub fn run(handle: AnyWindowHandle, view: Entity<Player>, directory: PathBuf, cx: &mut App) {
+    // Following a line takes real time; ui_lyrics_review checks that motion.
+    cx.set_reduce_motion(true);
     cx.spawn(async move |cx| {
         let result: anyhow::Result<()> = async {
             std::fs::create_dir_all(&directory)?;

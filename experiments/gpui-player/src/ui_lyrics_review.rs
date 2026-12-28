@@ -35,19 +35,24 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, directory: PathBuf, cx
             for (sequence, start, count) in [("first-word", 63.85_f64, 161), ("final-word", 69.25, 161), ("line-boundary", 71.75, 41)] {
                 for index in 0..count {
                     let requested_position = start + index as f64 / 120.;
-                    let frame = handle.update(cx, |_, window, cx| -> anyhow::Result<_> {
+                    handle.update(cx, |_, _, cx| {
                         view.update(cx, |this, cx| {
                             this.playhead.seek(requested_position);
                             this.last = Instant::now();
                             cx.notify();
                         });
-                        // Explicit settling is intentional: this case measures paint, not scroll animation.
-                        for settle in 0..90 {
+                    })?;
+                    // Let the elapsed-time scroll settle at the usual 120 Hz
+                    // step. This case freezes layout to compare word paint.
+                    for settle in 0..90 {
+                        let scrolling = handle.update(cx, |_, window, cx| {
                             window.simulate_next_frame(cx); window.refresh(); let _ = window.draw(cx);
-                            // Only render the frames needed to settle this position. Replaying
-                            // 90 identical hidden DirectX frames per sample is not cadence evidence.
-                            if settle >= 1 && !view.read(cx).lyric_scroll_active.get() { break; }
-                        }
+                            view.read(cx).lyric_scroll_active.get()
+                        })?;
+                        if settle >= 1 && !scrolling { break; }
+                        cx.background_executor().timer(Duration::from_nanos(8_333_333)).await;
+                    }
+                    let frame = handle.update(cx, |_, window, cx| -> anyhow::Result<_> {
                         anyhow::ensure!(!view.read(cx).lyric_scroll_active.get(), "lyric scroll did not settle");
                         let stats = view.read(cx).frame_stats.clone();
                         stats.borrow_mut().advancing_glow_draws = 0;
