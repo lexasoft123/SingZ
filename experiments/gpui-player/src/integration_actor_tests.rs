@@ -165,6 +165,7 @@ for line in sys.stdin:
         project_dir: None,
         helper,
         ownership: serde_json::json!({"graphGeneration":1,"laneSetRevision":1,"carryRevision":1}),
+        starvation: StarvationWatch::default(),
         replies,
         epoch: 1,
         load_id:1,

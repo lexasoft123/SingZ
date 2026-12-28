@@ -407,7 +407,8 @@ fn command(
 ) -> Result<Vec<u8>> {
     ensure!(!cancel(), "Beat analysis superseded");
     let started = Instant::now();
-    crate::diagnostics::info("beats", format!("run: {label}"));
+    let executable = crate::diagnostics::short_path(Path::new(cmd.get_program()));
+    crate::diagnostics::info("beats", format!("run: {executable} · {label}"));
     cmd.stdin(input.map_or_else(Stdio::null, Stdio::from))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -474,7 +475,11 @@ fn command(
             !overflow.load(Ordering::Acquire),
             "{label} output exceeded its bound"
         );
-        ensure!(start.elapsed() < timeout, "{label} timed out");
+        if start.elapsed() >= timeout {
+            crate::diagnostics::event("beats", format!("{label} exceeded {}s — killing it", timeout.as_secs_f64()),
+                crate::diagnostics::Level::Error);
+            anyhow::bail!("{label} timed out");
+        }
         if let Some(status) = process.child.try_wait()? {
             if process.readers.iter().all(|r| r.is_finished()) {
                 break status;

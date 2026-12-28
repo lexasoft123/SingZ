@@ -292,6 +292,9 @@ pub(super) struct Session {
     idle_restarted: bool,
     buffers: Option<std::collections::BTreeMap<String, u32>>,
     buffer_process: Option<u64>,
+    capture_level_failed: bool,
+    monitor_report_pending: bool,
+    monitor_loss_reported: bool,
 }
 
 impl Session {
@@ -417,9 +420,65 @@ impl Session {
                     | VoiceCommand::TakeStart {..} | VoiceCommand::TakeFinish(_) | VoiceCommand::TakeCancel(_)),
                     "Take and capture ownership require a voice service request");
                 let monitor = matches!(command, VoiceCommand::MonitorBegin {..});
+                let monitor_end = matches!(command, VoiceCommand::MonitorEnd(_));
+                let monitor_level = matches!(command, VoiceCommand::MonitorGain(_));
+                let monitor_status = matches!(command, VoiceCommand::MonitorStatus);
+                let capture_level = matches!(command, VoiceCommand::CaptureStats);
                 let buffers = matches!(command, VoiceCommand::BuffersApply | VoiceCommand::Buffers);
                 let buffers_applied = matches!(command, VoiceCommand::BuffersApply);
-                let receipt = child.with_voice(|service| service.native(command))?;
+                let result = child.with_voice(|service| service.native(command)).inspect_err(|error| {
+                    if monitor || monitor_end || monitor_level {
+                        crate::diagnostics::failure("voice-monitor", crate::diagnostics::Level::Warn, "monitor command failed", error);
+                    }
+                });
+                if capture_level {
+                    let failed = !result.as_ref().is_ok_and(|receipt| receipt["ok"] == true);
+                    if failed && !self.capture_level_failed {
+                        match &result {
+                            Err(error) => crate::diagnostics::failure("voice-take", crate::diagnostics::Level::Warn, "level failed", error),
+                            Ok(_) => crate::diagnostics::event("voice-take", "level failed · native capture stats refused", crate::diagnostics::Level::Warn),
+                        }
+                    }
+                    self.capture_level_failed = failed;
+                }
+                let receipt = result?;
+                if monitor || monitor_end {
+                    let operation = if monitor { "start" } else { "stop" };
+                    match voice::protocol::require_ok(&receipt) {
+                        Ok(()) => crate::diagnostics::info("voice-monitor", format!("monitor {operation} · accepted")),
+                        Err(error) => crate::diagnostics::failure("voice-monitor", crate::diagnostics::Level::Warn,
+                            &format!("monitor {operation} refused"), &error),
+                    }
+                }
+                if monitor && receipt["ok"] == true {
+                    self.monitor_report_pending = true;
+                    self.monitor_loss_reported = false;
+                }
+                if monitor_end && receipt["ok"] == true {
+                    self.monitor_report_pending = false;
+                }
+                if monitor_status && receipt["running"] == true && self.monitor_report_pending {
+                    self.monitor_report_pending = false;
+                    let latency = &receipt["latency"];
+                    let frame = |key| latency[key].as_u64().map_or_else(|| "?".into(), |n| n.to_string());
+                    crate::diagnostics::info("voice-monitor", format!(
+                        "monitor diagnostics · queue {} frames · floor {} · input device {} · output device {} · callback {} · peak {:?} · rms {:?} · missing {:?} · dropped {:?}",
+                        frame("queueFrames"), frame("queueFloorFrames"), frame("inputDeviceFrames"),
+                        frame("outputDeviceFrames"), frame("observedOutputFrames"), receipt["peak"].as_f64(),
+                        receipt["rms"].as_f64(), receipt["missingFrames"].as_u64(), receipt["droppedFrames"].as_u64(),
+                    ));
+                }
+                if monitor_status && receipt["lost"] == true && !self.monitor_loss_reported {
+                    self.monitor_loss_reported = true;
+                    crate::diagnostics::event("voice-monitor", "monitor stopped · the native monitor lost its route",
+                        crate::diagnostics::Level::Warn);
+                }
+                if monitor_level && receipt["ok"] != true {
+                    crate::diagnostics::event("voice-monitor", "monitor level refused by the audio process", crate::diagnostics::Level::Warn);
+                }
+                if buffers_applied && receipt["ok"] == false && receipt["reason"] != "unsupported-platform" {
+                    crate::diagnostics::event("dsp", "audio buffer restored after the helper refused the change", crate::diagnostics::Level::Error);
+                }
                 if buffers_applied { super::log_buffer_receipt(&receipt); }
                 if buffers && receipt["ok"] == true {
                     self.buffers = Some(serde_json::from_value(receipt["preferences"].clone())?);

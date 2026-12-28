@@ -100,13 +100,14 @@ impl Service {
                 // First edge: dirty before any project byte is published. A
                 // failed or cancelled mark refuses the save.
                 let outcome = match before(&save.dir, &commit_cancel) {
-                    Err(error) => Outcome::Failed(
-                        save.epoch,
-                        format!("Pending sync intent could not be recorded; nothing was saved: {error:#}"),
-                    ),
+                    Err(error) => {
+                        crate::diagnostics::failure("app", crate::diagnostics::Level::Error, "project save refused before writing because its sync intent could not be recorded", &error);
+                        Outcome::Failed(save.epoch, format!("Pending sync intent could not be recorded; nothing was saved: {error:#}"))
+                    }
                     Ok(()) => match commit(&save, &commit_cancel) {
                         Ok(saved) => Outcome::Committed(save, saved),
                         Err(error) => {
+                            report_save_failure(&error);
                             let message = failed_receipt(&error);
                             Outcome::CommitFailed(save, message)
                         }
@@ -250,6 +251,9 @@ impl Drop for Service {
 }
 /// A committed-cleanup failure changed the project; every other failure after a
 /// commit attempt is reported as not saved.
+pub(crate) fn report_save_failure(error: &anyhow::Error) {
+    crate::diagnostics::failure("app", crate::diagnostics::Level::Error, "project save failed", error);
+}
 fn failed_receipt(error: &anyhow::Error) -> String {
     if error
         .downcast_ref::<crate::project_publish::CommittedCleanupFailed>()

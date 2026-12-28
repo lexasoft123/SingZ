@@ -380,6 +380,8 @@ pub(crate) struct UserError {
 }
 
 impl UserError {
+    pub(crate) fn diagnostic_key(&self) -> &'static str { self.key }
+
     pub(crate) fn new(key: &'static str, detail: impl Into<String>) -> Self {
         Self { key, detail: detail.into(), vars: Vec::new() }
     }

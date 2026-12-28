@@ -196,8 +196,16 @@ fn execute_with_config(
         warning: None,
     };
     if let Err(error) = run(input, config, cancel, &mut outcome, force_copy) {
-        outcome.warning = Some(i18n::error_copy(&error, "projects")
+        if !cancel() {
+            crate::diagnostics::failure("app", crate::diagnostics::Level::Error, "could not import project into the library", &error);
+        }
+        outcome.warning = Some(i18n::presented(&error)
             .unwrap_or_else(|| format!("{error:#}")));
+    }
+    if outcome.imported {
+        let operation = if outcome.moved { "moved" } else { "copied" };
+        crate::diagnostics::info("app", format!("project {operation} into the library: {} → {}",
+            crate::diagnostics::short_path(&input.source), crate::diagnostics::short_path(&outcome.dir)));
     }
     outcome
 }

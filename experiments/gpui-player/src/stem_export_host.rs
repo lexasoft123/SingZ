@@ -98,7 +98,10 @@ impl Player {
                     Err(error) => self.stem_export_dialog.update(cx, |d,cx| d.set_status(format!("{}: {error}",i18n::t("player.stack.exportError")),cx)),
                 }
             }
-            Err(error) => self.stem_export_dialog.update(cx, |d,cx| d.set_status(format!("{}: {error}",i18n::t("player.stack.exportError")),cx)),
+            Err(error) => {
+                crate::diagnostics::event("export", "could not choose export folder: native chooser failed", crate::diagnostics::Level::Error);
+                self.stem_export_dialog.update(cx, |d,cx| d.set_status(format!("{}: {error}",i18n::t("player.stack.exportError")),cx));
+            }
             Ok(None) => {}
         }
         self.stem_export_dialog.update(cx, |d,cx| d.set_busy(false,cx));

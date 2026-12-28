@@ -171,11 +171,21 @@ pub fn check(
         return Ok(candidate(manifest, base, channel, running, blocked));
     }
     if channel == Channel::Stable {
-        // A 404 means "latest has no native build": up to date, not an error.
+        // A missing native asset is an ordinary unsupported-release outcome.
         let url = asset(LATEST_BASE, &manifest_name(target));
         return match read_signed(&url, target) {
-            Ok(manifest) => Ok(candidate(manifest, LATEST_BASE, channel, running, blocked)),
-            Err(error) if format!("{error:#}").contains("404") => Ok(None),
+            Ok(manifest) => {
+                let version = manifest.0.version.clone();
+                let eligible = candidate(manifest, LATEST_BASE, channel, running, blocked);
+                if updater_manifest::compare(&version, running).is_le() {
+                    crate::diagnostics::info("updater", format!("up to date ({running}, latest {version})"));
+                }
+                Ok(eligible)
+            }
+            Err(error) if format!("{error:#}").contains("404") => {
+                crate::diagnostics::event("updater", "check returned no native release version", crate::diagnostics::Level::Warn);
+                Ok(None)
+            }
             Err(error) => Err(error),
         };
     }

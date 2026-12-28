@@ -175,9 +175,29 @@ fn append_live(shared: &Shared, entry: Entry) {
     shared.revision.fetch_add(1, Ordering::Release);
 }
 pub fn event(source: &str, line: impl Into<String>, level: Level) {
+    #[cfg(test)]
+    if let Some(sink) = TEST_SINK.with(|slot| slot.borrow().clone()) {
+        sink.log(source, &line.into(), level);
+        return;
+    }
     if let Some(shared) = GLOBAL.get().and_then(|g| g.lock().ok()?.upgrade()) {
         Sink(shared).log(source, &line.into(), level);
     }
+}
+#[cfg(test)]
+thread_local! {
+    static TEST_SINK: std::cell::RefCell<Option<Sink>> = const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+fn with_test_sink<T>(sink: Sink, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Sink>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_SINK.with(|slot| slot.replace(self.0.take()));
+        }
+    }
+    let _restore = Restore(TEST_SINK.with(|slot| slot.replace(Some(sink))));
+    run()
 }
 pub fn chunk(source: &str, text: &str, skip: Option<&Regex>) {
     log_chunk(source, text, skip);
@@ -188,6 +208,11 @@ pub fn chunk(source: &str, text: &str, skip: Option<&Regex>) {
 /// Callers handling downloads, auth and remote searches must still project
 /// typed operational facts; free-form responses can contain unmarked secrets.
 fn shareable(line: &str) -> String {
+    if ["torrent-imports/", "torrent-downloads/", "torrent-imports\\", "torrent-downloads\\"]
+        .iter().any(|marker| line.contains(marker))
+    {
+        return "[download file diagnostic redacted]".into();
+    }
     static PRIVATE: OnceLock<Regex> = OnceLock::new();
     static HOME_PATH: OnceLock<Regex> = OnceLock::new();
     let private = PRIVATE.get_or_init(|| {
@@ -204,7 +229,7 @@ fn shareable(line: &str) -> String {
     let home = HOME_PATH.get_or_init(|| {
         Regex::new(concat!(
             r"(?i)(?:[a-z]:)?[/\\]+(?:users|home)[/\\]+",
-            r#"(?:[^/\\\r\n]*[^/\\\s]([/\\]+)|[^/\\\s"'<>|:;,()\[\]]+)"#
+            r#"(?:[^/\\\r\n:]*[^/\\:\s]([/\\]+)|[^/\\\s"'<>|:;,()\[\]]+(?:'[^/\\\s"'<>|:;,()\[\]]+)*)"#
         )).unwrap()
     });
     let line = home.replace_all(line, |found: &regex::Captures| {
@@ -213,7 +238,13 @@ fn shareable(line: &str) -> String {
     private.replace_all(&line, "[redacted]").replace(['\r', '\n'], " ")
 }
 
+pub fn is_download_path(path: &Path) -> bool {
+    path.iter().any(|part| matches!(part.to_str(), Some("torrent-downloads" | "torrent-imports")))
+}
 pub fn short_path(path: &Path) -> String {
+    if is_download_path(path) {
+        return "[download file]".into();
+    }
     let home = dirs::home_dir();
     if let Some(relative) = home.as_deref().and_then(|home| path.strip_prefix(home).ok()) {
         return Path::new("~").join(relative).display().to_string();
@@ -226,6 +257,51 @@ pub fn short_path(path: &Path) -> String {
 
 pub fn info(source: &str, line: impl Into<String>) {
     event(source, line, Level::Info);
+}
+
+/// Project error chains onto operational facts without copying remote bodies, arguments or opaque
+/// identifiers from their Display implementations.
+pub fn reason(error: &anyhow::Error) -> String {
+    describe(error, true)
+}
+
+/// `assembled` admits messages this app put together: its own words around a song name, a path or
+/// an exit code. The sink still shortens home paths and removes addresses and credentials.
+fn describe(error: &anyhow::Error, assembled: bool) -> String {
+    if let Some(code) = crate::integration::diagnostic_audio_code(error) {
+        return code.into();
+    }
+    if let Some(exit) = error.downcast_ref::<crate::model_install::CommandExit>() {
+        return format!("tool exited with {}", exit.status);
+    }
+    if error.is::<crate::model_install::CommandLaunch>() {
+        return "could not launch tool".into();
+    }
+    if let Some(voice) = error.downcast_ref::<crate::voice::VoiceRefusal>() {
+        return voice.diagnostic_reason().into();
+    }
+    let detail = error.downcast_ref::<&'static str>().copied()
+        .or_else(|| error.downcast_ref::<crate::i18n::UserError>().map(|error| error.diagnostic_key()))
+        .map(str::to_owned)
+        .or_else(|| error.downcast_ref::<String>().filter(|_| assembled).map(|text| {
+            text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default().chars().take(240).collect()
+        }));
+    if let Some(io) = error.downcast_ref::<std::io::Error>() {
+        let kind = io.kind();
+        return match detail {
+            Some(detail) => format!("{detail} · {kind}"),
+            None => kind.to_string(),
+        };
+    }
+    if let Some(error) = error.downcast_ref::<serde_json::Error>() {
+        return format!("JSON {:?} error at line {}, column {}", error.classify(), error.line(), error.column());
+    }
+    detail.unwrap_or_else(|| "no structured error detail".into())
+}
+
+pub fn failure(source: &str, level: Level, operation: &str, error: &anyhow::Error) {
+    // A download error may name what was searched for, so only fixed messages count there.
+    event(source, format!("{operation}: {}", describe(error, source != "torrent")), level);
 }
 
 pub fn elapsed_ms(started: Instant) -> f64 {
@@ -277,6 +353,7 @@ enum ChildOutput {
     Shareable,
     Private,
     Silent,
+    Quiet,
 }
 
 pub struct ChildLog {
@@ -284,34 +361,43 @@ pub struct ChildLog {
     output: ChildOutput,
     lines: ChildLines,
     private_notice: bool,
+    gpu_sample: bool,
 }
 impl ChildLog {
     pub fn engine(source: &'static str) -> Self {
         Self::new(source, ChildOutput::Shareable)
     }
-    /// Archive and download stderr may contain unmarked names, titles and cookies.
+    /// Search and download stderr may contain unmarked names, titles and cookies.
     /// Only the curl error number and the fact of stderr output can leave this boundary.
     pub fn private(source: &'static str) -> Self {
         Self::new(source, ChildOutput::Private)
     }
-    /// For a probe that is expected to fail many times: nothing reaches the log.
+    /// For an expected repeat probe miss. The caller reports the overall readiness outcome.
     pub fn silent() -> Self {
         Self::new("", ChildOutput::Silent)
     }
-    fn new(source: &'static str, output: ChildOutput) -> Self {
-        Self { source, output, lines: ChildLines::default(), private_notice: false }
+    /// For the repeats of a run whose first call was logged. Nothing is logged line by line, but an
+    /// error still carries the program's own last words.
+    pub fn quiet() -> Self {
+        Self::new("", ChildOutput::Quiet)
     }
-    pub fn keeps_stderr_private(&self) -> bool { self.output != ChildOutput::Shareable }
+    fn new(source: &'static str, output: ChildOutput) -> Self {
+        Self { source, output, lines: ChildLines::default(), private_notice: false, gpu_sample: false }
+    }
+    pub fn is_silent(&self) -> bool { matches!(self.output, ChildOutput::Silent | ChildOutput::Quiet) }
+    pub fn keeps_stderr_private(&self) -> bool { matches!(self.output, ChildOutput::Private | ChildOutput::Silent) }
+    pub fn source(&self) -> &'static str { self.source }
     pub fn push(&mut self, bytes: &[u8]) {
-        if self.output == ChildOutput::Silent { return; }
+        if self.is_silent() { return; }
         let private = self.keeps_stderr_private();
-        let (source, notice) = (self.source, &mut self.private_notice);
-        self.lines.push(bytes, |line| child_line(source, private, notice, line));
+        let (source, notice, gpu_sample) = (self.source, &mut self.private_notice, &mut self.gpu_sample);
+        self.lines.push(bytes, |line| child_line(source, private, notice, gpu_sample, line));
     }
     pub fn finish(&mut self) {
+        if self.is_silent() { return; }
         let private = self.keeps_stderr_private();
-        let (source, notice) = (self.source, &mut self.private_notice);
-        self.lines.finish(|line| child_line(source, private, notice, line));
+        let (source, notice, gpu_sample) = (self.source, &mut self.private_notice, &mut self.gpu_sample);
+        self.lines.finish(|line| child_line(source, private, notice, gpu_sample, line));
     }
 }
 impl Drop for ChildLog {
@@ -324,10 +410,10 @@ fn private_child_message(line: &str) -> Option<String> {
     Some(format!("curl stderr · error {}", code.parse::<u8>().ok()?))
 }
 
-fn child_line(source: &str, private: bool, notice: &mut bool, line: &str) {
+fn child_line(source: &str, private: bool, notice: &mut bool, gpu_sample: &mut bool, line: &str) {
     static PROGRESS: OnceLock<Regex> = OnceLock::new();
     let progress = PROGRESS.get_or_init(|| Regex::new(
-        r"(?i)^\s*(?:progress |prog |p\s+\d|chunk\s+\d+\s*/\s*\d+)|%\||it/s|B/s"
+        r#"(?i)^\s*(?:progress |prog |p\s+\d|chunk\s+\d+\s*/\s*\d+|\{\s*"percent"\s*:)|%\||it/s|B/s"#
     ).unwrap());
     if private {
         if let Some(message) = private_child_message(line) {
@@ -337,6 +423,9 @@ fn child_line(source: &str, private: bool, notice: &mut bool, line: &str) {
             info(source, "child stderr · content omitted");
         }
     } else {
+        if line.starts_with("gpu telemetry:") && std::mem::replace(gpu_sample, true) {
+            return;
+        }
         chunk(source, line, Some(progress));
     }
 }
@@ -369,6 +458,11 @@ pub fn log(source: &str, line: &str, level: Level) {
     }
 }
 pub fn log_chunk(source: &str, chunk: &str, skip: Option<&Regex>) {
+    #[cfg(test)]
+    if let Some(sink) = TEST_SINK.with(|slot| slot.borrow().clone()) {
+        sink.log_chunk(source, chunk, skip);
+        return;
+    }
     if let Some(shared) = GLOBAL.get().and_then(|g| g.lock().ok()?.upgrade()) {
         Sink(shared).log_chunk(source, chunk, skip);
     }

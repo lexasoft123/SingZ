@@ -118,7 +118,11 @@ impl LocalCapture {
     }
 }
 fn remote_binding(remote: &Remote, root: &Path, singz: &str, cancel: &impl Fn()->bool) -> Result<String> {
-    Ok(fingerprint(&serde_json::to_vec(&(remote.account_key(cancel)?,&remote.auth.config.api_base,&remote.auth.config.client_id,singz,root))?))
+    let account = remote.account_key(cancel).inspect_err(|error| {
+        crate::diagnostics::failure("gdrive", crate::diagnostics::Level::Warn,
+            "could not verify the Drive account; nothing will be removed", error);
+    })?;
+    Ok(fingerprint(&serde_json::to_vec(&(account,&remote.auth.config.api_base,&remote.auth.config.client_id,singz,root))?))
 }
 /// Persist account context before capturing/uploading the first project. No local
 /// directory is looked up after publication to manufacture a capture identity.
@@ -131,7 +135,12 @@ pub fn bind(remote: &Remote, storage: &Path, root: &Path, singz: &str, cancel: &
     let _lease=storage_lease(storage)?;let directory=storage.join("bindings");private_dir(&directory)?;
     let path=directory.join(format!("{}.json",fingerprint(&serde_json::to_vec(&binding.local_root)?)));
     if path.exists() {
-        if let Ok(previous) = serde_json::from_slice::<Binding>(&bounded(&path)?) {
+        let old = bounded(&path).inspect_err(|error| crate::diagnostics::failure("gdrive", crate::diagnostics::Level::Warn,
+            "Drive lineage record is unreadable; sync stopped before cleanup", error))?;
+        if let Ok(previous) = serde_json::from_slice::<Binding>(&old) {
+            if previous.key != binding.key || !previous.root_identity.matches_live(&binding.root_identity).unwrap_or(false) {
+                crate::diagnostics::event("gdrive", "the library binding changed; no earlier folder deletion authority is carried forward", crate::diagnostics::Level::Warn);
+            }
             if let Err(error) = previous.matches_live(&binding) {
                 if !directory_identity::is_retry(&error) { return Err(error); }
                 // None does not distinguish an unsupported ioctl from denial.
@@ -144,6 +153,8 @@ pub fn bind(remote: &Remote, storage: &Path, root: &Path, singz: &str, cancel: &
                     if current != binding.root_identity { return Err(error); }
                 }
             }
+        } else {
+            crate::diagnostics::event("gdrive", "Drive lineage record is unreadable; starting a new binding", crate::diagnostics::Level::Warn);
         }
     }
     write_record(&path,&serde_json::to_vec(&binding)?,false)?;Ok(binding)
@@ -172,6 +183,9 @@ pub(crate) fn read_active_binding(storage: &Path, root: &Path) -> Result<Option<
     let current = directory_identity::read(&root)?;
     if !current.persistent_eligible() || !binding.root_identity.persistent_eligible()
         || !binding.root_identity.matches_live(&current)? {
+        if !current.persistent_eligible() {
+            crate::diagnostics::event("gdrive", "no stable library directory identity; deleted projects will be kept on Drive", crate::diagnostics::Level::Warn);
+        }
         return Ok(None);
     }
     binding.root_identity = current;

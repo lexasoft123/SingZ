@@ -241,6 +241,9 @@ impl Run {
     pub fn new(config: domain::Config, sound: usize, volume: f32, tolerance: f64) -> Result<Self> {
         let mut session = session::Session::new(config)?;
         session.start();
+        let prompt = session.current().unwrap();
+        let microphone = if session.config().task == domain::Task::Identify { "microphone not required" } else { "microphone starting" };
+        crate::diagnostics::info("training", format!("prompt {} · preparing · {microphone}", prompt.index));
         Ok(Self {
             session,
             phase: Phase::Preparing,
@@ -328,6 +331,9 @@ impl Run {
         self.continuity.reset();
         self.tracker.reset();
         self.preparing_since = Instant::now();
+        let microphone = if self.session.config().task == domain::Task::Identify { "microphone not required" }
+            else if self.capture_generation != 0 { "microphone retained" } else { "microphone starting" };
+        crate::diagnostics::info("training", format!("prompt {} · preparing · {microphone}", self.displayed_prompt().index));
     }
     pub fn replay(&mut self) {
         if self.phase == Phase::Respond {
@@ -459,6 +465,8 @@ impl Run {
                     mic.phase,
                     microphone::Phase::Error | microphone::Phase::Permission
                 ) {
+                    crate::diagnostics::event("training", format!("prompt {} · microphone unavailable · {:?}",
+                        self.displayed_prompt().index, mic.phase), crate::diagnostics::Level::Warn);
                     self.fail(
                         mic.training_error()
                             .unwrap_or_else(|| "The microphone is unavailable.".into()),
@@ -470,11 +478,15 @@ impl Run {
                     || mic.capture_host_ns == 0
                 {
                     if self.preparing_since.elapsed() > Duration::from_secs(15) {
+                        crate::diagnostics::event("training", format!("prompt {} · timed out waiting for fresh microphone frames",
+                            self.displayed_prompt().index), crate::diagnostics::Level::Warn);
                         self.fail("The microphone did not provide fresh native pitch frames. Review its device and permission in Settings.".into());
                     }
                     return Ok(None);
                 }
                 self.capture_generation = mic.generation;
+                crate::diagnostics::info("training", format!("prompt {} · microphone ready · {:.1} ms preparation",
+                    self.displayed_prompt().index, crate::diagnostics::elapsed_ms(self.preparing_since)));
             }
             self.waiting = Some((
                 self.session
@@ -543,6 +555,10 @@ impl Run {
                 .sum();
             let melody = self.session.config().kind == domain::Kind::Melody;
             let seconds = references[0].duration_seconds;
+            if initial {
+                crate::diagnostics::info("training", format!("prompt {} · preparation complete · {:.1} ms",
+                    self.displayed_prompt().index, crate::diagnostics::elapsed_ms(self.preparing_since)));
+            }
             self.phase = Phase::Cue;
             return Ok(Some(CuePlan {
                 cues: references

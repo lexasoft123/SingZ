@@ -497,7 +497,11 @@ impl Store {
             change,
             |_| {},
             cancel,
-        )
+        ).inspect_err(|error| {
+            if !retry_cancelled(cancel) {
+                crate::diagnostics::failure("gdrive", crate::diagnostics::Level::Error, "could not persist the dirty ledger", error);
+            }
+        })
     }
     // Callbacks mutate only the supplied candidate and may be replayed after a
     // provably uncommitted Windows file failure. Assign result flags afresh on

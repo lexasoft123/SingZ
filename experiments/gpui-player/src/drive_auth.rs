@@ -1318,7 +1318,10 @@ impl TokenStore {
         match self.clear_if_observed(generation, observed_generation) {
             Ok(Some(cleared_generation)) => SessionExpired { cleared_generation }.into(),
             Ok(None) => anyhow::anyhow!("Drive session changed"),
-            Err(error) => error,
+            Err(error) => {
+                crate::diagnostics::failure("gdrive", crate::diagnostics::Level::Error, "could not clear expired sign-in", &error);
+                error
+            }
         }
     }
     pub fn access_token(
@@ -1384,7 +1387,9 @@ impl TokenStore {
             refresh: tokens.refresh,
             expires_at: expires_at(&json),
         };
-        self.adopt_observed(generation, observed_generation, updated.clone())?;
+        self.adopt_observed(generation, observed_generation, updated.clone()).inspect_err(|error| {
+            crate::diagnostics::failure("gdrive", crate::diagnostics::Level::Error, "could not save renewed Drive session", error);
+        })?;
         Ok(updated.access)
     }
 }
@@ -1540,7 +1545,9 @@ impl OAuthSession {
                 refresh: refresh.into(),
                 expires_at: expires_at(&json),
             },
-        )
+        )?;
+        crate::diagnostics::info("gdrive", "signed in");
+        Ok(())
     }
     fn callback(
         &self,

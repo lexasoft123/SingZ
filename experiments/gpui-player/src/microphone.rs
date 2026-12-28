@@ -191,7 +191,6 @@ impl View {
         if v["ok"] != true {
             let permission = v["permission"].as_str().unwrap_or("");
             let error = if cfg!(target_os = "macos") && matches!(permission, "denied" | "restricted") {
-                crate::diagnostics::event("audio", native_capture_error(v), crate::diagnostics::Level::Warn);
                 crate::i18n::t("main.error.micAccessBlocked")
             } else {
                 v["error"].as_str().map(str::to_owned)
@@ -746,12 +745,19 @@ struct Session<'a> {
     alive: Arc<AtomicBool>,
     recording: Option<RecordingTake>,
     recording_events: RecordingEvents,
+    startup: Instant,
+    first_analysed: bool,
 }
 
 impl Drop for Session<'_> {
     fn drop(&mut self) {
         self.finish_take();
-        let _ = self.transport.call(CaptureCommand::End(self.generation));
+        match self.transport.call(CaptureCommand::End(self.generation)) {
+            Ok(reply) if reply.packet["ok"] != true => crate::diagnostics::event("mic",
+                "shutdown cleanup failed · helper refused to close the capture generation", crate::diagnostics::Level::Warn),
+            Err(error) => crate::diagnostics::failure("mic", crate::diagnostics::Level::Warn, "shutdown cleanup failed", &error),
+            Ok(_) => {}
+        }
     }
 }
 
@@ -764,7 +770,8 @@ impl<'a> Session<'a> {
         alive: Arc<AtomicBool>,
         recording_events: RecordingEvents,
     ) -> Result<(Option<Self>, View)> {
-        let deadline = Instant::now()
+        let startup = Instant::now();
+        let deadline = startup
             + Duration::from_secs(if intent.request_permission { 125 } else { 15 });
         let mut probe = intent.clone();
         let mut permission_pending = false;
@@ -791,6 +798,7 @@ impl<'a> Session<'a> {
             // available for transport and does not wait on the OS dialog.
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining <= Duration::from_millis(100) {
+                crate::diagnostics::event("mic", "startup failed · permission request timed out", crate::diagnostics::Level::Warn);
                 return Ok((
                     None,
                     View {
@@ -805,6 +813,7 @@ impl<'a> Session<'a> {
         if reply.packet["ok"] != true
             || (reply.packet["permission"].is_string() && reply.packet["permission"] != "granted")
         {
+            report_start_refusal(&reply.packet);
             let mut view = View::parse(&json!({
                 "protocol": 1, "ok": false, "permission": reply.packet["permission"],
                 "error": native_capture_error(&reply.packet),
@@ -812,7 +821,7 @@ impl<'a> Session<'a> {
             view.start_failure = StartFailure::from_reply(&reply.packet);
             return Ok((None, view));
         }
-        let session = Self {
+        let mut session = Self {
             transport,
             generation,
             owner: intent.owner,
@@ -820,19 +829,31 @@ impl<'a> Session<'a> {
             alive,
             recording: None,
             recording_events,
+            startup,
+            first_analysed: false,
         };
         // Validate the begin receipt before accepting this lease. Session
         // cleanup still releases it if the helper returned malformed data.
         let frame = session.status()?;
+        crate::diagnostics::info("mic", format!("startup · capture ready · {:.1} ms total · shared native host · {} Hz · {} frames",
+            crate::diagnostics::elapsed_ms(startup), frame.sample_rate, frame.buffer_frames));
+        if permission_pending {
+            crate::diagnostics::info("mic", "microphone access: permission requested → granted");
+        }
         Ok((Some(session), frame))
     }
 
-    fn status(&self) -> Result<View> {
-        View::parse_capture(
+    fn status(&mut self) -> Result<View> {
+        let view = View::parse_capture(
             self.transport.call(CaptureCommand::Stats(self.generation))?,
             self.generation,
             self.owner,
-        )
+        )?;
+        if !self.first_analysed && view.capture_host_ns != 0 && view.sequence > 0 {
+            self.first_analysed = true;
+            crate::diagnostics::info("mic", format!("startup · first analysed frame · {:.1} ms total", crate::diagnostics::elapsed_ms(self.startup)));
+        }
+        Ok(view)
     }
 
     fn start_take(&mut self, take_id: u64, directory: PathBuf) -> Result<()> {
@@ -916,12 +937,10 @@ impl<'a> Session<'a> {
             take.publish(packet)
         })();
         let state = match result {
-            Ok((path, filename, seconds, sample_rate)) => RecordingState::Finished {
-                path,
-                filename,
-                seconds,
-                sample_rate,
-            },
+            Ok((path, filename, seconds, sample_rate)) => {
+                crate::diagnostics::info("training-recording", format!("saved · {filename} · {seconds:.1} s · {sample_rate} Hz · mono PCM16"));
+                RecordingState::Finished { path, filename, seconds, sample_rate }
+            }
             Err(error) => {
                 take.retain_if_audio();
                 let writer_stopped =
@@ -954,6 +973,17 @@ impl<'a> Session<'a> {
         };
         recording_event(&self.recording_events, self.generation, take.id, state);
     }
+}
+pub(crate) fn report_start_refusal(packet: &Value) {
+    let reason = match packet["permission"].as_str() {
+        Some("denied") => "permission denied",
+        Some("restricted") => "permission restricted",
+        Some("required") => "permission required",
+        Some("timeout") => "permission request timed out",
+        _ if packet["reason"] == "busy" => "input already owned",
+        _ => "native input refused",
+    };
+    crate::diagnostics::event("mic", format!("startup failed · {reason}"), crate::diagnostics::Level::Warn);
 }
 
 fn recording_receipt<'a>(
@@ -1087,7 +1117,9 @@ fn worker(
                         session = child;
                         publish(&view, &latest, g, value);
                     }
-                    Err(error) => publish(
+                    Err(error) => {
+                        crate::diagnostics::failure("mic", crate::diagnostics::Level::Error, "startup failed", &error);
+                        publish(
                         &view,
                         &latest,
                         g,
@@ -1096,7 +1128,8 @@ fn worker(
                             error: Some(format!("{error:#}")),
                             ..View::default()
                         },
-                    ),
+                        )
+                    },
                 }
             }
             Ok(Request::Stop(g)) if g == latest.load(Ordering::Acquire) => {
@@ -1166,6 +1199,7 @@ fn worker(
                     }
                     Err(error) => {
                         if child.generation == latest.load(Ordering::Acquire) {
+                            crate::diagnostics::failure("mic", crate::diagnostics::Level::Warn, "capture delivery failed", &error);
                             publish(
                                 &view,
                                 &latest,

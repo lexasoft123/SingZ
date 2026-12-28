@@ -155,7 +155,7 @@ impl Service {
                         refresh(&config, &mut state);
                         if let Err(error) = result {
                             if generation.load(Ordering::Acquire) == id {
-                                state.error = Some(crate::i18n::error_copy(&error, "models")
+                                state.error = Some(crate::i18n::presented(&error)
                                     .unwrap_or_else(|| error.to_string()));
                             }
                         }
@@ -332,11 +332,13 @@ fn apply_mode(config: &Config, pending: &AtomicU8, state: &mut Snapshot) -> bool
         return false;
     }
     if let Err(error) = set_mode(config, value == 2) {
+        crate::diagnostics::failure("splitter", crate::diagnostics::Level::Error, "could not set the splitter mode", &error);
         state.error = Some(error.to_string());
         return true;
     }
     state.cpu_only = value == 2;
     state.mode_reason = (value == 2).then(|| "chosen in the model manager".into());
+    crate::diagnostics::info("splitter", if value == 2 { "engine set to CPU only (model manager)" } else { "GPU re-enabled (model manager)" });
     true
 }
 

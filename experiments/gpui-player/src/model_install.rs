@@ -78,10 +78,7 @@ pub fn valid_part(path: &Path, part: &Part) -> bool {
     }
 }
 pub fn pack_format_compatible(config: &Config, root: &Path) -> bool {
-    let raw = fs::read(root.join("python/pack.json"))
-        .ok()
-        .filter(|b| b.len() <= 65536)
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+    let raw = read_pack_manifest(root);
     if config.flavor == Flavor::Linux {
         let arch = if cfg!(target_arch = "aarch64") { "arm64" } else if cfg!(target_arch = "x86_64") { "x64" } else { return false; };
         let expected = format!("linux-{arch}");
@@ -93,6 +90,10 @@ pub fn pack_format_compatible(config: &Config, root: &Path) -> bool {
         .and_then(|v| v["formatVersion"].as_u64())
         .unwrap_or(0)
         >= config.flavor.pack_format()
+}
+fn read_pack_manifest(root: &Path) -> Option<serde_json::Value> {
+    fs::read(root.join("python/pack.json")).ok().filter(|bytes| bytes.len() <= 65536)
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
 }
 pub fn pack_complete(config: &Config, root: &Path) -> bool {
     let python = if config.flavor == Flavor::Windows {
@@ -539,11 +540,19 @@ impl std::fmt::Display for CommandLaunch {
 impl std::error::Error for CommandLaunch {}
 
 #[derive(Debug)]
-pub(super) struct CommandExit(String);
+pub(super) struct CommandExit {
+    message: String,
+    pub(super) status: std::process::ExitStatus,
+}
+impl CommandExit {
+    pub(super) fn new(status: std::process::ExitStatus, message: impl Into<String>) -> Self {
+        Self { message: message.into(), status }
+    }
+}
 
 impl std::fmt::Display for CommandExit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
@@ -574,6 +583,7 @@ pub(super) fn command_observe_with_stderr(
     diagnostics: crate::diagnostics::ChildLog,
 ) -> Result<Vec<u8>> {
     cancelled(serial, generation)?;
+    let source = diagnostics.source();
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -690,6 +700,7 @@ pub(super) fn command_observe_with_stderr(
                             .min(deadline.saturating_duration_since(Instant::now())),
                     )
                 );
+                crate::diagnostics::info(source, "tool exited with inherited output still open; retained the output received during the 500 ms grace period");
             }
             if process.retired {
                 if out || err {
@@ -719,15 +730,33 @@ pub(super) fn command_observe_with_stderr(
         .collect::<String>();
     ensure!(
         status.success(),
-        CommandExit(if error.trim().is_empty() {
+        CommandExit::new(status, if error.trim().is_empty() {
             "Native download/extraction failed"
         } else {
             error.trim()
-        }.to_owned())
+        })
     );
     Ok(std::mem::take(&mut stdout.bytes))
 }
 fn fetch(
+    part: &Part,
+    destination: &Path,
+    fixture: bool,
+    serial: &AtomicU64,
+    generation: u64,
+    progress: impl FnMut(f32),
+) -> Result<()> {
+    fetch_part(part, destination, fixture, serial, generation, progress).inspect_err(|error| {
+        let artifact = crate::diagnostics::short_path(&part.file);
+        if cancelled(serial, generation).is_err() {
+            crate::diagnostics::info("models", format!("download cancelled: {artifact}"));
+        } else {
+            crate::diagnostics::failure("models", crate::diagnostics::Level::Error,
+                &format!("download failed: {artifact}"), error);
+        }
+    })
+}
+fn fetch_part(
     part: &Part,
     destination: &Path,
     fixture: bool,
@@ -817,6 +846,7 @@ fn extract(
     generation: u64,
     progress: &mut impl FnMut(f32),
 ) -> Result<()> {
+    crate::diagnostics::info("models", "extracting model archive");
     let mut list = Command::new("tar");
     list.arg("-tzf").arg(archive);
     let entries = command(list, serial, generation, Duration::from_secs(600), || {
@@ -965,7 +995,14 @@ fn recover(config: &Config, entry: &Entry) -> Result<()> {
             "Model transaction contains an unrelated path"
         );
     }
-    finish(config, entry, &journal)
+    finish(config, entry, &journal).inspect_err(|error| {
+        crate::diagnostics::failure("models", crate::diagnostics::Level::Warn,
+            "could not settle an interrupted model install", error);
+    })?;
+    crate::diagnostics::info("models", if journal.committed {
+        "settled the committed model transaction and cleared superseded parts"
+    } else { "restored model files from an interrupted install" });
+    Ok(())
 }
 pub fn cache_lock(config: &Config, entry: &Entry) -> Result<crate::file_lease::Lease> {
     let dir = if entry.archive {
@@ -1005,6 +1042,26 @@ fn publish_pack(config: &Config, staging: &Path) -> Result<()> {
     sync_dir(config.pack.parent().unwrap())
 }
 
+pub(crate) fn report_pack_refusal(config: &Config, root: &Path) {
+    use crate::diagnostics::{event, Level};
+    let manifest = read_pack_manifest(root);
+    if config.flavor == Flavor::Linux {
+        let expected = if cfg!(target_arch = "aarch64") { "linux-arm64" } else { "linux-x64" };
+        let actual = manifest.as_ref().and_then(|value| value["target"].as_str());
+        if actual != Some(expected) {
+            let actual = match actual { Some("linux-arm64") => "linux-arm64", Some("linux-x64") => "linux-x64", _ => "unknown target" };
+            event("models", format!("splitter pack targets {actual}, expected {expected}"), Level::Warn);
+        }
+    }
+    let version = manifest.as_ref().and_then(|value| value["formatVersion"].as_u64()).unwrap_or(0);
+    if version < config.flavor.pack_format() {
+        event("models", format!("splitter pack is format v{version}, app needs v{}", config.flavor.pack_format()), Level::Warn);
+    }
+    if !regular(&root.join("python/models/uvr/UVR_MDXNET_KARA_2.onnx"), 1) {
+        event("models", "splitter pack has no vocal model", Level::Warn);
+    }
+}
+
 fn install_pack(
     config: &Config,
     part: &Part,
@@ -1027,7 +1084,10 @@ fn install_pack(
         fetch(part, &archive, config.fixture, serial, generation, |p| progress(p * 0.9))?;
         progress(92.);
         extract(&archive, &staging, serial, generation, progress)?;
-        ensure!(pack_complete(config, &staging), crate::i18n::UserError::new("main.error.splitterPackIncompatible", "Downloaded splitter pack is incompatible with this build"));
+        if !pack_complete(config, &staging) {
+            report_pack_refusal(config, &staging);
+            anyhow::bail!(crate::i18n::UserError::new("main.error.splitterPackIncompatible", "Downloaded splitter pack is incompatible with this build"));
+        }
         cancelled(serial, generation)?;
         publish_pack(config, &staging)?;
         Ok(())
@@ -1044,12 +1104,23 @@ pub fn install(
     generation: u64,
     mut progress: impl FnMut(f32),
 ) -> Result<()> {
+    install_entry(config, entry, serial, generation, &mut progress).inspect_err(|error| {
+        if cancelled(serial, generation).is_ok() {
+            crate::diagnostics::failure("models", crate::diagnostics::Level::Error, "install failed", error);
+        }
+    })
+}
+fn install_entry(
+    config: &Config, entry: &Entry, serial: &AtomicU64, generation: u64,
+    mut progress: impl FnMut(f32),
+) -> Result<()> {
     let _lock = cache_lock(config, entry)?;
     recover(config, entry)?;
     cancelled(serial, generation)?;
     if entry.archive {
         let part = entry.parts.first().context("Splitter pack has no archive")?;
         install_pack(config, part, serial, generation, &mut progress)?;
+        crate::diagnostics::info("models", format!("{} installed", entry.id));
         progress(100.);
         return Ok(());
     }
@@ -1137,6 +1208,12 @@ pub fn install(
     }
     result?;
     cleanup?;
+    for change in &journal.changes {
+        crate::diagnostics::info("models", format!("{} part installed ({})", entry.id, crate::diagnostics::short_path(&change.file)));
+    }
+    if journal.committed {
+        crate::diagnostics::info("models", format!("{} installed", entry.id));
+    }
     progress(100.);
     Ok(())
 }

@@ -1863,7 +1863,7 @@ impl Player {
         match self.update_snapshot.as_ref().map(|s|s.view.clone()) {
             Some(updater_host::View::Ready{..})=>match updater_host::begin_install() {
                 Ok(())=>self.request_desktop_exit(desktop_actions::DesktopExit::Quit,cx),
-                Err(error)=>diagnostics::event("updater",format!("{error:#}"),diagnostics::Level::Error),
+                Err(_)=>{},
             },
             Some(updater_host::View::Available{url,..})=>system_ui::open_url(cx,&url),
             _=>{}
@@ -3731,7 +3731,6 @@ impl Player {
                     if self.beat_job.is_some_and(|(id,_,_)|id == serial) && progress.is_finite() {self.beat_progress = progress.clamp(0.,1.);}
                 }
                 integration::Event::SaveFailed(epoch, error) if epoch == self.native_epoch => {
-                    diagnostics::event("projects",format!("Save failed: {error}"),diagnostics::Level::Error);
                     self.saving = false;
                     self.notice = Some(Notice::error(if self.metronome_flight.metronome_save_waiting {
                         self.metronome_flight.metronome_save_waiting = false;

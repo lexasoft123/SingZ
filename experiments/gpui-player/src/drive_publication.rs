@@ -168,7 +168,7 @@ impl CatalogCache {
             let _ = fs::remove_file(temporary); result
         })();
         if let Err(error) = save {
-            crate::diagnostics::event("sync", format!("Catalog cache not saved: {error:#}"), crate::diagnostics::Level::Warn);
+            crate::diagnostics::failure("gdrive", crate::diagnostics::Level::Warn, "catalog cache not saved", &error);
         }
     }
     fn load(&self) -> Result<Option<CachedCatalog>> {
@@ -326,6 +326,11 @@ pub fn finish(remote:&Remote,handle:&PublicationHandle,cancel:&impl Fn()->bool,p
                 index as f32 / j.uploads.len().max(1) as f32,
             );
             put(remote, upload.before.as_ref(), &upload.desired, &payload(handle, &upload.payload)?, cancel)?;
+            let member = match upload.desired.entry.name.as_str() {
+                "project.json" => "project.json", "lyrics.json" => "lyrics.json", "graph.json" => "graph.json", _ => "project media",
+            };
+            let replaced = if upload.before.is_some() { " (replaced)" } else { "" };
+            crate::diagnostics::info("gdrive", format!("{member} → Drive{replaced}"));
         }
         for old in j.trash.clone() {
             let mut expected = old.clone();
@@ -340,6 +345,9 @@ pub fn finish(remote:&Remote,handle:&PublicationHandle,cancel:&impl Fn()->bool,p
             }
             let positive = remote.metadata(&old.entry.id, cancel)?;
             ensure!(positive == expected, "Exact planned prune has not been positively observed");
+            if !current.trashed {
+                crate::diagnostics::info("gdrive", "project member is no longer in the library — moved to Drive trash");
+            }
             if !j.pruned.contains(&positive) {
                 j.pruned.push(positive);
                 save(handle, &j)?;

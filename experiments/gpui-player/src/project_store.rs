@@ -464,6 +464,7 @@ pub fn materialize_custom(
         let meta = match fs::symlink_metadata(&lane.file) {
             Ok(meta) => meta,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                crate::diagnostics::event("app", format!("custom track in slot {} is gone — not saved", lane.slot + 1), crate::diagnostics::Level::Warn);
                 missing.push(lane.label.clone());
                 warnings.push(format!(
                     "Custom track \"{}\": {} is gone — not saved",
@@ -745,7 +746,12 @@ pub fn commit_custom(
     fs::write(next.join("project.json"), &bytes)?;
     files.push(("project.json".into(), true));
     custom_cancel(cancel)?;
+    let changes = files.iter().filter(|(name, _)| name.starts_with("stems/")).cloned().collect::<Vec<_>>();
     crate::project_publish::commit(&dir, &key, files, expected)?;
+    for (name, installed) in changes {
+        let operation = if installed { "custom track copied into the project as" } else { "removed unused custom track file" };
+        crate::diagnostics::info("app", format!("{operation} {name}"));
+    }
     drop(guard);
     let custom = materialized
         .custom

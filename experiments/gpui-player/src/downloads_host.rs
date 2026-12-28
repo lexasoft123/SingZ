@@ -268,7 +268,8 @@ fn action(
     }
     let file = file.and_then(|ready| match copies.copy(ready, cancel) {
         Ok(copy) => Some(copy),
-        Err(_) if !cancel.cancelled() => {
+        Err(failure) if !cancel.cancelled() => {
+            crate::diagnostics::failure("torrent", crate::diagnostics::Level::Warn, "could not copy download for import", &failure);
             flow.state.error = Some(error("unknown"));
             None
         }

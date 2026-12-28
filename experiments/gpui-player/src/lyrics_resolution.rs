@@ -69,7 +69,7 @@ fn proposal(raw:Value,write:bool,cached:bool,check:Option<Check>,warnings:Vec<St
     Ok(Proposal{raw,write,cached,check,warnings})
 }
 fn hit(previous:Option<&Value>,hit:lrclib::Hit)->std::result::Result<Proposal,Failure>{
-    crate::diagnostics::info("lyrics", format!("Lookup found {} lines", hit.lines.len()));
+    crate::diagnostics::info("lyrics", format!("LRCLIB hit: {} synced lines", hit.lines.len()));
     let mut raw=fresh(previous,"lrclib",hit.lines);raw["credit"]=json!(hit.credit);proposal(raw,true,false,None,vec![])
 }
 fn cached(raw:Value)->std::result::Result<Proposal,Failure>{let check=raw.get("check").and_then(|v|serde_json::from_value(v.clone()).ok());proposal(raw,false,true,check,vec![])}
@@ -135,14 +135,22 @@ fn resolve_inner(project:&Project,previous:Option<&Value>,mut intent:Intent,meta
         if intent==Intent::Auto||(intent==Intent::Transcribe&&raw["source"]=="whisper"){
             let reask=intent==Intent::Auto&&needs_online_recheck(raw);
             if reask {
+                crate::diagnostics::info("lyrics", if raw["lrclibPending"] == false {
+                    "cached lyrics were transcribed under an older lyrics search — asking again"
+                } else { "cached lyrics were transcribed while LRCLIB was unanswering — asking again" });
                 match online(progress)?{
-                    lrclib::Lookup::Hit{lines,credit}=>return hit(previous,lrclib::Hit{lines,credit}),
+                    lrclib::Lookup::Hit{lines,credit}=>{
+                        crate::diagnostics::info("lyrics", "LRCLIB answered this time — synced lyrics replace the transcription");
+                        return hit(previous,lrclib::Hit{lines,credit});
+                    },
                     lrclib::Lookup::Miss=>{let mut settled=raw.clone();settled["lrclibPending"]=json!(false);settled["lookup"]=json!(LOOKUP_VERSION);let check=settled.get("check").and_then(|v|serde_json::from_value(v.clone()).ok());return proposal(settled,true,true,check,vec![]);},
                     lrclib::Lookup::Down=>{},
                 }
             }
             active(cancel)?;
-            crate::diagnostics::info("lyrics", format!("using cached lyrics · aligned {}", raw["aligned"] == true));
+            let source = match raw["source"].as_str() { Some("lrclib") => "lrclib", Some("whisper") => "whisper", Some("edited") => "edited", _ => "unknown" };
+            crate::diagnostics::info("lyrics", format!("using cached lyrics ({source}) · aligned {} · {}", raw["aligned"] == true,
+                crate::diagnostics::short_path(&project.dir.join("lyrics.json"))));
             return cached(raw.clone());
         }
     }

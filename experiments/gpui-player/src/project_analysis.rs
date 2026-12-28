@@ -141,7 +141,7 @@ fn run_melody(
     );
     let exe = crate::analyze_provenance::resolve()?;
     let started = Instant::now();
-    crate::diagnostics::info("analyze", format!("core: one pass, want melody ({})", crate::diagnostics::short_path(source)));
+    crate::diagnostics::info("analyze", format!("core: one pass, want melody (1 stem; vocals {})", crate::diagnostics::short_path(source)));
     let mut command = Command::new(exe);
     command
         .args(["analyze", "--melody", "--vocals"])
@@ -156,7 +156,8 @@ fn run_melody(
     }
     let mut child = command
         .spawn()
-        .context("Cannot start native pitch analysis; rebuild the native tools")?;
+        .context("Cannot start native pitch analysis; rebuild the native tools")
+        .inspect_err(|error| crate::diagnostics::failure("analyze", crate::diagnostics::Level::Error, "could not start singz-analyze", error))?;
     let stdout = child.stdout.take().context("Missing analyzer stdout")?;
     let stderr = child.stderr.take().context("Missing analyzer progress")?;
     let progress_reader = thread::spawn(move || read_progress(stderr, &*on_progress));
@@ -178,12 +179,16 @@ fn run_melody(
             );
             if let Some(status) = child.try_wait()? {
                 if !status.success() {
-                    crate::diagnostics::event("analyze", format!("singz-analyze exited with {status}"), crate::diagnostics::Level::Warn);
+                    crate::diagnostics::event("analyze", format!("singz-analyze exited with {status} · {:.1} ms",
+                        crate::diagnostics::elapsed_ms(started)), crate::diagnostics::Level::Error);
                 }
                 ensure!(status.success(), "Native pitch analysis failed ({status})");
                 break;
             }
-            ensure!(Instant::now() < deadline, "Native pitch analysis timed out");
+            if Instant::now() >= deadline {
+                crate::diagnostics::event("analyze", "core analyze exceeded 180s (melody) — killing it", crate::diagnostics::Level::Error);
+                anyhow::bail!("Native pitch analysis timed out");
+            }
             thread::sleep(Duration::from_millis(20));
         }
         let bytes = rx

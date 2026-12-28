@@ -735,11 +735,6 @@ fn worker(
                     &config_dir.join("gdrive/spool"),
                     &cancel,
                     &|message, fraction| {
-                        crate::diagnostics::event(
-                            "gdrive",
-                            message.clone(),
-                            crate::diagnostics::Level::Info,
-                        );
                         publish(shared, |s| {
                             s.progress = message;
                             s.progress_kind = ProgressKind::None;
@@ -868,11 +863,6 @@ fn worker(
                             );
                             return Ok(());
                         }
-                        crate::diagnostics::event(
-                            "gdrive",
-                            error.to_string(),
-                            crate::diagnostics::Level::Error,
-                        );
                         publish(shared, |s| {
                             s.fail(ErrorKind::Sync, error.to_string());
                             for state in s.projects.values_mut() {
@@ -903,6 +893,17 @@ fn worker(
                     post.seq,
                     count(&post),
                 );
+                let status = scheduler.status();
+                match status.phase {
+                    crate::sync_scheduler::Phase::Retrying => {
+                        if let Some(at) = status.run_at {
+                            crate::diagnostics::info("gdrive", format!("retrying in {}s · {:?}", at.saturating_sub(now()).div_ceil(1000), status.last_error_kind));
+                        }
+                    }
+                    crate::sync_scheduler::Phase::Blocked => crate::diagnostics::event("gdrive",
+                        format!("waiting for you · {:?}", status.last_error_kind), crate::diagnostics::Level::Warn),
+                    _ => {}
+                }
                 active_run = None;
                 refresh_state(shared, &scheduler, &store, &root, &post, &receipt, running);
             }
@@ -919,11 +920,7 @@ fn worker(
                 // fingerprints rather than trusting its previous clean state.
                 verify_pending = true;
                 snapshot_conflict = false;
-                crate::diagnostics::event(
-                    "gdrive",
-                    message.clone(),
-                    crate::diagnostics::Level::Error,
-                );
+                crate::diagnostics::failure("gdrive", crate::diagnostics::Level::Error, "Google Drive is unavailable", &error);
                 let signed_in = store.signed_in_checked();
                 publish(shared, |s| {
                     s.scheduler = scheduler.status();

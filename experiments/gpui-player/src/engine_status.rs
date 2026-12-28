@@ -342,6 +342,9 @@ fn probe(
     command_observe(command, serial, id, timeout, || Ok(()), |_, _| Ok(())).map(|_| ())
 }
 pub fn discover(config: &Config, serial: &AtomicU64, id: u64) -> Result<EngineStatus> {
+    if config.flavor == Flavor::Windows && config.pack.parent().is_some_and(|p| p.join("trtrtx-disabled.json").is_file()) {
+        crate::diagnostics::info("hw", "GPU engine: disabled marker present — splits run on CPU");
+    }
     discover_in(config, &Environment::source()?, serial, id)
 }
 fn discover_in(
@@ -371,10 +374,7 @@ fn discover_in(
                         "splitter",
                         format!(
                             "Using system Demucs: {}",
-                            argv.iter()
-                                .map(|a| a.to_string_lossy())
-                                .collect::<Vec<_>>()
-                                .join(" ")
+                            crate::diagnostics::short_path(Path::new(&argv[0]))
                         ),
                         crate::diagnostics::Level::Info,
                     );
@@ -395,10 +395,7 @@ fn discover_in(
                 }
                 Err(error) => {
                     cancelled(serial, id)?;
-                    eprintln!(
-                        "Splitter candidate {} could not start: {error:#}",
-                        argv[0].to_string_lossy()
-                    );
+                    crate::diagnostics::failure("splitter", crate::diagnostics::Level::Warn, "system Demucs candidate could not start", &error);
                 }
             }
         }
@@ -421,7 +418,11 @@ fn discover_in(
                 );
                 crate::diagnostics::event(
                     "splitter",
-                    format!("Using {command}"),
+                    format!("Using {}",
+                        description_key.map_or_else(
+                            || format!("{} -m demucs", crate::diagnostics::short_path(&pack_python(config))),
+                            |key| crate::i18n::lookup(crate::i18n::Locale::En, key, &[]),
+                        )),
                     crate::diagnostics::Level::Info,
                 );
                 return Ok(EngineStatus {
@@ -436,16 +437,18 @@ fn discover_in(
             }
             Err(error) => {
                 cancelled(serial, id)?;
-                eprintln!("Splitter pack could not start; reinstall it in AI models: {error:#}");
-                crate::diagnostics::event(
-                    "splitter",
-                    format!("Splitter pack could not start; reinstall it in AI models: {error:#}"),
-                    crate::diagnostics::Level::Warn,
-                );
+                crate::diagnostics::failure("splitter", crate::diagnostics::Level::Warn,
+                    "pack Python would not run; reinstalling in AI models may fix it", &error);
             }
         }
     }
     cancelled(serial, id)?;
+    if config.pack.join("python/pack.json").is_file() && !crate::model_install::pack_complete(config, &config.pack) {
+        crate::model_install::report_pack_refusal(config, &config.pack);
+        if !config.pack.join("python/models/uvr/UVR_MDXNET_KARA_2.onnx").is_file() {
+            crate::diagnostics::event("splitter", "splitter pack is present but its vocal model is missing — ignoring it", crate::diagnostics::Level::Warn);
+        }
+    }
     if (pack_python(config).exists() || config.pack.join("python/pack.json").exists())
         && !crate::model_install::pack_format_compatible(config, &config.pack)
     {

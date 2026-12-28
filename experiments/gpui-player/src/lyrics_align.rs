@@ -113,13 +113,18 @@ pub enum Engine {
 use crate::i18n::{self, UserError};
 
 pub(crate) fn failure(error: anyhow::Error) -> Failure {
-    Failure::Error(i18n::error_copy(&error, "lyrics").unwrap_or_else(|| format!("{error:#}")))
+    crate::diagnostics::failure("lyrics", crate::diagnostics::Level::Error, "lyrics operation failed", &error);
+    Failure::Error(i18n::presented(&error).unwrap_or_else(|| format!("{error:#}")))
 }
 
 fn runtime_failure(error: anyhow::Error, key: &str) -> Failure {
-    Failure::Error(i18n::error_copy(&error, "lyrics").unwrap_or_else(|| {
-        i18n::operation_error("lyrics", key, "message", format!("{error:#}"))
-    }))
+    let operation = match key {
+        "main.error.transcriptionFailed" => "transcription failed",
+        "main.error.preciseAlignmentFailed" => "precise align failed",
+        _ => "qwen align failed",
+    };
+    crate::diagnostics::failure("lyrics", crate::diagnostics::Level::Error, operation, &error);
+    Failure::Error(i18n::presented(&error).unwrap_or_else(|| i18n::tv(key, &[("message", i18n::reason(&format!("{error:#}")))])))
 }
 
 pub(crate) fn model_download_error(precise: bool, error: String) -> String {
@@ -384,8 +389,8 @@ pub fn run(
     if let Ok(output) = &result {
         let check = &output.check;
         crate::diagnostics::info("lyrics", format!(
-            "{} align: {} — {:.1}% words heard, median shift {:.3}s, {} lines flagged · {:.1} ms",
-            check.method, check.verdict, check.matched_pct, check.median_shift, check.bad_lines.len(),
+            "{}: {} — {:.1}% words heard, median shift {:.3}s, {} lines flagged · {:.1} ms",
+            if input.tier == Tier::Precise { "draft precise align" } else { "draft align" }, check.verdict, check.matched_pct, check.median_shift, check.bad_lines.len(),
             crate::diagnostics::elapsed_ms(started),
         ));
     }
@@ -415,6 +420,7 @@ fn preflight(input: &Inputs, cancel: &impl Fn() -> bool) -> std::result::Result<
     }
     let missing = needed(&input.config, input.tier);
     if !missing.is_empty() {
+        crate::diagnostics::event("lyrics", format!("alignment refused · {} model parts missing", missing.len()), crate::diagnostics::Level::Warn);
         return Err(Failure::NeedsModel(missing));
     }
     Ok(())
@@ -460,6 +466,7 @@ fn transcribe_inner(
     let (env, p90) = level_envelope(&pcm, frames, cancel)?;
     let chunks = plan_chunks(&env, p90);
     let sung = chunks.iter().map(|chunk| chunk.end - chunk.start).sum::<f64>();
+    if chunks.is_empty() { crate::diagnostics::info("lyrics", "qwen: no sung stretch found in the vocals"); }
     crate::diagnostics::info("lyrics", format!("qwen: {} sung stretches, {:.0}s of {:.0}s · {}",
         chunks.len(), sung, work.duration, crate::lyrics_resolution::ENGINE));
     ensure!(!chunks.is_empty(), UserError::new("main.error.noSingingFound", "No singing was found in the vocal stem"));
@@ -477,6 +484,7 @@ fn transcribe_inner(
         progress,
     )?;
     work.draft = domain::lines_from_chunks(&texts);
+    if work.draft.is_empty() { crate::diagnostics::info("lyrics", "qwen: heard no words"); }
     crate::diagnostics::info("lyrics", format!("qwen: {} words in {} lines — timing them",
         work.draft.iter().map(|line| line.words.len()).sum::<usize>(), work.draft.len()));
     ensure!(
@@ -579,16 +587,21 @@ where
         // error or an unusable outcome; never start a fallback after Cancel.
         ensure!(!cancel(), "Alignment cancelled");
         match outcome {
-            Ok(outcome) if outcome.check.verdict != "mismatch" => return Ok(outcome.lines),
-            Ok(_) => warnings
-                .push("Precise timing was unusable; timing transcribed words with Qwen".into()),
-            Err(error) => warnings.push(format!(
-                "Precise timing failed; timing transcribed words with Qwen: {error:#}"
-            )),
+            Ok(outcome) => {
+                crate::diagnostics::info("lyrics", format!("qwen: precise timing {} — {:.1}% of words placed", outcome.check.verdict, outcome.check.matched_pct));
+                if outcome.check.verdict != "mismatch" { return Ok(outcome.lines); }
+                warnings.push("Precise timing was unusable; timing transcribed words with Qwen".into());
+            }
+            Err(error) => {
+                crate::diagnostics::failure("lyrics", crate::diagnostics::Level::Warn, "qwen: precise timing failed; timing with Qwen's aligner", &error);
+                warnings.push(format!("Precise timing failed; timing transcribed words with Qwen: {error:#}"));
+            }
         }
     }
     ensure!(!cancel(), "Alignment cancelled");
     let (placed, chunk_warnings) = force()?;
+    let heard = reference.iter().map(|line| line.words.len()).sum::<usize>();
+    crate::diagnostics::info("lyrics", format!("qwen: {} of {heard} words placed by the aligner", placed.len()));
     warnings.extend(chunk_warnings);
     ensure!(!cancel(), "Alignment cancelled");
     ensure!(
@@ -819,11 +832,21 @@ fn command_limited(
 ) -> Result<Vec<u8>> {
     ensure!(!cancel(), "Alignment cancelled");
     let private = diagnostics.keeps_stderr_private();
-    let mut task = Running::spawn_limited(cmd, false, limit, diagnostics)?;
+    let probe = diagnostics.is_silent();
+    let source = diagnostics.source();
+    let executable = crate::diagnostics::short_path(Path::new(cmd.get_program()));
+    let mut task = Running::spawn_limited(cmd, false, limit, diagnostics).inspect_err(|error| {
+        if !probe {
+            crate::diagnostics::failure(source, crate::diagnostics::Level::Error, &format!("could not start {executable}"), error);
+        }
+    })?;
     let deadline = Instant::now() + timeout;
     let mut last = None;
     loop {
-        ensure!(!cancel(), "Alignment cancelled");
+        if cancel() {
+            if !probe { crate::diagnostics::info(source, format!("{executable} stopped (cancelled)")); }
+            anyhow::bail!("Alignment cancelled");
+        }
         ensure!(
             !task.overflow.load(Ordering::Acquire),
             "Alignment runtime output is too large"
@@ -836,11 +859,16 @@ fn command_limited(
         }
         if let Some(status) = task.child.try_wait()? {
             if !status.success() {
+                if !probe {
+                    crate::diagnostics::event(source, format!("{executable} exited with {status}"),
+                        if private { crate::diagnostics::Level::Warn } else { crate::diagnostics::Level::Error });
+                }
                 let tail = task.tail();
                 if private {
-                    return Err(classify_speech_http_error(anyhow::anyhow!("Alignment runtime failed ({status})"), &tail));
+                    let error = crate::model_install::CommandExit::new(status, format!("Alignment runtime failed ({status})"));
+                    return Err(classify_speech_http_error(error.into(), &tail));
                 }
-                anyhow::bail!("Alignment runtime failed ({status}): {tail}");
+                return Err(crate::model_install::CommandExit::new(status, format!("Alignment runtime failed ({status}): {tail}")).into());
             }
             break;
         }
@@ -1127,14 +1155,18 @@ fn curl(url: &str, data: Option<&Path>, cancel: &impl Fn() -> bool) -> Result<Ve
             .arg(format!("@{}", data.to_string_lossy()));
     }
     cmd.arg(url);
+    let diagnostics = if data.is_some() {
+        crate::diagnostics::ChildLog::private("lyrics")
+    } else {
+        crate::diagnostics::ChildLog::silent()
+    };
     command_limited(
         cmd,
         Duration::from_secs(if data.is_some() { 610 } else { 4 }),
         LIMIT,
         cancel,
         &|_| {},
-        // Without a body this is the readiness probe, which fails ten times a second while the model loads.
-        if data.is_some() { crate::diagnostics::ChildLog::private("lyrics") } else { crate::diagnostics::ChildLog::silent() },
+        diagnostics,
     )
 }
 fn classify_speech_http_error(error: anyhow::Error, stderr: &str) -> anyhow::Error {
@@ -1190,8 +1222,10 @@ impl Server {
                 "1",
                 "--no-webui",
             ]);
+        crate::diagnostics::info("lyrics", "qwen: starting llama-server · Qwen3-ASR · context 16384 · one sequence · loopback");
         let mut server = Self {
-            running: Running::spawn(cmd, true)?,
+            running: Running::spawn(cmd, true).inspect_err(|error| crate::diagnostics::failure("lyrics",
+                crate::diagnostics::Level::Error, "qwen: could not start llama-server", error))?,
             port,
         };
         let started = Instant::now();
@@ -1199,6 +1233,7 @@ impl Server {
         loop {
             input.check(cancel)?;
             if let Some(status) = server.running.child.try_wait()? {
+                crate::diagnostics::event("lyrics", format!("qwen: llama-server exited with {status}"), crate::diagnostics::Level::Warn);
                 anyhow::bail!(server_stopped(&status.to_string(), &server.running.tail()));
             }
             if curl(&format!("http://127.0.0.1:{port}/health"), None, cancel).is_ok() {
@@ -1214,7 +1249,7 @@ impl Server {
         }
     }
     fn ask(
-        &self,
+        &mut self,
         scratch: &Scratch,
         serial: usize,
         wav: &[u8],
@@ -1232,11 +1267,15 @@ impl Server {
             );
         }
         let request=scratch.write(&format!("request-{serial}.json"),&serde_json::to_vec(&json!({"messages":messages,"temperature":0,"max_tokens":(seconds*8.).ceil()as u64+20,"cache_prompt":false}))?)?;
-        let raw: Value = serde_json::from_slice(&curl(
+        let response = curl(
             &format!("http://127.0.0.1:{}/v1/chat/completions", self.port),
             Some(&request),
             cancel,
-        )?)?;
+        );
+        if response.is_err() && !cancel() && let Ok(Some(status)) = self.running.child.try_wait() {
+            crate::diagnostics::event("lyrics", format!("qwen: llama-server exited with {status}"), crate::diagnostics::Level::Warn);
+        }
+        let raw: Value = serde_json::from_slice(&response?)?;
         let value = raw["choices"][0]["message"]["content"]
             .as_str()
             .unwrap_or("");
@@ -1487,7 +1526,7 @@ fn hear_chunks(
         report(progress, "transcribing", end);
         cache.unwrap()
     } else {
-        let server = Server::start(input, cancel)?;
+        let mut server = Server::start(input, cancel)?;
         let mut texts = vec![];
         let mut serial = 0;
         for (i, chunk) in chunks.iter().enumerate() {
@@ -1533,6 +1572,14 @@ fn hear_chunks(
             .map(|(i, _)| i)
             .collect();
         if let Some(want) = want {
+            if !retry.is_empty() {
+                let name = match want.as_str() {
+                    name @ ("English" | "German" | "Russian" | "French" | "Spanish" | "Italian"
+                        | "Chinese" | "Japanese" | "Korean" | "Portuguese" | "Arabic" | "Hindi") => name,
+                    _ => "a fixed language",
+                };
+                crate::diagnostics::info("lyrics", format!("qwen: re-asking {} of {} chunks as {name}", retry.len(), chunks.len()));
+            }
             for (n, i) in retry.iter().copied().enumerate() {
                 input.check(cancel)?;
                 let chunk = chunks[i];
@@ -1687,6 +1734,8 @@ fn fast(
             "retimed"
         }
         .into();
+    crate::diagnostics::info("lyrics", format!("qwen align: {} — {:.1}% words heard, {} placed, median shift {:.3}s",
+        check.verdict, check.matched_pct, placed.len(), check.median_shift));
     input.check(cancel)?;
     Ok(Output {
         lines,
@@ -1725,6 +1774,9 @@ fn place_chunks(
         grouped[*chunk].push(word);
     }
     let mut placed = vec![];
+    let mut started = false;
+    let mut failed = 0;
+    let mut failure_details = Vec::new();
     for (ci, chunk) in chunks.iter().enumerate() {
         input.check(cancel)?;
         let mine = &grouped[ci];
@@ -1754,7 +1806,12 @@ fn place_chunks(
             .arg(code.unwrap_or("en"))
             .args(["--align-format", "json", "--align-output"])
             .arg(&out);
-        let result = command(cmd, Duration::from_secs(600), cancel, &|_| {});
+        let output = if std::mem::replace(&mut started, true) {
+            crate::diagnostics::ChildLog::quiet()
+        } else {
+            crate::diagnostics::ChildLog::engine("lyrics")
+        };
+        let result = command_limited(cmd, Duration::from_secs(600), LIMIT, cancel, &|_| {}, output);
         input.check(cancel)?;
         report(
             progress,
@@ -1762,6 +1819,10 @@ fn place_chunks(
             offset + (ci + 1) as f32 / chunks.len() as f32 * span,
         );
         if let Err(e) = result {
+            failed += 1;
+            if failure_details.len() < 8 {
+                failure_details.push(format!("chunk {ci} · {} words · {}", mine.len(), crate::diagnostics::reason(&e)));
+            }
             warnings.push(format!("Chunk {ci} could not place its words: {e:#}"));
             continue;
         }
@@ -1770,6 +1831,10 @@ fn place_chunks(
             .filter(|b| b.len() <= LIMIT)
             .and_then(|b| serde_json::from_slice::<Vec<Placed>>(&b).ok());
         let Some(parsed) = parsed.filter(|v| v.len() == mine.len()) else {
+            failed += 1;
+            if failure_details.len() < 8 {
+                failure_details.push(format!("chunk {ci} · {} words · different word count", mine.len()));
+            }
             warnings.push(format!("Chunk {ci} returned a different word count"));
             continue;
         };
@@ -1786,6 +1851,9 @@ fn place_chunks(
                 sim: 1.,
             });
         }
+    }
+    if failed > 0 {
+        crate::diagnostics::event("lyrics", format!("align: {failed} chunks could not place their words · {}", failure_details.join(" | ")), crate::diagnostics::Level::Warn);
     }
     Ok(placed)
 }
@@ -1864,6 +1932,7 @@ fn precise_ctc(
         .env("TORCH_HOME", input.config.models.join("torch-home"))
         .env("HF_HUB_OFFLINE", "1")
         .env("HF_DATASETS_OFFLINE", "1");
+    crate::diagnostics::info("lyrics", format!("mms align · {} words · {} runtime", flat.len(), if onnx { "ONNX" } else { "PyTorch" }));
     report(progress, "transcribing", 0.);
     let raw = last_json(&command(cmd, Duration::from_secs(1800), cancel, &|p| {
         report(progress, "transcribing", p)
@@ -1961,6 +2030,7 @@ fn precise(
     let warnings = if outcome.slipped.is_empty() {
         vec![]
     } else {
+        crate::diagnostics::info("lyrics", format!("precise align: {} slipped lines did not anchor the retime · {:?}", outcome.slipped.len(), outcome.slipped));
         vec![format!(
             "Precise alignment interpolated slipped lines: {:?}",
             outcome.slipped

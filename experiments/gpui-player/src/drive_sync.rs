@@ -176,12 +176,12 @@ fn cleanup_manifest(document: &Value, mut catalog: Vec<Value>,
         if !catalog.iter().any(|row| row["dir"].as_str() == Some(name.as_str())) {
             if let Some(row) = crate::drive_publication::catalog_project_row(document, name)? {
                 if let Some(listed) = carried.get(name) {
-                    if !listed.as_deref().is_some_and(|listed| row_matches_folder(&row, listed)) {
-                        crate::diagnostics::event("sync", format!(
-                            "Dropped the catalog row for {name}: it no longer matches that Drive folder"),
-                            crate::diagnostics::Level::Info);
-                        continue;
+                    match listed {
+                        None => crate::diagnostics::info("gdrive", "Drive folder changed during sync; its catalog row is left for the next run"),
+                        Some(listed) if !row_matches_folder(&row, listed) => crate::diagnostics::info("gdrive", "catalog row no longer matches its Drive folder; left out until its writer syncs"),
+                        _ => { catalog.push(row); continue; }
                     }
+                    continue;
                 }
                 catalog.push(row);
             }
@@ -200,8 +200,7 @@ fn remember_publication(
             || crate::directory_identity::is_persistent_unavailable(&error) => {
             // Unmanaged retained files are not part of the writer's publication
             // contract and cannot become deletion authority through a listing.
-            crate::diagnostics::event("sync", format!("No retirement receipt for {}: {error:#}",
-                plan.expected.folder.name), crate::diagnostics::Level::Warn);
+            crate::diagnostics::failure("gdrive", crate::diagnostics::Level::Warn, "no Drive retirement receipt", &error);
         }
         Err(error) => return Err(error),
     }
@@ -218,6 +217,8 @@ pub fn run(
     let started = std::time::Instant::now();
     let result = match run_inner(remote, root, temporary_root, cancel, progress, capturing) {
         Err(error) if crate::directory_identity::is_retry(&error) => {
+            crate::diagnostics::failure("gdrive", crate::diagnostics::Level::Warn,
+                "library changed while syncing; leaving it for the next run", &error);
             capturing(None);
             let dirs = drive_snapshot::scan(root, cancel)?;
             Ok(Report { projects: dirs.len(), skipped: dirs.into_iter().map(|name| root.join(name)).collect(),
@@ -231,8 +232,8 @@ pub fn run(
             report.projects, report.uploaded, report.unchanged, report.trashed, report.adopted.len(), report.skipped.len(),
             report.follow_up, crate::diagnostics::elapsed_ms(started),
         )),
-        Err(_) if cancel() => crate::diagnostics::info("gdrive", "sync cancelled"),
-        Err(_) => crate::diagnostics::event("gdrive", "sync failed", crate::diagnostics::Level::Warn),
+        Err(_) if cancel() => crate::diagnostics::info("gdrive", "sync cancelled; completed downloads kept"),
+        Err(error) => crate::diagnostics::failure("gdrive", crate::diagnostics::Level::Warn, "sync failed", error),
     }
     result
 }
@@ -256,8 +257,8 @@ fn run_inner(
     let recovery = local_operations.recover_prepared(&root,
         &crate::sync_dirty::Store::new(config_dir.to_owned()),
         |from, to| crate::project_delete::exclusive_move(from, to).map_err(anyhow::Error::from))?;
-    for warning in &recovery.warnings {
-        crate::diagnostics::event("sync", warning.clone(), crate::diagnostics::Level::Warn);
+    if !recovery.warnings.is_empty() {
+        crate::diagnostics::event("gdrive", format!("local project recovery returned {} warning(s)", recovery.warnings.len()), crate::diagnostics::Level::Warn);
     }
     ensure!(recovery.blocked.is_empty() && recovery.busy.is_empty(),
         "Local project operation recovery is unresolved: {:?}; active: {:?}",
@@ -341,13 +342,13 @@ fn run_inner(
     }
     // This guard intentionally precedes adoption. Adopting a single phone song
     // must not authorize removing the rest of an unavailable local library.
-    ensure!(
-        !initial.is_empty()
-            || !remote_top
-                .iter()
-                .any(|f| f.mime_type.as_deref() == Some(FOLDER) && !drive_plan::is_published(f)),
-        "The library looks empty; nothing was synced and Drive was left untouched"
-    );
+    if initial.is_empty() {
+        let count = remote_top.iter().filter(|f| f.mime_type.as_deref() == Some(FOLDER) && !drive_plan::is_published(f)).count();
+        if count > 0 {
+            crate::diagnostics::event("gdrive", format!("no local projects found — leaving {count} folder(s) on Drive untouched"), crate::diagnostics::Level::Warn);
+            anyhow::bail!("The library looks empty; nothing was synced and Drive was left untouched");
+        }
+    }
     let adoption = crate::drive_adopt::adopt(remote, &root, &mut remote_top, cancel, progress)?;
     let dirs = drive_snapshot::scan(&root, cancel)?;
     let local_names = drive_snapshot::directory_names(&root, cancel)?;
@@ -430,8 +431,8 @@ fn run_inner(
                 if cancel() || crate::directory_identity::is_retry(&error) {
                     return Err(error);
                 }
+                crate::diagnostics::failure("gdrive", crate::diagnostics::Level::Warn, "project snapshot skipped this run", &error);
                 report.warnings.push(if let Some(copy) = crate::i18n::presented(&error) {
-                    crate::diagnostics::event("gdrive", format!("{name}: {error:#}"), crate::diagnostics::Level::Error);
                     format!("{name}: {copy}")
                 } else {
                     format!("{name}: {error:#}; left on Drive for the next sync")
@@ -454,12 +455,16 @@ fn run_inner(
                 .map_or_else(Vec::new, |v| file_children(v)),
         };
         let mut plan = drive_plan::plan_project(&capture.snapshot, &theirs)?;
+        if (!capture.snapshot.stems_readable || capture.snapshot.stems.is_empty()) && !theirs.stems.is_empty() {
+            crate::diagnostics::event("gdrive", format!("stems directory is empty or unreadable — leaving {} file(s) on Drive alone", theirs.stems.len()), crate::diagnostics::Level::Warn);
+        }
         let prepared = capture.spool_uploads(&mut plan, cancel);
         capturing(None);
         if let Err(error) = prepared {
             if cancel() || crate::directory_identity::is_retry(&error) {
                 return Err(error);
             }
+            crate::diagnostics::failure("gdrive", crate::diagnostics::Level::Warn, "project snapshot deferred; remote project left untouched", &error);
             report.skipped.push(root.join(name));
             report.warnings.push(format!(
                 "{name}: {error:#}; snapshot deferred and remote project left untouched"
@@ -541,7 +546,7 @@ fn run_inner(
     let (orphans, unproven): (Vec<_>, Vec<_>) = drive_plan::orphan_folders(&remote_top, &protected, FOLDER)?
         .into_iter().partition(|orphan| published_here.contains(&orphan.id));
     if !unproven.is_empty() {
-        crate::diagnostics::event("sync", format!(
+        crate::diagnostics::event("gdrive", format!(
             "Kept {} Drive project folder(s) this library never published: no local deletion record",
             unproven.len()), crate::diagnostics::Level::Info);
     }
@@ -586,10 +591,15 @@ fn run_inner(
         && drive_snapshot::directory_names(&root, cancel)? == local_names,
         "Library changed before Drive cleanup; retry required");
     local_operations.assert_unchanged(&operation_guard)?;
+    let orphan_count = orphans.len();
     for orphan in orphans {
         progress(crate::i18n::tv("main.sync.removingGone", &[("name", orphan.name.clone())]), 0.99);
         remote.trash(&orphan.id, cancel)?;
         report.trashed += 1;
+        crate::diagnostics::info("gdrive", "project folder is no longer in the library — moved to Drive trash");
+    }
+    if orphan_count > 0 {
+        crate::diagnostics::info("gdrive", format!("reconcile: {orphan_count} orphaned project folder(s) moved to Drive trash"));
     }
     if current_catalog.metadata.as_ref().and_then(|m| m.entry.md5_checksum.as_deref())
         != Some(checksum.as_str()) {

@@ -271,9 +271,9 @@ impl Service {
                 state.needs_models_error = false;
                 state.result = None;
                 let description = match &job {
-                    Job::Open(path) => format!("Opening {}", path.display()),
+                    Job::Open(path) => format!("Opening {}", crate::diagnostics::short_path(path)),
                     Job::Split { mode, .. } => format!("Starting {mode:?} separation"),
-                    Job::Save { dir, .. } => format!("Saving project {}", dir.display()),
+                    Job::Save { dir, .. } => format!("Saving project {}", crate::diagnostics::short_path(dir)),
                     Job::RefreshLyrics { .. } => {
                         "Refreshing the working project's accepted lyrics".into()
                     }
@@ -294,6 +294,12 @@ impl Service {
                     _ => None,
                 };
                 let state_updates = RefCell::new(&mut state);
+                let operation = match &job {
+                    Job::Split { mode: Mode::Vocals, .. } => Some("vocal-split"),
+                    Job::Split { .. } => Some("splitter"),
+                    Job::Save { .. } => Some("app"),
+                    _ => None,
+                };
                 let result = execute_with_engine(
                     &config,
                     job,
@@ -331,22 +337,24 @@ impl Service {
                 state.engine_revision = engine_revision;
                 state.engine_probe_started = engine_probe_started;
                 state.busy = false;
+                if let Err(error) = &result {
+                    report_job_failure(operation, generation.load(Ordering::Acquire) != id, error);
+                }
                 if generation.load(Ordering::Acquire) == id {
                     match result {
                         Ok(result) => {
                             crate::diagnostics::event(
                                 "projects",
-                                format!("Project operation completed: {}", result.path.display()),
+                                format!("Project operation completed: {}", crate::diagnostics::short_path(&result.path)),
                                 crate::diagnostics::Level::Info,
                             );
                             state.result = Some(result);
                         }
                         Err(error) => {
                             state.needs_models_error = error.is::<BackingVocalPackRequired>();
-                            let presented = crate::i18n::error_copy(&error, "projects");
+                            let presented = crate::i18n::presented(&error);
                             state.error = Some(presented.unwrap_or_else(|| {
                                 let detail = format!("{error:#}");
-                                crate::diagnostics::event("projects", detail.clone(), crate::diagnostics::Level::Error);
                                 if state.needs_models_error {
                                     crate::i18n::t("main.error.downloadSplitterToSeparateVocals")
                                 } else {
@@ -469,11 +477,12 @@ fn command_observe(
     command: Command, serial: &AtomicU64, generation: u64, timeout: Duration,
     mut poll: impl FnMut() -> Result<()>,
     observe: impl FnMut(&[u8], &[u8]) -> Result<()>,
+    source: &'static str,
 ) -> Result<Vec<u8>> {
     run_command_observe(command, serial, generation, timeout, || {
         poll()?;
         check_work_budget()
-    }, observe, crate::diagnostics::ChildLog::engine("splitter"))
+    }, observe, crate::diagnostics::ChildLog::engine(source))
 }
 fn cache_leases() -> &'static Mutex<Vec<(PathBuf, crate::file_lease::Lease)>> {
     static LEASES: std::sync::OnceLock<Mutex<Vec<(PathBuf, crate::file_lease::Lease)>>> = std::sync::OnceLock::new();
@@ -485,13 +494,31 @@ fn cache_values() -> &'static Mutex<Vec<CopyValue>> {
     VALUES.get_or_init(Default::default)
 }
 const RETAINED: &str = ".singz-native-source-retained";
+pub(crate) fn report_split_failure(tag: &str, error: &anyhow::Error) {
+    crate::diagnostics::failure(tag, crate::diagnostics::Level::Error, "split failed", error);
+}
+/// Cancelling, or asking for another song meanwhile, is not a failure.
+pub(crate) fn report_job_failure(operation: Option<&'static str>, cancelled: bool, error: &anyhow::Error) {
+    use crate::diagnostics::Level;
+    let (tag, what) = match operation {
+        Some("app") => ("app", "project save"),
+        Some(tag) => (tag, "split"),
+        None => ("projects", "project operation"),
+    };
+    match (cancelled, what) {
+        (true, "split") => crate::diagnostics::info(tag, "split cancelled"),
+        (true, _) => crate::diagnostics::info(tag, format!("{what} stopped: {}", crate::diagnostics::reason(error))),
+        (false, "split") => report_split_failure(tag, error),
+        (false, _) => crate::diagnostics::failure(tag, Level::Error, &format!("{what} failed"), error),
+    }
+}
 fn cache_event(line: String, level: crate::diagnostics::Level) {
     #[cfg(test)]
     TEST_CACHE_EVENTS.with(|events| { if let Some(events) = events.borrow_mut().as_mut() { events.push(line.clone()); } });
     crate::diagnostics::event("projects", line, level);
 }
 fn cache_skip(action: &str, path: &Path, error: impl std::fmt::Display) {
-    cache_event(format!("Could not {action} source cache {}: {error}; skipped", path.display()), crate::diagnostics::Level::Warn);
+    cache_event(format!("Could not {action} source cache {}: {error}; skipped", crate::diagnostics::short_path(path)), crate::diagnostics::Level::Warn);
 }
 // Old timestamp-only markers remain edited/unknown value. New markers identify
 // expensive split outputs; reads are bounded even if a cache marker is corrupt.
@@ -517,6 +544,9 @@ fn cache_retention(path: &Path) -> Option<(u8, u128)> {
 fn cache_song_title(path: &Path) -> String {
     if fs::symlink_metadata(path.join("project.json")).is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink()) {
         if let Ok((raw, _)) = crate::project_store::read(path, "project.json") {
+            if raw["privateDownloadSource"] == true {
+                return "[download file]".into();
+            }
             if let Some(title) = raw["name"].as_str() { return title.to_owned(); }
         }
     }
@@ -924,6 +954,7 @@ fn render(input: &Path, dest: &Path, serial: &AtomicU64, id: u64) -> Result<()> 
         Duration::from_secs(180),
         || Ok(()),
         |_, _| Ok(()),
+        "audio-process",
     )?;
     let value: Value = serde_json::from_slice(&bytes)?;
     ensure!(
@@ -1022,24 +1053,24 @@ fn electron_split_hash(input: &Path) -> Result<String> {
     }
     Ok(Sha1Digest::finalize(digest)[..8].iter().map(|byte| format!("{byte:02x}")).collect())
 }
-fn reuse_electron_split(config: &Config, dir: &Path) -> Result<bool> {
+fn reuse_electron_split(config: &Config, dir: &Path) -> Result<(bool, Option<String>)> {
     let raw: Value = match fs::read(dir.join("project.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
     {
         Some(raw) => raw,
-        None => return Ok(false),
+        None => return Ok((false, None)),
     };
-    let Some(song) = raw["songFile"].as_str() else { return Ok(false); };
+    let Some(song) = raw["songFile"].as_str() else { return Ok((false, None)); };
     let source = dir.join(song);
-    let Ok(hash) = electron_split_hash(&source) else { return Ok(false); };
+    let Ok(hash) = electron_split_hash(&source) else { return Ok((false, None)); };
     let cached = electron_stems_root(config).join(&hash).join("htdemucs_6s");
     for stem in &STEMS[..6] {
         let path = cached.join(format!("{stem}.wav"));
         if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink())
             || validate_wav(&path).is_err()
         {
-            return Ok(false);
+            return Ok((false, Some(hash)));
         }
     }
     let target = dir.join("stems");
@@ -1055,7 +1086,7 @@ fn reuse_electron_split(config: &Config, dir: &Path) -> Result<bool> {
     }
     crate::diagnostics::info("splitter", format!("split of {}: stems already cached ({hash})",
         crate::diagnostics::short_path(&source)));
-    Ok(true)
+    Ok((true, Some(hash)))
 }
 fn stems(
     config: &Config,
@@ -1067,7 +1098,8 @@ fn stems(
     progress: &mut impl FnMut(&str, f32),
     combined: bool,
 ) -> Result<()> {
-    if reuse_electron_split(config, dir)? {
+    let (reused, hash) = reuse_electron_split(config, dir)?;
+    if reused {
         progress("Loading stems…", 98.);
         return Ok(());
     }
@@ -1075,7 +1107,8 @@ fn stems(
         engine,
         crate::engine_status::ResolvedEngine::Pack { onnx: true }
     );
-    crate::diagnostics::info("splitter", format!("splitting {} with {}",
+    let cache = hash.map_or_else(|| "no shared cache key".into(), |key| format!("cache {key}"));
+    crate::diagnostics::info("splitter", format!("splitting {} with {} ({cache})",
         crate::diagnostics::short_path(input), if onnx { "ONNX" } else { "Demucs" }));
     let runner = dir.join("onnx-runner.py");
     if onnx {
@@ -1085,6 +1118,9 @@ fn stems(
         )?;
     }
     let mut last_error = None;
+    if onnx && config.flavor == Flavor::Windows && config.pack.parent().unwrap().join("trtrtx-disabled.json").is_file() {
+        crate::diagnostics::info("splitter", "TensorRT RTX is switched off; running the CPU provider");
+    }
     for provider in if onnx {
         providers(config)
     } else {
@@ -1128,11 +1164,17 @@ fn stems(
                 .arg(&output)
                 .arg(input);
         }
+        crate::diagnostics::info("splitter", if onnx {
+            format!("run: ONNX splitter · htdemucs_6s · fp16weights · provider {provider}")
+        } else {
+            format!("run: {} Demucs · htdemucs_6s", if is_system { "system" } else { "bundled" })
+        });
         let mut last_bytes = (0, 0);
         let mut last_output = Instant::now();
         let started = Instant::now();
         let mut last_chunk = Instant::now();
         let mut previous = 0.;
+        let mut stdout_log = crate::diagnostics::ChildLog::engine("splitter");
         #[cfg(test)]
         TEST_SPLIT_ENGINE_LAUNCHES.with(|count| count.set(count.get() + 1));
         let result = command_observe(
@@ -1142,6 +1184,9 @@ fn stems(
             Duration::from_secs(7200),
             || Ok(()),
             |out, err| {
+                if let Some(new) = out.get(last_bytes.0..) {
+                    stdout_log.push(new);
+                }
                 if (out.len(), err.len()) != last_bytes {
                     last_output = Instant::now();
                     last_bytes = (out.len(), err.len());
@@ -1162,20 +1207,34 @@ fn stems(
                     p * 0.98 / if combined { 2. } else { 1. },
                 );
                 if provider == "trtrtx" {
-                    ensure!(
-                        !gpu_expired(
+                    if gpu_expired(
                             !out.is_empty() || !err.is_empty(),
                             p > 0.,
                             last_output.elapsed(),
                             started.elapsed(),
                             last_chunk.elapsed()
-                        ),
-                        "The GPU engine is too slow; switching to CPU"
-                    );
+                    ) {
+                        let detail = if out.is_empty() && err.is_empty() {
+                            "the GPU engine produced no output for 4 minutes; switching to CPU"
+                        } else { "the GPU exceeded its progress deadline; switching to CPU" };
+                        crate::diagnostics::event("splitter", format!("{detail} · {:.0}s without chunk progress", last_chunk.elapsed().as_secs_f64()), crate::diagnostics::Level::Warn);
+                        anyhow::bail!("The GPU engine is too slow; switching to CPU");
+                    }
                 }
                 Ok(())
             },
+            "splitter",
         );
+        stdout_log.finish();
+        let engine_name = if onnx { "ONNX splitter" } else { "Demucs" };
+        match &result {
+            Ok(_) => crate::diagnostics::info("splitter", format!("{engine_name} exited with code 0")),
+            Err(error) => {
+                if let Some(exit) = error.downcast_ref::<crate::model_install::CommandExit>() {
+                    crate::diagnostics::info("splitter", format!("{engine_name} exited with {}", exit.status));
+                }
+            }
+        }
         match result {
             Ok(_) => {
                 let from = if onnx {
@@ -1221,7 +1280,7 @@ fn stems(
                 if onnx {
                     crate::diagnostics::event(
                         "splitter",
-                        format!("ONNX provider {provider} failed: {e:#}"),
+                        format!("ONNX provider {provider} failed: {}", crate::diagnostics::reason(&e)),
                         crate::diagnostics::Level::Warn,
                     );
                 }
@@ -1360,18 +1419,24 @@ fn compact(dir: &Path, serial: &AtomicU64, id: u64) -> Result<bool> {
         let flac = dir.join("stems").join(format!("{stem}.flac"));
         let mut cmd = Command::new(crate::audio_devices::helper());
         cmd.arg("--compact-stem").arg(&wav).arg(&flac);
-        if command_observe(
+        match command_observe(
             cmd,
             serial,
             id,
             Duration::from_secs(300),
             || Ok(()),
             |_, _| Ok(()),
+            "app",
         )
-        .is_err()
         {
-            cancelled(serial, id)?;
-            complete = false;
+            Ok(_) => if let Ok(meta) = fs::metadata(&flac) {
+                crate::diagnostics::info("app", format!("stem {stem}: {:.1} MB as FLAC", meta.len() as f64 / 1e6));
+            },
+            Err(error) => {
+                cancelled(serial, id)?;
+                crate::diagnostics::failure("app", crate::diagnostics::Level::Warn, &format!("stem {stem}: FLAC conversion failed — keeping WAV"), &error);
+                complete = false;
+            }
         }
     }
     Ok(complete)
@@ -1386,7 +1451,9 @@ fn vocals(
     backing_name: &str,
 ) -> Result<()> {
     let started = Instant::now();
-    crate::diagnostics::info("vocal-split", "Separating lead/backing vocals · UVR_MDXNET_KARA_2");
+    let vocals = if dir.join("stems/vocals.flac").is_file() { dir.join("stems/vocals.flac") } else { dir.join("stems/vocals.wav") };
+    crate::diagnostics::info("vocal-split", format!("Separating lead/backing vocals: {} · UVR_MDXNET_KARA_2",
+        crate::diagnostics::short_path(&vocals)));
     let runner = dir.join("vocal-runner.py");
     fs::write(
         &runner,
@@ -1399,11 +1466,7 @@ fn vocals(
         .arg("--model")
         .arg(config.pack.join("python/models/uvr/UVR_MDXNET_KARA_2.onnx"))
         .arg("--input")
-        .arg(if dir.join("stems/vocals.flac").is_file() {
-            dir.join("stems/vocals.flac")
-        } else {
-            dir.join("stems/vocals.wav")
-        })
+        .arg(vocals)
         .arg("--output")
         .arg(&output);
     command_observe(
@@ -1424,6 +1487,7 @@ fn vocals(
             );
             Ok(())
         },
+        "vocal-split",
     )?;
     for name in ["lead", "backing"] {
         validate_wav(&output.join(format!("{name}.wav")))?;
@@ -1743,6 +1807,8 @@ fn execute_with_engine(
         }
         Job::Save { dir: source, mut raw, custom, target } => {
             progress(&crate::i18n::t("library.progress.savingProject"), 0.);
+            // Only the log of the working copies needs to know that this song was downloaded.
+            raw.as_object_mut().context("Project must be an object")?.remove("privateDownloadSource");
             #[cfg(feature = "ui-tests")]
             if let Some(gate) = std::env::var_os("SINGZ_GPUI_SOURCE_SAVE_PREPARE_GATE")
                 .map(PathBuf::from)
@@ -1799,7 +1865,10 @@ fn execute_with_engine(
             render(&dir.join(&song), &rendered, serial, id)
                 .with_context(|| crate::i18n::t("app.load.decodeFailed"))?;
             fs::remove_file(rendered)?;
-            let raw = json!({"version":2,"name":path.file_stem().and_then(|s|s.to_str()).unwrap_or("Song"),"sourceFileName":path.file_name().and_then(|s|s.to_str()).unwrap_or("Song"),"songFile":song,"settings":{}});
+            let mut raw = json!({"version":2,"name":path.file_stem().and_then(|s|s.to_str()).unwrap_or("Song"),"sourceFileName":path.file_name().and_then(|s|s.to_str()).unwrap_or("Song"),"songFile":song,"settings":{}});
+            if crate::diagnostics::is_download_path(&path) {
+                raw["privateDownloadSource"] = true.into();
+            }
             fs::write(dir.join("project.json"), serde_json::to_vec_pretty(&raw)?)?;
             Output {
         publication_hash: None,
@@ -1946,7 +2015,11 @@ fn execute_with_engine(
                     &mut progress,
                     mode == Mode::Combined,
                     &backing_name,
-                )?;
+                ).inspect_err(|error| {
+                    if mode == Mode::Combined && serial.load(Ordering::Acquire) == id {
+                        report_split_failure("vocal-split", error);
+                    }
+                })?;
                 let (label, percent) = loading_stage(mode, true);
                 progress(label, percent);
                 raw["settings"]["leadVocalSeparated"] = json!(true);
@@ -2587,11 +2660,14 @@ mod tests {
             // Clone into a sibling to avoid traversing the destination itself.
             let clone = target.0.join(clone.file_name().unwrap());
             let cloned = clone_project(&source.0, &clone, &AtomicU64::new(1), 1);
+            raw["privateDownloadSource"] = true.into();
             let output = execute(&Config::source(), Job::Save { dir: source.0.clone(), raw, custom: vec![], target: Some(target.target()) }, &AtomicU64::new(1), 1, &mut false, |_, _| {});
             assert!(cloned.is_ok() && output.is_ok(), "legacy clone: {cloned:?}; legacy Save: {output:?}");
             assert_eq!(fs::read(clone.join("notes.")).unwrap(), b"notes");
             assert_eq!(fs::read(clone.join("AUX.txt")).unwrap(), b"aux");
-            assert_eq!(crate::project_store::read(&target.0, "project.json").unwrap().0["name"], title);
+            let saved = crate::project_store::read(&target.0, "project.json").unwrap().0;
+            assert_eq!(saved["name"], title);
+            assert!(saved.get("privateDownloadSource").is_none(), "a saved song must not carry the cache's own mark");
         }
     }
     #[test]
@@ -3100,6 +3176,7 @@ mod tests {
             Duration::from_secs(2),
             || Ok(()),
             |_, _| Ok(()),
+            "splitter",
         )
         .unwrap();
         let mut config = Config::source();

@@ -38,7 +38,12 @@ struct CopyDirectory {
 #[cfg(any(target_os = "macos", windows))]
 impl Drop for CopyDirectory {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        if let Err(error) = fs::remove_dir_all(&self.path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                crate::diagnostics::failure("torrent", crate::diagnostics::Level::Warn,
+                    "could not clear import copy", &error.into());
+            }
+        }
     }
 }
 
@@ -56,8 +61,16 @@ impl Copies {
         #[cfg(any(target_os = "macos", windows))]
         let root = config.join("torrent-imports");
         #[cfg(any(target_os = "macos", windows))]
-        if let Ok(entries) = check_private(&root).and_then(|_| Ok(fs::read_dir(&root)?)) {
-            for entry in entries.flatten() {
+        match check_private(&root).and_then(|_| Ok(fs::read_dir(&root)?)) {
+            Ok(entries) => for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        crate::diagnostics::failure("torrent", crate::diagnostics::Level::Warn,
+                            "could not read old import copy", &error.into());
+                        continue;
+                    }
+                };
                 let name = entry.file_name();
                 let path = entry.path();
                 if name.to_str().is_some_and(|id| {
@@ -73,7 +86,10 @@ impl Copies {
                         });
                     }
                 }
-            }
+            },
+            Err(error) if error.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) => {}
+            Err(error) => crate::diagnostics::failure("torrent", crate::diagnostics::Level::Warn,
+                "could not clear old import copies", &error),
         }
         Self {
             #[cfg(any(target_os = "macos", windows))]

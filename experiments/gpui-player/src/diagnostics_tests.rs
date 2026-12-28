@@ -126,6 +126,9 @@ fn home_paths_lose_the_user_name_and_keep_the_message() {
     for (line, shown) in [
         ("opened /Users/example-user/SingZ/logs", "opened ~/SingZ/logs"),
         ("home is /Users/example-user", "home is ~"),
+        ("cannot open /Users/alice: I/O error", "cannot open ~: I/O error"),
+        ("home is /Users/O'Connor", "home is ~"),
+        (r#"cannot open "/Users/O'Connor""#, r#"cannot open "~""#),
         ("/home/example-user is missing from /Volumes/Music", "~ is missing from /Volumes/Music"),
         (r"saved C:\Users\Example User\Music\song.flac", r"saved ~/Music\song.flac"),
         (r#"open "C:\\Users\\example\\Music" failed"#, r#"open "~/Music" failed"#),
@@ -138,19 +141,23 @@ fn home_paths_lose_the_user_name_and_keep_the_message() {
 fn a_repeated_probe_writes_nothing_and_a_download_says_why_it_failed() {
     let f = Fixture::new();
     let service = Service::new(f.config());
-    install_global_sink(&service.sink());
-    for _ in 0..3 {
-        let mut probe = ChildLog::silent();
-        probe.push(b"curl: (7) Failed to connect\n");
-        probe.finish();
-    }
-    let mut download = ChildLog::engine("probe-test");
-    download.push(b"curl: (23) No space left on device\n");
-    download.finish();
+    with_test_sink(service.sink(), || {
+        for _ in 0..3 {
+            let mut probe = ChildLog::silent();
+            probe.push(b"curl: (7) Failed to connect\n");
+            probe.finish();
+        }
+        let mut download = ChildLog::engine("probe-test");
+        download.push(b"curl: (23) No space left on device\n");
+        download.finish();
+        let mut splitter = ChildLog::engine("splitter");
+        splitter.push(b"gpu telemetry: first\ngpu telemetry: second\nchunk 2/5\n{\"percent\":42}\n");
+        splitter.finish();
+    });
     let lines: Vec<_> = service.snapshot().entries.iter()
-        .filter(|row| row.source == "probe-test" || row.source.is_empty())
+        .filter(|row| matches!(row.source.as_str(), "probe-test" | "splitter" | ""))
         .map(|row| row.line.clone()).collect();
-    assert_eq!(lines, ["curl: (23) No space left on device"]);
+    assert_eq!(lines, ["curl: (23) No space left on device", "gpu telemetry: first"]);
 }
 #[test]
 fn private_child_diagnostics_extract_only_a_numeric_error() {
@@ -159,6 +166,74 @@ fn private_child_diagnostics_extract_only_a_numeric_error() {
     for line in ["search: fixture", "curl: (fixture) cookie", "curl: (1000) title"] {
         assert_eq!(private_child_message(line), None);
     }
+}
+#[test]
+fn operator_failures_report_the_area_and_cause_without_private_values() {
+    use crate::voice::{
+        self, placement::Transport, protocol::{Command, Helper, Reply, Ticket},
+    };
+    use serde_json::json;
+
+    struct Unarmed;
+    impl Helper for Unarmed {
+        fn exchange(&mut self, _: Ticket, _: &Command) -> Result<Reply> {
+            panic!("an unarmed take must never contact the helper");
+        }
+    }
+
+    let f = Fixture::new();
+    let service = Service::new(f.config());
+    let blocked = f.0.join("fixture-account-name");
+    fs::write(&blocked, b"not a directory").unwrap();
+    let private = "fixture-search fixture-download-title fixture-account-name fixture-key user@example.invalid";
+    let private_io_error = || std::io::Error::new(std::io::ErrorKind::PermissionDenied, private).into();
+    let mut models = crate::model_catalog::Config::source();
+    models.models = blocked.clone();
+    let entry = models.entries.iter().find(|entry| !entry.archive).unwrap();
+    let mut voice = voice::Service::new(Unarmed, 1, voice::store::Store::new(&f.0).unwrap());
+
+    with_test_sink(service.sink(), || {
+        let dirty = crate::sync_dirty::Store::new(blocked.clone());
+        assert!(dirty.mark_project(&f.0, private).is_err());
+        let save_error = crate::project_store::commit_custom(
+            &blocked.join("missing"), "", &json!({}), &[], &|| false,
+        ).unwrap_err();
+        crate::integration::report_save_failure(&save_error);
+        assert!(crate::model_install::install(&models, entry, &AtomicU64::new(1), 1, |_| {}).is_err());
+        crate::source_jobs::report_split_failure("splitter", &private_io_error());
+        let _ = crate::lyrics_align::failure(private_io_error());
+        let request = voice::StartRequest {
+            song_id: private.into(), song_title: private.into(), song_artist: private.into(),
+            device_name: private.into(), channel: 0, tempo: 1., transpose_semitones: 0.,
+            playback_generation: 1,
+            transport: Transport { state: "playing".into(), seek_count: 0, loop_count: 0 },
+            monitoring: false,
+        };
+        assert!(voice.start(request, "fixture-take", &mut |_| {}).is_err());
+        crate::microphone::report_start_refusal(&json!({"permission": "denied", "error": private, "cookie": private}));
+        let update_error = crate::updater_manifest::parse(private.as_bytes()).err().unwrap();
+        crate::updater_host::report_check_failure(&update_error);
+    });
+
+    let snapshot = service.snapshot();
+    for (source, level, fact) in [
+        ("gdrive", Level::Error, "could not persist the dirty ledger"),
+        ("app", Level::Error, "project save failed"),
+        ("models", Level::Error, "install failed"),
+        ("splitter", Level::Error, "split failed"),
+        ("lyrics", Level::Error, "lyrics operation failed"),
+        ("voice-take", Level::Warn, "no-input"),
+        ("mic", Level::Warn, "permission denied"),
+        ("updater", Level::Warn, "check failed"),
+    ] {
+        assert!(snapshot.entries.iter().any(|entry| entry.source == source && entry.level == level && entry.line.contains(fact)),
+            "missing diagnostic for {source}: {fact}");
+    }
+    let copied = format_copy(&snapshot.entries);
+    for secret in private.split_whitespace() {
+        assert!(!copied.contains(secret), "private value survived diagnostics");
+    }
+    assert_eq!(short_path(Path::new("/fixture/torrent-imports/123/fixture-download-title.wav")), "[download file]");
 }
 #[test]
 fn past_session_parser_keeps_raw_header_invalid_dates_and_full_count_with_tail() {
@@ -650,4 +725,36 @@ fn crash_notice_dispatch_has_no_periodic_timer() {
     // One-shot crash state may only be consumed by the player of a registered window.
     assert!(source[start..end].contains("is_current_live(cx, view)"), "the crash delivery must check the player's window is live");
     assert!(!source[start..end].contains(".timer("), "crash notice dispatch must not add a periodic timer");
+}
+#[test]
+fn a_cancelled_job_is_not_an_error_and_failures_keep_their_reason() {
+    let f = Fixture::new();
+    let service = Service::new(f.config());
+    let stem = anyhow::anyhow!("Splitter did not produce {}", "/Users/someone/Songs/vocals.wav");
+    with_test_sink(service.sink(), || {
+        for operation in [None, Some("app"), Some("splitter")] {
+            crate::source_jobs::report_job_failure(operation, true, &anyhow::anyhow!("Cancelled"));
+        }
+        crate::source_jobs::report_job_failure(None, false, &stem);
+        crate::source_jobs::report_job_failure(Some("app"), false, &anyhow::anyhow!("Disk is full"));
+        failure("torrent", Level::Warn, "could not copy", &anyhow::anyhow!("No file for {}", "Fixture Title"));
+    });
+    let rows: Vec<_> = service.snapshot().entries.iter()
+        .filter(|row| matches!(row.source.as_str(), "projects" | "app" | "splitter" | "torrent"))
+        .filter(|row| ["project ", "split ", "could not"].iter().any(|start| row.line.starts_with(start)))
+        .map(|row| (row.level == Level::Info, row.line.clone())).collect();
+    assert_eq!(rows, [
+        (true, "project operation stopped: Cancelled".into()),
+        (true, "project save stopped: Cancelled".into()),
+        (true, "split cancelled".into()),
+        (false, "project operation failed: Splitter did not produce ~/Songs/vocals.wav".into()),
+        (false, "project save failed: Disk is full".into()),
+        (false, "could not copy: no structured error detail".to_owned()),
+    ]);
+}
+#[test]
+fn a_quiet_run_logs_nothing_but_keeps_the_programs_last_words() {
+    assert!(ChildLog::quiet().is_silent() && !ChildLog::quiet().keeps_stderr_private());
+    assert!(ChildLog::silent().is_silent() && ChildLog::silent().keeps_stderr_private());
+    assert!(!ChildLog::private("x").is_silent() && ChildLog::private("x").keeps_stderr_private());
 }

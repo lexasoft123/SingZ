@@ -1715,6 +1715,7 @@ pub(super) fn run(
                 };
                 match status {
                     Ok(s) => {
+                        child.starvation.observe(&s, &child.ownership, Instant::now());
                         status_period = status_period_for(&s, child.voice.monitor_generation != 0, active_training.is_some());
                         if child.voice_recording() {
                             status_period = STATUS_ACTIVE;
@@ -1725,6 +1726,10 @@ pub(super) fn run(
                         *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = Some((epoch, s));
                     }
                     Err(e) => {
+                        if !e.is::<ReadCancelled>() {
+                            crate::diagnostics::failure("dsp", crate::diagnostics::Level::Warn,
+                                &format!("playback stopped · project generation {epoch}"), &e);
+                        }
                         let failure=transport_failure_event(epoch,&e,last_native_position(&connection));
                         retire_failed_connection(&mut connection,&e);
                         *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;

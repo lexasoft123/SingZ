@@ -412,6 +412,7 @@ fn worker(shared: &Arc<Shared>, ctx: &'static Ctx, running: &str) {
             Ok(Admission::Wait) => wait = Duration::from_secs(30), // look again after the transaction settles
             Ok(_) => {}
             Err(error) => {
+                report_check_failure(&error);
                 let message: String = format!("{error:#}").chars().take(200).collect();
                 apply::log(&ctx.dir, &format!("update check failed: {message}"));
                 if !STOPPING.load(Ordering::SeqCst) {
@@ -420,6 +421,9 @@ fn worker(shared: &Arc<Shared>, ctx: &'static Ctx, running: &str) {
             }
         }
     }
+}
+pub(crate) fn report_check_failure(error: &anyhow::Error) {
+    crate::diagnostics::failure("updater", crate::diagnostics::Level::Warn, "check failed", error);
 }
 /// Called with `apply.lock` held by this process, so no applier runs.
 fn clean_download(ctx: &Ctx) {
@@ -515,6 +519,7 @@ fn cycle_locked(shared: &Arc<Shared>, ctx: &'static Ctx, running: &str, manual: 
         Ok(())
     })?;
     state::prune_receipts(&ctx.dir, txn);
+    crate::diagnostics::info("updater", format!("update available: {version} — downloading"));
     set_view(shared, View::Downloading { version: version.clone(), percent: 0 });
     let mut last = 0u8;
     fetch::download(&found, &archive, &mut |done, total| {
@@ -532,13 +537,13 @@ fn cycle_locked(shared: &Arc<Shared>, ctx: &'static Ctx, running: &str, manual: 
         }
         !STOPPING.load(Ordering::SeqCst)
     })?;
-    crate::diagnostics::info("updater", format!("update {version} downloaded"));
     // Prove the archive can be staged now, so "ready" is honest; the applier
     // extracts it again after verifying it once more.
     stage::check_archive(&archive, &ctx.install, &ctx.exe_rel, &|| STOPPING.load(Ordering::SeqCst))?;
     write_file(&ctx.dir.join(apply::MANIFEST), &found.raw_manifest)?;
     write_file(&ctx.dir.join(apply::SIGNATURE), &found.signature)?;
     state::update_checked(&ctx.dir, |s| s.ready(found.manifest.notes_url.clone()))?;
+    crate::diagnostics::info("updater", format!("update {version} downloaded — restart to install"));
     set_view(shared, View::Ready { version });
     Ok(admission)
 }
@@ -572,6 +577,11 @@ pub fn set_busy(busy: bool) {
 /// "Restart to update" (and install-on-quit): hand the staged archive to the
 /// applier exactly once. The caller quits right after `Ok`.
 pub fn begin_install() -> Result<()> {
+    handoff_install().inspect_err(|error| {
+        crate::diagnostics::failure("updater", crate::diagnostics::Level::Warn, "updater error · could not prepare restart", error);
+    })
+}
+fn handoff_install() -> Result<()> {
     let ctx = ctx().context("not an installed app")?;
     ensure!(manual_reason(ctx).is_none(), "this install cannot update itself");
     if HANDOFF.swap(true, Ordering::SeqCst) {

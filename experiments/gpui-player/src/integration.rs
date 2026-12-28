@@ -17,6 +17,8 @@ use std::{
 
 #[path = "integration_save.rs"]
 mod save_worker;
+#[cfg(test)]
+pub(crate) use save_worker::report_save_failure;
 #[path = "integration_recovery.rs"]
 mod recovery;
 #[path = "integration_helper.rs"]
@@ -445,11 +447,12 @@ fn log_buffer_receipt(reply: &Value) {
     {
         let status = crate::audio_buffer::Status::parse(reply);
         let pending = if status.pending { " · pending" } else { "" };
-        // Nothing has opened the microphone yet, so there is no size to report.
-        let input_obtained = if status.input_obtained == 0 { "not open".into() } else { status.input_obtained.to_string() };
+        let obtained = |frames: u32| if frames == 0 { "not open".into() } else { frames.to_string() };
+        let input_obtained = obtained(status.input_obtained);
+        let output_obtained = obtained(status.output_obtained);
         crate::diagnostics::info("audio-process", format!(
-            "Audio buffer · frames requested/obtained · output {}/{} · input {}/{input_obtained}{pending}",
-            status.output_requested, status.output_obtained, status.input_requested,
+            "Buffers · requested/obtained frames · out {}/{output_obtained} · in {}/{input_obtained}{pending}",
+            status.output_requested, status.input_requested,
         ));
     }
 }
@@ -579,9 +582,10 @@ impl Status {
         anyhow::ensure!(v["protocol"]==1,"Unsupported native audio protocol");
         if matches!(v["state"].as_u64(), Some(6 | 7)) {
             crate::diagnostics::event(
-                "audio",
-                format!("Native output failure: session={}, host={}, terminal={}, xruns={}, renderFailures={}",
-                    v["state"],v["baseHostState"],v["baseHostTerminalReason"],v["baseHostXruns"],v["baseHostRenderFailures"]),
+                "dsp",
+                format!("playback stopped · generation {:?} · session {:?} · host {:?} · terminal {:?} · xruns {:?} · render failures {:?}",
+                    v["graphGeneration"].as_u64(),v["state"].as_u64(),v["baseHostState"].as_u64(),
+                    v["baseHostTerminalReason"].as_u64(),v["baseHostXruns"].as_u64(),v["baseHostRenderFailures"].as_u64()),
                 crate::diagnostics::Level::Error,
             );
             if v["outputDeviceLost"] == true {
@@ -2071,6 +2075,14 @@ fn native_reply_error(value:&Value)->anyhow::Error {
     if value["errorCode"]=="voice-active" {return voice_runtime::ParkVoiceActive.into();}
     NativeFailure::for_reply(value, "Native audio failed").into()
 }
+pub(crate) fn diagnostic_audio_code(error: &anyhow::Error) -> Option<&'static str> {
+    if error.is::<HelperEof>() { return Some("helper output closed"); }
+    if error.is::<NativeCommandTimeout>() { return Some("helper reply timed out"); }
+    if error.is::<ReadCancelled>() { return Some("superseded by another playback request"); }
+    error.downcast_ref::<NativeFailure>()
+        .or_else(|| error.downcast_ref::<ProjectLoadRefused>().map(|failure| &failure.0))?
+        .kind.map(|kind| kind.code)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct NativeFailureKind {
@@ -2419,6 +2431,7 @@ fn helper_exited(error:&anyhow::Error)->bool {
 }
 fn retire_failed_connection(connection:&mut Option<Connection>,error:&anyhow::Error)->bool {
     if connection.as_ref().is_some_and(|c|c.pipe_closed.load(Ordering::Acquire)) {
+        crate::diagnostics::failure("dsp", crate::diagnostics::Level::Error, "audio process failed; playback and capture ownership lost", error);
         discard_connection(connection,ConnectionEnd::HelperExit);
         return false;
     }
@@ -2429,6 +2442,9 @@ fn retire_failed_connection(connection:&mut Option<Connection>,error:&anyhow::Er
         }
         return false;
     } else {
+        if connection.is_some() {
+            crate::diagnostics::failure("dsp", crate::diagnostics::Level::Error, "audio command failed; retiring its ownership", error);
+        }
         discard_connection(connection,if helper_exited(error){ConnectionEnd::HelperExit}else{ConnectionEnd::CommandFailure});
     }
     connection.as_ref().is_some_and(Connection::voice_busy)
@@ -2502,6 +2518,79 @@ fn expire_voice_quarantine(connection:&mut Option<Connection>,events:&mpsc::Send
     if latest.load(Ordering::Acquire)==epoch {let _=events.send(Event::HelperExited(epoch,HelperEof.to_string(),position,None));}
     true
 }
+/// Sample published callback counters on the transport actor. A short scrub
+/// can starve a block or two, so use the same sustained threshold as Electron.
+#[derive(Default)]
+struct StarvationWatch {
+    last: Option<(u64, Instant, u64)>,
+    runs: std::collections::BTreeMap<usize, LaneStarvation>,
+    reported: Option<(u64, Instant)>,
+}
+struct LaneStarvation {
+    blocks: u64,
+    run: Option<(Instant, u64, u64)>,
+}
+impl StarvationWatch {
+    fn observe(&mut self, status: &Status, reply: &Value, now: Instant) {
+        let (Some(callbacks), Some(lanes)) = (reply["baseCallbacks"].as_u64(), reply["lanes"].as_array()) else {
+            self.last = None;
+            self.runs.clear();
+            return;
+        };
+        if status.transport_state != 2 {
+            self.last = None;
+            self.runs.clear();
+            return;
+        }
+        let generation = status.graph_generation;
+        let previous = self.last.filter(|(graph, _, count)| *graph == generation && *count <= callbacks);
+        if previous.is_some_and(|(_, _, count)| count == callbacks) {
+            return;
+        }
+        if previous.is_none() {
+            self.runs.clear();
+        }
+        self.last = Some((generation, now, callbacks));
+        let may_report = self.reported.is_none_or(|(graph, at)| graph != generation || now.duration_since(at) >= Duration::from_secs(10));
+        let mut affected = Vec::new();
+        let mut longest = Duration::ZERO;
+        let mut callback_count = 0;
+        for (index, lane) in lanes.iter().enumerate() {
+            let Some(blocks) = lane["starvedBlocks"].as_u64().filter(|_| lane["streamed"] == true) else {
+                self.runs.remove(&index);
+                continue;
+            };
+            let before = self.runs.entry(index).or_insert(LaneStarvation { blocks, run: None });
+            let old_blocks = std::mem::replace(&mut before.blocks, blocks);
+            if let Some((_, at, old_callbacks)) = previous
+                && blocks >= old_blocks
+                && (blocks - old_blocks).saturating_mul(2) >= callbacks - old_callbacks
+            {
+                let (from, start_blocks, start_callbacks) = *before.run.get_or_insert((at, old_blocks, old_callbacks));
+                let span = now.duration_since(from);
+                if may_report && span >= Duration::from_secs(3) {
+                    let label = match lane["id"].as_str() {
+                        Some(id @ ("vocals" | "drums" | "bass" | "other" | "piano" | "guitar")) => id.to_owned(),
+                        _ => format!("slot {index}"),
+                    };
+                    affected.push(format!("{label} {}", blocks - start_blocks));
+                    if span > longest {
+                        longest = span;
+                        callback_count = callbacks - start_callbacks;
+                    }
+                }
+            } else {
+                before.run = None;
+            }
+        }
+        self.runs.retain(|index, _| *index < lanes.len());
+        if !affected.is_empty() {
+            self.reported = Some((generation, now));
+            crate::diagnostics::event("dsp", format!("lanes starving · generation {generation} · starved blocks {} · {callback_count} callbacks in {:.1} s — the stems play silence",
+                affected.join(", "), longest.as_secs_f64()), crate::diagnostics::Level::Warn);
+        }
+    }
+}
 struct Connection {
     // The reader publishes EOF (including a terminal framing/parse error)
     // independently of the typed error the actor eventually receives.
@@ -2523,6 +2612,7 @@ struct Connection {
     project_dir: Option<PathBuf>,
     helper: Helper,
     ownership: Value,
+    starvation: StarvationWatch,
     replies: Receiver<Result<voice_runtime::WireReply>>,
     epoch: u64,
     load_id: u64,
@@ -2563,7 +2653,8 @@ impl Connection {
         }
         let startup_started = Instant::now();
         let (helper, output) = Helper::spawn(&mut command, provider_retired)
-            .context("Native audio helper is missing; build with scripts/build-gpui-audio.sh")?;
+            .context("Native audio helper is missing; build with scripts/build-gpui-audio.sh")
+            .inspect_err(|error| crate::diagnostics::failure("dsp", crate::diagnostics::Level::Error, "shared audio startup failed", error))?;
         let (tx, rx) = mpsc::sync_channel(4);
         let pipe_closed=Arc::new(AtomicBool::new(false));
         let reader_closed=pipe_closed.clone();
@@ -2611,6 +2702,7 @@ impl Connection {
             project_dir: project.map(|p|p.dir.clone()),
             helper,
             ownership:Value::Null,
+            starvation: StarvationWatch::default(),
             replies: rx,
             load_id:0,
             unloads:0,
@@ -2619,7 +2711,8 @@ impl Connection {
             alive,
             copy_handoff,
         };
-        let startup = connection.read(Duration::from_secs(120))?;
+        let startup = connection.read(Duration::from_secs(120)).inspect_err(|error|
+            crate::diagnostics::failure("dsp", crate::diagnostics::Level::Error, "audio process did not become ready", error))?;
         connection.voice_capable=startup["voice"]==1;
         let status = Status::parse_prepare(&startup)?;
         anyhow::ensure!(status.training_only && status.graph_generation==0 && status.lane_ids.is_empty(),
@@ -2627,7 +2720,7 @@ impl Connection {
         verify_restored_output(&startup, output_uid, &status.output_uid)?;
         if let Ok(pid) = connection.helper.id() {
             crate::diagnostics::info("dsp", format!(
-                "audio process ready · pid {pid} · main {} · {:.1} ms · {} protocol {}",
+                "audio process ready · pid {pid} · main {} · {:.1} ms · {} v{} · mic inactive",
                 std::process::id(), crate::diagnostics::elapsed_ms(startup_started), provider.as_str(), startup["protocol"],
             ));
         }
@@ -2645,6 +2738,19 @@ impl Connection {
         Ok(())
     }
     fn unload_project(&mut self,epoch:u64)->Result<()> {
+        let generation = self.ownership["graphGeneration"].as_u64();
+        let retained = self.ownership["cleanupProof"]["retainedBytes"].as_u64();
+        let result = self.unload_project_inner(epoch);
+        if let Some(generation) = generation.filter(|n| *n != 0) {
+            match &result {
+                Ok(()) => crate::diagnostics::info("dsp", format!("unload · generation {generation} · released")),
+                Err(error) => crate::diagnostics::failure("dsp", crate::diagnostics::Level::Warn,
+                    &format!("unload incomplete · generation {generation} · last reported retained bytes {retained:?}"), error),
+            }
+        }
+        result
+    }
+    fn unload_project_inner(&mut self,epoch:u64)->Result<()> {
         self.epoch=epoch;
         self.finish_take_before_transition()?;
         if self.load_id>0 {
@@ -2665,6 +2771,17 @@ impl Connection {
         Ok(())
     }
     fn load_project(&mut self,project:&Project,epoch:u64,manifest:Option<jobs::Manifest>)->Result<Value> {
+        self.load_project_inner(project, epoch, manifest).inspect_err(|error| {
+            if error.is::<ReadCancelled>() {
+                crate::diagnostics::info("dsp", format!("graph preparation superseded · generation {epoch} · cancelling the old request"));
+            } else {
+                let operation = if error.is::<ProjectLoadRefused>() { "graph build refused" } else { "graph build failed" };
+                let level = if error.is::<ProjectLoadRefused>() { crate::diagnostics::Level::Warn } else { crate::diagnostics::Level::Error };
+                crate::diagnostics::failure("dsp", level, &format!("{operation} · generation {epoch}"), error);
+            }
+        })
+    }
+    fn load_project_inner(&mut self,project:&Project,epoch:u64,manifest:Option<jobs::Manifest>)->Result<Value> {
         anyhow::ensure!(epoch>0 && epoch>self.load_id,"Project load identity must increase");
         anyhow::ensure!(project.graph.is_some()==manifest.is_some(),"Native graph admission differs from the saved project request");
         let sources=native_lane_sources(project)?;
@@ -2675,10 +2792,11 @@ impl Connection {
         self.drain_late_reply()?;
         // Set the wire fence before sending Begin. Old queued status/cancel
         // receipts cannot become either telemetry or inventory for this load.
+        let requested_output = output_log_format(&self.ownership).unwrap_or_else(|| self.provider.as_str().into());
         self.epoch=epoch;self.load_id=epoch;self.pending_inventory=None;
         self.lane_revision=0;self.carry_revision=0;self.ownership=Value::Null;
         let staging_started = Instant::now();
-        crate::diagnostics::info("dsp", format!("preparing graph · generation {epoch} · {} lanes", sources.len()));
+        crate::diagnostics::info("dsp", format!("preparing graph · generation {epoch} · {} lanes · fresh start · {requested_output}", sources.len()));
         self.raw_command_for(&format!("project-begin {epoch} {} {} {}",project.tempo,project.transpose,sources.len()),Duration::from_secs(120))
             .and_then(|v|{project_reply(&v,project)?;Ok(v)})?;
         for (id,path) in sources {
@@ -2782,7 +2900,12 @@ impl Connection {
         if !self.helper.is_live() {return;}
         let started=Instant::now();
         let outcome=self.helper.retire();
-        crate::diagnostics::event("audio",format!("Helper retirement: {outcome:?}, elapsed_ms={:.3}",started.elapsed().as_secs_f64()*1000.),crate::diagnostics::Level::Info);
+        match outcome {
+            Ok(helper::Retirement::Clean) => crate::diagnostics::info("dsp", format!("audio process stopped · {:.1} ms", crate::diagnostics::elapsed_ms(started))),
+            Ok(outcome) => crate::diagnostics::event("dsp", format!("audio process shutdown cleanup incomplete · {outcome:?} · {:.1} ms",
+                crate::diagnostics::elapsed_ms(started)), crate::diagnostics::Level::Warn),
+            Err(error) => crate::diagnostics::failure("dsp", crate::diagnostics::Level::Warn, "audio process shutdown cleanup failed", &error.into()),
+        }
     }
     fn classified_command(&mut self, command:&str) -> CommandOutcome {
         let before=self.ownership.clone();
@@ -2825,12 +2948,10 @@ impl Connection {
                         status.graph_generation, status.transport_state, status.position,
                     ));
                 }
-                Ok((status, _, true)) => crate::diagnostics::event("dsp", format!(
-                    "{operation} refused · generation {}", status.graph_generation,
-                ), crate::diagnostics::Level::Warn),
-                Err(_) => crate::diagnostics::event("dsp", format!(
-                    "{operation} failed · generation {}", self.epoch,
-                ), crate::diagnostics::Level::Error),
+                Ok((status, reply, true)) => crate::diagnostics::failure("dsp", crate::diagnostics::Level::Warn,
+                    &format!("{operation} refused · generation {}", status.graph_generation), &native_reply_error(reply)),
+                Err(error) => crate::diagnostics::failure("dsp", crate::diagnostics::Level::Error,
+                    &format!("{operation} failed · generation {}", self.epoch), error),
             }
         }
         match result {

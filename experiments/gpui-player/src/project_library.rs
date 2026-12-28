@@ -108,7 +108,11 @@ impl Service {
                     continue;
                 }
                 let result = match root {
-                    Some(root) => set_root(&config, root, &cancelled),
+                    Some(root) => set_root(&config, root, &cancelled).inspect_err(|error| {
+                        if !cancelled() {
+                            crate::diagnostics::failure("app", crate::diagnostics::Level::Warn, "project library migration failed", error);
+                        }
+                    }),
                     None => refresh(&config, &cancelled).map(|snapshot| Change {
                         snapshot,
                         copied: 0,
@@ -409,6 +413,23 @@ fn project_item(dir: &Path, cancel: &impl Fn() -> bool) -> Result<Option<Project
     } else {
         return Ok(None);
     };
+    if let Some(hashes) = raw["stemHashes"].as_object() {
+        for stem in stems {
+            for ext in ["flac", "wav"] {
+                let name = format!("{stem}.{ext}");
+                let Some(size) = hashes.get(&name).and_then(|entry| {
+                    entry["size"].as_u64().or_else(|| entry["size"].as_str()?.parse().ok())
+                }) else { continue; };
+                if empty || !safe_stems { continue; }
+                let issue = match ordinary(&stems_dir.join(&name)) {
+                    None => "missing",
+                    Some(meta) if meta.len() != size => "the wrong size",
+                    Some(_) => continue,
+                };
+                crate::diagnostics::event("app", format!("{}: {name} {issue}", crate::diagnostics::short_path(dir)), crate::diagnostics::Level::Warn);
+            }
+        }
+    }
     let mut bytes = 0u64;
     for folder in [dir.to_owned(), dir.join("stems")] {
         if folder != dir && fs::symlink_metadata(&folder).is_ok_and(|m| m.file_type().is_symlink())
@@ -457,8 +478,11 @@ fn snapshot_at(config: &Config, root: PathBuf, cancel: &impl Fn() -> bool) -> Re
                     continue;
                 }
                 // Damaged/half-synced projects must not hide the rest of the inventory.
-                if let Ok(Some(project)) = project_item(&entry.path(), cancel) {
-                    projects.push(project);
+                match project_item(&entry.path(), cancel) {
+                    Ok(Some(project)) => projects.push(project),
+                    Err(error) if !cancel() => crate::diagnostics::failure("app", crate::diagnostics::Level::Warn,
+                        "library project was skipped", &error),
+                    _ => {}
                 }
             }
         }
@@ -966,6 +990,10 @@ pub fn set_root(
     let _ = File::open(parent).and_then(|file| file.sync_all());
     // No cancellation after the durable preference publication point.
     copies.committed = true;
+    for path in &copies.paths {
+        crate::diagnostics::info("app", format!("project copied to new library: {}", crate::diagnostics::short_path(path)));
+    }
+    crate::diagnostics::info("app", format!("project library is now {} ({copied} copied over)", crate::diagnostics::short_path(&new)));
     Ok(Change { snapshot, copied })
 }
 // Root migration copies projects and retains the originals. Preserve those

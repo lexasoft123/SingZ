@@ -140,7 +140,32 @@ impl Attachment {
     }
 }
 pub(super) fn invalid(message: &str) -> anyhow::Error {
-    anyhow::anyhow!("{message}")
+    anyhow::Error::new(VoiceRefusal(message.into()))
+}
+#[derive(Debug)]
+pub(crate) struct VoiceRefusal(String);
+impl std::fmt::Display for VoiceRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+impl std::error::Error for VoiceRefusal {}
+impl VoiceRefusal {
+    pub(crate) fn diagnostic_reason(&self) -> &'static str {
+        match self.0.as_str() {
+            "busy" => "busy",
+            "no-input" => "no-input",
+            "device-lost" => "device-lost",
+            "permission-denied" => "permission-denied",
+            "permission-required" => "permission-required",
+            "permission" => "permission",
+            "no-monitor" => "no-monitor",
+            "platform" => "unsupported platform",
+            "stale-generation" => "stale-generation",
+            "voice-command-failed" => "voice-command-failed",
+            _ => "voice operation refused",
+        }
+    }
 }
 
 /// Shared across service/helper replacements, seeded like Electron at ms * 1000.
@@ -230,6 +255,7 @@ struct Active {
     approximate: bool,
     finished: Option<Value>,
     publication_attempted: bool,
+    coverage_warned: bool,
     note: Option<StopNote>,
     fault: bool,
     first_host: u64,
@@ -314,6 +340,9 @@ struct Capture {
     take_frame: Option<u64>,
     frame_host: Option<u64>,
     gap_fault: bool,
+    gap_overflow: bool,
+    gap_regressions: u64,
+    input_buffer: Option<u64>,
 }
 impl Capture {
     fn parse(v: &Value, generation: u64) -> Result<Self> {
@@ -344,6 +373,9 @@ impl Capture {
                 .or_else(|_| counter(v, "stampHostNs"))
                 .ok(),
             gap_fault: v["gapOverflow"] == true || counter(v, "gapRegressions").unwrap_or(0) > 0,
+            gap_overflow: v["gapOverflow"] == true,
+            gap_regressions: counter(v, "gapRegressions").unwrap_or(0),
+            input_buffer: counter(v, "inputBufferFrames").ok(),
         })
     }
 }
@@ -397,6 +429,7 @@ impl<H: Helper> Service<H> {
             Ok(())
         });
         if let Err(e) = accepted {
+            crate::diagnostics::failure("mic", crate::diagnostics::Level::Error, "startup failed while arming capture", &e);
             // A lost begin reply may still have opened the input.
             let _ = self.client.call(Command::CaptureEnd(generation));
             return Err(e);
@@ -453,8 +486,9 @@ impl<H: Helper> Service<H> {
         generation: u64,
         playback: u64,
         wait: &mut impl FnMut(Duration),
-    ) -> Result<(Capture, Presentation, Latency, Option<&'static str>)> {
+    ) -> Result<(Capture, Presentation, Presentation, Latency, Option<&'static str>)> {
         let mut covered = None;
+        let mut raw_fault = None;
         for _ in 0..80 {
             covered = None; // Never reuse an earlier covered probe after a miss.
             let capture = self.capture(generation)?;
@@ -484,17 +518,32 @@ impl<H: Helper> Service<H> {
                             None
                         };
                         if raw.output_latency != Some(0.) {
-                            return Ok((capture, placed, latency, estimate));
+                            return Ok((capture, raw, placed, latency, estimate));
                         }
-                        covered = Some((capture, placed, latency, Some("latency-not-settled")));
+                        covered = Some((capture, raw, placed, latency, Some("latency-not-settled")));
                     }
+                } else if raw.paused || raw.non_affine {
+                    raw_fault = Some((capture.last_host, raw));
                 }
             }
             wait(Duration::from_millis(25));
         }
+        if covered.is_none() && let Some((host, raw)) = raw_fault {
+            crate::diagnostics::event("voice-take", format!("initial raw placement fault · host {host} ns · generation {} · paused {} · non-affine {} · discontinuity {} · fault {:?}",
+                raw.generation, raw.paused, raw.non_affine, raw.discontinuity, raw.fault), crate::diagnostics::Level::Warn);
+        }
         covered.ok_or_else(|| invalid("Song timeline is not ready to record"))
     }
     pub fn start(
+        &mut self,
+        request: StartRequest,
+        take_id: &str,
+        wait: &mut impl FnMut(Duration),
+    ) -> Result<()> {
+        self.start_inner(request, take_id, wait).inspect_err(|error|
+            crate::diagnostics::failure("voice-take", crate::diagnostics::Level::Warn, "recording could not start", error))
+    }
+    fn start_inner(
         &mut self,
         request: StartRequest,
         take_id: &str,
@@ -525,12 +574,13 @@ impl<H: Helper> Service<H> {
         }
         let readiness = std::time::Instant::now();
         let ready = self.ready(generation, request.playback_generation, wait);
-        crate::diagnostics::info("voice-take", format!(
+        let estimated = ready.as_ref().is_ok_and(|(_, _, _, _, estimate)| estimate.is_some());
+        crate::diagnostics::event("voice-take", format!(
             "readiness · take {take_id} · ready {} · placement estimated {} · {:.1} ms",
-            ready.is_ok(), ready.as_ref().is_ok_and(|(_, _, _, estimate)| estimate.is_some()),
+            ready.is_ok(), estimated,
             crate::diagnostics::elapsed_ms(readiness),
-        ));
-        let (capture, ready_point, latency, estimate) = ready?;
+        ), if ready.is_err() || estimated { crate::diagnostics::Level::Warn } else { crate::diagnostics::Level::Info });
+        let (capture, raw, ready_point, latency, estimate) = ready?;
         let reservation = self.store.reserve(&request.song_id, take_id)?;
         let created = chrono::Utc::now().to_rfc3339();
         let sidecar = Sidecar::recovered(&request.song_id, take_id, capture.rate as u32, 0, 0, &created)?.edit(|v| {
@@ -559,6 +609,7 @@ impl<H: Helper> Service<H> {
             approximate: false,
             finished: None,
             publication_attempted: false,
+            coverage_warned: false,
             note: None,
             fault: false,
             first_host: 0,
@@ -615,13 +666,19 @@ impl<H: Helper> Service<H> {
                         })?;
                         active.reservation.publish(&active.sidecar)?;
                         crate::diagnostics::info("voice-take", format!(
-                            "placed · take {take_id} · first sample {first} ns · {:.1} ms wait · {:.3} s · {} Hz · latency input {} frames, output {} frames, graph {} frames",
+                            "placed · take {take_id} · first sample {first} ns · {:.1} ms wait · {:.3} s · {} Hz input, {} Hz output · latency input {} frames, output {} frames, graph {} frames · reported input latency {} frames · source {} · stable {} · input buffer {:?} · hardware clock {} · estimate {:?} · graph generation {} · discontinuity {} · fault {:?} · raw readiness {:.3} s · mapping start {:?} ns / {:?} s",
                             crate::diagnostics::elapsed_ms(first_sample_started), p.song_seconds, capture.rate,
+                            p.sample_rate,
                             latency.input_frames, latency.output_frames, latency.graph_frames,
+                            capture.input_latency, if capture.reported { "reported" } else { "unreported" }, capture.stable,
+                            capture.input_buffer, capture.hardware, estimate, p.generation, p.discontinuity, p.fault,
+                            raw.song_seconds, p.mapping_start_host_ns, p.mapping_start_song_seconds,
                         ));
                         return Ok(());
                     }
                     if p.paused || p.non_affine {
+                        crate::diagnostics::event("voice-take", format!("initial trimmed placement fault · take {take_id} · paused {} · non-affine {} · input {} frames · output {} frames · graph {} frames",
+                            p.paused, p.non_affine, latency.input_frames, latency.output_frames, latency.graph_frames), crate::diagnostics::Level::Warn);
                         return Err(invalid("Recording crossed transport boundary"));
                     }
                     // A fixed capture stamp may fall between two output
@@ -641,10 +698,10 @@ impl<H: Helper> Service<H> {
             Err(invalid("First take sample unavailable"))
         })();
         if let Err(e) = placed {
-            crate::diagnostics::event("voice-take", format!(
+            crate::diagnostics::failure("voice-take", crate::diagnostics::Level::Warn, &format!(
                 "first sample unavailable or placement failed · take {take_id} · {:.1} ms",
                 crate::diagnostics::elapsed_ms(first_sample_started),
-            ), crate::diagnostics::Level::Warn);
+            ), &e);
             self.active.as_mut().unwrap().fault = true;
             let _ = self.stop(None);
             return Err(e);
@@ -662,6 +719,10 @@ impl<H: Helper> Service<H> {
             Ok(None) => Ok(None),
             Err(error) => {
                 if let Some(active) = &mut self.active {
+                    if !active.fault {
+                        crate::diagnostics::failure("voice-take", crate::diagnostics::Level::Warn,
+                            &format!("sampling failed · poll · take {}", active.sidecar.take_id()), &error);
+                    }
                     active.fault = true;
                 }
                 // Keep the recovery sidecar/WAV even if finalization also fails.
@@ -687,6 +748,11 @@ impl<H: Helper> Service<H> {
         let first_host = active.first_host;
         let capture_rate = active.sidecar.sample_rate() as f64;
         let capture = self.capture(generation)?;
+        if capture.rate != capture_rate || capture.gap_fault {
+            let take = self.active.as_ref().unwrap().sidecar.take_id();
+            crate::diagnostics::event("voice-take", format!("capture fault · take {take} · host {} · frame {:?} · overflow {} · regressions {} · {} Hz, initial {capture_rate} Hz",
+                capture.last_host, capture.take_frame, capture.gap_overflow, capture.gap_regressions, capture.rate), crate::diagnostics::Level::Warn);
+        }
         if capture.rate != capture_rate {
             return Err(invalid("Capture rate changed"));
         }
@@ -709,12 +775,23 @@ impl<H: Helper> Service<H> {
             p.paused || p.non_affine || initial.as_ref().is_some_and(|i| p.fault_since(i))
         };
         if !p.found || (transport.is_some() && faulty(&p)) {
+            let active = self.active.as_mut().unwrap();
+            if !active.coverage_warned {
+                active.coverage_warned = true;
+                crate::diagnostics::event("voice-take", format!("timeline coverage missing · take {} · host {host} · frame {frame} · final {force} · keep recording · initial placement missing {}",
+                    active.sidecar.take_id(), active.anchors.is_empty()), crate::diagnostics::Level::Warn);
+            }
             if force || faulty(&p) {
-                self.active.as_mut().unwrap().approximate = true;
+                active.approximate = true;
             }
             return Ok(None);
         }
         if faulty(&p) {
+            let active = self.active.as_ref().unwrap();
+            crate::diagnostics::event("voice-take", format!("timeline end · take {} · host {host} · frame {frame} · final {force} · paused {} · non-affine {} · hardware clock {} · latency input/output/graph {}/{}/{} frames · initial discontinuity/fault {:?}",
+                active.sidecar.take_id(), p.paused, p.non_affine, capture.hardware,
+                latency.input_frames, latency.output_frames, latency.graph_frames,
+                initial.as_ref().map(|point| (point.discontinuity, point.fault))), crate::diagnostics::Level::Warn);
             return Ok(Some(if p.paused {
                 StopNote::Pause
             } else {
@@ -783,6 +860,9 @@ impl<H: Helper> Service<H> {
                 return Ok(None);
             }
             if faulty(&epoch) {
+                crate::diagnostics::event("voice-take", format!("timeline end · seam-history · take {} · host {host} · frame {frame} · edge {edge} · paused {} · non-affine {} · initial discontinuity/fault {:?}",
+                    self.active.as_ref().unwrap().sidecar.take_id(), epoch.paused, epoch.non_affine,
+                    initial.as_ref().map(|point| (point.discontinuity, point.fault))), crate::diagnostics::Level::Warn);
                 return Ok(Some(if epoch.paused {
                     StopNote::Pause
                 } else {
@@ -910,8 +990,10 @@ impl<H: Helper> Service<H> {
         {
             match self.sample(None, true) {
                 Ok(boundary) => note = boundary,
-                Err(_) => {
+                Err(error) => {
                     if let Some(active) = &mut self.active {
+                        crate::diagnostics::failure("voice-take", crate::diagnostics::Level::Warn,
+                            &format!("sampling failed · final · take {}", active.sidecar.take_id()), &error);
                         active.fault = true;
                     }
                 }
@@ -926,10 +1008,13 @@ impl<H: Helper> Service<H> {
         active.note = active.note.or(note);
         let take_id = active.sidecar.take_id().to_owned();
         if active.finished.is_none() {
-            crate::diagnostics::info("voice-take", format!("stop requested · take {take_id} · {:?}", active.note));
+            let last = active.anchors.last().map(|anchor| (anchor.take_frame, anchor.project_frame));
+            let counters = active.initial.as_ref().map(|point| (point.discontinuity, point.fault));
+            crate::diagnostics::info("voice-take", format!("stop requested · take {take_id} · reason {:?} · placement fault {} · last take/project frames {last:?} · initial discontinuity/fault {counters:?}", active.note, active.fault));
             let finish = self.client.call(Command::TakeFinish(active.generation))
                 .and_then(|receipt| active.accept_finish_receipt(receipt));
             if let Err(error) = finish {
+                crate::diagnostics::failure("voice-take", crate::diagnostics::Level::Warn, "finalize failed before a finish receipt", &error);
                 self.active = Some(active);
                 return Err(error);
             }
@@ -1010,9 +1095,9 @@ impl<H: Helper> Service<H> {
                 // The writer is closed. Give publication one retry without
                 // another helper command, then release the recovery files.
                 let retry_pending = !active.publication_attempted;
-                crate::diagnostics::event("voice-take", format!(
+                crate::diagnostics::failure("voice-take", crate::diagnostics::Level::Warn, &format!(
                     "finalize failed · take {take_id} · retry pending {retry_pending}",
-                ), crate::diagnostics::Level::Warn);
+                ), &source);
                 let error = TakePublicationError {
                     song: active.sidecar.song_id().into(),
                     take: active.sidecar.take_id().into(),

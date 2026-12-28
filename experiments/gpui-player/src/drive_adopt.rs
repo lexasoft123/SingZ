@@ -876,7 +876,10 @@ fn adopt_using(
         {
             if drive_plan::is_published(file) {
                 match finish(remote, file, &root, &dir, cancel) {
-                    Ok(()) => result.adopted.push(dir),
+                    Ok(()) => {
+                        crate::diagnostics::info("gdrive", "finished taking in a project from the phone");
+                        result.adopted.push(dir);
+                    }
                     Err(error)
                         if local_failure(&error)
                             || error
@@ -885,6 +888,8 @@ fn adopt_using(
                                 .any(|e| e.kind() == std::io::ErrorKind::NotFound) =>
                     {
                         check(cancel)?;
+                        crate::diagnostics::failure("gdrive", crate::diagnostics::Level::Warn,
+                            "could not finish adoption recovery; kept for review", &error);
                         result.warnings.push(format!("{dir}: could not finish local adoption recovery: {error}; kept for review."));
                         ambiguous.insert(id);
                     }
@@ -1098,11 +1103,8 @@ fn adopt_using(
                     "{dir}: local adoption was published, but completion is deferred: {error}"
                 ));
             } else {
-                crate::diagnostics::event(
-                    "gdrive",
-                    format!("{dir}: phone project adoption deferred: {error:#}"),
-                    crate::diagnostics::Level::Warn,
-                );
+                crate::diagnostics::failure("gdrive", crate::diagnostics::Level::Warn,
+                    "phone project adoption deferred; left on Drive for the next sync", &error);
                 result.warnings.push(crate::i18n::tv(
                     "main.sync.downloadDeferred",
                     &[
@@ -1113,10 +1115,16 @@ fn adopt_using(
             }
             continue;
         }
+        let renamed = dir != remote_top[index].name;
         match finish(remote, &mut remote_top[index], &root, &dir, cancel) {
-            Ok(()) => result.adopted.push(dir),
+            Ok(()) => {
+                crate::diagnostics::info("gdrive", format!("project taken in from the phone · renamed {renamed}"));
+                result.adopted.push(dir);
+            }
             Err(error) if local_failure(&error) => {
                 check(cancel)?;
+                crate::diagnostics::failure("gdrive", crate::diagnostics::Level::Warn,
+                    "phone project adoption was published locally; completion deferred", &error);
                 result.warnings.push(format!(
                     "{dir}: local adoption was published, but completion is deferred: {error}"
                 ));

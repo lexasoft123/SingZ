@@ -365,6 +365,11 @@ pub fn load() -> Result<Value> {
     load_at(&directory())
 }
 fn load_at(dir: &Path) -> Result<Value> {
+    read_at(dir).inspect_err(|error| {
+        crate::diagnostics::failure("app", crate::diagnostics::Level::Warn, "could not read audio preferences", error);
+    })
+}
+fn read_at(dir: &Path) -> Result<Value> {
     let path = dir.join("audio.json");
     let mut bytes = vec![];
     match File::open(path) {
@@ -463,14 +468,21 @@ fn save_buffer_size_at(dir: &Path, uids: &[String], frames: u32) -> Result<crate
         match result {
             Ok(_) => return Ok(map),
             Err(_) if changed => continue,
-            Err(error) => return Err(error),
+            Err(error) => {
+                save_failed(&error);
+                return Err(error);
+            }
         }
     }
     anyhow::bail!("Audio preferences kept changing")
 }
 fn patch_at(dir: &Path, patch: Value) -> Result<Value> {
-    patch_at_checked(dir, patch, |_| true)
+    patch_at_checked(dir, patch, |_| true).inspect_err(save_failed)
 }
+fn save_failed(error: &anyhow::Error) {
+    crate::diagnostics::failure("app", crate::diagnostics::Level::Warn, "could not save audio preferences", error);
+}
+/// Callers report failures: `accept` refusing the current values is an answer, not an error.
 fn patch_at_checked(dir: &Path, patch: Value, accept: impl FnOnce(&Value) -> bool) -> Result<Value> {
     fs::create_dir_all(dir)?;
     let lock_file = OpenOptions::new()

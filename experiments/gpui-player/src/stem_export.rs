@@ -468,6 +468,7 @@ fn run_with_publication_hook(
     mut before_publish: impl FnMut(&Path),
 ) -> EventKind {
     let mut files = vec![];
+    let mut track = None;
     let result = (|| -> Result<()> {
         ensure!(
             !plan.items.is_empty() && plan.items.len() <= 64,
@@ -482,6 +483,7 @@ fn run_with_publication_hook(
         let root_id = identity(&root, &root_meta)?;
         let staging = stage_dir(&root)?;
         for (index, item) in plan.items.iter().enumerate() {
+            track = Some(index + 1);
             ensure!(!cancel(), "Export cancelled");
             crate::source_jobs::validate_component(std::ffi::OsStr::new(&item.name))?;
             ensure!(
@@ -552,11 +554,12 @@ fn run_with_publication_hook(
         Ok(())
     })();
     if let Err(error) = &result {
+        let track = track.map_or_else(|| "export setup".into(), |index| format!("track {index}"));
         if cancel() {
-            crate::diagnostics::info("export", format!("track export cancelled · {} tracks completed", files.len()));
+            crate::diagnostics::info("export", format!("track export cancelled: {track} · {} tracks completed", files.len()));
         } else {
-            crate::diagnostics::event("export", format!("track export failed · {} tracks completed · {error:#}", files.len()),
-                crate::diagnostics::Level::Warn);
+            crate::diagnostics::failure("export", crate::diagnostics::Level::Error,
+                &format!("track export failed: {track} · {} tracks completed", files.len()), error);
         }
     }
     EventKind::Finished {
