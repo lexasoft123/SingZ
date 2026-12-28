@@ -6,11 +6,16 @@ static NEXT: AtomicUsize = AtomicUsize::new(0);
 fn import_writer_records_distinct_copy_owners_and_transfers_move_owners() {
     for (mode, fallback) in [(Mode::Copy, false), (Mode::Move, false), (Mode::Move, true)] {
         let fixture = Fixture::new();
+        let metadata = fixture.source.join("project.json");
+        let mut raw = crate::project_store::read(&fixture.source, "project.json").unwrap().0;
+        raw["name"] = "Чайка й ё é".into();
+        fs::write(metadata, serde_json::to_vec(&raw).unwrap()).unwrap();
         crate::voice::song_map::Store::with_test_profile(fixture.base.join("voice-profile"), || {
             let owner = crate::voice::song_map::resolve(&fixture.source).unwrap();
             let result = fixture.execute(&fixture.input(mode), fallback);
             assert!(result.imported, "{:?}", result.warning);
             let destination_owner = crate::voice::song_map::resolve(&result.dir).unwrap();
+            assert_eq!(crate::voice::song_map::published_owner(&result.dir).as_deref(), Some(destination_owner.as_str()));
             assert_eq!(destination_owner == owner, mode == Mode::Move);
             if mode == Mode::Copy {
                 assert_eq!(crate::voice::song_map::resolve(&fixture.source).unwrap(), owner);

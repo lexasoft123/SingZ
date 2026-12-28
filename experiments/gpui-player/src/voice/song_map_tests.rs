@@ -116,6 +116,84 @@ fn case_only_rename_and_rollback_use_the_actual_spelling() {
     }
 }
 
+#[test]
+fn composed_publication_uses_the_canonical_spelling_for_confirmation_and_recovery() {
+    for recovering in [false, true] {
+        let f = Fixture::new();
+        let store = f.store();
+        let from = f.dir("Before");
+        let to = f.0.join("Чайка й ё é");
+        let owner = store.resolve(&from).unwrap();
+        let mut transfer = store.begin(&from, &from, &to, Kind::Move).unwrap();
+        crate::project_rename::exclusive_move(&from, &to).unwrap();
+        let actual = to.canonicalize().unwrap();
+        eprintln!("Filesystem changed Unicode spelling: {}", actual != to);
+        if recovering {
+            transfer.publication.take();
+            assert_eq!(store.resolve(&actual).unwrap(), owner);
+            store.recover().unwrap();
+        } else {
+            Transfer::published(Some(transfer));
+        }
+        assert_eq!(store.resolve(&actual).unwrap(), owner);
+        let map = store.read(MAP).unwrap().unwrap();
+        assert!(map.pending.is_empty());
+        assert!(matches!(map.folders.get(&actual), Some(Entry::Owner { id }) if id == &owner));
+    }
+}
+
+#[test]
+fn projection_and_recovery_apply_the_oldest_pending_publication_first() {
+    let f = Fixture::new();
+    let store = f.store();
+    let from = f.dir("Previous location");
+    let older_stage = f.dir("Older staging");
+    let newer_stage = f.dir("Newer staging");
+    let older = f.0.join("Older destination");
+    let newer = f.0.join("Newer destination");
+    let _older = store
+        .begin(&from, &older_stage, &older, Kind::CopyBackedMove)
+        .unwrap();
+    let _newer = store
+        .begin(&from, &newer_stage, &newer, Kind::CopyBackedMove)
+        .unwrap();
+    fs::rename(older_stage, &older).unwrap();
+    fs::rename(newer_stage, &newer).unwrap();
+    let newer_identity = identity(&newer);
+
+    let mut projected = store.read(MAP).unwrap().unwrap();
+    projected.project(&from);
+    assert!(
+        matches!(projected.folders.get(&from), Some(Entry::Reserved { directory, .. })
+        if *directory == newer_identity)
+    );
+    store.recover().unwrap();
+    assert!(
+        matches!(store.read(MAP).unwrap().unwrap().folders.get(&from),
+        Some(Entry::Reserved { directory, .. }) if *directory == newer_identity)
+    );
+}
+
+#[test]
+fn second_first_save_prepares_a_distinct_id_even_before_the_first_confirms() {
+    let f = Fixture::new();
+    let store = f.store();
+    let from = f.dir("Working");
+    let a_stage = f.dir("First staging");
+    let b_stage = f.dir("Second staging");
+    let a = f.0.join("First save");
+    let b = f.0.join("Second save");
+    let original = store.resolve(&from).unwrap();
+    let first = store.begin(&from, &a_stage, &a, Kind::FirstSave).unwrap();
+    let second = store.begin(&from, &b_stage, &b, Kind::FirstSave).unwrap();
+    fs::rename(a_stage, &a).unwrap();
+    fs::rename(b_stage, &b).unwrap();
+    Transfer::published(Some(first));
+    Transfer::published(Some(second));
+    assert_eq!(store.resolve(&a).unwrap(), original);
+    assert_ne!(store.resolve(&b).unwrap(), original);
+}
+
 fn resolve_with_profile(store: &Store, path: &Path) -> String {
     Store::with_test_profile(store.0.clone(), || resolve(path).unwrap())
 }
@@ -339,4 +417,42 @@ fn damaged_map_is_archived_with_or_without_a_last_good_version() {
         assert_eq!(archives.len(), 1);
         assert_eq!(fs::read(archives[0].path()).unwrap(), damaged);
     }
+}
+
+#[test]
+fn two_damaged_maps_are_archived_once_and_leave_a_writable_empty_map() {
+    let f = Fixture::new();
+    let store = f.store();
+    fs::create_dir(&store.0).unwrap();
+    let primary = b"damaged primary";
+    let backup = b"damaged backup";
+    fs::write(store.0.join(MAP), primary).unwrap();
+    fs::write(store.0.join(BACKUP), backup).unwrap();
+
+    let archives = || {
+        let mut files: Vec<_> = fs::read_dir(&store.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("voice-song-map.damaged-")
+            })
+            .map(|path| fs::read(path).unwrap())
+            .collect();
+        files.sort();
+        files
+    };
+    for _ in 0..2 {
+        store.recover().unwrap();
+        assert!(store.read(MAP).unwrap().unwrap().folders.is_empty());
+        assert_eq!(archives(), vec![backup.to_vec(), primary.to_vec()]);
+    }
+    let from = f.dir("Before");
+    let to = f.0.join("After");
+    let owner = store.resolve(&from).unwrap();
+    publish(&store, &from, &from, &to, Kind::Move);
+    assert_eq!(store.resolve(&to).unwrap(), owner);
+    assert_eq!(archives(), vec![backup.to_vec(), primary.to_vec()]);
 }

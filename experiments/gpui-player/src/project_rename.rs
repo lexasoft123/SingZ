@@ -193,23 +193,36 @@ fn rename_using_authorized(
         }
         return Err(error).context(crate::project_publish::publish_error(&next));
     }
-    if let Err(error) = publish(&next, "project.json", expected, &raw) {
-        // Metadata has not been published on failure. Retain the real path if
-        // another writer prevents rollback; never tell the UI it stayed put.
-        if exclusive_move(&next, &dir).is_ok() {
-            if let Some(operation) = &retirement { operation.abort()?; }
-            return Err(error);
+    let publish_title = || -> Result<PathBuf> {
+        let actual = next.canonicalize()?;
+        ensure!(
+            fs::symlink_metadata(&next)?.is_dir()
+                && crate::project_publish::same_directory_spelling(&next, &actual),
+            "Renamed project directory changed"
+        );
+        publish(&actual, "project.json", expected, &raw)?;
+        Ok(actual)
+    };
+    let next = match publish_title() {
+        Ok(actual) => actual,
+        Err(error) => {
+            // Metadata has not been published on failure. Retain the real path if
+            // another writer prevents rollback; never tell the UI it stayed put.
+            if exclusive_move(&next, &dir).is_ok() {
+                if let Some(operation) = &retirement { operation.abort()?; }
+                return Err(error);
+            }
+            crate::voice::song_map::Transfer::published(takes);
+            let pending = commit_retirement();
+            return Ok(Outcome {
+                dir: next,
+                warning: Some(format!(
+                    "Folder moved, but the title could not be saved or the folder restored: {error:#}{}",
+                    pending.map(|warning| format!("; {warning}")).unwrap_or_default()
+                )),
+            });
         }
-        crate::voice::song_map::Transfer::published(takes);
-        let pending = commit_retirement();
-        return Ok(Outcome {
-            dir: next,
-            warning: Some(format!(
-                "Folder moved, but the title could not be saved or the folder restored: {error:#}{}",
-                pending.map(|warning| format!("; {warning}")).unwrap_or_default()
-            )),
-        });
-    }
+    };
     crate::voice::song_map::Transfer::published(takes);
     #[cfg(unix)]
     if let Err(error) = fs::File::open(parent).and_then(|f| f.sync_all()) {
@@ -235,6 +248,18 @@ mod tests {
         rename_with_sync(dir, expected, name,
             crate::sync_dirty::Store::new(dir.parent().unwrap().join("test-sync-prefs")), None)
     }
+    #[test]
+    fn rename_writer_keeps_take_ownership_after_filesystem_spelling_changes() {
+        let (root, dir, hash) = fixture("voice-composed-rename");
+        crate::voice::song_map::Store::with_test_profile(root.join("voice-profile"), || {
+            let owner = crate::voice::song_map::resolve(&dir).unwrap();
+            let renamed = rename(&dir, &hash, "Чайка й ё é").unwrap();
+            assert_eq!(crate::voice::song_map::resolve(&renamed.dir).unwrap(), owner);
+            assert_eq!(crate::voice::song_map::published_owner(&renamed.dir).as_deref(), Some(owner.as_str()));
+        });
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn newer_voice_map_allows_rename_without_takes_and_protects_recording() {
         for case in ["unrelated-file", "recording", "saved-take"] {

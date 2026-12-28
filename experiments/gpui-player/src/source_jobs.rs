@@ -2567,7 +2567,7 @@ mod tests {
             let library = f.0.join("library");
             let from = f.0.join("Working");
             fs::create_dir(&from).unwrap();
-            let raw = json!({"version":1,"name":"Saved","songFile":"song.wav","settings":{}});
+            let raw = json!({"version":1,"name":"Чайка й ё é","songFile":"song.wav","settings":{}});
             fs::write(from.join("project.json"), serde_json::to_vec(&raw).unwrap()).unwrap();
             fs::write(from.join("song.wav"), b"fixture media").unwrap();
             let voice_store = crate::voice::store::Store::new(&profile).unwrap();
@@ -2583,15 +2583,26 @@ mod tests {
             TEST_SAVE_ROOT.with(|root| root.replace(Some(library)));
             let _reset = RootReset;
             crate::voice::song_map::Store::with_test_profile(profile, || {
-                let job = Job::Save { dir: from.clone(), raw, custom: vec![], target: None, voice_owner: Some(owner.clone()) };
-                let result = execute(&Config::source(), job, &AtomicU64::new(1), 1, &mut false, |_, _| {}).unwrap();
+                let save = || {
+                    let job = Job::Save { dir: from.clone(), raw: raw.clone(), custom: vec![], target: None, voice_owner: Some(owner.clone()) };
+                    execute(&Config::source(), job, &AtomicU64::new(1), 1, &mut false, |_, _| {}).unwrap()
+                };
+                let result = save();
                 assert!(result.path.join("project.json").is_file());
                 if newer {
                     assert_eq!(fs::read(&map).unwrap(), future);
                 } else {
                     assert_eq!(crate::voice::song_map::resolve(&result.path).unwrap(), owner);
+                    assert_eq!(crate::voice::song_map::published_owner(&result.path).as_deref(), Some(owner.as_str()));
                     let state: Value = serde_json::from_slice(&fs::read(&map).unwrap()).unwrap();
                     assert!(state["folders"].get(from.to_str().unwrap()).is_none());
+                    let second = save();
+                    assert_ne!(second.path, result.path);
+                    let second_owner = crate::voice::song_map::published_owner(&second.path).unwrap();
+                    assert_ne!(second_owner, owner);
+                    assert_eq!(crate::voice::song_map::resolve(&result.path).unwrap(), owner);
+                    assert_eq!(crate::voice::song_map::resolve(&second.path).unwrap(), second_owner);
+                    assert!(voice_store.list(&second_owner).unwrap().is_empty());
                 }
             });
         }

@@ -6,9 +6,17 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
 };
+use unicode_normalization::UnicodeNormalization;
 const JOURNAL: &str = ".singz-native-split.json";
 const MAX_MEMBERS: usize = 128;
 const MAX_TREE: usize = 512;
+
+pub(crate) fn same_directory_spelling(left: &Path, right: &Path) -> bool {
+    left == right || left.to_str().zip(right.to_str()).is_some_and(|(left, right)| {
+        (!left.is_ascii() || !right.is_ascii()) && left.nfd().eq(right.nfd())
+    })
+}
+
 // Admission is deliberately filesystem-free: UI callers already hold canonical
 // project paths. A capture that owns the disk lease yields to an accepted Save.
 fn write_intents() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, usize>> {

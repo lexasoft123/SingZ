@@ -460,7 +460,10 @@ impl Player {
         match result {
             Ok(mut published) => {
                 let previous = self.project.as_ref().unwrap();
-                published.voice_song_id.clone_from(&previous.voice_song_id);
+                if self.source_target.is_some() || published.voice_song_id.is_none() {
+                    published.voice_song_id.clone_from(&previous.voice_song_id);
+                }
+                let voice_owner_changed = published.voice_song_id != previous.voice_song_id;
                 let saved_custom = published.raw["settings"]["custom"].as_array();
                 let missing = previous.lane_specs.iter().filter(|lane| {
                     lane.custom && !saved_custom.is_some_and(|saved| {
@@ -492,6 +495,9 @@ impl Player {
                 });
                 self.song_title = published.name.clone().into();
                 self.project = Some(published);
+                if voice_owner_changed {
+                    self.refresh_voice_song_after_publication();
+                }
                 self.saved_seq = pending.save_seq;
                 self.source_working = false;
                 self.source_target = None;

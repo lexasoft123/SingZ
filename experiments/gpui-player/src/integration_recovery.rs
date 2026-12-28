@@ -24,12 +24,13 @@ pub struct Publication {
 }
 
 pub(super) fn read_publication(publication: &Publication) -> Result<Project> {
-    let project = read_project(&publication.path)?;
+    let mut project = read_project(&publication.path)?;
     anyhow::ensure!(
         project.metadata_hash == publication.metadata_hash,
         "Saved project changed before its publication could be adopted"
     );
     verify_media(&project)?;
+    project.voice_song_id = crate::voice::song_map::published_owner(&project.dir);
     Ok(project)
 }
 

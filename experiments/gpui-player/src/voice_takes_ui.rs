@@ -329,6 +329,12 @@ impl Player {
         }
     }
 
+    pub(super) fn refresh_voice_song_after_publication(&mut self) {
+        // A second publication can have a new take owner within the same
+        // native epoch. Reuse the song reset after the old capture has settled.
+        self.voice_takes.epoch = 0;
+    }
+
     pub(super) fn adopt_voice_lane(
         &mut self,
         epoch: u64,

@@ -1,5 +1,6 @@
 //! Profile-local take ownership across project folder changes.
 use crate::directory_identity::{self, RenameIdentity};
+use crate::project_publish::same_directory_spelling;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -62,7 +63,7 @@ enum Kind {
 
 #[derive(PartialEq, Eq)]
 enum PublicationState {
-    Published { alias: bool },
+    Published { to: PathBuf, alias: bool },
     Missing,
     Unverified,
 }
@@ -120,6 +121,16 @@ pub(crate) fn resolve(path: &Path) -> Option<String> {
             report("Could not resolve a reserved voice song path", &error);
             None
         }
+    }
+}
+
+pub(crate) fn published_owner(path: &Path) -> Option<String> {
+    let path = path.canonicalize().ok()?;
+    let mut map = Store::profile()?.read_for_lookup().ok()?;
+    map.project(&path);
+    match map.folders.remove(&path) {
+        Some(Entry::Owner { id }) => Some(id),
+        _ => None,
     }
 }
 
@@ -264,7 +275,7 @@ impl Publication {
         let matches = self.directory.as_ref().map_or(writer_confirmed, |saved| {
             identity(&actual).as_ref() == Some(saved)
         });
-        if actual != self.to || !matches {
+        if !same_directory_spelling(&actual, &self.to) || !matches {
             return Ok(PublicationState::Unverified);
         }
         let from = if self.kind == Kind::Move {
@@ -275,6 +286,7 @@ impl Publication {
         Ok(if from.as_ref().is_none_or(|from| from == &actual) {
             PublicationState::Published {
                 alias: from.as_ref() == Some(&actual),
+                to: actual,
             }
         } else {
             PublicationState::Unverified
@@ -306,7 +318,7 @@ impl Map {
         }
     }
 
-    fn adopt(&mut self, publication: &Publication, alias: bool) {
+    fn adopt(&mut self, publication: &Publication, to: PathBuf, alias: bool) {
         match publication.kind {
             Kind::Copy => (),
             Kind::FirstSave => {
@@ -326,7 +338,7 @@ impl Map {
             }
         }
         self.folders.insert(
-            publication.to.clone(),
+            to,
             Entry::Owner {
                 id: publication.id.clone(),
             },
@@ -334,13 +346,13 @@ impl Map {
     }
 
     fn project(&mut self, path: &Path) {
-        for index in (0..self.pending.len()).rev() {
-            let publication = &self.pending[index];
-            if (publication.from == path || publication.to == path)
-                && let Ok(PublicationState::Published { alias }) = publication.state(false)
+        for publication in std::mem::take(&mut self.pending) {
+            if (publication.from == path || same_directory_spelling(&publication.to, path))
+                && let Ok(PublicationState::Published { to, alias }) = publication.state(false)
             {
-                let publication = self.pending.remove(index);
-                self.adopt(&publication, alias);
+                self.adopt(&publication, to, alias);
+            } else {
+                self.pending.push(publication);
             }
         }
     }
@@ -356,14 +368,17 @@ impl Map {
     fn copy_id(&self, path: &Path) -> Result<String> {
         let plain = legacy_path(path)?;
         let reserved = matches!(self.folders.get(path), Some(Entry::Reserved { .. }));
-        let claimed = self.folders.iter().any(|(folder, entry)| {
-            folder != path && matches!(entry, Entry::Owner { id } if id == &plain)
-        }) || self.pending.iter().any(|p| p.to != path && p.id == plain);
-        if reserved || claimed {
+        if reserved || self.claimed_elsewhere(&plain, path) {
             fresh()
         } else {
             Ok(plain)
         }
+    }
+
+    fn claimed_elsewhere(&self, id: &str, path: &Path) -> bool {
+        self.folders.iter().any(|(folder, entry)| {
+            folder != path && matches!(entry, Entry::Owner { id: owner } if owner == id)
+        }) || self.pending.iter().any(|p| p.to != path && p.id == id)
     }
 
     fn mint_or_return(&mut self, path: &Path) -> Result<String> {
@@ -502,16 +517,36 @@ impl Store {
         match self.read(MAP) {
             Ok(map) => Ok(map.unwrap_or_else(Map::new)),
             Err(error) if matches!(error.downcast_ref(), Some(MapProblem::Damaged)) => {
-                let good = self.read(BACKUP);
                 let ts = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
-                let aside = format!(
-                    "voice-song-map.damaged-{ts}-{}.json",
-                    crate::drive_http::random_id()?
-                );
-                fs::hard_link(self.0.join(MAP), self.0.join(aside))?;
+                let suffix = crate::drive_http::random_id()?;
+                let aside = self
+                    .0
+                    .join(format!("voice-song-map.damaged-{ts}-{suffix}.json"));
+                let map = match self.read(BACKUP) {
+                    Ok(good) => {
+                        fs::hard_link(self.0.join(MAP), aside)?;
+                        report("Preserved damaged voice song map", &error);
+                        good.unwrap_or_else(Map::new)
+                    }
+                    Err(backup_error)
+                        if matches!(backup_error.downcast_ref(), Some(MapProblem::Damaged)) =>
+                    {
+                        let backup_aside = self.0.join(format!(
+                            "voice-song-map.damaged-{ts}-{suffix}-last-good.json"
+                        ));
+                        // Neither file is usable. Move both out of the way so
+                        // retries cannot keep archiving the same corrupt bytes.
+                        fs::rename(self.0.join(BACKUP), backup_aside)?;
+                        fs::rename(self.0.join(MAP), aside)?;
+                        report(
+                            "Preserved both damaged voice song maps; starting an empty map",
+                            &backup_error,
+                        );
+                        Map::new()
+                    }
+                    Err(error) => return Err(error),
+                };
                 crate::updater_swap::sync_dir(&self.0)?;
-                report("Preserved damaged voice song map", &error);
-                let map = good?.unwrap_or_else(Map::new);
                 self.write(MAP, &serde_json::to_vec_pretty(&map)?)?;
                 Ok(map)
             }
@@ -601,16 +636,15 @@ impl Store {
         let mut verified = BTreeMap::new();
         for publication in pending {
             match publication.state(false) {
-                Ok(state @ PublicationState::Published { .. }) => {
-                    match sync_destination(&publication) {
-                        Ok(()) => {
-                            verified.insert(publication.token, state);
-                        }
-                        Err(error) => {
-                            report("Pending voice song publication is not durable yet", &error)
-                        }
+                Ok(PublicationState::Published { to, alias }) => match sync_destination(&to) {
+                    Ok(()) => {
+                        verified
+                            .insert(publication.token, PublicationState::Published { to, alias });
                     }
-                }
+                    Err(error) => {
+                        report("Pending voice song publication is not durable yet", &error)
+                    }
+                },
                 Ok(PublicationState::Missing)
                     if !publication
                         .writer_pid
@@ -636,8 +670,8 @@ impl Store {
                         .as_ref()
                         .is_ok_and(|state| state == prior)
                 }) {
-                    Some(PublicationState::Published { alias }) => {
-                        map.adopt(&publication, *alias);
+                    Some(PublicationState::Published { to, alias }) => {
+                        map.adopt(&publication, to.clone(), *alias);
                         confirmed.push(publication);
                     }
                     Some(PublicationState::Missing) => crate::diagnostics::info(
@@ -695,6 +729,7 @@ impl Store {
         let token = crate::drive_http::random_id()?;
         let publication = self.change(|map| {
             let id = match source_id {
+                Some(id) if kind == Kind::FirstSave && map.claimed_elsewhere(&id, from) => fresh()?,
                 Some(id) => id,
                 None => map.copy_id(to)?,
             };
@@ -720,13 +755,17 @@ impl Store {
     }
 
     fn confirm(&self, publication: &Publication) -> Result<()> {
-        let PublicationState::Published { .. } = publication.state(true)? else {
-            return Ok(());
-        };
-        sync_destination(publication)?;
+        let mut publication = publication.clone();
+        publication.to = canonical_folder(&publication.to)?
+            .context("Published voice song destination could not be verified")?;
+        ensure!(
+            matches!(publication.state(true)?, PublicationState::Published { .. }),
+            "Published voice song destination could not be verified"
+        );
+        sync_destination(&publication.to)?;
         let changed = self.change(|map| {
-            let PublicationState::Published { alias } = publication.state(true)? else {
-                return Ok((false, false));
+            let PublicationState::Published { to, alias } = publication.state(true)? else {
+                anyhow::bail!("Published voice song destination could not be verified");
             };
             // Startup may have settled this publication while the writer was
             // returning. If it only removed the pending record, use our copy.
@@ -736,7 +775,7 @@ impl Store {
                 return Ok((false, false));
             }
             map.pending.retain(|p| p.token != publication.token);
-            map.adopt(publication, alias);
+            map.adopt(&publication, to, alias);
             Ok((true, true))
         })?;
         if changed {
@@ -762,13 +801,8 @@ impl Store {
     }
 }
 
-fn sync_destination(publication: &Publication) -> Result<()> {
-    crate::updater_swap::sync_dir(
-        publication
-            .to
-            .parent()
-            .context("Missing publication parent")?,
-    )
+fn sync_destination(path: &Path) -> Result<()> {
+    crate::updater_swap::sync_dir(path.parent().context("Missing publication parent")?)
 }
 
 #[cfg(test)]
