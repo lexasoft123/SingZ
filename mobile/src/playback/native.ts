@@ -1184,6 +1184,11 @@ const SEEK_RECEIPT_DEADLINE_MS = 250;
 /** One render block is what the receipt waits on, so ask about that often
  *  rather than as fast as the bridge will answer. */
 const SEEK_RECEIPT_POLL_MS = 15;
+/** The same wait on the synchronous clock: the question is one native read
+ *  with no bridge round trip, so it is asked at well under a callback period
+ *  (an iOS one is 10 ms) instead of at the bridge's pace. At 15 ms a receipt
+ *  that lands a few milliseconds after the seek is found up to 15 ms late. */
+const SEEK_RECEIPT_CLOCK_POLL_MS = 4;
 /** How old the poll's last session read may be for a seam to be prepared
  *  from it and the clock without a read of its own — the playing poll is
  *  1 s, the idle one 2 s, so anything fresher than this is the poll's own
@@ -2560,9 +2565,12 @@ export class IosNativePlaybackCoordinator {
     let reads = 0;
     while (Date.now() - startedAt < SEEK_RECEIPT_DEADLINE_MS) {
       // The synchronous clock answers the receipt question without a bridge
-      // round trip; a build without it asks the session block as before.
+      // round trip, so it is also asked faster; a build without it asks the
+      // session block as before, at the bridge's pace.
+      let pollMs = SEEK_RECEIPT_POLL_MS;
       const now = this.positionNow(handle);
       if (now !== null) {
+        pollMs = SEEK_RECEIPT_CLOCK_POLL_MS;
         reads++;
         if (!this.isActive(handle)) return;
         if (now.seekCount !== before) return;
@@ -2574,9 +2582,7 @@ export class IosNativePlaybackCoordinator {
         this.publishTelemetry(handle, session);
         if (session.seekCount !== before) return;
       }
-      await new Promise(resolve =>
-        setTimeout(resolve, SEEK_RECEIPT_POLL_MS),
-      );
+      await new Promise(resolve => setTimeout(resolve, pollMs));
     }
     // The core resumes from wherever the seek lands, so the order is not the
     // worry — a callback that has not drained a seek in this long is not
@@ -3008,6 +3014,7 @@ export class IosNativePlaybackCoordinator {
     if (handle.snapshot().phase === 'paused' && handle.countsInOnPlay())
       return this.restartPausedWithCountIn(handle);
     if (handle.snapshot().phase === 'paused') {
+      let release: (() => void) | undefined;
       try {
         // A stream held across the background park goes first: a seek or a
         // resume queued into a held stream is applied only when it next
@@ -3019,6 +3026,17 @@ export class IosNativePlaybackCoordinator {
         // loop start when a region is armed, else the top) and let the
         // callback take it before resuming.
         if (handle.parkedAtEndOfSong()) {
+          // One notification for the whole restart, after the resume — see
+          // holdNotifications. The seek forces a notify on a paused screen
+          // (it re-reads the position only when told) and the receipt wait's
+          // timer is queued behind that render: measured, a lone seek's
+          // receipt was read ~66 ms after it was dispatched on every build,
+          // where one iOS callback is 10 ms — INFERRED to be this render, in
+          // a development build (not profiled). The screen is told once, in
+          // `finally`, after the resume is dispatched. Taken before the seek,
+          // so it also covers a seek the caller dispatched a moment earlier
+          // and has not yet returned from (the park mark is still set then).
+          release = handle.holdNotifications();
           const before = handle.seekCountNow();
           await handle.seek(handle.snapshot().regionState?.start ?? 0);
           await this.awaitSeekApplied(handle, before);
@@ -3036,6 +3054,8 @@ export class IosNativePlaybackCoordinator {
         return { kind: 'started' };
       } catch (error) {
         return { kind: 'failed', error: message(error) };
+      } finally {
+        release?.();
       }
     }
     const operation = handle.tryBeginStart();
