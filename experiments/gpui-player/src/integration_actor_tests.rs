@@ -2396,7 +2396,8 @@ fn voice_actor_real_helper_runtime() {
         let path = root.join(name);
         fs::create_dir_all(path.join("stems")).unwrap();
         fs::write(path.join("project.json"), br#"{"version":2,"name":"Voice fixture","settings":{}}"#).unwrap();
-        let frames = 48000 * 3u32;
+        // Long enough that a slow machine reaches each seek and pause in time.
+        let frames = 48000 * 30u32;
         let mut wav = b"RIFF".to_vec();
         wav.extend_from_slice(&(frames * 2 + 36).to_le_bytes());
         wav.extend_from_slice(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
@@ -2409,12 +2410,29 @@ fn voice_actor_real_helper_runtime() {
         path
     }
 
-    fn start(backend: &Backend) {
+    fn sidecars(dir: &Path) -> std::collections::BTreeSet<PathBuf> {
+        fs::read_dir(dir).into_iter().flatten().map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|extension| extension == "json")).collect()
+    }
+
+    // The first sample can miss the timeline; a later one then places the take.
+    // A take that ends before that is rightly not complete, as in Electron, so
+    // a slow machine must get its placement before the test ends the take.
+    fn start(backend: &Backend, takes: &Path) {
+        let before = sidecars(takes);
         assert!(matches!(voice(backend, VoiceRequest::Start(Start {
             song_title: "Voice fixture".into(), song_artist: String::new(),
             device_name: "Fake input".into(), channel: 0,
         })), Response::Done));
         thread::sleep(Duration::from_millis(75));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !sidecars(takes).difference(&before).any(|path| fs::read(path).ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .is_some_and(|take| take["anchors"].as_array().is_some_and(|anchors| !anchors.is_empty())))
+        {
+            assert!(Instant::now() < deadline, "The take was never placed on the song's timeline");
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     fn play(backend: &Backend, epoch: u64) {
@@ -2431,7 +2449,7 @@ fn voice_actor_real_helper_runtime() {
             _ => None,
         });
         assert_eq!(take.note, Some(note));
-        assert_eq!(take.take.value()["status"], "complete");
+        assert_eq!(take.take.value()["status"], "complete", "{}", take.take.value());
         println!("real helper closed take on {}", note.as_str());
     }
 
@@ -2442,6 +2460,8 @@ fn voice_actor_real_helper_runtime() {
     let b = song(&root, "song-b");
     let id = |path: &Path| voice::song_id::stable_song_id(path.to_str().unwrap(), path.to_str());
     let store = voice::store::Store::new(&root).unwrap();
+    let takes_a = store.root().join(id(&a));
+    let takes_b = store.root().join(id(&b));
     let cx = gpui_kit::TestAppContext::build(gpui_kit::TestDispatcher::new(491), None);
     let backend = Backend::new(cx.text_system().clone());
 
@@ -2528,19 +2548,19 @@ fn voice_actor_real_helper_runtime() {
     event(&backend, |value| matches!(value, Event::Opened(e, ..) if e == ea).then_some(()));
     assert_eq!(leases(&backend), (pid, arm, monitor, false));
     play(&backend, ea);
-    start(&backend);
+    start(&backend, &takes_a);
     backend.control(ea, "seek 0.6".into()).unwrap();
     finished(&backend, StopNote::Seek);
-    start(&backend);
+    start(&backend, &takes_a);
     backend.control(ea, "pause".into()).unwrap();
     finished(&backend, StopNote::Pause);
-    backend.control(ea, "seek 1.6".into()).unwrap();
+    backend.control(ea, "seek 27.5".into()).unwrap();
     play(&backend, ea);
-    start(&backend);
+    start(&backend, &takes_a);
     finished(&backend, StopNote::SongEnd);
 
     play(&backend, ea);
-    start(&backend);
+    start(&backend, &takes_a);
     let eb = backend.open(b.clone()).unwrap();
     let mut switched_take = false;
     event(&backend, |value| match value {
@@ -2557,7 +2577,7 @@ fn voice_actor_real_helper_runtime() {
     assert_eq!(leases(&backend), (pid, arm, monitor, false));
 
     play(&backend, eb);
-    start(&backend);
+    start(&backend, &takes_b);
     let song_b = id(&b);
     let take_dir = store.song_dir(&song_b, false).unwrap();
     let sidecar = fs::read_dir(&take_dir).unwrap().map(|entry| entry.unwrap().path())
@@ -2607,7 +2627,7 @@ fn voice_actor_real_helper_runtime() {
     let eb = backend.open(b.clone()).unwrap();
     event(&backend, |value| matches!(value, Event::Opened(e, ..) if e == eb).then_some(()));
     play(&backend, eb);
-    start(&backend);
+    start(&backend, &takes_b);
     assert!(leases(&backend).3);
     assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
     let mut lost = false;
@@ -2668,7 +2688,7 @@ fn voice_actor_real_helper_runtime() {
     assert_eq!(native(&backend, VoiceCommand::MonitorStatus)["running"], false);
     assert_eq!(native(&backend, VoiceCommand::Buffers)["preferences"][uid], 128);
     play(&backend, eb);
-    start(&backend);
+    start(&backend, &takes_b);
     drop(backend);
     assert!(store.list(&id(&b)).unwrap().iter().any(|take| take.status == "complete"));
     println!("real helper recovered {} frames after EOF; successor re-armed, monitoring off; quit published the next take", after.frames);
