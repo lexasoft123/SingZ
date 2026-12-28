@@ -36,6 +36,8 @@ class Fixture:
 
 
 class Site(http.server.BaseHTTPRequestHandler):
+    paged_topics = range(77101, 77132)
+
     def log_message(self, *_):
         pass
 
@@ -106,13 +108,22 @@ class Site(http.server.BaseHTTPRequestHandler):
                     self.send(account)
                 elif query == 'Nothing':
                     self.send(f'{account}<p>Ничего не найдено</p>')
+                elif query == 'Paged Fixture':
+                    rows = ''.join(f"""<tr>
+                        <td><a class=tLink href='/forum/viewtopic.php?t={topic}'>Fixture release {topic}</a>
+                        <a class=tr-dl href='/forum/dl.php?t={topic}'></a></td>
+                        <td class=seedmed><b>3</b></td><td class=tor-size data-ts_text=14000000></td>
+                        </tr>""" for topic in self.paged_topics)
+                    self.send(f'{account}<table id=tor-tbl><tbody>{rows}</tbody></table>')
                 else:
                     self.send(f"""{account}<table id=tor-tbl><tbody><tr>
                       <td><a class=tLink href='/forum/viewtopic.php?t=77001'>Fixture release</a>
                       <a class=tr-dl href='/forum/dl.php?t=77001'></a></td>
                       <td class=seedmed><b>3</b></td><td class=tor-size data-ts_text=14000000></td>
                       </tr></tbody></table>""")
-            case '/forum/dl.php' if logged_in and url.query == 't=77001':
+            case '/forum/dl.php' if logged_in and (
+                url.query == 't=77001' or url.query in {f't={topic}' for topic in self.paged_topics}
+            ):
                 self.send(fixture.metadata, media='application/x-bittorrent')
             case _:
                 self.send_error(404)

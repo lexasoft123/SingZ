@@ -108,6 +108,15 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
     let deadline=Instant::now()+Duration::from_secs(15);
     loop{cx.background_executor().timer(Duration::from_millis(20)).await;let recovered=handle.update(cx,|_,_,cx|{let p=view.read(cx);let (_,uid,busy,error)=p.settings.read(cx).native_snapshot();uid.is_empty()&&!busy&&error.is_none()})?;if recovered{break;}anyhow::ensure!(Instant::now()<deadline,"Selecting default did not repair saved output");}
     handle.update(cx,|_,_,cx|view.update(cx,|p,cx|p.open_project(path.clone(),cx)))?;
+    // Settings stays open over a song that loads behind it, as in Electron.
+    let deadline=Instant::now()+Duration::from_secs(15);
+    loop{cx.background_executor().timer(Duration::from_millis(20)).await;
+      if handle.update(cx,|_,_,cx|{let p=view.read(cx);p.project.is_some()&&!p.loading})?{break;}
+      anyhow::ensure!(Instant::now()<deadline,"The song did not load behind Settings");
+    }
+    handle.update(cx,|_,window,cx|->anyhow::Result<()>{anyhow::ensure!(view.read(cx).screen==Screen::Settings,"Opening a song closed Settings");window.dispatch_event(PlatformInput::KeyDown(KeyDownEvent{keystroke:Keystroke::parse("escape").unwrap(),is_held:false,prefer_character_input:false}),cx);Ok(())})??;
+    cx.background_executor().timer(Duration::from_millis(100)).await;
+    handle.update(cx,|_,_,cx|->anyhow::Result<()>{anyhow::ensure!(view.read(cx).screen==Screen::Player,"Escape did not return from Settings to the song");Ok(())})??;
   }
   let deadline=Instant::now()+Duration::from_secs(30);
   let target=loop{
@@ -292,23 +301,39 @@ fn run_preferences(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, 
             }
             if std::env::var_os("SINGZ_GPUI_SETTINGS_KEYBOARD_TEST").is_some() {
                 let project=PathBuf::from(std::env::var_os("SINGZ_GPUI_TEST_PROJECT").ok_or_else(||anyhow::anyhow!("Keyboard regression requires private song fixture"))?);
-                handle.update(cx,|_,_,cx|view.update(cx,|p,cx|p.open_project(project.clone(),cx)))?;
+                handle.update(cx, |_, window, cx| {
+                    view.update(cx, |p, cx| p.quick_start.update(cx, |guide, cx| guide.close_for_test(cx)));
+                    draw_preferences(window, cx);
+                    preferences_key(window, cx, "escape");
+                })?;
+                handle.update(cx, |_, window, cx| -> anyhow::Result<()> {
+                    draw_preferences(window, cx);
+                    anyhow::ensure!(view.read(cx).screen != Screen::Settings, "Escape did not close the preferences fixture");
+                    view.update(cx, |p, cx| p.open_project(project.clone(), cx));
+                    Ok(())
+                })??;
                 let deadline=Instant::now()+Duration::from_secs(15);
-                loop {cx.background_executor().timer(Duration::from_millis(20)).await;if handle.update(cx,|_,_,cx|{let p=view.read(cx);!p.loading&&p.project.as_ref().is_some_and(|v|v.dir==project)&&p.last_playback_status.is_some()})?{break;}anyhow::ensure!(Instant::now()<deadline,"Keyboard song fixture did not load");}
+                loop {cx.background_executor().timer(Duration::from_millis(20)).await;if handle.update(cx,|_,_,cx|{let p=view.read(cx);p.screen==Screen::Player&&!p.loading&&p.project.as_ref().is_some_and(|v|v.dir==project)&&p.last_playback_status.is_some()})?{break;}anyhow::ensure!(Instant::now()<deadline,"Keyboard song fixture did not load into the player");}
                 // Exercise the real release dialog over the loaded player. The only
                 // readback here is the explicit test screenshot below.
+                handle.update(cx, |_, window, cx| {
+                    crate::ui_training_run::header_control(&view, window, cx, "version")
+                })??;
                 handle.update(cx,|_,window,cx|->anyhow::Result<()>{
                     view.update(cx,|p,cx|{
-                        p.quick_start.update(cx,|guide,cx|guide.close_for_test(cx));
-                        p.open_release_highlights(cx);
                         p.whats_new.update(cx,|dialog,cx|dialog.set_animation_time(Some(0.25),cx));
                     });
                     draw_preferences(window,cx);
                     let p=view.read(cx);
-                    anyhow::ensure!(p.screen==Screen::Player && p.whats_new.read(cx).is_open(), "Release dialog did not open over player");
+                    anyhow::ensure!(p.screen==Screen::Player && p.whats_new.read(cx).is_open()
+                        && p.whats_new.read(cx).bounds("whats-new-card").is_some(), "Release dialog did not open over player");
                     anyhow::ensure!(singz_uikit::modal_scrim().style().background == Some(rgba(0x080603d1).into()), "Unexpected modal dim colour");
                     window.render_to_image()?.save(out.join("whats-new-over-player.png"))?;
-                    view.update(cx,|p,cx|p.whats_new.update(cx,|dialog,cx|dialog.close(cx)));
+                    preferences_key(window, cx, "escape");
+                    draw_preferences(window, cx);
+                    let p = view.read(cx);
+                    anyhow::ensure!(p.screen == Screen::Player && !p.whats_new.read(cx).is_open(),
+                        "Escape did not return from the release dialog to the player");
                     Ok(())
                 })??;
                 for (width,height) in [(1280.,800.),(1060.,640.)] {
@@ -388,12 +413,13 @@ fn run_preferences(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, 
                                 anyhow::ensure!(order[expected].is_focused(window), "Voice settings {direction} skipped an enabled control");
                             }
                         }
+                        window.render_to_image()?.save(out.join(format!("keyboard-disabled-speaker-{}.png", width as u32)))?;
                         preferences_key(window, cx, "escape");
                         settings.update(cx, |s, cx| s.set_voice_fixture(None, None, cx));
                         Ok(())
                     })??;
                 }
-                std::fs::write(out.join("keyboard-result.json"),serde_json::to_vec_pretty(&serde_json::json!({"tabAndShiftTab":true,"selectCommitAndCancel":true,"typeahead":true,"close":true,"quickStart":true,"songKeysContained":true,"appCommandsContained":true,"disabledFocusRecovery":true,"unmountedFocusRecovery":true,"focusedControlsVisible":true,"sizes":[[1280,800],[1060,640]],"hardwareActivated":false}))?)?;
+                std::fs::write(out.join("keyboard-result.json"),serde_json::to_vec_pretty(&serde_json::json!({"tabAndShiftTab":true,"selectCommitAndCancel":true,"typeahead":true,"close":true,"quickStart":true,"songKeysContained":true,"appCommandsContained":true,"disabledFocusRecovery":true,"unmountedFocusRecovery":true,"focusedControlsVisible":true,"disabledSpeakerExcluded":true,"sizes":[[1280,800],[1060,640]],"hardwareActivated":false}))?)?;
             }
             std::fs::write(out.join("result.json"),serde_json::to_vec_pretty(&serde_json::json!({"changedDeviceResetsChannels":true,"persistedReadback":true,"unavailableSavedChannelsRefused":true,"preferenceFailureVisibleAndClearable":true,"sizes":[[1280,800],[1060,640]],"hardwareCapture":false,"hidden":true,"visualParity":"not measured"}))?)?;Ok(())
         }.await;

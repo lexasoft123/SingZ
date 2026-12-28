@@ -133,7 +133,7 @@ if '--preferences-only' in sys.argv[3:]:
         if keyboard:
             assert (out/'whats-new-over-player.png').stat().st_size>0
             keyboard_receipt=json.loads((out/'keyboard-result.json').read_text())
-            for required in ('tabAndShiftTab','selectCommitAndCancel','typeahead','close','quickStart','songKeysContained','appCommandsContained','disabledFocusRecovery','unmountedFocusRecovery','focusedControlsVisible'):
+            for required in ('tabAndShiftTab','selectCommitAndCancel','typeahead','close','quickStart','songKeysContained','appCommandsContained','disabledFocusRecovery','unmountedFocusRecovery','focusedControlsVisible','disabledSpeakerExcluded'):
                 assert keyboard_receipt[required],required
             for width in (1280,1060):
                 rows=json.loads((out/f'keyboard-{width}.steps.json').read_text())
@@ -142,6 +142,7 @@ if '--preferences-only' in sys.argv[3:]:
                 assert rows and all(not row['playing'] and not row['monitorRequested'] and not row['micRequested'] for row in rows)
                 assert (out/f'keyboard-focused-{width}.png').stat().st_size>0
                 assert (out/f'keyboard-quick-start-{width}.png').stat().st_size>0
+                assert (out/f'keyboard-disabled-speaker-{width}.png').stat().st_size>0
         print('PASS: hidden synthetic-inventory Settings controls, device reset, persisted preferences and unavailable/error labels at both sizes; keyboard='+str(keyboard))
     raise SystemExit(0)
 with tempfile.TemporaryDirectory(prefix='singz-native-settings-') as folder:

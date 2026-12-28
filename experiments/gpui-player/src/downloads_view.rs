@@ -27,8 +27,11 @@ use gpui_kit::{
 };
 use host::{Request, Update};
 use singz_uikit as ui;
-use std::{cell::Cell, collections::BTreeMap, path::PathBuf, rc::Rc, sync::mpsc, time::Duration};
-use ui::tokens::{ACCENT, BG, DIM, DISPLAY_400, DISPLAY_600, DISPLAY_700, LINE, TEXT};
+use std::{cell::{Cell, RefCell}, collections::BTreeMap, path::PathBuf, rc::Rc, sync::mpsc, time::Duration};
+use ui::tokens::{
+    ACCENT, ACCENT_DEEP, ACCENT_INK, ACCENT_LIFT, BG, DIM, DISPLAY_400, DISPLAY_600, DISPLAY_700,
+    FOCUS_RING, LINE, TEXT,
+};
 
 actions!(singz_downloads, [NextFocus, PreviousFocus]);
 
@@ -158,6 +161,11 @@ struct Pending {
     song_search: bool,
 }
 
+enum OpeningFocus {
+    Initial,
+    AwaitingReply,
+}
+
 pub struct DownloadsView {
     config: PathBuf,
     worker: Option<mpsc::Sender<Request>>,
@@ -171,8 +179,11 @@ pub struct DownloadsView {
     scope: FocusHandle,
     bindings: BTreeMap<String, FocusHandle>,
     tab_order: Vec<FocusHandle>,
+    tab_bounds: Rc<RefCell<Vec<Option<Bounds<Pixels>>>>>,
     focus_requested: bool,
-    opening: bool,
+    restore_song_form: bool,
+    restore_action_focus: Option<(FocusHandle, Point<Pixels>)>,
+    opening: Option<OpeningFocus>,
     opener: Option<FocusHandle>,
     inputs: [Entity<InputState>; 4],
     locale: i18n::Locale,
@@ -235,7 +246,7 @@ impl DownloadsView {
                             }
                             cx.notify();
                         }
-                        InputEvent::PressEnter { .. } if !this.busy() => this.submit(field, cx),
+                        InputEvent::PressEnter { .. } if !this.busy() => this.submit(field, window, cx),
                         _ => {}
                     },
                 )
@@ -254,8 +265,11 @@ impl DownloadsView {
             scope: cx.focus_handle(),
             bindings: BTreeMap::new(),
             tab_order: Vec::new(),
+            tab_bounds: Default::default(),
             focus_requested: false,
-            opening: false,
+            restore_song_form: false,
+            restore_action_focus: None,
+            opening: None,
             opener: None,
             inputs,
             locale: i18n::current(),
@@ -300,7 +314,9 @@ impl DownloadsView {
         self.entrance = crate::settings::DialogEntrance::new();
         self.opener = window.focused(cx);
         self.focus_requested = true;
-        self.opening = true;
+        self.opening = Some(OpeningFocus::Initial);
+        self.restore_song_form = false;
+        self.restore_action_focus = None;
         self.clear_inputs = true;
         self.reveal_focused.set(false);
         self.state = State {
@@ -475,10 +491,7 @@ impl DownloadsView {
     }
 
     fn update_state(&mut self, state: State, cx: &mut Context<Self>) {
-        let changed_page = self.state.page != state.page
-            || self.state.kind != state.kind
-            || self.state.listing.as_ref().map(|(release, _)| &release.id)
-                != state.listing.as_ref().map(|(release, _)| &release.id);
+        let changed_page = self.state.page != state.page || self.state.kind != state.kind;
         self.update_queue(state.clone(), cx);
         if changed_page {
             self.request_default_focus(cx);
@@ -534,13 +547,20 @@ impl DownloadsView {
         self.inputs[field as usize].read(cx).value().to_string()
     }
 
-    fn submit(&mut self, field: Field, cx: &mut Context<Self>) {
+    fn submit(&mut self, field: Field, window: &mut Window, cx: &mut Context<Self>) {
         match field {
             Field::Artist | Field::Title => {
                 let artist = self.value(Field::Artist, cx);
                 let title = self.value(Field::Title, cx);
                 if !artist.trim().is_empty() && !title.trim().is_empty() {
                     self.perform(Action::SongSearch { artist, title }, cx);
+                    // Even a reply before the first busy frame must restore
+                    // the form's default focus. Tab may still leave the scope
+                    // for an enabled control before the reply.
+                    if self.busy() {
+                        self.restore_song_form = true;
+                        self.scope.focus(window, cx);
+                    }
                 }
             }
             Field::Query => {
@@ -579,14 +599,12 @@ impl DownloadsView {
     }
 
     fn input(&mut self, field: Field, cx: &mut Context<Self>) -> Div {
-        let state = &self.inputs[field as usize];
+        let state = self.inputs[field as usize].clone();
         let song = matches!(field, Field::Artist | Field::Title);
         let disabled = song && self.busy();
         let focus = state.read(cx).focus_handle(cx);
-        if !disabled {
-            self.tab_order.push(focus.clone());
-        }
-        let input = ui::search_input(state)
+        let tab = (!disabled).then(|| self.track_tab(focus.clone()));
+        let input = ui::search_input(&state)
             .id(field.id())
             .accessibility_id(field.id())
             .aria_label(copy(field.label()))
@@ -596,7 +614,7 @@ impl DownloadsView {
             .border_color(rgba(LINE));
         div().relative()
             .child(Styled::h(input, px(if song { 42. } else { 43. })))
-            .child(self.focus_reveal(focus))
+            .child(self.focus_reveal(focus, px(8.), tab))
     }
 
     fn button(
@@ -620,6 +638,13 @@ impl DownloadsView {
             "downloads-expired-sign-in" | "downloads-open-check" | "downloads-view-queue" => 28.,
             _ => 34.,
         };
+        let disabled_find = id == "downloads-find-song" && !enabled;
+        let reveal_bottom = if id.starts_with("downloads-open-") || id.starts_with("downloads-remove-") {
+            // Reveal through the card, queue section and dialog bottom padding.
+            px(87.)
+        } else {
+            px(8.)
+        };
         let visible = if primary {
             a11y::button(ui::training_primary(id, label.clone()), label)
                 .px_4()
@@ -629,7 +654,30 @@ impl DownloadsView {
             ui::ghost_pill(id, label)
         }.h(px(height));
         let visible = ui::disabled_control(visible, enabled).flex_shrink_0();
-        self.bind_button(visible, focus, action, enabled, cx)
+        self.bind_button(visible, focus, action, enabled, reveal_bottom, cx)
+            .when(disabled_find, |button| {
+                // Electron applies opacity to the flattened button. Composite
+                // the ink and gradient separately over the dialog surface.
+                let composite = |color| rgb(BG).blend(rgb(color).alpha(0.45));
+                button
+                    .opacity(1.)
+                    .text_color(composite(ACCENT_INK))
+                    .bg(linear_gradient(
+                        180.,
+                        linear_color_stop(composite(ACCENT_LIFT), 0.),
+                        linear_color_stop(composite(ACCENT_DEEP), 1.),
+                    ))
+                    .shadow(vec![
+                        BoxShadow {
+                            color: rgb(0xffffff).alpha(0.25 * 0.45).into(),
+                            ..ui::rim()
+                        },
+                        BoxShadow {
+                            offset: point(px(0.), px(6.)),
+                            ..ui::glow(0xff9628, 0.28 * 0.45, 22.)
+                        },
+                    ])
+            })
     }
 
     fn bind_button(
@@ -638,17 +686,24 @@ impl DownloadsView {
         focus: FocusHandle,
         action: ButtonAction,
         enabled: bool,
+        reveal_bottom: Pixels,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         if !enabled {
             return control.opacity(0.5).cursor_default();
         }
-        self.tab_order.push(focus.clone());
-        let reveal = self.focus_reveal(focus.clone());
+        let tab = self.track_tab(focus.clone());
+        let reveal = self.focus_reveal(focus.clone(), reveal_bottom, Some(tab));
+        let action_focus = focus.clone();
         let view = cx.weak_entity();
-        ui::settings_control_with_focus(control.relative().child(reveal), focus, true, move |_, cx| {
+        ui::settings_control_with_focus(control.relative().child(reveal), focus, true, move |window, cx| {
             let _ = view.update(cx, |view, cx| {
+                let serial = view.serial;
                 view.activate(action.clone(), cx);
+                if view.serial != serial && view.busy() && action_focus.is_focused(window) {
+                    view.restore_action_focus = Some((action_focus.clone(), view.scroll.offset()));
+                    view.scope.focus(window, cx);
+                }
                 cx.stop_propagation();
             });
         })
@@ -673,7 +728,15 @@ impl DownloadsView {
         )
     }
 
-    fn cycle_focus(&self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn track_tab(&mut self, focus: FocusHandle) -> usize {
+        let index = self.tab_order.len();
+        self.tab_order.push(focus);
+        self.tab_bounds.borrow_mut().push(None);
+        index
+    }
+
+    fn cycle_focus(&mut self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.restore_action_focus = None;
         let count = self.tab_order.len();
         if count == 0 {
             self.scope.focus(window, cx);
@@ -686,8 +749,10 @@ impl DownloadsView {
         let next = match (current, reverse) {
             (Some(current), true) => (current + count - 1) % count,
             (Some(current), false) => (current + 1) % count,
-            (None, true) => count - 1,
-            (None, false) => 0,
+            (None, _) if self.scope.is_focused(window) && !self.busy() => {
+                self.nearby_tab(reverse).unwrap_or(if reverse { count - 1 } else { 0 })
+            }
+            (None, _) => if reverse { count - 1 } else { 0 },
         };
         self.focus_and_reveal(&self.tab_order[next], window, cx);
     }
@@ -697,10 +762,44 @@ impl DownloadsView {
         focus.focus(window, cx);
     }
 
-    fn focus_reveal(&self, focus: FocusHandle) -> impl IntoElement + use<> {
+    fn nearby_tab(&self, reverse: bool) -> Option<usize> {
+        let viewport = self.scroll.bounds();
+        let bounds = self.tab_bounds.borrow();
+        let mut candidates = bounds.iter().enumerate();
+        let visible = |(_, area): &(usize, &Option<Bounds<Pixels>>)| {
+            area.is_some_and(|area| area.bottom() > viewport.top() && area.top() < viewport.bottom())
+        };
+        let selected = if reverse {
+            candidates.rfind(visible)
+                .or_else(|| bounds.iter().enumerate().rfind(|(_, area)| {
+                    area.is_some_and(|area| area.top() < viewport.bottom())
+                }))
+        } else {
+            candidates.find(visible)
+                .or_else(|| bounds.iter().enumerate().find(|(_, area)| {
+                    area.is_some_and(|area| area.bottom() > viewport.top())
+                }))
+        };
+        selected.map(|(index, _)| index).or_else(|| {
+            let mut candidates = bounds.iter().enumerate();
+            if reverse {
+                candidates.find(|(_, area)| area.is_some())
+            } else {
+                candidates.rfind(|(_, area)| area.is_some())
+            }.map(|(index, _)| index)
+        })
+    }
+
+    fn focus_reveal(&self, focus: FocusHandle, bottom_inset: Pixels, tab: Option<usize>) -> impl IntoElement + use<> {
         let requested = self.reveal_focused.clone();
         let scroll = self.scroll.clone();
+        let tab_bounds = self.tab_bounds.clone();
         canvas(move |bounds, window, cx| {
+            if let Some(index) = tab
+                && let Some(slot) = tab_bounds.borrow_mut().get_mut(index)
+            {
+                *slot = Some(bounds);
+            }
             if requested.get() && focus.is_focused(window) {
                 requested.set(false);
                 let viewport = scroll.bounds();
@@ -708,8 +807,8 @@ impl DownloadsView {
                 let inset = px(8.);
                 let correction = if bounds.top() < viewport.top() + inset {
                     viewport.top() + inset - bounds.top()
-                } else if bounds.bottom() > viewport.bottom() - inset {
-                    viewport.bottom() - inset - bounds.bottom()
+                } else if bounds.bottom() > viewport.bottom() - bottom_inset {
+                    viewport.bottom() - bottom_inset - bounds.bottom()
                 } else {
                     px(0.)
                 };
@@ -838,6 +937,25 @@ fn heading(id: &'static str, title: String) -> Stateful<Div> {
         .font_family(DISPLAY_600)
         .child(title)
 }
+fn queue_line(text: impl Into<SharedString>) -> Div {
+    line(text).line_height(px(21.45)).mb(px(14.))
+}
+fn queue_heading(id: &'static str, title: String) -> Stateful<Div> {
+    heading(id, title).text_size(px(16.38)).line_height(px(19.5)).font_family(DISPLAY_700)
+}
+fn queue_card(name: String) -> Div {
+    // The Electron card is transparent over the dialog, with normal-flow
+    // text and explicit margins on its paragraphs, progress bar and buttons.
+    div()
+        .flex()
+        .flex_col()
+        .p(px(16.))
+        .border_1()
+        .border_color(rgba(LINE))
+        .rounded(px(12.))
+        .mt(px(12.))
+        .child(div().text_size(px(14.)).line_height(px(17.)).font_family(DISPLAY_700).child(name))
+}
 fn progress(id: impl Into<ElementId>, name: &str, percent: u8) -> Stateful<Div> {
     div()
         .id(id)
@@ -933,6 +1051,7 @@ impl DownloadsView {
         text: String,
         selected: bool,
         action: Action,
+        left_end: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let enabled = !self.busy();
@@ -941,29 +1060,43 @@ impl DownloadsView {
             .entry(id.into())
             .or_insert_with(|| cx.focus_handle())
             .clone();
-        let control = ui::disabled_control(ui::mode_button(id, text.clone(), selected), enabled);
-        let button = self.bind_button(control, focus, ButtonAction::Flow(action), enabled, cx);
+        let ring_focus = focus.clone();
+        let control = ui::disabled_control(ui::mode_button(id, text.clone(), selected), enabled)
+            // Clip the kit's outer outline and paint an inset outline that
+            // follows the asymmetric corners supplied by the segment.
+            .overflow_hidden()
+            .child(canvas(|bounds, _, _| bounds, move |_, bounds, window, _| {
+                if ring_focus.is_focused(window) && window.last_input_was_keyboard() {
+                    let bounds = bounds.inset(px(1.));
+                    let rounded = bounds.size.width.min(bounds.size.height) * 0.5;
+                    let (left, right) = if left_end { (rounded, px(1.)) } else { (px(1.), rounded) };
+                    window.paint_quad(quad(
+                        bounds,
+                        Corners { top_left: left, bottom_left: left, top_right: right, bottom_right: right },
+                        transparent_black(),
+                        px(2.),
+                        rgba(FOCUS_RING),
+                        BorderStyle::Solid,
+                    ));
+                }
+            }).absolute().inset_0());
+        let button = self.bind_button(control, focus, ButtonAction::Flow(action), enabled, px(8.), cx);
         a11y::radio(button, text, selected)
     }
 
     fn switches(&mut self, cx: &mut Context<Self>) -> Div {
-        let segment_with_focus_outline = |buttons| {
-            let mut segment = ui::mode_segment(buttons);
-            // The kit already rounds the edge buttons. Let their focus outlines extend beyond the group.
-            segment.style().overflow = Default::default();
-            segment
-        };
         div()
             .flex()
             .flex_wrap()
             .gap(px(14.))
             .child(
-                segment_with_focus_outline([
+                ui::mode_segment([
                     self.toggle(
                         "downloads-mode-song",
                         copy("search.kindSongs"),
                         self.state.kind == SearchKind::Songs,
                         Action::Kind(SearchKind::Songs),
+                        true,
                         cx,
                     ),
                     self.toggle(
@@ -971,6 +1104,7 @@ impl DownloadsView {
                         copy("search.kindReleases"),
                         self.state.kind == SearchKind::Releases,
                         Action::Kind(SearchKind::Releases),
+                        false,
                         cx,
                     ),
                 ])
@@ -979,12 +1113,13 @@ impl DownloadsView {
                     .aria_label(copy("search.kindLabel")),
             )
             .child(
-                segment_with_focus_outline([
+                ui::mode_segment([
                     self.toggle(
                         "downloads-format-mp3",
                         "MP3".into(),
                         self.state.format == Format::Mp3,
                         Action::Format(Format::Mp3),
+                        true,
                         cx,
                     ),
                     self.toggle(
@@ -992,6 +1127,7 @@ impl DownloadsView {
                         copy("search.formatAll"),
                         self.state.format == Format::All,
                         Action::Format(Format::All),
+                        false,
                         cx,
                     ),
                 ])
@@ -1271,6 +1407,7 @@ impl DownloadsView {
                 focus,
                 ButtonAction::Flow(Action::Choose(release)),
                 enabled,
+                px(8.),
                 cx,
             ));
         }
@@ -1372,6 +1509,7 @@ impl DownloadsView {
                 focus,
                 ButtonAction::Flow(Action::Select(file.index)),
                 enabled,
+                px(8.),
                 cx,
             ));
         }
@@ -1424,17 +1562,17 @@ impl DownloadsView {
         let mut pane = div()
             .flex()
             .flex_col()
-            .gap_3()
-            .py(px(18.))
-            .child(label("downloads-queue-intro", copy("downloads.intro")))
-            .child(div().flex().child(self.flow_button(
+            .py(px(30.))
+            .pb(px(42.))
+            .child(label("downloads-queue-intro", copy("downloads.intro")).line_height(px(21.45)).mb(px(14.)))
+            .child(div().flex().mt(px(18.)).child(self.flow_button(
                 "downloads-find",
                 "downloads.find",
                 Action::Browse,
                 true,
                 false,
                 cx,
-            )));
+            ).h(px(35.5))));
         let ready = queue
             .downloads
             .iter()
@@ -1443,11 +1581,11 @@ impl DownloadsView {
         let waiting = queue.downloads.len() - ready;
         if waiting > 0 {
             pane = pane
-                .child(heading(
+                .child(queue_heading(
                     "downloads-queue-title",
                     fill("downloads.queueTitle", &[("n", waiting.to_string())]),
-                ))
-                .child(div().flex().child(self.flow_button(
+                ).mt(px(26.)))
+                .child(div().flex().mt(px(18.)).child(self.flow_button(
                     "downloads-queue-control",
                     if queue.paused {
                         "downloads.resume"
@@ -1462,7 +1600,7 @@ impl DownloadsView {
                     true,
                     true,
                     cx,
-                )));
+                ).h(px(33.5))));
             for job in queue
                 .downloads
                 .iter()
@@ -1477,16 +1615,15 @@ impl DownloadsView {
                 } else {
                     status(job)
                 };
-                let row = ui::card()
-                    .child(div().font_family(DISPLAY_600).child(name.clone()))
-                    .child(line(status))
+                let show_progress = finishing || matches!(
+                    job.state,
+                    DownloadState::Downloading | DownloadState::Paused
+                );
+                let row = queue_card(name.clone())
+                    .child(queue_line(status).when(show_progress, |line| line.mb_0()))
                     .when(
-                        finishing
-                            || matches!(
-                                job.state,
-                                DownloadState::Downloading | DownloadState::Paused
-                            ),
-                        |row| row.child(progress(job_id("progress", job), &name, percent(job))),
+                        show_progress,
+                        |row| row.child(progress(job_id("progress", job), &name, percent(job)).mt(px(14.)).mb(px(12.))),
                     )
                     .when(!job.error.is_empty(), |row| {
                         row.child(
@@ -1495,7 +1632,7 @@ impl DownloadsView {
                                 error_text(&Issue::engine_message(&job.error)),
                             )
                             .role(Role::Alert)
-                            .child(line(error_text(&Issue::engine_message(&job.error)))),
+                            .child(queue_line(error_text(&Issue::engine_message(&job.error)))),
                         )
                     });
                 let op = if job.state == DownloadState::Error {
@@ -1512,17 +1649,18 @@ impl DownloadsView {
                         false,
                         cx,
                     )
-                    .aria_label(fill("downloads.cancelAria", &[("name", name)]));
-                pane = pane.child(row.child(div().flex().child(button)));
+                    .aria_label(fill("downloads.cancelAria", &[("name", name)]))
+                    .h(px(35.5));
+                pane = pane.child(row.child(div().flex().mt(px(18.)).child(button)));
             }
         }
         if ready > 0 {
             pane = pane
-                .child(heading(
+                .child(queue_heading(
                     "downloads-ready-title",
                     fill("downloads.readyTitle", &[("n", ready.to_string())]),
-                ))
-                .child(label("downloads-ready-hint", copy("downloads.readyHint")));
+                ).mt(px(if waiting > 0 { 12. } else { 26. })))
+                .child(label("downloads-ready-hint", copy("downloads.readyHint")).line_height(px(21.45)).mb(px(2.)));
             for job in queue
                 .downloads
                 .iter()
@@ -1538,7 +1676,8 @@ impl DownloadsView {
                         true,
                         cx,
                     )
-                    .aria_label(fill("downloads.openAria", &[("name", name.clone())]));
+                    .aria_label(fill("downloads.openAria", &[("name", name.clone())]))
+                    .h(px(33.5));
                 let remove = self
                     .flow_button(
                         job_id("remove", job),
@@ -1548,20 +1687,20 @@ impl DownloadsView {
                         false,
                         cx,
                     )
-                    .aria_label(fill("downloads.removeAria", &[("name", name.clone())]));
+                    .aria_label(fill("downloads.removeAria", &[("name", name.clone())]))
+                    .h(px(35.5));
                 pane = pane.child(
-                    ui::card()
-                        .child(div().font_family(DISPLAY_600).child(name))
-                        .child(line(fill(
+                    queue_card(name)
+                        .child(queue_line(fill(
                             "downloads.ready",
                             &[("size", size_info(job.size))],
                         )))
-                        .child(div().flex().flex_wrap().gap_2().child(open).child(remove)),
+                        .child(div().flex().flex_wrap().items_center().mt(px(18.)).gap(px(18.)).child(open).child(remove)),
                 );
             }
         }
         if queue.downloads.is_empty() && !self.busy() {
-            pane = pane.child(label("downloads-queue-empty", copy("downloads.empty")));
+            pane = pane.child(label("downloads-queue-empty", copy("downloads.empty")).mt(px(12.)));
         }
         pane
     }
@@ -1610,6 +1749,7 @@ impl Render for DownloadsView {
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
         self.tab_order.clear();
+        self.tab_bounds.borrow_mut().clear();
         let narrow = window.viewport_size().width <= px(720.);
         let title = match self.state.page {
             Page::Search => "dialog.titleSearch",
@@ -1785,28 +1925,50 @@ impl Render for DownloadsView {
                     }),
             });
         }
-        self.bindings
-            .retain(|id, focus| id == "downloads-close" || self.tab_order.contains(focus));
+        if self.restore_action_focus.as_ref().is_some_and(|(_, offset)| *offset != self.scroll.offset()) {
+            self.restore_action_focus = None;
+        }
+        self.bindings.retain(|id, focus| {
+            id == "downloads-close" || self.tab_order.contains(focus)
+                || self.restore_action_focus.as_ref().is_some_and(|(saved, _)| saved == focus)
+        });
         let layer = crate::overlay_gate::Layer::Downloads;
         if crate::overlay_gate::may_focus(layer) {
             // A rebuild can discard the current control between keyboard events.
-            // The overlay walk disables default-focus recovery, including this
-            // path, while still allowing the dialog to take focus on initial open.
-            let restore = !crate::overlay_gate::default_focus_disabled(layer)
-                && !self.focus_inside(window, cx);
+            // Opening may take focus once, even when the overlay walk disables recovery.
+            let initial_focus = matches!(self.opening, Some(OpeningFocus::Initial));
+            if initial_focus {
+                self.opening = Some(OpeningFocus::AwaitingReply);
+            }
+            let may_restore = !crate::overlay_gate::default_focus_disabled(layer);
+            let scope_focused = self.scope.is_focused(window);
+            if !scope_focused {
+                self.restore_song_form = false;
+                self.restore_action_focus = None;
+            }
+            let restore = (self.restore_song_form && scope_focused) || !self.focus_inside(window, cx);
             if self.busy() {
                 // The ready control is not mounted/enabled yet. Contain keys in the
                 // dialog, but leave default focus pending until the response arrives.
-                if !self.scope.is_focused(window)
+                if (initial_focus || may_restore) && !scope_focused
                     && !self.tab_order.iter().any(|focus| focus.is_focused(window))
                 {
                     self.scope.focus(window, cx);
                 }
-            } else if std::mem::take(&mut self.focus_requested) || restore {
-                let deliberately_focused = std::mem::take(&mut self.opening)
-                    && self.tab_order.iter().any(|focus| focus.is_focused(window));
-                if !deliberately_focused {
-                    self.focus_default(window, cx);
+            } else {
+                self.restore_song_form = false;
+                let action_focus = self.restore_action_focus.take();
+                let requested = std::mem::take(&mut self.focus_requested);
+                if initial_focus || (may_restore && (requested || restore)) {
+                    let deliberately_focused = self.opening.take().is_some()
+                        && self.tab_order.iter().any(|focus| focus.is_focused(window));
+                    if !deliberately_focused {
+                        self.focus_default(window, cx);
+                    }
+                } else if scope_focused && may_restore
+                    && let Some((focus, _)) = action_focus.filter(|(focus, _)| self.tab_order.contains(focus))
+                {
+                    self.focus_and_reveal(&focus, window, cx);
                 }
             }
         }
@@ -1870,6 +2032,7 @@ impl Render for DownloadsView {
                 .max_h(window.viewport_size().height * 0.9 - px(2.))
                 .overflow_y_scroll()
                 .track_scroll(&self.scroll)
+                .on_scroll_wheel(cx.listener(|view, _, _, _| view.restore_action_focus = None))
                 .child(body))
             .child(ui::production_scrollbar(&self.scroll));
         self.entrance.scrim(cx)

@@ -285,6 +285,24 @@ pub(crate) fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, c
                     Ok(())
                 })??;
                 watch!(45, "artist and song", _p, d => !d.busy() && d.state.songs.as_ref().is_some_and(|songs| songs.match_count == 1));
+                let before_artist_enter = handle.update(cx, |_, w, cx| -> Result<u64> {
+                    draw(w, cx);
+                    let d = view.read(cx).downloads.read(cx);
+                    ensure!(d.inputs[Field::Artist as usize].read(cx).focus_handle(cx).is_focused(w),
+                        "Title Enter did not return focus to Artist after the search");
+                    let serial = d.serial;
+                    key(w, cx, "enter");
+                    Ok(serial)
+                })??;
+                watch!(45, "search from Artist Enter", _p, d => d.serial > before_artist_enter &&
+                    !d.busy() && d.state.songs.as_ref().is_some_and(|songs| songs.match_count == 1));
+                handle.update(cx, |_, w, cx| -> Result<()> {
+                    draw(w, cx);
+                    let d = view.read(cx).downloads.read(cx);
+                    ensure!(d.inputs[Field::Artist as usize].read(cx).focus_handle(cx).is_focused(w),
+                        "Artist Enter did not regain focus after the search");
+                    Ok(())
+                })??;
                 shot!("song-result");
                 handle.update(cx, |_, w, cx| -> Result<()> {
                     tab_to(&view, w, cx, "downloads-mode-song")?;
@@ -315,6 +333,110 @@ pub(crate) fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, c
                     Ok(())
                 })??;
                 watch!(25, "reopen after cancelling a search", _p, d => d.open && !d.busy() && d.state.connected && d.state.page == Page::Search);
+                enter!(Field::Artist, "Paged Fixture");
+                enter!(Field::Title, "first");
+                watch!(45, "first batch of paged songs", _p, d => !d.busy() &&
+                    d.state.songs.as_ref().is_some_and(|songs| songs.match_count == 10 && songs.has_more));
+                let first_offset = handle.update(cx, |_, w, cx| -> Result<_> {
+                    draw(w, cx);
+                    let scroll = view.read(cx).downloads.read(cx).scroll.clone();
+                    let max = scroll.max_offset().y;
+                    ensure!(max > px(80.), "Paged song results did not overflow the dialog");
+                    w.dispatch_event(PlatformInput::Scroll(ScrollEvent {
+                        position: scroll.bounds().center(),
+                        delta: ScrollDelta::Pixels(point(px(0.), -max)),
+                        ..Default::default()
+                    }), cx);
+                    draw(w, cx);
+                    let offset = scroll.offset().y;
+                    ensure!(offset < px(-80.), "Search more did not start below the fold: offset {offset:?}, max {max:?}");
+                    press(&view, w, cx, "downloads-more-songs")?;
+                    Ok(offset)
+                })??;
+                watch!(45, "second batch of paged songs", _p, d => !d.busy() &&
+                    d.state.songs.as_ref().is_some_and(|songs| songs.match_count == 20 && songs.has_more));
+                let dragged_offset = handle.update(cx, |_, w, cx| -> Result<_> {
+                    draw(w, cx);
+                    let d = view.read(cx).downloads.read(cx);
+                    ensure!(d.bindings["downloads-more-songs"].is_focused(w) && w.last_input_was_keyboard(),
+                        "The remaining Search more button did not regain keyboard focus");
+                    let offset = d.scroll.offset().y;
+                    ensure!(offset <= first_offset, "Refocusing Search more moved up the results");
+                    snapshot(&view, w, cx, &out, "search-more-restored-focus")?;
+                    key(w, cx, "enter");
+                    let d = view.read(cx).downloads.read(cx);
+                    ensure!(d.busy(), "The next search reply arrived before the scrollbar drag");
+                    let scroll = d.scroll.clone();
+                    let bounds = scroll.bounds();
+                    let max = scroll.max_offset().y;
+                    let thumb = bounds.size.height * (bounds.size.height / (bounds.size.height + max));
+                    let thumb_top = bounds.top() + (-scroll.offset().y / max) * (bounds.size.height - thumb);
+                    let card_width = (w.viewport_size().width * 0.94).min(px(980.));
+                    let start = point((w.viewport_size().width + card_width) / 2. - px(6.), thumb_top + thumb / 2.);
+                    let end = point(start.x, start.y - px(70.));
+                    w.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
+                        button: MouseButton::Left, position: start, click_count: 1, ..Default::default()
+                    }), cx);
+                    let pressed_offset = scroll.offset().y;
+                    w.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent {
+                        pressed_button: Some(MouseButton::Left), position: end, ..Default::default()
+                    }), cx);
+                    w.dispatch_event(PlatformInput::MouseUp(MouseUpEvent {
+                        button: MouseButton::Left, position: end, click_count: 1, ..Default::default()
+                    }), cx);
+                    draw(w, cx);
+                    let dragged = scroll.offset().y;
+                    ensure!(dragged > pressed_offset + px(80.), "Dragging the scrollbar did not move up the results");
+                    Ok(dragged)
+                })??;
+                watch!(45, "third batch of paged songs", _p, d => !d.busy() &&
+                    d.state.songs.as_ref().is_some_and(|songs| songs.match_count == 30 && songs.has_more));
+                let more_offset = handle.update(cx, |_, w, cx| -> Result<_> {
+                    draw(w, cx);
+                    let d = view.read(cx).downloads.read(cx);
+                    let after = d.scroll.offset().y;
+                    ensure!(after == dragged_offset, "The reply moved the scrollbar from {dragged_offset:?} to {after:?}");
+                    ensure!(d.scope.is_focused(w), "The reply restored focus to Search more after a scrollbar drag");
+                    fs::write(out.join("search-more-drag.json"), serde_json::to_vec_pretty(&json!({
+                        "afterDrag": f32::from(dragged_offset), "afterReply": f32::from(after),
+                        "scopeFocused": true
+                    }))?)?;
+                    let scroll = d.scroll.clone();
+                    snapshot(&view, w, cx, &out, "search-more-after-scrollbar-drag")?;
+                    w.dispatch_event(PlatformInput::Scroll(ScrollEvent {
+                        position: scroll.bounds().center(),
+                        delta: ScrollDelta::Pixels(point(px(0.), -scroll.max_offset().y)),
+                        ..Default::default()
+                    }), cx);
+                    draw(w, cx);
+                    let offset = scroll.offset().y;
+                    press(&view, w, cx, "downloads-more-songs")?;
+                    Ok(offset)
+                })??;
+                watch!(45, "last batch of paged songs", _p, d => !d.busy() &&
+                    d.state.songs.as_ref().is_some_and(|songs| songs.match_count == 31 && !songs.has_more));
+                handle.update(cx, |_, w, cx| -> Result<()> {
+                    draw(w, cx);
+                    let d = view.read(cx).downloads.read(cx);
+                    let after = d.scroll.offset().y;
+                    ensure!(after == more_offset, "Search more moved the scroll offset from {more_offset:?} to {after:?}");
+                    ensure!(d.scope.is_focused(w), "Focus escaped the Downloads scope after Search more went away");
+                    let scope_focused = d.scope.is_focused(w);
+                    let viewport = d.scroll.bounds();
+                    let first_visible = d.tab_order.iter().zip(d.tab_bounds.borrow().iter())
+                        .find(|(_, area)| area.is_some_and(|bounds| bounds.bottom() > viewport.top() && bounds.top() < viewport.bottom()))
+                        .map(|(focus, _)| focus.clone()).context("No result control was visible")?;
+                    key(w, cx, "tab");
+                    ensure!(first_visible.is_focused(w), "Tab did not enter the visible results after pagination");
+                    ensure!(view.read(cx).downloads.read(cx).scroll.offset().y < px(-80.),
+                        "Tab jumped to the top of the results");
+                    fs::write(out.join("search-more-scroll.json"), serde_json::to_vec_pretty(&json!({
+                        "before": f32::from(more_offset), "after": f32::from(after),
+                        "scopeFocused": scope_focused, "tabReachedFirstVisible": true
+                    }))?)?;
+                    Ok(())
+                })??;
+                shot!("search-more-scrolled");
                 press!("downloads-mode-release");
                 watch!(5, "release mode", _p, d => !d.busy() && d.state.kind == SearchKind::Releases);
                 enter!(Field::Query, "Browser check");
