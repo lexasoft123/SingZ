@@ -597,10 +597,10 @@ fn delete_with(
             Ok(()) => Err(error),
             Err(rollback) if ordinary_dir(&target.dir).is_ok_and(|identity| identity == target.project_identity) =>
                 Err(anyhow::anyhow!("{error:#}; project restored at {}; recovery bookkeeping remains unresolved: {rollback:#}",
-                    target.dir.display())),
+                    crate::i18n::shown_path(&target.dir))),
             Err(rollback) => Err(anyhow::anyhow!(
                 "{error:#}; deletion did not commit; rollback refused or could not be confirmed. Check {} and {}: {rollback:#}",
-                target.dir.display(), hidden.display()
+                crate::i18n::shown_path(&target.dir), crate::i18n::shown_path(&hidden)
             )),
         };
     }
@@ -608,7 +608,7 @@ fn delete_with(
     // it cannot turn an accepted deletion into a stale/failed receipt.
     if let Some(warning) = retirement_warning {
         return Ok(Outcome { dir: target.dir.clone(), name: target.name.clone(),
-            warning: Some(format!("{warning}; hidden cleanup remains at {}", hidden.display())) });
+            warning: Some(format!("{warning}; hidden cleanup remains at {}", crate::i18n::shown_path(&hidden))) });
     }
     let cleanup = (|| {
         hook(Point::AfterMark, &hidden)?;
@@ -628,7 +628,7 @@ fn delete_with(
         if fs::symlink_metadata(&hidden).is_ok() {
             format!(
                 "Project deleted; hidden cleanup remains at {}: {error:#}",
-                hidden.display()
+                crate::i18n::shown_path(&hidden)
             )
         } else {
             format!("Project deleted; cleanup durability warning: {error:#}")

@@ -460,7 +460,7 @@ impl Render for Picker {
         let root = self
             .snapshot
             .as_ref()
-            .map(|s| s.root.to_string_lossy().into_owned())
+            .map(|s| crate::i18n::shown_path(&s.root))
             .unwrap_or_default();
         if self.loading {
             card = card.child(ui::project_picker_paragraph(tv(
@@ -529,7 +529,7 @@ impl Render for Picker {
                     },
                     enabled,
                     cx,
-                ), tv("library.projectPicker.cloudTitle", &[("path", c.path.display().to_string())])));
+                ), tv("library.projectPicker.cloudTitle", &[("path", crate::i18n::shown_path(&c.path))])));
             }
         }
         if self.drive.signed_in {

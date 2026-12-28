@@ -138,6 +138,19 @@ fn missing_custom_source_warns_and_drops_only_that_definition() {
     assert_eq!(saved.raw["settings"]["custom"].as_array().unwrap().len(), 1);
 }
 #[test]
+fn feedback_shows_windows_paths_without_their_canonical_prefix() {
+    for (path, shown) in [
+        (r"\\?\C:\Songs\Night Drive", r"C:\Songs\Night Drive"),
+        (r"\\?\UNC\studio\songs\Night Drive", r"\\studio\songs\Night Drive"),
+        (r"C:\Songs\Night Drive", r"C:\Songs\Night Drive"),
+        ("/Users/singer/Night Drive", "/Users/singer/Night Drive"),
+    ] {
+        assert_eq!(crate::i18n::shown_path(Path::new(path)), shown);
+        assert_eq!(saved_message(Path::new(path), &[], false),
+            crate::i18n::tv("app.project.saved", &[("dir", shown.into())]));
+    }
+}
+#[test]
 fn saved_feedback_prioritizes_missing_files_and_reports_signed_out_drive() {
     let dir = Path::new("Library").join("Song");
     let display = dir.display().to_string();

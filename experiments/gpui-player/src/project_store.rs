@@ -773,7 +773,7 @@ pub fn commit_custom(
 }
 
 pub(crate) fn saved_message(dir: &Path, missing: &[String], drive_signed_out: bool) -> String {
-    let path = dir.display().to_string();
+    let path = crate::i18n::shown_path(dir);
     if !missing.is_empty() {
         return crate::i18n::tv("app.project.savedMissingFile", &[("dir", path), ("names", missing.join(", "))]);
     }

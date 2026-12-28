@@ -267,8 +267,8 @@ impl Render for ImportDialog {
             .child(ui::library_import_body_text(
                 t("library.libraryImport.body"),
                 &[
-                    ("dir", self.dir.to_string_lossy().into_owned()),
-                    ("root", self.root.to_string_lossy().into_owned()),
+                    ("dir", crate::i18n::shown_path(&self.dir)),
+                    ("root", crate::i18n::shown_path(&self.root)),
                 ],
             ))
             .child(

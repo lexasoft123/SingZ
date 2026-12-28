@@ -240,7 +240,7 @@ impl Player {
                             && self.screen == Screen::Log =>
                     {
                         self.log_panel
-                            .update(cx, |log, cx| log.saved_to(path.display().to_string(), cx))
+                            .update(cx, |log, cx| log.saved_to(crate::i18n::shown_path(&path), cx))
                     }
                     Err(error) => diagnostics::event(
                         "app",

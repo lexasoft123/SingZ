@@ -456,6 +456,15 @@ pub(crate) fn unsupported_audio_file(
     UserError::new(key, format!("{detail}: {}", path.display()))
         .with_vars(vec![("ext", ext)])
 }
+/// A path as the singer knows it. Windows' canonical paths start with `\\?\`,
+/// which belongs in file calls and never on screen.
+pub fn shown_path(path: &std::path::Path) -> String {
+    let text = path.to_string_lossy();
+    if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{share}");
+    }
+    text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned()
+}
 pub fn tn(stem: &str, n: f64, vars: &[(&str, String)]) -> String {
     lookup_plural(current(), stem, n, vars)
 }

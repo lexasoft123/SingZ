@@ -811,7 +811,7 @@ fn worker(
                         for path in dirty.outside_library(&root) {
                             warnings.push(format!(
                                 "{} is outside the selected library and was not synced",
-                                path.display()
+                                crate::i18n::shown_path(&path)
                             ));
                         }
                         if let Err(error) = save_receipt(&config_dir, &receipt) {

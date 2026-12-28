@@ -315,7 +315,7 @@ impl LibraryScreen {
         // network or audio workers in the isolated demo-mode guide observer.
         self.guide_native_fixture = native;
         let root = crate::integration::library_root();
-        self.native_root = root.display().to_string();
+        self.native_root = crate::i18n::shown_path(&root);
         // Use the real native card composition with enough fictional projects
         // for a valid scroll-to-bottom state at either desktop viewport. Demo
         // reset restores its ordinary twelve-song collection, not an empty grid.

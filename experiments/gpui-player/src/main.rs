@@ -3137,7 +3137,7 @@ impl Player {
                 integration::Event::Deleted(serial,epoch,loaded,result) => self.deleted_project(serial,epoch,loaded,result,cx),
                 integration::Event::Catalog(serial,root,projects) if root==self.catalog_root&&self.backend.as_ref().is_some_and(|b|b.catalog_current(serial)) => self
                     .library
-                    .update(cx, |library, cx| {library.set_root(root.display().to_string(),cx);library.set_projects(projects,cx);}),
+                    .update(cx, |library, cx| {library.set_root(i18n::shown_path(&root),cx);library.set_projects(projects,cx);}),
                 integration::Event::LanesTransportFailed(epoch,serial,error)=>self.disconnected_custom_lanes(epoch,serial,error,cx),
                 integration::Event::LanesCommittedFailed(epoch,serial,project,error)=>self.failed_custom_lanes(epoch,serial,project,error,cx),
                 integration::Event::Carry(epoch,serial,result)=>self.carried(epoch,serial,result,cx),
@@ -3410,7 +3410,7 @@ impl Player {
                         else if outcome.imported {
                             let message = i18n::tv(
                                 if outcome.moved { "app.project.moved" } else { "app.project.copied" },
-                                &[("dir", outcome.dir.display().to_string())],
+                                &[("dir", i18n::shown_path(&outcome.dir))],
                             );
                             self.success_toast.update(cx,|s,cx|s.show(message,cx));
                         }
@@ -3438,7 +3438,7 @@ impl Player {
                                 target.dir = dir.clone();
                             }
                         }
-                        let renamed_dir = warning.is_none().then(|| dir.display().to_string());
+                        let renamed_dir = warning.is_none().then(|| i18n::shown_path(&dir));
                         let path = if pending.working {
                             pending.active_dir
                         } else {
