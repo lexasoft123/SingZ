@@ -1,6 +1,6 @@
 /** Native lane measurements provide duration and waveforms without a playback decode.
  * Offline analysis and editor decodes remain separate callers. */
-import type { DesktopPlaybackLaneMeasureRequest, SingzApi } from '../../../shared/types'
+import type { DesktopPlaybackLaneMeasure, DesktopPlaybackLaneMeasureRequest, SingzApi } from '../../../shared/types'
 import { LANE_ENVELOPE_BUCKETS, laneEnvelope } from './lane-envelope'
 import { detectedDesktopPlatform } from './native-playback-preference'
 import {
@@ -24,6 +24,20 @@ export interface LaneRead {
   /** Chromium's decode when this lane was decoded; null when the core
    *  measured it and nothing in the renderer holds its samples. */
   buffer: AudioBuffer | null
+}
+
+/**
+ * A lane known by its HEADER alone: the length and the format are exact, the
+ * picture (peaks, envelope) and the silent-lane test are still owed. This is
+ * all a song needs to open — the timeline, the loop default, the seek clamps
+ * and the native graph's adoption signature are made of durations — and it
+ * costs an open of the file where the statistics cost a decode of it.
+ */
+export interface LaneHead {
+  duration: number
+  frames: number
+  sampleRate: number
+  channels: number
 }
 
 /** A lane whose RMS is under this is hidden when it is a guitar or piano lane. */
@@ -118,6 +132,10 @@ export function laneMeasureRequest(lanes: LaneEntry[]): DesktopPlaybackLaneMeasu
 export interface LaneMeasureOutcome {
   /** The lanes the core could measure, by id. */
   lanes: Map<string, LaneRead>
+  /** A header probe's lanes that came back without statistics: readable, with
+   *  their drawing still to be measured. A lane the lane-measure cache already
+   *  held is in `lanes`, complete, whichever way it was asked for. */
+  heads: Map<string, LaneHead>
   /**
    * True when a later measure superseded this one — the singer opened
    * another song while it ran, and the addon answered every lane
@@ -128,24 +146,51 @@ export interface LaneMeasureOutcome {
   errors?: Map<string, unknown>
 }
 
-/** Measure native lanes, preserving per-lane failures for a named error. */
+/** A probe's lane without statistics: the header, and nothing else in it. */
+function headOf(lane: DesktopPlaybackLaneMeasure): LaneHead | null {
+  if (
+    !lane.ok || lane.peaks?.length !== 0 || lane.envelope?.length !== 0 ||
+    !Number.isFinite(lane.durationSeconds) || lane.durationSeconds <= 0 ||
+    !Number.isInteger(lane.sampleRate) || lane.sampleRate <= 0 ||
+    !Number.isInteger(lane.channels) || lane.channels <= 0 ||
+    !Number.isInteger(lane.frameCount) || lane.frameCount <= 0
+  ) return null
+  return { duration: lane.durationSeconds, frames: lane.frameCount, sampleRate: lane.sampleRate, channels: lane.channels }
+}
+
+/**
+ * Measure native lanes, preserving per-lane failures for a named error.
+ * `probe` asks for the headers only (`statistics: false`): a lane the core has
+ * measured before still comes back whole, in `lanes`; one it has not comes
+ * back in `heads`, readable and with its drawing owed.
+ */
 export async function measureLanes(
   lanes: LaneEntry[],
-  host: LaneMeasureHost = liveHost()
+  host: LaneMeasureHost = liveHost(),
+  options: { probe?: boolean } = {}
 ): Promise<LaneMeasureOutcome> {
   const out = new Map<string, LaneRead>()
-  if (lanes.length === 0) return { lanes: out, superseded: false }
+  const heads = new Map<string, LaneHead>()
+  if (lanes.length === 0) return { lanes: out, heads, superseded: false }
   const applies = host.applies ?? (await desktopLaneMeasureApplies(lanes, host))
-  if (!applies) return { lanes: out, superseded: false }
+  if (!applies) return { lanes: out, heads, superseded: false }
   let result
-  try { result = await host.api.measureDesktopPlaybackLanes(laneMeasureRequest(lanes)) }
+  try {
+    result = await host.api.measureDesktopPlaybackLanes(
+      options.probe ? { ...laneMeasureRequest(lanes), statistics: false } : laneMeasureRequest(lanes)
+    )
+  }
   catch (error) { throw Object.assign(new Error(String(error)), { failure: { code: 'prepare-failed', detail: String(error) } }) }
   if (!result.ok) throw Object.assign(new Error(result.error), { failure: { code: 'prepare-failed', detail: result.error } })
   if (result.lanes.length > 0 && result.lanes.every((lane) => !lane.ok && lane.error === 'cancelled')) {
-    return { lanes: out, superseded: true }
+    return { lanes: out, heads, superseded: true }
   }
   const errors = new Map<string, unknown>()
   for (const lane of result.lanes) {
+    if (options.probe) {
+      const head = headOf(lane)
+      if (head) { heads.set(lane.id, head); continue }
+    }
     // Never draw malformed metadata or turn a failed native lane into a browser decode.
     if (
       !lane.ok ||
@@ -169,27 +214,49 @@ export async function measureLanes(
       buffer: null
     })
   }
-  return { lanes: out, superseded: false, errors }
+  return { lanes: out, heads, superseded: false, errors }
+}
+
+export interface LaneReadOptions {
+  /**
+   * Open on the lanes' headers and leave their statistics for later
+   * (`measureLaneStatistics`): the call resolves with every readable lane in
+   * `reads` (complete — the cache held them) or `heads` (header only). Without
+   * it every lane is measured whole before the call returns, which is what the
+   * Box transport and the one-shot callers want.
+   */
+  progressive?: boolean
+}
+
+export interface LaneReadResult {
+  /** Lanes with their statistics: measured, or held by the lane-measure cache. */
+  reads: Map<string, LaneRead>
+  /** Progressive only: readable lanes whose statistics are still to come. */
+  heads: Map<string, LaneHead>
+  errors: Map<string, unknown>
+  superseded: boolean
 }
 
 /** Read drawing metadata without decoding an unreadable lane in Chromium. */
 export async function readLanes(
   lanes: LaneEntry[],
   _decode: (path: string) => Promise<AudioBuffer>,
-  host: LaneMeasureHost = liveHost()
-): Promise<{ reads: Map<string, LaneRead>; errors: Map<string, unknown>; superseded: boolean }> {
-  const measured = await measureLanes(lanes, host)
+  host: LaneMeasureHost = liveHost(),
+  options: LaneReadOptions = {}
+): Promise<LaneReadResult> {
+  const measured = await measureLanes(lanes, host, { probe: options.progressive === true })
   const reads = measured.lanes
+  const heads = measured.heads
   const errors = new Map<string, unknown>()
-  if (measured.superseded) return { reads, errors, superseded: true }
+  if (measured.superseded) return { reads, heads, errors, superseded: true }
   for (const lane of lanes) {
-    if (reads.has(lane.id)) continue
+    if (reads.has(lane.id) || heads.has(lane.id)) continue
     const detail = `${lane.id}: native lane measurement is unavailable`
     errors.set(lane.id, measured.errors?.get(lane.id) ?? Object.assign(new Error(detail), {
       failure: { code: 'format-unreadable', laneId: lane.id, detail, format: lane.path.split('.').pop() }
     }))
   }
-  return { reads, errors, superseded: false }
+  return { reads, heads, errors, superseded: false }
 }
 
 
@@ -200,10 +267,11 @@ export async function readOptionalLanes(
   lanes: LaneEntry[],
   decode: (path: string) => Promise<AudioBuffer>,
   host: LaneMeasureHost = liveHost(),
-  requiredLanes: LaneEntry[] = []
-): Promise<{ reads: Map<string, LaneRead>; errors: Map<string, unknown>; superseded: boolean }> {
+  requiredLanes: LaneEntry[] = [],
+  options: LaneReadOptions = {}
+): Promise<LaneReadResult> {
   const errors = new Map<string, unknown>()
-  if (lanes.length === 0) return { reads: new Map(), errors, superseded: false }
+  if (lanes.length === 0) return { reads: new Map(), heads: new Map(), errors, superseded: false }
   try {
     const decide = await laneAdmissionSelector(host)
     const admitted: LaneEntry[] = []
@@ -212,11 +280,70 @@ export async function readOptionalLanes(
       if (decision.backend === 'native') admitted.push(lane)
       else errors.set(lane.id, Object.assign(new Error(decision.reason), { failure: decision.failure }))
     }
-    const read = await readLanes(admitted, decode, { ...host, applies: true })
+    const read = await readLanes(admitted, decode, { ...host, applies: true }, options)
     for (const [id, error] of read.errors) errors.set(id, error)
     return { ...read, errors }
   } catch (error) {
     for (const lane of lanes) if (!errors.has(lane.id)) errors.set(lane.id, error)
-    return { reads: new Map(), errors, superseded: false }
+    return { reads: new Map(), heads: new Map(), errors, superseded: false }
+  }
+}
+
+/** How many times a statistics scan that a later measure cancelled is asked
+ *  for again while its song is still the open one. */
+const STATISTICS_ATTEMPTS = 3
+
+export interface LaneStatisticsOptions {
+  /** Hold the first scan back until this settles — the graph's prepare, so the
+   *  two decodes of a cold lane do not compete. A rejection only releases it. */
+  after?: Promise<unknown>
+  /** False once the song these lanes belong to is gone: nothing more is asked
+   *  for, and nothing already asked for is delivered. */
+  isCurrent: () => boolean
+  /** One group's statistics: the lanes measured, and why any was not. */
+  onGroup: (reads: Map<string, LaneRead>, errors: Map<string, unknown>) => void
+}
+
+/**
+ * The statistics a progressive open left owed, one group at a time and never
+ * two at once: the core keeps one scan current and a later call cancels the
+ * one before it, so the stems' group is read first (it is the one the singer
+ * is looking at) and the added tracks' after it. Resolves when every group has
+ * answered or the song has gone; never rejects — a lane whose picture cannot
+ * be measured keeps its placeholder, which is no reason for the song to fail.
+ */
+export async function measureLaneStatistics(
+  groups: LaneEntry[][],
+  host: LaneMeasureHost,
+  options: LaneStatisticsOptions
+): Promise<void> {
+  if (options.after) await options.after.then(() => undefined, () => undefined)
+  for (const group of groups) {
+    if (group.length === 0) continue
+    for (let attempt = 0; ; ++attempt) {
+      if (!options.isCurrent()) return
+      let outcome: LaneMeasureOutcome
+      try {
+        // The song-wide admission was decided when the probe was.
+        outcome = await measureLanes(group, { ...host, applies: true })
+      } catch (error) {
+        if (!options.isCurrent()) return
+        options.onGroup(new Map(), new Map(group.map((lane) => [lane.id, error])))
+        break
+      }
+      // Whatever has since replaced this song must not receive its statistics.
+      if (!options.isCurrent()) return
+      if (outcome.superseded) {
+        if (attempt + 1 < STATISTICS_ATTEMPTS) continue
+        options.onGroup(new Map(), new Map(group.map((lane) => [lane.id, new Error(`${lane.id}: its measure was superseded`)])))
+        break
+      }
+      const errors = new Map(outcome.errors ?? [])
+      for (const lane of group) {
+        if (!outcome.lanes.has(lane.id) && !errors.has(lane.id)) errors.set(lane.id, new Error(`${lane.id}: no statistics`))
+      }
+      options.onGroup(outcome.lanes, errors)
+      break
+    }
   }
 }

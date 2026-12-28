@@ -111,6 +111,7 @@ export const app: Translation<typeof en> = {
   'app.native.loopNotApplied': 'Петля нативного движка отклонена: {error}',
   'app.native.tempoNotApplied': 'Темп нативного движка отклонён: {error}',
   'app.native.trainingNotApplied': 'Тренировка нативного движка отклонена: {error}',
+  'app.native.soloNotReleased': 'Не удалось выключить соло на {list}, поэтому дорожка осталась на экране: {error}',
 
   // ── first-run / model wizard ──
   'app.wizard.qwenNotice':

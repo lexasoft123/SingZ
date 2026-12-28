@@ -895,6 +895,17 @@ export interface DesktopPlaybackLaneMeasureRequest {
   peaksPerSecond: number
   minimumPeaks: number
   maximumPeaks: number
+  /**
+   * `false` is a header PROBE: each lane answers with its frames, rate,
+   * channels and duration and whether it can be streamed, with empty `peaks`
+   * and `envelope` and nothing read or decoded. The open waits for the probe
+   * and asks for the statistics afterwards. A probe is never stored in the
+   * lane-measure cache (a lane the cache already holds still answers
+   * complete). Leave the key out for the full measure: it is only ever sent
+   * as `false`, which keeps the full request the shape every older reader
+   * validates.
+   */
+  statistics?: boolean
 }
 
 export interface DesktopPlaybackLaneMeasure {
@@ -914,6 +925,14 @@ export interface DesktopPlaybackLaneMeasure {
   peaks: Float32Array
   /** The phones' 96-bucket RMS envelope, laneEnvelope's statistic. */
   envelope: Float32Array
+  /**
+   * Milliseconds the core spent opening this lane's source (the header — and
+   * the wait for a file still being downloaded) and reading its audio. Only
+   * the addon sets them, only the owner's `lanes measured` log line reads
+   * them, and the owner removes them from what it returns.
+   */
+  openMs?: number
+  readMs?: number
 }
 
 export interface DesktopPlaybackLaneMeasureResult {

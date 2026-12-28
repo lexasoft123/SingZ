@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <exception>
 #include <thread>
@@ -19,6 +20,12 @@ static_assert(kLaneMeasureEnvelopeBuckets == kStreamingWaveformBuckets,
 namespace {
 
 constexpr size_t kBlockFrames = 16384;
+
+using Clock = std::chrono::steady_clock;
+
+[[nodiscard]] double millisecondsSince(Clock::time_point from) noexcept {
+  return std::chrono::duration<double, std::milli>(Clock::now() - from).count();
+}
 
 // computePeaks' partition (src/renderer/src/audio/peaks.ts), in the same
 // double arithmetic: `step = length / buckets`, bucket b spans
@@ -119,6 +126,17 @@ void finish(LaneMeasure& out, const Accumulators& acc) noexcept {
                       acc.sumSquares / static_cast<double>(acc.samples)));
   out.status = DecodedAudioStatus::Ok;
   out.ok = true;
+  out.statistics = true;
+}
+
+// The read stage ends here whichever way it ends, so the time spent reading
+// is stamped on every outcome — a cancelled or failed lane is the one whose
+// timing is worth reading. By value and moved, because `out` carries up to
+// 400000 peaks.
+[[nodiscard]] LaneMeasure readFinished(LaneMeasure out,
+                                       Clock::time_point readStart) noexcept {
+  out.readMs = millisecondsSince(readStart);
+  return out;
 }
 
 }  // namespace
@@ -143,8 +161,10 @@ LaneMeasure measureLane(LaneMeasureRequest request,
   try {
     DecodedAudioStatus status = DecodedAudioStatus::InvalidArgument;
     StreamingAudioOpenOptions open{};
+    const Clock::time_point openStart = Clock::now();
     std::unique_ptr<StreamingAudioSource> source =
         openStreamingAudioSource(std::move(request.descriptor), open, &status);
+    out.openMs = millisecondsSince(openStart);
     if (source == nullptr) {
       out.status = status == DecodedAudioStatus::Ok
                        ? DecodedAudioStatus::UnsupportedFormat
@@ -163,6 +183,15 @@ LaneMeasure measureLane(LaneMeasureRequest request,
     out.frameCount = frames;
     out.durationSeconds =
         static_cast<double>(frames) / static_cast<double>(info.sampleRate);
+    if (!request.statistics) {
+      // The header probe: everything the open needs and nothing it does not.
+      // No block is read, so a lane whose bytes are still in the cloud costs
+      // its open and no more, and there is no decode to cancel.
+      out.status = DecodedAudioStatus::Ok;
+      out.ok = true;
+      return out;
+    }
+    const Clock::time_point readStart = Clock::now();
     const uint32_t buckets =
         laneMeasurePeakBuckets(out.durationSeconds, request.policy);
     out.peaks.assign(buckets, 0.0F);
@@ -184,7 +213,7 @@ LaneMeasure measureLane(LaneMeasureRequest request,
       while (at < frames) {
         if (cancel.isRequested()) {
           out.status = DecodedAudioStatus::Cancelled;
-          return out;
+          return readFinished(std::move(out), readStart);
         }
         for (uint32_t channel = 0; channel < channels; ++channel)
           pointers[channel] = all[channel].data() + at;
@@ -193,7 +222,7 @@ LaneMeasure measureLane(LaneMeasureRequest request,
             pointers.data(), static_cast<size_t>(frames - at), &got);
         if (read != DecodedAudioStatus::Ok) {
           out.status = read;
-          return out;
+          return readFinished(std::move(out), readStart);
         }
         if (got == 0) break;
         at += got;
@@ -209,7 +238,7 @@ LaneMeasure measureLane(LaneMeasureRequest request,
                      all[channel][static_cast<size_t>(frame)]);
       }
       finish(out, acc);
-      return out;
+      return readFinished(std::move(out), readStart);
     }
 
     std::vector<std::vector<float>> planes(
@@ -223,14 +252,14 @@ LaneMeasure measureLane(LaneMeasureRequest request,
     while (at < frames) {
       if (cancel.isRequested()) {
         out.status = DecodedAudioStatus::Cancelled;
-        return out;
+        return readFinished(std::move(out), readStart);
       }
       size_t got = 0;
       const DecodedAudioStatus read =
           source->read(pointers.data(), kBlockFrames, &got);
       if (read != DecodedAudioStatus::Ok) {
         out.status = read;
-        return out;
+        return readFinished(std::move(out), readStart);
       }
       // A short read is the END of the source, not a failure — the last read
       // of every file returns zero.
@@ -248,7 +277,7 @@ LaneMeasure measureLane(LaneMeasureRequest request,
       at += got;
     }
     finish(out, acc);
-    return out;
+    return readFinished(std::move(out), readStart);
   } catch (const std::exception&) {
     out.ok = false;
     out.status = DecodedAudioStatus::ResourceExhausted;

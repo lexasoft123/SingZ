@@ -114,6 +114,7 @@ export const app = {
   'app.native.loopNotApplied': 'The native loop update was not applied: {error}',
   'app.native.tempoNotApplied': 'The native tempo update was not applied: {error}',
   'app.native.trainingNotApplied': 'The native training update was not applied: {error}',
+  'app.native.soloNotReleased': 'The solo on {list} could not be turned off, so its lane stays on screen: {error}',
 
   // ── first-run / model wizard ──
   'app.wizard.qwenNotice':

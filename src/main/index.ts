@@ -83,6 +83,7 @@ import { createRemoteCaptureOwner, remoteCaptureBinding } from './audio-process'
 import { AudioBufferSettingsController } from './audio-buffer-settings'
 import { audioBufferPreferences, type AudioBufferStatus } from '../shared/audio-buffer'
 import { describeLaneMeasureBatch, LaneMeasureCache, parseDesktopPlaybackLaneConfigs } from './lane-measure-cache'
+import { createLaneMeasureHold, type LaneMeasureHold } from './lane-measure-hold'
 import { registerVoiceTakes } from './voice-takes-ipc'
 import { registerVoiceMonitor } from './voice-monitor-ipc'
 import type { VoiceMonitorStore } from './voice-monitor'
@@ -103,9 +104,14 @@ const separator = new Separator()
 const transcriber = new Transcriber()
 const modelManager = new ModelManager()
 const captureOwner = createRemoteCaptureOwner()
+// E2E only: lets a driver hold one lane's statistics (lane-measure-hold.ts).
+const laneMeasureHold = process.env.SINGZ_E2E_HOOKS === '1' ? createLaneMeasureHold() : null
+if (laneMeasureHold) (globalThis as { __singzLaneMeasureHold?: LaneMeasureHold }).__singzLaneMeasureHold = laneMeasureHold
 const laneMeasureCache = new LaneMeasureCache({
   cacheDir: join(app.getPath('userData'), 'lane-measure-cache-v1'),
-  measure: request => captureOwner.measurePlaybackLanes(request),
+  measure: request => laneMeasureHold
+    ? laneMeasureHold.gate(request, held => captureOwner.measurePlaybackLanes(held))
+    : captureOwner.measurePlaybackLanes(request),
   onBatch: batch => log('dsp', describeLaneMeasureBatch(batch))
 })
 let localBoxMicrophones: MicrophoneAnalysisSupervisor | undefined
@@ -979,6 +985,7 @@ function registerIpc(): void {
         typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max
       if (
         !Array.isArray(request.lanes) || request.lanes.length < 1 || request.lanes.length > 16 ||
+        (request.statistics !== undefined && typeof request.statistics !== 'boolean') ||
         !wholeNumber(request.peaksPerSecond, 1, 10000) ||
         !wholeNumber(request.minimumPeaks, 1, 1_000_000) ||
         !wholeNumber(request.maximumPeaks, request.minimumPeaks, 1_000_000) ||
@@ -1003,7 +1010,9 @@ function registerIpc(): void {
         lanes,
         peaksPerSecond: request.peaksPerSecond,
         minimumPeaks: request.minimumPeaks,
-        maximumPeaks: request.maximumPeaks
+        maximumPeaks: request.maximumPeaks,
+        // Forwarded only as `false`, so a full measure keeps its four-key shape.
+        ...(request.statistics === false ? { statistics: false } : {})
       })
     }
   )

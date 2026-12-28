@@ -122,12 +122,19 @@ void drainPendingPrepare() noexcept {
 // ── The desktop open's lane measure ─────────────────────────────────────
 //
 // `measurePlaybackLanes({lanes: [{id, path}], peaksPerSecond, minimumPeaks,
-// maximumPeaks})` reads every lane through the streaming source on a worker
-// and answers with the header, the fine peaks, the seek-bar envelope and the
-// whole-lane RMS (native/playback/lane_measure.h). It is what lets the
-// renderer put a song on screen without decoding it through Chromium first,
-// and it is a desktop-only export: the phones open on the project doc and
-// let the feeder's background pass draw the bar.
+// maximumPeaks[, statistics]})` reads every lane through the streaming source
+// on a worker and answers with the header, the fine peaks, the seek-bar
+// envelope and the whole-lane RMS (native/playback/lane_measure.h). It is what
+// lets the renderer put a song on screen without decoding it through Chromium
+// first, and it is a desktop-only export: the phones open on the project doc
+// and let the feeder's background pass draw the bar.
+//
+// `statistics: false` asks for the header alone — frames, rate, channels,
+// duration, and whether the lane can be streamed — with empty peaks and
+// envelope and nothing read. The open waits for that and for nothing else;
+// the statistics follow in a second call. A probe never polls the
+// cancellation (there is no read to stop), so a later call cannot make an
+// earlier probe answer `cancelled`; it only cancels a statistics scan.
 //
 // Independent of the graph: it takes no generation, holds neither `mutex`
 // nor the session, and may run while a prepare does. At most one measure is
@@ -2516,9 +2523,17 @@ napi_value laneMeasureResultValue(napi_env env, const MeasureJob &job,
     setValue(env, lane, "rms", makeNumber(env, measure.rms));
     setValue(env, lane, "peaks",
              floatArray(env, measure.peaks.data(), measure.peaks.size()));
+    // A header probe has no envelope: its zeros are not a measurement.
     setValue(env, lane, "envelope",
              floatArray(env, measure.envelope.data(),
-                        measure.ok ? measure.envelope.size() : 0));
+                        measure.ok && measure.statistics
+                            ? measure.envelope.size()
+                            : 0));
+    // Diagnostics for the owner's log line (open = the header, which a lane
+    // still in the cloud spends waiting for its download; read = the decode).
+    // The owner strips both before the result goes anywhere else.
+    setValue(env, lane, "openMs", makeNumber(env, measure.openMs));
+    setValue(env, lane, "readMs", makeNumber(env, measure.readMs));
     napi_set_element(env, lanes, index, lane);
   }
   setValue(env, result, "lanes", lanes);
@@ -2571,8 +2586,11 @@ napi_value measurePlaybackLanes(napi_env env, napi_callback_info info) {
   if (argc != 1 ||
       !objectWithOnlyKeys(env, argv[0],
                           {"lanes", "peaksPerSecond", "minimumPeaks",
-                           "maximumPeaks"}))
+                           "maximumPeaks", "statistics"}))
     return refuse("Native lane measure needs a lane list and a peaks policy");
+  bool statistics = true;
+  if (!boolProperty(env, argv[0], "statistics", true, false, &statistics))
+    return refuse("Native lane measure statistics flag must be a boolean");
   LaneMeasurePolicy policy;
   if (!unsignedProperty(env, argv[0], "peaksPerSecond", 1, 10000, 1000, true,
                         &policy.peaksPerSecond) ||
@@ -2613,6 +2631,7 @@ napi_value measurePlaybackLanes(napi_env env, napi_callback_info info) {
     request.descriptor = OwnedFileDescriptor(openReadOnly(path,&pathFailure));
     job->pathFailures.push_back(pathFailure);
     request.policy = policy;
+    request.statistics = statistics;
     job->requests.push_back(std::move(request));
   }
   {

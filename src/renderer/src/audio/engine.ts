@@ -1700,6 +1700,58 @@ export class MultitrackEngine {
   }
 
   /**
+   * Resolves once the graph prepared ahead of Play has been built — or at once
+   * when none is armed or running — for work that should not decode the same
+   * files beside it (the progressive open's statistics scans). It only
+   * observes the prepare-ahead scheduler: it never arms, cancels or awaits
+   * anything on its behalf. Gives up after `maxMs`, when the song changes or
+   * the engine goes, and never rejects: a prepare that never runs (another
+   * section is up, Play was pressed, it failed) must not hold a lane's
+   * waveform back for good.
+   */
+  async nativeAheadSettled(maxMs: number): Promise<void> {
+    const song = this._songEpoch
+    const deadline = performance.now() + maxMs
+    // A timer, never the pending promise itself: awaiting a promise that is
+    // already settled but not yet cleared would spin the microtask queue and
+    // freeze the renderer, and what clears it is the prepare-ahead's business.
+    while (song === this._songEpoch && !this.teardownStarted && performance.now() < deadline &&
+           (this.aheadTimer !== null || this.nativeAheadPending !== null)) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 50))
+    }
+  }
+
+  /**
+   * The file each of the engine's lanes reads, by id — EVERY lane in its
+   * graph, including one the screen no longer lists (a silent guitar or piano
+   * the progressive open dropped from the rows but not from the graph).
+   */
+  lanePaths(): Map<string, string> {
+    const paths = new Map<string, string>()
+    for (const t of this.tracks) if (t.path !== undefined) paths.set(t.id, t.path)
+    return paths
+  }
+
+  /**
+   * Point lanes at the files a project folder move left them in: a rename or
+   * an import that relocated the folder. Only the path changes — the lane
+   * list, the mix and the position stay, which is what `load` would reset —
+   * and the graph prepared ahead of Play (whose request names the old paths)
+   * is rebuilt at the new ones, where a lane that is read again or streamed
+   * would otherwise open a file that is gone.
+   */
+  relocateLanePaths(paths: ReadonlyMap<string, string>): void {
+    let moved = false
+    for (const t of this.tracks) {
+      const next = paths.get(t.id)
+      if (next === undefined || t.path === undefined || t.path === next) continue
+      t.path = next
+      moved = true
+    }
+    if (moved) this.scheduleNativePrepareAhead()
+  }
+
+  /**
    * Let go of the renderer's copy of every lane.
    *
    * Under native playback the song is decoded TWICE: once in the core, which

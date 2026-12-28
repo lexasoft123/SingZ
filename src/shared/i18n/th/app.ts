@@ -84,6 +84,7 @@ export const app: Translation<typeof en> = {
   "app.native.loopNotApplied": "การปรับปรุงวงพื้นฐานไม่ได้ใช้: {error}",
   "app.native.tempoNotApplied": "การปรับปรุงเทพมุมชนไม่ได้ใช้: {error}",
   "app.native.trainingNotApplied": "การปรับปรุงการอบรมพื้นเมืองไม่ได้ใช้: {error}",
+  "app.native.soloNotReleased": "ปิดโซโลของ {list} ไม่ได้ ช่องนี้จึงยังแสดงอยู่บนหน้าจอ: {error}",
   "app.wizard.qwenNotice": "การถ่ายทอดเพลงและ Check & align ตอนนี้ใช้ Qwen3-ASR, แบบพูดที่ฝึกสอนการร้องเพลง  มันได้ยินคําร้องที่ร้องได้ดีขึ้นกว่าแบบเดิม.",
   "app.load.opening": "เปิด...",
   "app.load.laneMissing": "{label} ไม่สามารถอ่านได้  เส้นทางที่หายไปจากผสม",

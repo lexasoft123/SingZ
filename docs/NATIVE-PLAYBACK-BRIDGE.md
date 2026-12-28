@@ -824,6 +824,27 @@ on the result means the measure did not run. The envelope is
 `tests/native/lane_measure_tests.cpp` holds both statistics to the full
 decode.
 
+**Header probe.** `statistics: false` on the request (optional; absent means
+`true`, and Box's four-key wire schema never sees it) asks for the header
+alone: the streaming source is opened and `info()` answers — `sampleRate`,
+`channels`, `frameCount`, `durationSeconds` — and not one block is read, so a
+lane whose bytes are still in the cloud costs its open and no more, and the
+cancellation callback is never polled. A probed lane comes back `ok: true`
+with empty `peaks` and `envelope` and `rms: 0`; a lane the source cannot open
+or that declares no audio is refused with the same status a full measure gives.
+This is what the desktop's open waits on (`App.tsx` → `readLanes(…,
+{progressive: true})`): the song is playable on its headers, and the three
+statistics follow in a second call (`measureLaneStatistics`) once the graph has
+been prepared. The main-process lane-measure cache answers a probe of a lane it
+holds with the **complete** lane, and never stores a probe's result.
+
+**Timings.** Each lane carries `openMs` (opening the source — the header, and
+for a file still downloading the wait for it) and `readMs` (the statistics
+read; 0 for a probe). They are diagnostics: the `lanes measured` / `lanes
+probed` log line prints them per lane, and the capture owner strips them
+before the result leaves it, so they are neither cached nor part of a lane's
+identity.
+
 ### Outputs
 
 `{uid, label, default, channels, sampleRate}` on both phones, plus

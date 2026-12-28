@@ -84,6 +84,7 @@ export const app: Translation<typeof en> = {
   "app.native.loopNotApplied": "La actualización del bucle nativo no se aplicó: {error}",
   "app.native.tempoNotApplied": "La actualización de tempo nativo no se aplicó: {error}",
   "app.native.trainingNotApplied": "La actualización de entrenamiento nativo no se aplicó: {error}",
+  "app.native.soloNotReleased": "No se pudo desactivar el solo de {list}, así que la pista sigue en pantalla: {error}",
   "app.wizard.qwenNotice": "Transcripción de letras y verifica y sincroniza ahora utilizan Qwen3-ASR, un modelo de voz entrenado en canto — lo identifica en las canciones mucho mejor que el anterior.  Descíbelo cuando quieras; el modelo anterior se elimina una vez que está instalado.",
   "app.load.opening": "Abriendo…",
   "app.load.laneMissing": "“{label}” no se pudo leer — ese camino/track está ausente del mix.",

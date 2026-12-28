@@ -84,6 +84,7 @@ export const app: Translation<typeof en> = {
   "app.native.loopNotApplied": "Update loop native tidak diterapkan: {error}",
   "app.native.tempoNotApplied": "Pembaruan tempo asli tidak diterapkan: {error}",
   "app.native.trainingNotApplied": "Pembaruan pelatihan asli tidak diterapkan: {error}",
+  "app.native.soloNotReleased": "Solo pada {list} tidak dapat dimatikan, jadi jalurnya tetap ditampilkan: {error}",
   "app.wizard.qwenNotice": "Transkripsi lirik dan Check & align sekarang menggunakan Qwen3-ASR, model pidato yang dilatih untuk menyanyi  mendengar kata-kata yang dinyanyikan jauh lebih baik daripada yang lama. Dapatkan di bawah ini ketika sesuai dengan Anda; model lama dihapus setelah masuk.",
   "app.load.opening": "Membuka...",
   "app.load.laneMissing": "{label} tidak bisa dibaca  jalur itu hilang dari campuran.",

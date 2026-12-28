@@ -46,6 +46,14 @@ export interface UITrack {
   duration: number
   /** Registered file backing this lane when native playback can consume it. */
   sourcePath?: string
+  /**
+   * True while the lane is open on its header alone: `duration` is exact, and
+   * `peaks` (empty — the waveform draws a flat line), `scale` and `envelope`
+   * (absent, so a save writes nothing for it) are placeholders until the
+   * core's statistics for this `sourcePath` land (audio/lane-measure.ts).
+   * Only that late patch clears it, and it touches nothing else on the lane.
+   */
+  measuring?: boolean
   scale: number
   muted: boolean
   solo: boolean

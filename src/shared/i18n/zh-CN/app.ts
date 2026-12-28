@@ -111,6 +111,7 @@ export const app: Translation<typeof en> = {
   'app.native.loopNotApplied': '原生循环更新未生效：{error}',
   'app.native.tempoNotApplied': '原生速度更新未生效：{error}',
   'app.native.trainingNotApplied': '原生训练更新未生效：{error}',
+  'app.native.soloNotReleased': '无法关闭 {list} 的独奏，因此其音轨保留在屏幕上：{error}',
 
   // ── first-run / model wizard ──
   'app.wizard.qwenNotice':

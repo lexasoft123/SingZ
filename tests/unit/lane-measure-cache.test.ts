@@ -200,24 +200,95 @@ describe('persistent lane measurement cache', () => {
     expect(native).toHaveBeenCalledTimes(2)
   })
 
-  it('rewrites and replacements miss even with the same size and restored mtime', async () => {
+  /** Move the source's mtime by `seconds`, exactly as far as the file system can. */
+  async function shiftMtime(seconds: number): Promise<bigint> {
+    const before = await stat(source, { bigint: true })
+    await utimes(source, Number(before.atimeMs) / 1000, Number(before.mtimeMs) / 1000 + seconds)
+    return (await stat(source, { bigint: true })).mtimeNs - before.mtimeNs
+  }
+
+  // The key is size plus mtime within 2 ms — the tolerance PROJECT-RULES
+  // already uses for stemHashes, because iCloud rehydration truncates mtimes by
+  // about 300 ns and rewrites ctime and the inode, which the first key spelled
+  // out and so missed every cloud lane on every open.
+  it('a sub-millisecond mtime shift (iCloud rehydration) still hits, as do a new ctime and inode', async () => {
+    const native = nativeSuccess()
+    const cache = new LaneMeasureCache({ cacheDir, measure: native })
+    await cache.measurePlaybackLanes(request())
+    const shift = await shiftMtime(0.0000003)
+    // Not vacuous: the file system must have moved it, by under the tolerance.
+    expect(shift !== 0n && shift > -1_000_000n && shift < 1_000_000n).toBe(true)
+    expect((await cache.measurePlaybackLanes(request())).lanes[0].ok).toBe(true)
+    expect(native).toHaveBeenCalledTimes(1)
+
+    // Rehydration also replaces the file: a new inode and ctime, same bytes.
+    const replacement = join(dir, 'replacement.flac')
+    await writeFile(replacement, 'aaaa')
+    const current = await stat(source)
+    await utimes(replacement, current.atime, current.mtime)
+    await rename(replacement, source)
+    await cache.measurePlaybackLanes(request())
+    expect(native).toHaveBeenCalledTimes(1)
+
+    // A fresh process finds the same entry, and the seed's identity holds.
+    const restarted = new LaneMeasureCache({ cacheDir, measure: nativeSuccess() })
+    await restarted.measurePlaybackLanes(request())
+    expect(await cacheFiles(cacheDir)).toHaveLength(1)
+    expect(await restarted.waveformSeedForPath(source)).not.toBeNull()
+  })
+
+  it('a size change misses, and so does an mtime moved past the tolerance', async () => {
+    const native = nativeSuccess()
+    const cache = new LaneMeasureCache({ cacheDir, measure: native })
+    await cache.measurePlaybackLanes(request())
+    // 1.5 ms is inside the tolerance; 3 ms is not.
+    await shiftMtime(0.0015)
+    await cache.measurePlaybackLanes(request())
+    expect(native).toHaveBeenCalledTimes(1)
+    await shiftMtime(0.003)
+    await cache.measurePlaybackLanes(request())
+    expect(native).toHaveBeenCalledTimes(2)
+
+    // Re-measured at its new mtime, it now hits there.
+    await cache.measurePlaybackLanes(request())
+    expect(native).toHaveBeenCalledTimes(2)
+
+    // Same mtime, different size: a different entry altogether.
+    const before = await stat(source)
+    await writeFile(source, 'bbbbb')
+    await utimes(source, before.atime, before.mtime)
+    await cache.measurePlaybackLanes(request())
+    expect(native).toHaveBeenCalledTimes(3)
+    expect(await cacheFiles(cacheDir)).toHaveLength(2)
+  })
+
+  it('a rewrite that keeps its size and mtime is accepted — the stemHashes policy, stated', async () => {
     const native = nativeSuccess()
     const cache = new LaneMeasureCache({ cacheDir, measure: native })
     await cache.measurePlaybackLanes(request())
     const before = await stat(source)
-    await new Promise(resolve => setTimeout(resolve, 20))
     await writeFile(source, 'bbbb')
     await utimes(source, before.atime, before.mtime)
     await cache.measurePlaybackLanes(request())
-    expect(native).toHaveBeenCalledTimes(2)
+    expect(native).toHaveBeenCalledTimes(1)
+  })
 
-    const rewritten = await stat(source)
-    const replacement = join(dir, 'replacement.flac')
-    await writeFile(replacement, 'cccc')
-    await utimes(replacement, rewritten.atime, rewritten.mtime)
-    await rename(replacement, source)
+  it('a same-size rewrite gets a new waveform identity, though it reuses the entry name', async () => {
+    const native = nativeSuccess()
+    const cache = new LaneMeasureCache({ cacheDir, measure: native })
     await cache.measurePlaybackLanes(request())
-    expect(native).toHaveBeenCalledTimes(3)
+    const first = await cache.waveformSeedForPath(source)
+    expect(first?.contentKey).toMatch(/^measure:[0-9a-f]{64}$/)
+    // Past the tolerance, so the stored entry is stale and the seed is gone —
+    // and what is measured next must not be mistaken for what native holds.
+    await shiftMtime(0.01)
+    expect(await cache.waveformSeedForPath(source)).toBeNull()
+    await cache.measurePlaybackLanes(request())
+    expect(native).toHaveBeenCalledTimes(2)
+    const second = await cache.waveformSeedForPath(source)
+    expect(second?.contentKey).toMatch(/^measure:[0-9a-f]{64}$/)
+    expect(second?.contentKey).not.toBe(first?.contentKey)
+    expect(await cacheFiles(cacheDir)).toHaveLength(1)
   })
 
   it('different peak policies use different entries without invalidating the old policy', async () => {
@@ -371,9 +442,9 @@ describe('persistent lane measurement cache', () => {
     const cache = new LaneMeasureCache({ cacheDir, measure: native })
     const pending = cache.measurePlaybackLanes(request())
     await entered.promise
-    const before = await stat(source)
-    await writeFile(source, 'bbbb')
-    await utimes(source, before.atime, before.mtime)
+    // A change the key can see: its size (a rewrite that keeps size and mtime
+    // is not one, by design — see the key's own test above).
+    await writeFile(source, 'bbbbb')
     release.resolve()
     const result = await pending
     expect(result.ok).toBe(true)
@@ -605,9 +676,7 @@ describe('persistent lane measurement cache', () => {
     expect(await cacheFiles(cacheDir)).toHaveLength(0)
 
     await cache.measurePlaybackLanes(request())
-    const before = await stat(source)
-    await writeFile(source, 'bbbb')
-    await utimes(source, before.atime, before.mtime)
+    await writeFile(source, 'bbbbb')
     expect(await cache.waveformSeedForPath(source)).toBeNull()
     expect(native).toHaveBeenCalledTimes(1)
   })
@@ -710,5 +779,143 @@ describe('persistent lane measurement cache', () => {
     expect(result.ok).toBe(false)
     expect(result.lanes).toEqual([])
     expect(await cacheFiles(cacheDir)).toHaveLength(0)
+  })
+
+  describe('header probes (statistics: false)', () => {
+    /** What the core answers a header probe: the header, and nothing to draw. */
+    function probeOf(id: string): DesktopPlaybackLaneMeasure {
+      return { ...measurement(id), rms: 0, peaks: new Float32Array(0), envelope: new Float32Array(0) }
+    }
+    const probing = () => vi.fn(async (value: DesktopPlaybackLaneMeasureRequest): Promise<DesktopPlaybackLaneMeasureResult> => ({
+      ok: true,
+      error: '',
+      lanes: value.lanes.map(lane => (value.statistics === false ? probeOf(lane.id) : measurement(lane.id, value)))
+    }))
+    const probeRequest = (lanes?: { id: string; path: string }[]): DesktopPlaybackLaneMeasureRequest =>
+      ({ ...request(lanes), statistics: false })
+
+    it('asks the core for the header alone and never stores what it says', async () => {
+      const native = probing()
+      const batches: LaneMeasureCacheBatch[] = []
+      const cache = new LaneMeasureCache({ cacheDir, measure: native, onBatch: batch => batches.push(batch) })
+      const probed = await cache.measurePlaybackLanes(probeRequest())
+      expect(native).toHaveBeenCalledTimes(1)
+      expect(native.mock.calls[0][0]).toMatchObject({ statistics: false })
+      expect(probed.lanes[0]).toMatchObject({ id: 'a', ok: true, frameCount: 80, sampleRate: 8000 })
+      expect(probed.lanes[0].peaks).toHaveLength(0)
+      expect(probed.lanes[0].envelope).toHaveLength(0)
+      // Nothing was written, and nothing was kept to seed a prepare with.
+      expect(await cacheFiles(cacheDir)).toHaveLength(0)
+      expect(await cache.waveformSeedForPath(source)).toBeNull()
+      expect(describeLaneMeasureBatch(batches[0])).toMatch(/^waveform probe · disk cache 0 hits · 1 misses · \d+ ms total$/)
+
+      // So the statistics that follow are a miss, asked for in full, and the
+      // full measure is the thing that gets stored.
+      const full = await cache.measurePlaybackLanes(request())
+      expect(native).toHaveBeenCalledTimes(2)
+      expect(native.mock.calls[1][0]).not.toHaveProperty('statistics')
+      expect(full.lanes[0].peaks.length).toBeGreaterThan(0)
+      expect(await cacheFiles(cacheDir)).toHaveLength(1)
+    })
+
+    it('answers from the cache, complete, for a lane it already holds', async () => {
+      const native = probing()
+      const cache = new LaneMeasureCache({ cacheDir, measure: native })
+      await cache.measurePlaybackLanes(request())
+      native.mockClear()
+      const probed = await cache.measurePlaybackLanes(probeRequest())
+      expect(native).not.toHaveBeenCalled()
+      expect(probed.lanes[0]).toMatchObject({ ok: true, error: 'ok' })
+      expect(floatBits(probed.lanes[0].peaks)).toEqual(floatBits(measurement('a').peaks))
+      expect(probed.lanes[0].envelope).toHaveLength(96)
+    })
+
+    it('probes only the lanes the cache lacks, and keeps the held ones whole beside them', async () => {
+      const other = join(dir, 'b.flac')
+      await writeFile(other, 'bbbb')
+      const native = probing()
+      const cache = new LaneMeasureCache({ cacheDir, measure: native })
+      await cache.measurePlaybackLanes(request([{ id: 'warm', path: source }]))
+      native.mockClear()
+      const mixed = await cache.measurePlaybackLanes(probeRequest([
+        { id: 'cold', path: other },
+        { id: 'warm', path: source }
+      ]))
+      expect(native.mock.calls[0][0].lanes).toEqual([{ id: 'cold', path: nativeFilePath(other) }])
+      expect(mixed.lanes.map(lane => [lane.id, lane.peaks.length > 0])).toEqual([['cold', false], ['warm', true]])
+      expect(await cacheFiles(cacheDir)).toHaveLength(1)
+    })
+
+    it('refuses a statistics flag that is not a boolean', async () => {
+      const native = probing()
+      const cache = new LaneMeasureCache({ cacheDir, measure: native })
+      const result = await cache.measurePlaybackLanes({ ...request(), statistics: 'no' as unknown as boolean })
+      expect(result.ok).toBe(false)
+      expect(native).not.toHaveBeenCalled()
+    })
+
+    // The open waits on its probes while the statistics scan of the same song
+    // runs behind it, so one may cancel the other in only one direction.
+    it('a statistics scan never cancels a probe in flight', async () => {
+      const entered = deferred()
+      const release = deferred()
+      const native = vi.fn(async (value: DesktopPlaybackLaneMeasureRequest): Promise<DesktopPlaybackLaneMeasureResult> => {
+        if (value.statistics === false) {
+          entered.resolve()
+          await release.promise
+          return { ok: true, error: '', lanes: value.lanes.map(lane => probeOf(lane.id)) }
+        }
+        return success(value)
+      })
+      const cache = new LaneMeasureCache({ cacheDir, measure: native })
+      const probe = cache.measurePlaybackLanes(probeRequest())
+      await entered.promise
+      await cache.measurePlaybackLanes(request())
+      release.resolve()
+      const probed = await probe
+      expect(probed.lanes[0]).toMatchObject({ id: 'a', ok: true })
+    })
+
+    it('a probe cancels a statistics scan in flight, as a new open would', async () => {
+      const entered = deferred()
+      const release = deferred()
+      const native = vi.fn(async (value: DesktopPlaybackLaneMeasureRequest): Promise<DesktopPlaybackLaneMeasureResult> => {
+        if (value.statistics !== false) {
+          entered.resolve()
+          await release.promise
+          return success(value)
+        }
+        return { ok: true, error: '', lanes: value.lanes.map(lane => probeOf(lane.id)) }
+      })
+      const cache = new LaneMeasureCache({ cacheDir, measure: native })
+      const scan = cache.measurePlaybackLanes(request())
+      await entered.promise
+      await cache.measurePlaybackLanes(probeRequest())
+      release.resolve()
+      const scanned = await scan
+      expect(scanned.lanes[0]).toMatchObject({ id: 'a', ok: false, error: 'cancelled' })
+      expect(await cacheFiles(cacheDir)).toHaveLength(0)
+    })
+
+    it('a later probe supersedes an earlier one, and a later scan an earlier scan', async () => {
+      for (const probe of [true, false]) {
+        const entered = deferred()
+        const release = deferred()
+        let calls = 0
+        const native = vi.fn(async (value: DesktopPlaybackLaneMeasureRequest): Promise<DesktopPlaybackLaneMeasureResult> => {
+          if (++calls === 1) {
+            entered.resolve()
+            await release.promise
+          }
+          return { ok: true, error: '', lanes: value.lanes.map(lane => (probe ? probeOf(lane.id) : measurement(lane.id, value))) }
+        })
+        const cache = new LaneMeasureCache({ cacheDir: join(dir, `cache-${probe}`), measure: native })
+        const older = cache.measurePlaybackLanes(probe ? probeRequest() : request())
+        await entered.promise
+        await cache.measurePlaybackLanes(probe ? probeRequest() : request())
+        release.resolve()
+        expect((await older).lanes[0], probe ? 'probe' : 'scan').toMatchObject({ ok: false, error: 'cancelled' })
+      }
+    })
   })
 })

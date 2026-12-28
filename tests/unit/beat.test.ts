@@ -1335,7 +1335,7 @@ describe('gridFromDetection — what a re-detection becomes', () => {
   // copy of this object, forgot `userBars`, and auto-saved the loss to the
   // project, to Drive and on to the phones.
   it('carries hand-placed bar lines across and re-folds them', () => {
-    const g = gridFromDetection(det, corrected)
+    const g = gridFromDetection(det, corrected, true)
     expect(g.userBars).toEqual([21])
     expect(g.downbeats!.slice(0, 7)).toEqual([0, 4, 8, 12, 16, 21, 25])
     // the detector's own lines are kept apart from the folded result, or the
@@ -1344,7 +1344,7 @@ describe('gridFromDetection — what a re-detection becomes', () => {
   })
 
   it('keeps the advisory badges and the stamp', () => {
-    const g = gridFromDetection(det, corrected)
+    const g = gridFromDetection(det, corrected, true)
     expect(g.suspectAt).toEqual([32])
     expect(g.detVersion).toBe(BEAT_DETECT_VERSION)
     // never 'manual': that flag opts the song out of the auto-heal gate, and
@@ -1353,11 +1353,11 @@ describe('gridFromDetection — what a re-detection becomes', () => {
   })
 
   it('produces the plain detector grid when nothing was ever moved', () => {
-    const g = gridFromDetection(det, { ...corrected, userBars: [] })
+    const g = gridFromDetection(det, { ...corrected, userBars: [] }, true)
     expect(g.userBars).toBeUndefined()
     expect(g.downbeats).toEqual(det.downbeats)
-    expect(gridFromDetection(det, null).downbeats).toEqual(det.downbeats)
-    expect(gridFromDetection(det).downbeats).toEqual(det.downbeats)
+    expect(gridFromDetection(det, null, true).downbeats).toEqual(det.downbeats)
+    expect(gridFromDetection(det, undefined, true).downbeats).toEqual(det.downbeats)
   })
 
   it('folds onto the FRESH beat array, not the old one', () => {
@@ -1371,7 +1371,7 @@ describe('gridFromDetection — what a re-detection becomes', () => {
       beats: Array.from({ length: 62 }, (_, i) => i + 2.2),
       downbeats: Array.from({ length: 15 }, (_, k) => k * 4)
     }
-    const g = gridFromDetection(recut, corrected)
+    const g = gridFromDetection(recut, corrected, true)
     const marked = g.downbeats!.map((i) => g.beats[i])
     expect(marked).toContain(21.2)
     expect(marked).not.toContain(23.2)

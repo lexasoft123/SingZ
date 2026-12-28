@@ -63,6 +63,13 @@ struct LaneMeasureRequest {
   std::string id;
   OwnedFileDescriptor descriptor;
   LaneMeasurePolicy policy;
+  // False asks for the HEADER only: the streaming source is opened and
+  // `info()` answers — frames, rate, channels, duration — and nothing is read
+  // or decoded. That is what a song needs to open (its length, and whether the
+  // lane can be streamed at all); the three statistics follow in a second,
+  // background call. The cancellation callback is not polled on this path:
+  // there is no read to stop.
+  bool statistics{true};
 };
 
 struct LaneMeasure {
@@ -79,6 +86,15 @@ struct LaneMeasure {
   float rms{0.0F};
   std::vector<float> peaks;
   std::array<float, kLaneMeasureEnvelopeBuckets> envelope{};
+  // True when `peaks`, `envelope` and `rms` were measured. A header probe
+  // answers `ok` with this false and the statistics empty.
+  bool statistics{false};
+  // Where the time went, so a slow lane can be told apart: opening the
+  // source (the header — and, for a file still being downloaded, the wait for
+  // it, which MP3's whole-file frame walk shares) against reading the audio.
+  // Diagnostics only; never part of the lane's identity or the cache.
+  double openMs{0.0};
+  double readMs{0.0};
 };
 
 // The bucket count computePeaks would choose for this length under `policy`.

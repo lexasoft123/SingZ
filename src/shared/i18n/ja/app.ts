@@ -84,6 +84,7 @@ export const app: Translation<typeof en> = {
   "app.native.loopNotApplied": "ネイティブループ更新は適用されなかった: {error}",
   "app.native.tempoNotApplied": "ネイティブテンポ更新は適用されなかった: {error}",
   "app.native.trainingNotApplied": "ネイティブトレーニング更新は適用されなかった: {error}",
+  "app.native.soloNotReleased": "{list} のソロをオフにできなかったため、そのトラックは画面に残ります: {error}",
   "app.wizard.qwenNotice": "文字のトランスクリプションとチェック&アライナンは,歌う訓練を受けたスピーチモデルQwen3-ASRを使用しています. 古いよりも歌われた言葉をはっきりとよく聞くことができます. 気に入ったときに下に入手してください. 古いモデルは入ったときに削除されます.",
   "app.load.opening": "開幕...",
   "app.load.laneMissing": "{label}は読み取れなかった  混合物からこの列が欠けている.",

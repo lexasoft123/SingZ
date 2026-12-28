@@ -340,6 +340,14 @@ void compareLane(const singz::LaneMeasure& lane, const std::string& path,
 
 bool alwaysCancel(void*) noexcept { return true; }
 
+// Counts how often a measure asks whether to stop, and never says yes: the
+// number of polls is the number of blocks a read stage started, so zero means
+// no read stage ran at all.
+bool countPoll(void* context) noexcept {
+  static_cast<std::atomic<uint64_t>*>(context)->fetch_add(1, std::memory_order_relaxed);
+  return false;
+}
+
 struct WorkerParticipants {
   std::mutex mutex;
   std::array<uint64_t, 16> tokens{};
@@ -577,6 +585,152 @@ int main() {
       check(false, "the parallel fixtures encode");
     }
     for (const std::string& p : {a, b, w, c, x})
+      if (!p.empty()) std::remove(p.c_str());
+  }
+
+  // 9. The header probe (`statistics = false`): what a song needs to open —
+  //    its length, and whether the lane can be streamed — without reading a
+  //    block. The regression behind it: a custom track's whole-file decode
+  //    held a desktop open for 11.8 s, with nothing prepared and nothing
+  //    playable, for a duration and a drawing.
+  {
+    const std::string flac = encodeFlac(44100 * 6 + 11, 44100, 2);
+    check(!flac.empty(), "the probe fixture encodes");
+    if (!flac.empty()) {
+      std::atomic<uint64_t> probePolls{0};
+      singz::DecodeCancellation counting;
+      counting.context = &probePolls;
+      counting.requested = countPoll;
+
+      singz::LaneMeasureRequest probeRequest = request("custom", flac);
+      probeRequest.statistics = false;
+      const singz::LaneMeasure probe = singz::measureLane(std::move(probeRequest), counting);
+      check(probe.ok && probe.status == singz::DecodedAudioStatus::Ok, "a probe of a healthy lane is ok");
+      check(probe.id == "custom", "a probe keeps the lane's id");
+      check(probe.sampleRate == 44100 && probe.channels == 2 &&
+                probe.frameCount == 44100ULL * 6 + 11,
+            "a probe answers the header: rate, channels and frames");
+      check(std::fabs(probe.durationSeconds - (44100.0 * 6 + 11) / 44100.0) < 1e-9,
+            "a probe's duration is frames over rate");
+      check(!probe.statistics, "a probe says it holds no statistics");
+      check(probe.peaks.empty(), "a probe carries no peaks");
+      bool flat = probe.rms == 0.0F;
+      for (float v : probe.envelope) flat = flat && v == 0.0F;
+      check(flat, "a probe's envelope and RMS are untouched zeros");
+      // The claim itself: not one block was read, so the cancellation callback
+      // — polled before every block of a read — was never asked.
+      check(probePolls.load() == 0, "a probe never reads a block (zero cancellation polls)");
+      check(probe.openMs >= 0.0 && probe.readMs == 0.0, "a probe times its open and has no read");
+
+      // A negative control for the counter: the same lane measured in full
+      // does poll, answers the same header, and times its read.
+      std::atomic<uint64_t> fullPolls{0};
+      counting.context = &fullPolls;
+      const singz::LaneMeasure full = singz::measureLane(request("custom", flac), counting);
+      check(full.ok && full.statistics, "a full measure says it holds statistics");
+      check(fullPolls.load() > 0, "a full measure polls for cancellation (the counter counts)");
+      check(full.sampleRate == probe.sampleRate && full.channels == probe.channels &&
+                full.frameCount == probe.frameCount &&
+                full.durationSeconds == probe.durationSeconds,
+            "a probe and a full measure agree on the header");
+      check(!full.peaks.empty() && full.openMs >= 0.0 && full.readMs >= 0.0,
+            "a full measure keeps its peaks and times both stages");
+
+      // Cancelling cannot stop a probe — there is no read for it to stop — and
+      // it must not turn into the superseded-open signal.
+      singz::LaneMeasureRequest cancelledProbe = request("custom", flac);
+      cancelledProbe.statistics = false;
+      singz::DecodeCancellation cancel;
+      cancel.requested = alwaysCancel;
+      const singz::LaneMeasure unstoppable = singz::measureLane(std::move(cancelledProbe), cancel);
+      check(unstoppable.ok && unstoppable.status == singz::DecodedAudioStatus::Ok,
+            "a probe is not cancelled by a cancellation that arrives with it");
+      std::remove(flac.c_str());
+    }
+
+    // A probe answers what the full measure would about a lane it cannot use,
+    // with the same status — so the caller's refusal path is one path.
+    const std::string notAudio = writeNotAudio();
+    check(!notAudio.empty(), "the not-audio fixture writes");
+    if (!notAudio.empty()) {
+      singz::LaneMeasureRequest probeRequest = request("other", notAudio);
+      probeRequest.statistics = false;
+      const singz::LaneMeasure probe = singz::measureLane(std::move(probeRequest), {});
+      const singz::LaneMeasure full = singz::measureLane(request("other", notAudio), {});
+      check(!probe.ok && probe.status == singz::DecodedAudioStatus::UnsupportedFormat,
+            "a probe refuses a file the source cannot open as unsupported");
+      check(probe.status == full.status, "and with the status a full measure gives");
+      check(probe.peaks.empty() && !probe.statistics && probe.frameCount == 0,
+            "a refused probe has no header to report");
+      std::remove(notAudio.c_str());
+    }
+
+    // A header that declares no audio is malformed, probe or not — never an
+    // ok lane of zero seconds, which the renderer would take for a silent one.
+    const std::string empty = writeWav(0, 44100);
+    check(!empty.empty(), "the zero-frame fixture writes");
+    if (!empty.empty()) {
+      singz::LaneMeasureRequest probeRequest = request("empty", empty);
+      probeRequest.statistics = false;
+      const singz::LaneMeasure probe = singz::measureLane(std::move(probeRequest), {});
+      const singz::LaneMeasure full = singz::measureLane(request("empty", empty), {});
+      check(!probe.ok, "a probe of a lane with no frames is not ok");
+      check(probe.status != singz::DecodedAudioStatus::Ok, "and says why");
+      check(probe.status == full.status, "with the status a full measure gives");
+      check(probe.frameCount == 0 && probe.durationSeconds == 0.0,
+            "and reports no length for it");
+      std::remove(empty.c_str());
+    }
+
+    // The batch API carries the flag per lane: a probe beside a full measure.
+    const std::string a = encodeFlac(44100 * 2, 44100, 2);
+    const std::string b = encodeFlac(44100 * 2, 44100, 2);
+    if (!a.empty() && !b.empty()) {
+      std::vector<singz::LaneMeasureRequest> mixed;
+      mixed.push_back(request("probed", a));
+      mixed.back().statistics = false;
+      mixed.push_back(request("measured", b));
+      const std::vector<singz::LaneMeasure> lanes = singz::measureLanes(std::move(mixed), {});
+      check(lanes.size() == 2 && lanes[0].id == "probed" && lanes[1].id == "measured",
+            "a mixed batch keeps its order");
+      if (lanes.size() == 2) {
+        check(lanes[0].ok && !lanes[0].statistics && lanes[0].peaks.empty(),
+              "the probed lane of a mixed batch holds a header only");
+        check(lanes[1].ok && lanes[1].statistics && !lanes[1].peaks.empty(),
+              "the measured lane of a mixed batch holds its statistics");
+      }
+      // The bridge answers with whatever `measureLanes` returned and never
+      // re-asks whether a job was superseded, so a probe batch is only safe
+      // from a newer measure if it does not poll for cancellation at all: a
+      // hot-swap's probes overlap the old song's scan being cancelled.
+      std::vector<singz::LaneMeasureRequest> probes;
+      probes.push_back(request("a", a));
+      probes.push_back(request("b", b));
+      for (singz::LaneMeasureRequest& probe : probes) probe.statistics = false;
+      singz::DecodeCancellation cancel;
+      cancel.requested = alwaysCancel;
+      const std::vector<singz::LaneMeasure> cancelled =
+          singz::measureLanes(std::move(probes), cancel);
+      check(cancelled.size() == 2, "a cancelled probe batch still answers every lane");
+      for (const singz::LaneMeasure& lane : cancelled) {
+        check(lane.ok && lane.status == singz::DecodedAudioStatus::Ok &&
+                  !lane.statistics && lane.frameCount == 44100ULL * 2,
+              "a probe batch is never reported cancelled, whoever asked it to stop");
+      }
+      // And the same batch asking for statistics is, as ever.
+      std::vector<singz::LaneMeasureRequest> scans;
+      scans.push_back(request("a", a));
+      scans.push_back(request("b", b));
+      const std::vector<singz::LaneMeasure> stopped =
+          singz::measureLanes(std::move(scans), cancel);
+      check(stopped.size() == 2 && !stopped[0].ok && !stopped[1].ok &&
+                stopped[0].status == singz::DecodedAudioStatus::Cancelled &&
+                stopped[1].status == singz::DecodedAudioStatus::Cancelled,
+            "a statistics batch under the same cancellation reports Cancelled");
+    } else {
+      check(false, "the mixed-batch fixtures encode");
+    }
+    for (const std::string& p : {a, b})
       if (!p.empty()) std::remove(p.c_str());
   }
 
