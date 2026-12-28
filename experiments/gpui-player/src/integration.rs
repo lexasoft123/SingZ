@@ -66,6 +66,8 @@ pub struct Project {
     pub saved: String,
     pub lanes: Vec<(usize, PathBuf)>,
     pub lane_specs: Vec<crate::tracks::Lane>,
+    /// Split files on disk, also when too few of them exist to play the split.
+    pub stem_files: usize,
     pub track_warnings: Vec<String>,
     pub gain: [f32; crate::tracks::LANE_SLOTS],
     pub muted: [bool; crate::tracks::LANE_SLOTS],
@@ -268,6 +270,15 @@ fn read_project_mode_overlay(path:&Path,full:bool,overlay:Option<&OpenCustomOver
         Ok(Some((s, e)))
     };
     let metronome = crate::beat::Metronome::sanitize(&settings["metronome"]);
+    // Electron prefers FLAC and requires all four core stems before replacing
+    // an available original. Guitar and piano add lanes to a complete split.
+    let sources = crate::tracks::BUILTIN_IDS.map(|id| {
+        ["flac", "wav"].into_iter().find_map(|extension| {
+            let name = format!("{id}.{extension}");
+            let source = dir.join("stems").join(&name);
+            source.is_file().then_some((name, source))
+        })
+    });
     let mut project = Project {
         graph,
         voice_song_id: None,
@@ -304,6 +315,7 @@ fn read_project_mode_overlay(path:&Path,full:bool,overlay:Option<&OpenCustomOver
         saved: meta["savedAt"].as_str().unwrap_or("").into(),
         lanes: vec![],
         lane_specs: vec![],
+        stem_files: sources.iter().flatten().count(),
         track_warnings: vec![],
         gain: [1.; crate::tracks::LANE_SLOTS],
         muted: [false; crate::tracks::LANE_SLOTS],
@@ -319,15 +331,6 @@ fn read_project_mode_overlay(path:&Path,full:bool,overlay:Option<&OpenCustomOver
     })();
     let original_allowed = !(settings["nativeOriginalDisabled"] == true
         || stored_empty || overlay.is_some_and(|o| !o.mix.original));
-    // Electron prefers FLAC and requires all four core stems before replacing
-    // an available original. Guitar and piano add lanes to a complete split.
-    let sources = crate::tracks::BUILTIN_IDS.map(|id| {
-        ["flac", "wav"].into_iter().find_map(|extension| {
-            let name = format!("{id}.{extension}");
-            let source = dir.join("stems").join(&name);
-            source.is_file().then_some((name, source))
-        })
-    });
     let complete = [0, 1, 2, 5].into_iter().all(|slot| sources[slot].is_some());
     if complete || !original_allowed || original.is_err() {
         for (i, (id, source)) in crate::tracks::BUILTIN_IDS.into_iter().zip(sources).enumerate() {
@@ -4201,17 +4204,19 @@ mod tests {
             }
         })).unwrap();
         fs::write(root.join("project.json"), &metadata).unwrap();
-        for (files, expected) in [
-            (&[][..], &["original"][..]),
-            (&["vocals.wav", "other.flac"][..], &["original"][..]),
-            (&["drums.wav", "bass.flac"][..], &["vocals", "drums", "bass", "other"][..]),
-            (&["guitar.wav", "piano.wav", "vocals.flac"][..], &["vocals", "drums", "bass", "guitar", "piano", "other"][..]),
+        for (files, stem_files, expected) in [
+            (&[][..], 0, &["original"][..]),
+            (&["vocals.wav", "other.flac"][..], 2, &["original"][..]),
+            (&["drums.wav", "bass.flac"][..], 4, &["vocals", "drums", "bass", "other"][..]),
+            (&["guitar.wav", "piano.wav", "vocals.flac"][..], 6, &["vocals", "drums", "bass", "guitar", "piano", "other"][..]),
         ] {
             for file in files {
                 fs::write(root.join("stems").join(file), file).unwrap();
             }
             let project = read_project(&root).unwrap();
             assert_eq!(project.lane_specs.iter().map(|lane| lane.id.as_str()).collect::<Vec<_>>(), expected);
+            // The song list counts the files even while the original still plays.
+            assert_eq!(project.stem_files, stem_files);
             assert_eq!(project.raw["settings"]["beat"], beat);
             if expected == ["original"] {
                 assert!(project.original && project.beat.is_none() && project.muted[5]);

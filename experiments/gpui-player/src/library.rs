@@ -638,8 +638,7 @@ impl LibraryScreen {
         let songs = projects
             .into_iter()
             .map(|p| {
-                let stems = project_stem_count(&p.lane_specs);
-                CatalogSong::new(p.name, p.saved, p.has_lyrics, Some(p.dir), stems)
+                CatalogSong::new(p.name, p.saved, p.has_lyrics, Some(p.dir), p.stem_files)
             })
             .collect::<Vec<_>>();
         #[cfg(feature = "ui-tests")]
@@ -1519,10 +1518,6 @@ impl Render for LibraryScreen {
             )
     }
 }
-fn project_stem_count(lanes: &[crate::tracks::Lane]) -> usize {
-    lanes.iter().filter(|lane| !lane.custom && lane.id != "original").count()
-}
-
 fn folder_cloud_key(root: &str) -> &'static str {
     if root.contains("Mobile Documents") {
         "library.dropScreen.cloudIcloud"
@@ -1554,17 +1549,6 @@ fn drive_keeps_progress(drive: &crate::drive_state::Snapshot) -> bool {
 mod drive_progress_tests {
     use super::drive_keeps_progress;
     use crate::drive_state::{ProgressKind, Snapshot};
-
-    #[test]
-    fn original_and_custom_audio_do_not_count_as_split_stems() {
-        let original = crate::tracks::Lane::original("song.flac".into());
-        let mut custom = original.clone();
-        custom.id = "custom-harmony".into();
-        custom.custom = true;
-        assert_eq!(super::project_stem_count(&[original, custom.clone()]), 0);
-        let stem = crate::tracks::Lane::builtin(0, "stems/vocals.flac".into()).unwrap();
-        assert_eq!(super::project_stem_count(&[stem, custom]), 1);
-    }
 
     #[test]
     fn storage_caption_identifies_the_folder_sync_provider() {
