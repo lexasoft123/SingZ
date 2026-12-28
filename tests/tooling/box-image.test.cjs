@@ -244,7 +244,7 @@ test('classifies kept, deliberately dropped, and open inventory differences', po
   rejects(run('bash', args), /New image file inventory is empty/)
 })
 
-const workflow = fs.readFileSync(path.join(root, '.github/workflows/linux.yml'), 'utf8')
+const workflow = fs.readFileSync(path.join(root, '.github/workflows/linux.yml'), 'utf8').replace(/\r\n/g, '\n')
 const publish = workflow.split(/^  box-image-publish:\n/m)[1]
 const imageJob = workflow.split(/^  box-image:\n/m)[1].split(/^  box-image-publish:\n/m)[0]
 
