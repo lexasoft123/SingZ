@@ -287,7 +287,8 @@ impl Store {
             }
             Ok(())
         })?;
-        eprintln!("Sync intent marked: {} ({})", key, log_reason(reason));
+        crate::diagnostics::info("gdrive", format!("marked dirty: {} ({})",
+            crate::diagnostics::short_path(dir), log_reason(reason)));
         Ok(())
     }
     /// Mark the project dirty on both edges of a write, like Electron's

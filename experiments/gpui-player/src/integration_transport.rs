@@ -403,6 +403,7 @@ pub(super) fn run(
                 {
                     continue;
                 }
+                let cue_started = Instant::now();
                 let mut refused=false;
                 let result = (|| -> Result<Option<Status>> {
                     if connection.is_none() {
@@ -446,6 +447,8 @@ pub(super) fn run(
                     publish_connection_failure(&mut connection,&events,Event::TransportFailed(epoch, format!("{error:#}")));
                 }
                 if let Ok(Some(status))=&result {
+                    crate::diagnostics::info("training", format!("cue setup · shared native host · {:.1} ms",
+                        crate::diagnostics::elapsed_ms(cue_started)));
                     active_training = Some((epoch, generation));
                     // This receipt also changes the song's output ownership
                     // (notably a zero-lane document). Publish it with the cue
@@ -890,6 +893,7 @@ pub(super) fn run(
                 if !adopt_current(epoch, None, &latest, &alive) {
                     continue;
                 }
+                let adoption_started = Instant::now();
                 let result = (|| -> Result<(Project, Status, Vec<Vec<f32>>)> {
                     // Validate the recovery path before releasing the previous project.
                     if let Some(target) = confirmed.as_ref() {
@@ -907,8 +911,10 @@ pub(super) fn run(
                     if !project.original && project.has_audio() {
                         let _ = events.send(Event::Opening(epoch, OpenStage::ReadingStems));
                     }
+                    crate::diagnostics::open_step(epoch, "audio helper available", adoption_started);
                     let value=connection.as_mut().unwrap().load_project(&project,epoch,manifest)?;
                     let value=checked_delete_recovery(&path,confirmed.as_ref(),value)?;
+                    let mix_started = Instant::now();
                     let child=connection.as_mut().unwrap();
                     child.command(&format!("master {}", project.master))?;
                     // Prepare even gridless intent: previews and the global
@@ -924,6 +930,8 @@ pub(super) fn run(
                             u8::from(project.solo[*i])
                         ))?;
                     }
+                    crate::diagnostics::open_step(epoch, "restored mixer and metronome", mix_started);
+                    let timeline_started = Instant::now();
                     ensure_project_load_current(epoch,&latest)?;
                     let status = Status::parse_prepare(&value)?;
                     let expected_lane_ids: Vec<String> = project.lanes.iter()
@@ -946,10 +954,14 @@ pub(super) fn run(
                     if !project.original && project.has_audio() {
                         let _ = events.send(Event::Opening(epoch, OpenStage::DrawingWaveforms));
                     }
+                    crate::diagnostics::open_step(epoch, "bound timeline and playback region", timeline_started);
+                    let peaks_started = Instant::now();
                     let peaks = peaks_from(&value, true)?;
+                    crate::diagnostics::open_step(epoch, "decoded initial envelope reply", peaks_started);
                     if !project.original && project.has_audio() {
                         let _ = events.send(Event::Opening(epoch, OpenStage::StartingPlayback));
                     }
+                    let carry_started = Instant::now();
                     let mut configured = if let Some(carry) =
                         open_carry_plan(&mut project, status.duration as f64)?
                     {
@@ -970,6 +982,7 @@ pub(super) fn run(
                         child.command("status")?
                     };
                     configured.waveform_sources = status.waveform_sources;
+                    crate::diagnostics::open_step(epoch, "confirmed cue and playback ownership", carry_started);
                     checked_delete_recovery(
                         &path,
                         confirmed.as_ref(),
@@ -978,6 +991,7 @@ pub(super) fn run(
                 })();
                 match result {
                     Ok((mut project, status, peaks)) => {
+                        crate::diagnostics::open_step(epoch, "audio adoption complete", adoption_started);
                         if let Some((_,generation))=active_training {active_training=Some((epoch,generation));}
                         if pending_adoption == Some(PendingAdoption::Open(epoch)) {
                             retire_adoption(&mut pending_adoption, &mut pending_lane_met);

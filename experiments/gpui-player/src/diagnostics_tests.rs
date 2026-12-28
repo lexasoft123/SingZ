@@ -74,7 +74,7 @@ fn source_utf16_limit_preserves_two_unit_glyphs_and_replaces_cut_surrogate() {
     );
 }
 #[test]
-fn source_iso_header_and_copy_have_distinct_timestamp_contracts() {
+fn copy_uses_the_same_utc_timestamp_as_the_shareable_session() {
     let f = Fixture::new();
     let mut store = Store::new(f.config());
     store.push(entry("hello", Level::Error));
@@ -93,12 +93,72 @@ fn source_iso_header_and_copy_have_distinct_timestamp_contracts() {
     ]);
     assert_eq!(
         copied,
-        format!(
-            "{} [error] engine: hello\n [info] : raw",
-            format_local(Some(1_700_000_000_123))
-        )
+        "2023-11-14T22:13:20.123Z [error] engine: hello\n [info] : raw"
     );
     assert_eq!(format_local(None), "");
+}
+#[test]
+fn child_lines_keep_facts_and_strip_private_identifiers_before_live_delivery() {
+    let f = Fixture::new();
+    let service = Service::new(f.config());
+    let sink = service.sink();
+    let bytes = [
+        b"audio backend ready: 48000 Hz, 128 frames\r\nopened /Users/example-user/SingZ/logs\n".as_slice(),
+        b"endpoint https://example.invalid/path?token=sample-secret 192.0.2.1 user@example.invalid\nAuthorization: Bearer sample-secret\n",
+        &vec![b'x'; 8000],
+        b"discarded-tail\nfinished",
+    ].concat();
+    let mut lines = ChildLines::default();
+    let mut emit = |line: &str| sink.log_chunk("audio-process", line, None);
+    for frame in bytes.chunks(31) { lines.push(frame, &mut emit); }
+    lines.finish(emit);
+    let snapshot = service.snapshot();
+    assert_eq!(snapshot.entries.iter().map(|row| row.line.as_str()).collect::<Vec<_>>(), [
+        "audio backend ready: 48000 Hz, 128 frames",
+        "opened ~/SingZ/logs",
+        "endpoint [redacted] [redacted] [redacted]",
+        "[redacted]",
+        "finished",
+    ]);
+}
+#[test]
+fn home_paths_lose_the_user_name_and_keep_the_message() {
+    for (line, shown) in [
+        ("opened /Users/example-user/SingZ/logs", "opened ~/SingZ/logs"),
+        ("home is /Users/example-user", "home is ~"),
+        ("/home/example-user is missing from /Volumes/Music", "~ is missing from /Volumes/Music"),
+        (r"saved C:\Users\Example User\Music\song.flac", r"saved ~/Music\song.flac"),
+        (r#"open "C:\\Users\\example\\Music" failed"#, r#"open "~/Music" failed"#),
+        (r#"open "C:\Users\example" failed"#, r#"open "~" failed"#),
+    ] {
+        assert_eq!(shareable(line), shown, "{line}");
+    }
+}
+#[test]
+fn a_repeated_probe_writes_nothing_and_a_download_says_why_it_failed() {
+    let f = Fixture::new();
+    let service = Service::new(f.config());
+    install_global_sink(&service.sink());
+    for _ in 0..3 {
+        let mut probe = ChildLog::silent();
+        probe.push(b"curl: (7) Failed to connect\n");
+        probe.finish();
+    }
+    let mut download = ChildLog::engine("probe-test");
+    download.push(b"curl: (23) No space left on device\n");
+    download.finish();
+    let lines: Vec<_> = service.snapshot().entries.iter()
+        .filter(|row| row.source == "probe-test" || row.source.is_empty())
+        .map(|row| row.line.clone()).collect();
+    assert_eq!(lines, ["curl: (23) No space left on device"]);
+}
+#[test]
+fn private_child_diagnostics_extract_only_a_numeric_error() {
+    assert_eq!(private_child_message("curl: (22) query=fixture title=fixture cookie=fixture").as_deref(),
+        Some("curl stderr · error 22"));
+    for line in ["search: fixture", "curl: (fixture) cookie", "curl: (1000) title"] {
+        assert_eq!(private_child_message(line), None);
+    }
 }
 #[test]
 fn past_session_parser_keeps_raw_header_invalid_dates_and_full_count_with_tail() {

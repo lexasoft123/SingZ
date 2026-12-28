@@ -192,7 +192,7 @@ fn helper_json(alive: &Arc<AtomicBool>,args:&[String]) -> Result<Value> {
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -207,6 +207,9 @@ fn helper_json(alive: &Arc<AtomicBool>,args:&[String]) -> Result<Value> {
             anyhow::Error::from(error).context("Cannot start native audio inventory")
         }
     })?;
+    if let Some(stderr) = child.stderr.take() {
+        crate::diagnostics::child_stderr("audio-process", stderr);
+    }
     let stdout = child.stdout.take().context("Missing inventory stdout")?;
     let (tx, rx) = mpsc::sync_channel(1);
     let reader = thread::spawn(move || {

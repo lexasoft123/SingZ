@@ -3,7 +3,7 @@
 use crate::{
     integration::STEMS,
     model_catalog::{Config, Flavor},
-    model_install::{cancelled, command_observe as run_command_observe},
+    model_install::{cancelled, command_observe_with_stderr as run_command_observe},
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -473,7 +473,7 @@ fn command_observe(
     run_command_observe(command, serial, generation, timeout, || {
         poll()?;
         check_work_budget()
-    }, observe)
+    }, observe, crate::diagnostics::ChildLog::engine("splitter"))
 }
 fn cache_leases() -> &'static Mutex<Vec<(PathBuf, crate::file_lease::Lease)>> {
     static LEASES: std::sync::OnceLock<Mutex<Vec<(PathBuf, crate::file_lease::Lease)>>> = std::sync::OnceLock::new();
@@ -1033,7 +1033,7 @@ fn reuse_electron_split(config: &Config, dir: &Path) -> Result<bool> {
     let Some(song) = raw["songFile"].as_str() else { return Ok(false); };
     let source = dir.join(song);
     let Ok(hash) = electron_split_hash(&source) else { return Ok(false); };
-    let cached = electron_stems_root(config).join(hash).join("htdemucs_6s");
+    let cached = electron_stems_root(config).join(&hash).join("htdemucs_6s");
     for stem in &STEMS[..6] {
         let path = cached.join(format!("{stem}.wav"));
         if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink())
@@ -1053,6 +1053,8 @@ fn reuse_electron_split(config: &Config, dir: &Path) -> Result<bool> {
             fs::remove_file(old)?;
         }
     }
+    crate::diagnostics::info("splitter", format!("split of {}: stems already cached ({hash})",
+        crate::diagnostics::short_path(&source)));
     Ok(true)
 }
 fn stems(
@@ -1073,6 +1075,8 @@ fn stems(
         engine,
         crate::engine_status::ResolvedEngine::Pack { onnx: true }
     );
+    crate::diagnostics::info("splitter", format!("splitting {} with {}",
+        crate::diagnostics::short_path(input), if onnx { "ONNX" } else { "Demucs" }));
     let runner = dir.join("onnx-runner.py");
     if onnx {
         fs::write(
@@ -1208,6 +1212,8 @@ fn stems(
                         crate::diagnostics::Level::Info,
                     );
                 }
+                crate::diagnostics::info("splitter", format!("split finished — {} stems written · {:.1} ms",
+                    STEMS[..6].len(), crate::diagnostics::elapsed_ms(started)));
                 return Ok(());
             }
             Err(e) => {
@@ -1379,6 +1385,8 @@ fn vocals(
     combined: bool,
     backing_name: &str,
 ) -> Result<()> {
+    let started = Instant::now();
+    crate::diagnostics::info("vocal-split", "Separating lead/backing vocals · UVR_MDXNET_KARA_2");
     let runner = dir.join("vocal-runner.py");
     fs::write(
         &runner,
@@ -1435,6 +1443,8 @@ fn vocals(
     }
     fs::remove_dir_all(output)?;
     fs::remove_file(runner)?;
+    crate::diagnostics::info("vocal-split", format!("Lead and backing vocals are ready · {:.1} ms",
+        crate::diagnostics::elapsed_ms(started)));
     Ok(())
 }
 fn fresh_backing_id(custom: &[crate::tracks::Lane]) -> String {

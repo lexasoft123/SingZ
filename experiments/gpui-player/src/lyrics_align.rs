@@ -379,7 +379,16 @@ pub fn run(
     progress: &impl Fn(Progress),
 ) -> std::result::Result<Output, Failure> {
     preflight(input, cancel)?;
+    let started = Instant::now();
     let result = run_inner(input, cancel, progress);
+    if let Ok(output) = &result {
+        let check = &output.check;
+        crate::diagnostics::info("lyrics", format!(
+            "{} align: {} — {:.1}% words heard, median shift {:.3}s, {} lines flagged · {:.1} ms",
+            check.method, check.verdict, check.matched_pct, check.median_shift, check.bad_lines.len(),
+            crate::diagnostics::elapsed_ms(started),
+        ));
+    }
     match result {
         Ok(v) => Ok(v),
         Err(_) if cancel() => Err(Failure::Cancelled),
@@ -450,6 +459,9 @@ fn transcribe_inner(
     let (pcm, frames) = prepare_pcm(&work, &scratch, cancel)?;
     let (env, p90) = level_envelope(&pcm, frames, cancel)?;
     let chunks = plan_chunks(&env, p90);
+    let sung = chunks.iter().map(|chunk| chunk.end - chunk.start).sum::<f64>();
+    crate::diagnostics::info("lyrics", format!("qwen: {} sung stretches, {:.0}s of {:.0}s · {}",
+        chunks.len(), sung, work.duration, crate::lyrics_resolution::ENGINE));
     ensure!(!chunks.is_empty(), UserError::new("main.error.noSingingFound", "No singing was found in the vocal stem"));
     let mut warnings = vec![];
     let (texts, cached_heard) = hear_chunks(
@@ -465,6 +477,8 @@ fn transcribe_inner(
         progress,
     )?;
     work.draft = domain::lines_from_chunks(&texts);
+    crate::diagnostics::info("lyrics", format!("qwen: {} words in {} lines — timing them",
+        work.draft.iter().map(|line| line.words.len()).sum::<usize>(), work.draft.len()));
     ensure!(
         !work.draft.is_empty(),
         UserError::new("lyrics.state.noWordsDetected", "No words were detected in the vocals")
@@ -643,9 +657,10 @@ struct Running {
 }
 impl Running {
     fn spawn(cmd: Command, tail_only: bool) -> Result<Self> {
-        Self::spawn_limited(cmd, tail_only, LIMIT)
+        Self::spawn_limited(cmd, tail_only, LIMIT, crate::diagnostics::ChildLog::engine("lyrics"))
     }
-    fn spawn_limited(mut cmd: Command, tail_only: bool, output_limit: usize) -> Result<Self> {
+    fn spawn_limited(mut cmd: Command, tail_only: bool, output_limit: usize,
+                          diagnostics: crate::diagnostics::ChildLog) -> Result<Self> {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -672,18 +687,20 @@ impl Running {
         let stderr = Arc::new(Mutex::new(vec![]));
         let overflow = Arc::new(AtomicBool::new(false));
         let mut readers = vec![];
-        for (mut pipe, bytes, tail) in [
+        for (mut pipe, bytes, tail, mut diagnostic) in [
             (
                 Box::new(child.stdout.take().context("Missing child stdout")?)
                     as Box<dyn Read + Send>,
                 stdout.clone(),
                 tail_only,
+                None,
             ),
             (
                 Box::new(child.stderr.take().context("Missing child stderr")?)
                     as Box<dyn Read + Send>,
                 stderr.clone(),
                 true,
+                Some(diagnostics),
             ),
         ] {
             let overflow = overflow.clone();
@@ -693,6 +710,7 @@ impl Running {
                     match pipe.read(&mut block) {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
+                            if let Some(log) = &mut diagnostic { log.push(&block[..n]); }
                             let mut output = bytes.lock().unwrap_or_else(|e| e.into_inner());
                             if !tail && output.len() + n > output_limit {
                                 overflow.store(true, Ordering::Release);
@@ -774,7 +792,7 @@ fn command(
     cancel: &impl Fn() -> bool,
     progress: &impl Fn(f32),
 ) -> Result<Vec<u8>> {
-    command_limited(cmd, timeout, LIMIT, cancel, progress)
+    command_limited(cmd, timeout, LIMIT, cancel, progress, crate::diagnostics::ChildLog::engine("lyrics"))
 }
 
 /// Advisory helper diagnostics reuse the owned child tree and bounded readers.
@@ -789,7 +807,7 @@ pub(crate) fn diagnostic_command_cancellable(
     cancel: &impl Fn() -> bool,
 ) -> Result<Vec<u8>> {
     ensure!(limit > 0 && limit <= 65536, "Invalid diagnostic output budget");
-    command_limited(cmd, timeout, limit, cancel, &|_| {})
+    command_limited(cmd, timeout, limit, cancel, &|_| {}, crate::diagnostics::ChildLog::engine("analyze"))
 }
 fn command_limited(
     cmd: Command,
@@ -797,9 +815,11 @@ fn command_limited(
     limit: usize,
     cancel: &impl Fn() -> bool,
     progress: &impl Fn(f32),
+    diagnostics: crate::diagnostics::ChildLog,
 ) -> Result<Vec<u8>> {
     ensure!(!cancel(), "Alignment cancelled");
-    let mut task = Running::spawn_limited(cmd, false, limit)?;
+    let private = diagnostics.keeps_stderr_private();
+    let mut task = Running::spawn_limited(cmd, false, limit, diagnostics)?;
     let deadline = Instant::now() + timeout;
     let mut last = None;
     loop {
@@ -815,17 +835,19 @@ fn command_limited(
             }
         }
         if let Some(status) = task.child.try_wait()? {
-            ensure!(
-                status.success(),
-                "Alignment runtime failed ({status}): {}",
-                task.tail()
-            );
+            if !status.success() {
+                let tail = task.tail();
+                if private {
+                    return Err(classify_speech_http_error(anyhow::anyhow!("Alignment runtime failed ({status})"), &tail));
+                }
+                anyhow::bail!("Alignment runtime failed ({status}): {tail}");
+            }
             break;
         }
         ensure!(
             Instant::now() < deadline,
             "Alignment runtime timed out: {}",
-            task.tail()
+            if private { String::new() } else { task.tail() }
         );
         thread::sleep(Duration::from_millis(20));
     }
@@ -1105,29 +1127,28 @@ fn curl(url: &str, data: Option<&Path>, cancel: &impl Fn() -> bool) -> Result<Ve
             .arg(format!("@{}", data.to_string_lossy()));
     }
     cmd.arg(url);
-    let response = command(
+    command_limited(
         cmd,
         Duration::from_secs(if data.is_some() { 610 } else { 4 }),
+        LIMIT,
         cancel,
         &|_| {},
-    );
-    if data.is_none() {
-        return response;
+        // Without a body this is the readiness probe, which fails ten times a second while the model loads.
+        if data.is_some() { crate::diagnostics::ChildLog::private("lyrics") } else { crate::diagnostics::ChildLog::silent() },
+    )
+}
+fn classify_speech_http_error(error: anyhow::Error, stderr: &str) -> anyhow::Error {
+    // Keep the numeric response status used by the UI. Raw transport text can
+    // contain request data and must stay in the local child reader.
+    static HTTP: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let status = HTTP.get_or_init(|| regex::Regex::new(r"curl: \(22\) The requested URL returned error: ([45]\d{2})\b").unwrap())
+        .captures(stderr)
+        .map(|captures| captures[1].to_owned());
+    match status {
+        Some(status) => error.context(UserError::new("main.error.llamaServerHttpError", "llama-server rejected the transcription request")
+            .with_vars(vec![("status", status)])),
+        None => error,
     }
-    response.map_err(|error| {
-        // curl's fail-on-HTTP diagnostic carries the numeric response code.
-        // Keep connection errors, cancellations and timeouts on their own path.
-        static HTTP: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-        let detail = error.to_string();
-        let status = HTTP.get_or_init(|| regex::Regex::new(r"curl: \(22\) The requested URL returned error: ([45]\d{2})\b").unwrap())
-            .captures(&detail)
-            .map(|captures| captures[1].to_owned());
-        match status {
-            Some(status) => error.context(UserError::new("main.error.llamaServerHttpError", "llama-server rejected the transcription request")
-                .with_vars(vec![("status", status)])),
-            None => error,
-        }
-    })
 }
 /// Names the engine's own last words, like Electron: they say which file or
 /// graphics driver failed.
@@ -1173,13 +1194,15 @@ impl Server {
             running: Running::spawn(cmd, true)?,
             port,
         };
-        let deadline = Instant::now() + Duration::from_secs(180);
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(180);
         loop {
             input.check(cancel)?;
             if let Some(status) = server.running.child.try_wait()? {
                 anyhow::bail!(server_stopped(&status.to_string(), &server.running.tail()));
             }
             if curl(&format!("http://127.0.0.1:{port}/health"), None, cancel).is_ok() {
+                crate::diagnostics::info("lyrics", format!("qwen: llama-server ready in {:.0} ms", crate::diagnostics::elapsed_ms(started)));
                 return Ok(server);
             }
             ensure!(
@@ -1460,6 +1483,7 @@ fn hear_chunks(
                 .all(|(c, w)| (c.start - w.start).abs() < 1e-3)
     });
     let texts = if cached_heard {
+        crate::diagnostics::info("lyrics", format!("qwen: reusing the cached listen of these vocals ({} chunks)", chunks.len()));
         report(progress, "transcribing", end);
         cache.unwrap()
     } else {

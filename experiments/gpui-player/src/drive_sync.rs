@@ -215,7 +215,8 @@ pub fn run(
     progress: &impl Fn(String, f32),
     capturing: &impl Fn(Option<PathBuf>),
 ) -> Result<Report> {
-    match run_inner(remote, root, temporary_root, cancel, progress, capturing) {
+    let started = std::time::Instant::now();
+    let result = match run_inner(remote, root, temporary_root, cancel, progress, capturing) {
         Err(error) if crate::directory_identity::is_retry(&error) => {
             capturing(None);
             let dirs = drive_snapshot::scan(root, cancel)?;
@@ -223,7 +224,17 @@ pub fn run(
                 warnings: vec![error.to_string()], follow_up: true, ..Default::default() })
         }
         result => result,
+    };
+    match &result {
+        Ok(report) => crate::diagnostics::info("gdrive", format!(
+            "sync complete · {} projects · {} uploaded · {} unchanged · {} trashed · {} adopted · {} skipped · follow-up {} · {:.1} ms",
+            report.projects, report.uploaded, report.unchanged, report.trashed, report.adopted.len(), report.skipped.len(),
+            report.follow_up, crate::diagnostics::elapsed_ms(started),
+        )),
+        Err(_) if cancel() => crate::diagnostics::info("gdrive", "sync cancelled"),
+        Err(_) => crate::diagnostics::event("gdrive", "sync failed", crate::diagnostics::Level::Warn),
     }
+    result
 }
 fn run_inner(
     remote: &Remote,

@@ -75,6 +75,8 @@ impl Service {
                         locale: resolve_locale(language, &tags),
                         system_locale,
                     };
+                    crate::diagnostics::info("app", format!("language: {} → {} (system {})",
+                        language.as_str(), snapshot.state.locale.as_str(), system_locale.as_str()));
                     snapshot.error = loaded.err().map(|e| format!("{e:#}"));
                     snapshot.revision += 1;
                 }
@@ -103,6 +105,8 @@ impl Service {
                     locale: resolve_locale(pick.language, &tags),
                     system_locale,
                 };
+                crate::diagnostics::info("app", format!("language set: {} → {}",
+                    pick.language.as_str(), snapshot.state.locale.as_str()));
                 snapshot.error = result.err().map(|e| {
                     format!("Language changed for this session, but could not be saved: {e:#}")
                 });

@@ -147,7 +147,7 @@ with tempfile.TemporaryDirectory(prefix='singz-native-diagnostics-') as temporar
         expected = edge['input'].encode('utf-16-le')[:4000].decode('utf-16-le', errors='replace')
         assert edge['expected'] == expected and expected.endswith('\ufffd')
         assert len(expected.encode('utf-16-le')) // 2 == edge['expectedUtf16Units'] == 2000
-        assert 'Привет 🎤' in expected and '/Users/Тест/' in expected
+        assert 'Привет 🎤' in expected and '/fixture/Тест/' in expected
         assert 'ignored-after-utf16-limit' not in expected
         assert edge['maxScrollOffset'][0] == 0, edge
         assert edge['afterVerticalExtent'] > edge['baselineVerticalExtent'] + 80, edge

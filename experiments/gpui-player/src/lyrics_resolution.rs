@@ -69,6 +69,7 @@ fn proposal(raw:Value,write:bool,cached:bool,check:Option<Check>,warnings:Vec<St
     Ok(Proposal{raw,write,cached,check,warnings})
 }
 fn hit(previous:Option<&Value>,hit:lrclib::Hit)->std::result::Result<Proposal,Failure>{
+    crate::diagnostics::info("lyrics", format!("Lookup found {} lines", hit.lines.len()));
     let mut raw=fresh(previous,"lrclib",hit.lines);raw["credit"]=json!(hit.credit);proposal(raw,true,false,None,vec![])
 }
 fn cached(raw:Value)->std::result::Result<Proposal,Failure>{let check=raw.get("check").and_then(|v|serde_json::from_value(v.clone()).ok());proposal(raw,false,true,check,vec![])}
@@ -115,8 +116,19 @@ fn resolve_inner(project:&Project,previous:Option<&Value>,mut intent:Intent,meta
     if matches!(intent,Intent::Align|Intent::Precise)&&!align{intent=Intent::Auto;}
     let online=|progress:&dyn Fn(Progress)|->std::result::Result<lrclib::Lookup,Failure>{
         active(cancel)?;progress(Progress{stage:"searching".into(),percent:10.});
+        let started = std::time::Instant::now();
+        crate::diagnostics::info("lyrics", format!("LRCLIB search · {:.0} s", project.pitch.duration));
         let mut found=ops.lookup(meta,cancel)?;
-        if matches!(found,lrclib::Lookup::Miss)&&(meta.artist!=filename.artist||meta.title!=filename.title){active(cancel)?;found=ops.lookup(filename,cancel)?;}
+        if matches!(found,lrclib::Lookup::Miss)&&(meta.artist!=filename.artist||meta.title!=filename.title){
+            active(cancel)?;
+            crate::diagnostics::info("lyrics", "LRCLIB retry from the file name");
+            found=ops.lookup(filename,cancel)?;
+        }
+        crate::diagnostics::info("lyrics", format!("LRCLIB: {} · {:.1} ms", match &found {
+            lrclib::Lookup::Hit { .. } => "synced lyrics found",
+            lrclib::Lookup::Miss => "no match",
+            lrclib::Lookup::Down => "no answer",
+        }, crate::diagnostics::elapsed_ms(started)));
         active(cancel)?;Ok(found)
     };
     if let Some(raw)=cache.as_ref().filter(|_|!align){
@@ -129,7 +141,9 @@ fn resolve_inner(project:&Project,previous:Option<&Value>,mut intent:Intent,meta
                     lrclib::Lookup::Down=>{},
                 }
             }
-            active(cancel)?;return cached(raw.clone());
+            active(cancel)?;
+            crate::diagnostics::info("lyrics", format!("using cached lyrics · aligned {}", raw["aligned"] == true));
+            return cached(raw.clone());
         }
     }
     if align {

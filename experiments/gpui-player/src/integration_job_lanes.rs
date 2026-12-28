@@ -580,9 +580,12 @@ fn run(requests: Receiver<Job>, dispatcher: Sender, context: Context) {
                     continue;
                 }
                 let _ = dispatcher.send(Job::Stop(epoch));
+                let preparation_started = Instant::now();
                 let result = (|| -> Result<Open> {
                     let mut project =
                         read_open_project_overlay(&path, confirmed.as_ref(), overlay.as_ref())?;
+                    crate::diagnostics::open_step(epoch, "read project document and checked lane sources", preparation_started);
+                    let timeline_started = Instant::now();
                     if !project.raw["settings"]["training"].is_object() {
                         project.carry.config = dispatcher
                             .carry
@@ -607,6 +610,8 @@ fn run(requests: Receiver<Job>, dispatcher: Sender, context: Context) {
                     }
                     let met_commands =
                         crate::beat::commands(&project.metronome, project.beat.as_ref())?;
+                    crate::diagnostics::open_step(epoch, "prepared saved timeline and metronome", timeline_started);
+                    let lyrics_started = Instant::now();
                     // Mask shaping and lyric-store reads depend only on the
                     // prepared document/text system, never on the new helper.
                     match crate::lyrics_store::identity(&project.dir) {
@@ -644,7 +649,10 @@ fn run(requests: Receiver<Job>, dispatcher: Sender, context: Context) {
                         alive.load(Ordering::Acquire) && latest.load(Ordering::Acquire) == epoch,
                         "Project load superseded"
                     );
+                    crate::diagnostics::open_step(epoch, "read lyrics and prepared masks", lyrics_started);
+                    let manifest_started = Instant::now();
                     let manifest = Manifest::prepare(&project, &cleanup)?;
+                    crate::diagnostics::open_step(epoch, "prepared graph manifest", manifest_started);
                     Ok(Open {
                         admission: admission.take(),
                         epoch,
@@ -667,6 +675,7 @@ fn run(requests: Receiver<Job>, dispatcher: Sender, context: Context) {
                         {
                             let message = crate::i18n::error_copy(&e, "projects")
                                 .unwrap_or_else(|| format!("{e:#}"));
+                            crate::diagnostics::event("app", format!("open · generation {epoch} · preparation failed · {:.1} ms", crate::diagnostics::elapsed_ms(preparation_started)), crate::diagnostics::Level::Warn);
                             let _ = transport.send(Request::OpenPreparationFailed(epoch, message));
                         }
                     }

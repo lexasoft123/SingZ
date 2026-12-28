@@ -219,13 +219,19 @@ impl Client {
                 }
                 wait(delay, cancel)?;
             }
+            let started = Instant::now();
+            crate::diagnostics::info("lyrics", format!("LRCLIB GET {family} (attempt {attempt}/3)"));
             let response = fetcher(&format!("{}{}", self.base, path));
             state.last_finished = Some(now());
             check(cancel)?;
             let response = match response {
                 Ok(response) => response,
                 Err(error) => {
-                    eprintln!("LRCLIB: {error:#}");
+                    let reason = if error.downcast_ref::<RequestTimeout>().is_some() { "timeout" } else { "network failure" };
+                    crate::diagnostics::event("lyrics", format!(
+                        "LRCLIB {family}: {reason} ({:.1} ms); endpoint cooldown 300s",
+                        crate::diagnostics::elapsed_ms(started),
+                    ), crate::diagnostics::Level::Warn);
                     if error.downcast_ref::<RequestTimeout>().is_some() {
                         state.host_since = Some(now());
                     }
@@ -235,6 +241,8 @@ impl Client {
                     return Ok(Answer::Down);
                 }
             };
+            crate::diagnostics::info("lyrics", format!("LRCLIB {family}: HTTP {} ({:.1} ms)",
+                response.status, crate::diagnostics::elapsed_ms(started)));
             if matches!(response.status, 429 | 503) {
                 let retry = response
                     .headers
@@ -246,6 +254,8 @@ impl Client {
                     1
                 }));
                 let pause = jitter(minimum);
+                crate::diagnostics::event("lyrics", format!("LRCLIB {family}: retry delay {:.1}s", pause.as_secs_f64()),
+                    crate::diagnostics::Level::Warn);
                 let until = now()
                     .checked_add(pause)
                     .unwrap_or_else(|| now() + Duration::from_secs(86400 * 365));
@@ -282,6 +292,8 @@ impl Client {
                     return Ok(Answer::Json(value));
                 }
                 Err(_) => {
+                    crate::diagnostics::event("lyrics", format!("LRCLIB {family}: invalid JSON; endpoint cooldown 300s"),
+                        crate::diagnostics::Level::Warn);
                     state
                         .failures
                         .insert(family.clone(), now() + Duration::from_secs(300));
@@ -997,23 +1009,15 @@ fn fetch(url: &str, cancel: &impl Fn() -> bool) -> Result<Response> {
         );
         Ok(value)
     };
+    if errors.metadata()?.len() > 0 {
+        let mut diagnostics = crate::diagnostics::ChildLog::private("lyrics");
+        diagnostics.push(&bounded(&errors, 65536)?);
+    }
     if !code.success() {
         if code.code() == Some(28) {
             return Err(RequestTimeout.into());
         }
-        let bytes = bounded(&errors, 65536)?;
-        let detail: String = String::from_utf8_lossy(&bytes)
-            .chars()
-            .take(300)
-            .map(|c| {
-                if matches!(c, '\n' | '\r' | '\t') {
-                    ' '
-                } else {
-                    c
-                }
-            })
-            .collect();
-        bail!("Native LRCLIB request failed: {detail}");
+        bail!("Native LRCLIB request failed ({code})");
     }
     let status = String::from_utf8(bounded(&status, 32)?)?.parse::<u16>()?;
     let raw = String::from_utf8_lossy(&bounded(&headers, 65536)?).into_owned();

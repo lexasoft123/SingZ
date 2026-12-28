@@ -210,7 +210,7 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
                 // UTF-16 limit, making replacement-character semantics observable.
                 handle.update(cx,|_,w,cx|draw(w,cx))?;cx.background_executor().timer(Duration::from_millis(60)).await;
                 measured!();let baseline=handle.update(cx,|_,w,cx|->anyhow::Result<f64>{draw(w,cx);let s=state(&view,w,cx);let b=view.read(cx).log_panel.read(cx).bounds("log-body").ok_or_else(||anyhow::anyhow!("Long-entry baseline body not measured"))?;Ok(s["maxScrollOffset"][1].as_f64().unwrap_or(0.)+f32::from(b.size.height) as f64)})??;
-                let prefix=format!("diagnostics-ui-edge-{}: explicit fixture Привет 🎤 /Users/Тест/",width as u32);
+                let prefix=format!("diagnostics-ui-edge-{}: explicit fixture Привет 🎤 /fixture/Тест/",width as u32);
                 let retained=prefix.clone()+&"a".repeat(1999-prefix.encode_utf16().count());
                 let input=retained.clone()+"🎶ignored-after-utf16-limit";
                 let expected=retained+"\u{fffd}";

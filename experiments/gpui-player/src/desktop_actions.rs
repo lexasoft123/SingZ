@@ -108,12 +108,14 @@ impl Player {
         }
         if self.screen == Screen::Settings {
             self.screen = self.previous_screen;
+            diagnostics::info("app", "Settings closed");
         } else {
             self.cancel_pending_voice_capture();
             self.settings
                 .update(cx, |settings, cx| settings.on_open(cx));
             self.previous_screen = self.screen;
             self.screen = Screen::Settings;
+            diagnostics::info("app", "Settings opened");
         }
         if self.screen != Screen::Training {
             self.pause_practice(cx);

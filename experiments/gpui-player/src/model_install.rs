@@ -333,7 +333,7 @@ struct CapturedPipe<R> {
     bytes: Vec<u8>,
     limit: usize,
     fail_on_overflow: bool,
-    diagnostic_line: Vec<u8>,
+    diagnostics: Option<crate::diagnostics::ChildLog>,
     eof: bool,
 }
 impl<R: PipeRead> CapturedPipe<R> {
@@ -343,7 +343,7 @@ impl<R: PipeRead> CapturedPipe<R> {
             bytes: Vec::new(),
             limit,
             fail_on_overflow,
-            diagnostic_line: Vec::new(),
+            diagnostics: None,
             eof: false,
         }
     }
@@ -386,19 +386,8 @@ impl<R: PipeRead> CapturedPipe<R> {
                 self.bytes.drain(..self.bytes.len().saturating_sub(keep));
             }
             self.bytes.extend_from_slice(&buffer[..n]);
-            if !self.fail_on_overflow {
-                for byte in &buffer[..n] {
-                    if matches!(*byte, b'\r' | b'\n') {
-                        diagnostic_stderr(&self.diagnostic_line);
-                        self.diagnostic_line.clear();
-                    } else {
-                        self.diagnostic_line.push(*byte);
-                        if self.diagnostic_line.len() >= 8192 {
-                            diagnostic_stderr(&self.diagnostic_line);
-                            self.diagnostic_line.clear();
-                        }
-                    }
-                }
+            if let Some(diagnostics) = &mut self.diagnostics {
+                diagnostics.push(&buffer[..n]);
             }
         }
         if self.eof {
@@ -409,9 +398,8 @@ impl<R: PipeRead> CapturedPipe<R> {
 }
 impl<R> CapturedPipe<R> {
     fn finish_diagnostics(&mut self) {
-        if !self.fail_on_overflow {
-            diagnostic_stderr(&self.diagnostic_line);
-            self.diagnostic_line.clear();
+        if let Some(diagnostics) = &mut self.diagnostics {
+            diagnostics.finish();
         }
     }
 }
@@ -463,7 +451,8 @@ fn command(
     timeout: Duration,
     poll: impl FnMut() -> Result<()>,
 ) -> Result<Vec<u8>> {
-    command_observe(command, serial, generation, timeout, poll, |_, _| Ok(()))
+    command_observe_with_stderr(command, serial, generation, timeout, poll, |_, _| Ok(()),
+        crate::diagnostics::ChildLog::engine("models"))
 }
 #[cfg(test)]
 #[derive(Default)]
@@ -564,12 +553,25 @@ impl std::error::Error for CommandExit {}
 /// proof that a descriptor inherited by an escaped/unrelated process reached EOF.
 /// Its currently buffered bytes are retained after owned descendants are retired.
 pub(super) fn command_observe(
+    command: Command,
+    serial: &AtomicU64,
+    generation: u64,
+    timeout: Duration,
+    poll: impl FnMut() -> Result<()>,
+    observe: impl FnMut(&[u8], &[u8]) -> Result<()>,
+) -> Result<Vec<u8>> {
+    command_observe_with_stderr(command, serial, generation, timeout, poll, observe,
+        crate::diagnostics::ChildLog::engine("engine"))
+}
+
+pub(super) fn command_observe_with_stderr(
     mut command: Command,
     serial: &AtomicU64,
     generation: u64,
     timeout: Duration,
     mut poll: impl FnMut() -> Result<()>,
     mut observe: impl FnMut(&[u8], &[u8]) -> Result<()>,
+    diagnostics: crate::diagnostics::ChildLog,
 ) -> Result<Vec<u8>> {
     cancelled(serial, generation)?;
     command
@@ -617,6 +619,7 @@ pub(super) fn command_observe(
         64 * 1024,
         false,
     );
+    stderr.diagnostics = Some(diagnostics);
     let deadline = Instant::now() + timeout;
     let mut exited = None;
     let mut exited_at = None;
@@ -724,17 +727,6 @@ pub(super) fn command_observe(
     );
     Ok(std::mem::take(&mut stdout.bytes))
 }
-fn diagnostic_stderr(bytes: &[u8]) {
-    if bytes.is_empty() {
-        return;
-    }
-    static SKIP: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let skip = SKIP.get_or_init(|| {
-        regex::Regex::new(r"(?i)(^\s*p\s+\d+(?:\.\d+)?\s*$|\d{1,3}%\||^\s*chunk\s+\d+\s*/\s*\d+)")
-            .unwrap()
-    });
-    crate::diagnostics::chunk("engine", &String::from_utf8_lossy(bytes), Some(skip));
-}
 fn fetch(
     part: &Part,
     destination: &Path,
@@ -743,6 +735,8 @@ fn fetch(
     generation: u64,
     mut progress: impl FnMut(f32),
 ) -> Result<()> {
+    let started = Instant::now();
+    crate::diagnostics::info("models", format!("downloading {}", part.file.display()));
     let parent = destination.parent().context("Invalid model destination")?;
     fs::create_dir_all(parent)?;
     let mut curl = Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
@@ -770,7 +764,7 @@ fn fetch(
     .arg(&part.url);
     let maximum = (part.mb * 1_000_000 * 3).max(part.min_bytes);
     let mut status = None;
-    let result = command_observe(curl, serial, generation, Duration::from_secs(7250), || {
+    let result = command_observe_with_stderr(curl, serial, generation, Duration::from_secs(7250), || {
         let bytes = fs::metadata(destination).map_or(0, |m| m.len());
         ensure!(
             bytes <= maximum,
@@ -781,7 +775,7 @@ fn fetch(
     }, |stdout, _| {
         status = std::str::from_utf8(stdout).ok().and_then(|code| code.parse::<u16>().ok());
         Ok(())
-    }).map_err(|error| {
+    }, crate::diagnostics::ChildLog::engine("models")).map_err(|error| {
         if let Some(status @ 400..=599) = status {
             error.context(crate::i18n::UserError::new("main.error.downloadFailedHttp", format!("Model download failed (HTTP {status})"))
                 .with_vars(vec![("status", status.to_string())]))
@@ -809,6 +803,11 @@ fn fetch(
         .open(destination)?
         .sync_all()?;
     cancelled(serial, generation)?;
+    crate::diagnostics::info("models", format!(
+        "saved {} ({:.1} MB) · {:.1} ms", part.file.display(),
+        fs::metadata(destination).map_or(0, |file| file.len()) as f64 / 1e6,
+        crate::diagnostics::elapsed_ms(started),
+    ));
     Ok(())
 }
 fn extract(

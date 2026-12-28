@@ -481,10 +481,12 @@ fn cycle_locked(shared: &Arc<Shared>, ctx: &'static Ctx, running: &str, manual: 
     let beta = shared.inner.lock().unwrap().snapshot.beta;
     let channel = if beta { Channel::Beta } else { Channel::Stable };
     let Some(found) = fetch::check(channel, running, &journal.blocked, feed_override().as_deref())? else {
+        crate::diagnostics::info("updater", format!("no eligible update (running {running})"));
         set_view(shared, View::None);
         return Ok(admission);
     };
     let version = found.manifest.version.clone();
+    crate::diagnostics::info("updater", format!("update available: {version} (running {running})"));
     apply::log(&ctx.dir, &format!("update {version} found (running {running})"));
     let link = found.manifest.notes_url.clone().unwrap_or_else(|| fetch::RELEASES_PAGE.to_owned());
     let host_os = updater_manifest::host_os_version();
@@ -530,6 +532,7 @@ fn cycle_locked(shared: &Arc<Shared>, ctx: &'static Ctx, running: &str, manual: 
         }
         !STOPPING.load(Ordering::SeqCst)
     })?;
+    crate::diagnostics::info("updater", format!("update {version} downloaded"));
     // Prove the archive can be staged now, so "ready" is honest; the applier
     // extracts it again after verifying it once more.
     stage::check_archive(&archive, &ctx.install, &ctx.exe_rel, &|| STOPPING.load(Ordering::SeqCst))?;

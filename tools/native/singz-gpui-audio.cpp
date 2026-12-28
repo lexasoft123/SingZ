@@ -985,6 +985,7 @@ int run(int argc, char** argv) {
   // Numbers the answer to each project-unload, so that the app cannot take an
   // older status, cancel or refusal for it. Zero in every other answer.
   uint64_t unloadsAsked=0,unloadAnswer=0;
+  bool initialReply = true;
   auto reply = [&](const NativePlaybackResult& receipt, bool peaks=false, bool closing=false,
                    const std::string& failedLane={}) {
     parkIdleOutput();
@@ -1029,6 +1030,14 @@ int run(int argc, char** argv) {
     }
     const bool countingIn=secondsToLanding.has_value();
     std::cout << "{\"protocol\":1,\"ok\":" << (receipt.ok?"true":"false");
+    if (std::exchange(initialReply, false)) {
+      const bool coreAudio = service->providerId() == "coreaudio";
+      const auto requestedOutput = coreAudio ? service->requestedBufferFrames(outputUid) : config.requestedBufferFrames;
+      const auto requestedInput = coreAudio ? service->requestedBufferFrames(inventory.defaultInputUid) : AudioInputConfig{}.requestedBufferFrames;
+      std::cout << ",\"startupBuffers\":{\"outputRequestedFrames\":" << requestedOutput
+                << ",\"outputBufferFrames\":" << baseHost.latency.bufferFrames
+                << ",\"inputRequestedFrames\":" << requestedInput << ",\"inputBufferFrames\":0}";
+    }
     if (!receipt.ok && !failedLane.empty()) {
       std::cout << ",\"failedLaneId\":" << singz::tools::jsonString(failedLane);
     }
@@ -1072,6 +1081,8 @@ int run(int argc, char** argv) {
       << ",\"outputDeviceLost\":" << ((baseHost.state==AudioHostState::DeviceLost ||
           baseHost.terminalReason==AudioHostTerminalReason::DeviceLost) ? "true" : "false")
       << ",\"outputBufferFrames\":" << (physicalReleased ? 0 : baseHost.format.nominalBufferFrames)
+      << ",\"outputChannels\":" << s.host.format.outputChannels
+      << ",\"outputLatencyFrames\":" << (static_cast<uint64_t>(s.host.latency.outputDeviceFrames) + s.host.latency.bufferFrames)
       << ",\"baseCallbacks\":" << baseHost.callbacks
       << ",\"baseHostTerminalReason\":" << static_cast<unsigned>(baseHost.terminalReason)
       << ",\"baseHostXruns\":" << baseHost.xruns

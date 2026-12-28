@@ -30,6 +30,8 @@ use singz_uikit::{
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct LogRow {
     pub time: String,
+    #[serde(skip)]
+    pub copy_time: String,
     pub source: String,
     pub message: String,
     pub level: &'static str,
@@ -184,7 +186,7 @@ impl LogPanel {
         let text = self
             .shown_rows()
             .iter()
-            .map(|r| format!("{} [{}] {}: {}", r.time, r.level, r.source, r.message))
+            .map(|r| format!("{} [{}] {}: {}", r.copy_time, r.level, r.source, r.message))
             .collect::<Vec<_>>()
             .join("\n");
         cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -211,6 +213,7 @@ impl LogPanel {
         self.rows = if rows {
             (0..12)
                 .map(|i| LogRow {
+                    copy_time: String::new(),
                     time: format!("12:00:{i:02}"),
                     source: if i % 3 == 0 { "catalog" } else { "interface" }.into(),
                     level: if i == 5 {
@@ -674,7 +677,7 @@ impl LogPanel {
         let copy_text = self
             .shown_rows()
             .iter()
-            .map(|r| format!("{} [{}] {}: {}", r.time, r.level, r.source, r.message))
+            .map(|r| format!("{} [{}] {}: {}", r.copy_time, r.level, r.source, r.message))
             .collect::<Vec<_>>()
             .join("\n");
         serde_json::json!({"open":self.open,"selectedSession":self.selected_id,"selectionRequest":self.request,"openSequence":self.open_sequence,

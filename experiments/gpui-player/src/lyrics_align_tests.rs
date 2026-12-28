@@ -1,4 +1,15 @@
 use super::*;
+
+#[test]
+fn speech_http_error_keeps_the_status_without_raw_transport_text() {
+    let error = classify_speech_http_error(anyhow::anyhow!("speech transport failed"),
+        "curl: (22) The requested URL returned error: 503\nsearch: synthetic-query");
+    assert_eq!(crate::i18n::presented(&error), Some(crate::i18n::tv(
+        "main.error.llamaServerHttpError", &[("status", "503".into())],
+    )));
+    assert!(!format!("{error:#}").contains("synthetic-query"));
+}
+
 #[test]
 fn a_stopped_speech_engine_says_why() {
     let copy = |tail: &str| crate::i18n::presented(&anyhow::Error::new(server_stopped("exit status: 1", tail))).unwrap();

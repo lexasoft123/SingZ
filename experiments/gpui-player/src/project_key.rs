@@ -133,7 +133,7 @@ fn command(mut command: Command, cancel: &impl Fn() -> bool) -> Result<Vec<u8>> 
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -143,6 +143,9 @@ fn command(mut command: Command, cancel: &impl Fn() -> bool) -> Result<Vec<u8>> 
     let mut child = command
         .spawn()
         .context("Cannot start native harmonic analysis")?;
+    if let Some(stderr) = child.stderr.take() {
+        crate::diagnostics::child_stderr("analyze", stderr);
+    }
     let stdout = child.stdout.take().context("Missing native key output")?;
     let (tx, rx) = mpsc::sync_channel(1);
     let reader = thread::spawn(move || {

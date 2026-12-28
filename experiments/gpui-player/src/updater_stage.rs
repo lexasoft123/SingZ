@@ -148,6 +148,14 @@ fn plist_value(app: &Path, key: &str) -> Option<String> {
 pub fn publisher_requirement(team: &str) -> String {
     format!("anchor apple generic and certificate leaf[subject.OU] = \"{team}\"")
 }
+#[cfg(target_os = "macos")]
+fn verify_status(command: &mut Command) -> std::io::Result<std::process::ExitStatus> {
+    let mut child = command.stderr(std::process::Stdio::piped()).spawn()?;
+    if let Some(stderr) = child.stderr.take() {
+        crate::diagnostics::child_stderr("updater", stderr);
+    }
+    child.wait()
+}
 /// `codesign` must accept the bundle under the publisher requirement. An empty
 /// team fails closed outside local test builds (ad-hoc bundles are test-only).
 pub fn verify_publisher(payload: &Path, team: &str) -> Result<()> {
@@ -161,7 +169,7 @@ pub fn verify_publisher(payload: &Path, team: &str) -> Result<()> {
             verify.arg(format!("-R={}", publisher_requirement(team)));
         }
         ensure!(
-            verify.arg(payload).status()?.success(),
+            verify_status(verify.arg(payload))?.success(),
             "staged application is not signed by the pinned publisher"
         );
     }
@@ -183,11 +191,9 @@ pub fn verify_platform(payload: &Path, install: &Path) -> Result<()> {
         verify_publisher(payload, team)?;
         #[cfg(not(feature = "test-hooks"))]
         ensure!(
-            Command::new("spctl")
+            verify_status(Command::new("spctl")
                 .args(["-a", "-t", "exec", "--context", "context:primary-signature"])
-                .arg(payload)
-                .status()?
-                .success(),
+                .arg(payload))?.success(),
             "Gatekeeper rejected staged application"
         );
     }

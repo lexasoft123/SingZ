@@ -305,7 +305,9 @@ impl Session {
             for (uid, frames) in buffers {
                 send(VoiceCommand::BuffersAdd { uid: uid.clone(), frames: *frames })?;
             }
-            send(VoiceCommand::BuffersApply)
+            let receipt = service.native(VoiceCommand::BuffersApply)?;
+            super::log_buffer_receipt(&receipt);
+            voice::protocol::require_ok(&receipt)
         })?;
         self.buffer_process = Some(child.voice_wire.epoch);
         Ok(())
@@ -416,7 +418,9 @@ impl Session {
                     "Take and capture ownership require a voice service request");
                 let monitor = matches!(command, VoiceCommand::MonitorBegin {..});
                 let buffers = matches!(command, VoiceCommand::BuffersApply | VoiceCommand::Buffers);
+                let buffers_applied = matches!(command, VoiceCommand::BuffersApply);
                 let receipt = child.with_voice(|service| service.native(command))?;
+                if buffers_applied { super::log_buffer_receipt(&receipt); }
                 if buffers && receipt["ok"] == true {
                     self.buffers = Some(serde_json::from_value(receipt["preferences"].clone())?);
                     self.buffer_process = Some(child.voice_wire.epoch);

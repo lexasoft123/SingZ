@@ -406,6 +406,8 @@ fn command(
     label: &str,
 ) -> Result<Vec<u8>> {
     ensure!(!cancel(), "Beat analysis superseded");
+    let started = Instant::now();
+    crate::diagnostics::info("beats", format!("run: {label}"));
     cmd.stdin(input.map_or_else(Stdio::null, Stdio::from))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -426,7 +428,9 @@ fn command(
     let errors = Arc::new(Mutex::new(Vec::<u8>::new()));
     let overflow = Arc::new(AtomicBool::new(false));
     let stdout = child.stdout.take().context("Missing beat stdout")?;
-    let stderr = child.stderr.take().context("Missing beat stderr")?;
+    let stderr = crate::diagnostics::observe_child_stderr(
+        "beats", child.stderr.take().context("Missing beat stderr")?,
+    );
     let mut readers = vec![];
     for (mut input, retain) in [
         (Box::new(stdout) as Box<dyn Read + Send>, true),
@@ -493,6 +497,10 @@ fn command(
     // Never print commands or environment. Only the task's bounded diagnostic
     // tail is retained, including the native 44.1kHz mix-contract refusal.
     let tail = tail.chars().take(400).collect::<String>();
+    if !status.success() {
+        crate::diagnostics::event("beats", format!("{label} exited with {status} · {:.1} ms",
+            crate::diagnostics::elapsed_ms(started)), crate::diagnostics::Level::Warn);
+    }
     ensure!(status.success(), "{label} failed ({status}): {tail}");
     ensure!(
         !overflow.load(Ordering::Acquire),
@@ -595,6 +603,7 @@ pub fn run_with_progress(
     cancel: &impl Fn() -> bool,
     progress: &impl Fn(f32),
 ) -> Result<Output> {
+    let started = Instant::now();
     inputs.check(cancel)?;
     progress(0.02);
     let exe = crate::analyze_provenance::resolve()?;
@@ -738,6 +747,13 @@ pub fn run_with_progress(
             ensure!(result.is_none(), "Duplicate native beat result");
             result = Some(grid_from_detection(raw, inputs.duration)?);
         }
+    }
+    if let Some(grid) = result.as_ref().and_then(Option::as_ref) {
+        crate::diagnostics::info("beats", format!(
+            "{} beat detection: {} beats, {} downbeats · {:.2} bpm · detector v{} · {:.1} ms",
+            if used_ml { "ML" } else { "native" }, grid.beats.len(), grid.downbeats.as_ref().map_or(0, Vec::len),
+            grid.bpm, version(), crate::diagnostics::elapsed_ms(started),
+        ));
     }
     Ok(Output {
         epoch: inputs.epoch,

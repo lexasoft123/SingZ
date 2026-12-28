@@ -4,6 +4,21 @@ fn packet() -> Value {
     json!({"protocol":1,"ok":true,"state":3,"duration":10,"position":2,"playing":true,"graphGeneration":7,"laneSetRevision":2,"carryRevision":3,"playbackRate":1,"transpose":0,"laneIds":["vocals"],"lanes":[{"id":"vocals","gain":0.5,"muted":false,"solo":false}],"masterGain":0.7,"referenceGain":0.3,"outputUid":"fake","cueGeneration":0,"cueStartHostNs":"0","cueEndHostNs":"0","cueNowHostNs":"0","cueActive":false,"cueOutputLatencyMs":0,"cueNotes":[]})
 }
 #[test]
+fn output_log_uses_reported_channels_and_device_latency_frames() {
+    let prepared = json!({"sampleRate": 48000, "outputBufferFrames": 0,
+                          "outputChannels": 2, "outputLatencyFrames": 0});
+    assert_eq!(output_log_format(&prepared).as_deref(),
+        Some("48000 Hz · 0 frames · 2 out · 0 frames of output latency"));
+    let opened = json!({"sampleRate": 44100, "outputBufferFrames": 128,
+                        "outputChannels": 1, "outputLatencyFrames": 236});
+    assert_eq!(output_log_format(&opened).as_deref(),
+        Some("44100 Hz · 128 frames · 1 out · 236 frames of output latency"));
+    let legacy = json!({"sampleRate": 48000, "outputBufferFrames": 128,
+                        "outputChannels": "2", "outputLatencyFrames": -1});
+    assert_eq!(output_log_format(&legacy).as_deref(), Some("48000 Hz · 128 frames"));
+    assert!(output_log_format(&json!({"sampleRate": 0})).is_none());
+}
+#[test]
 fn accepted_rate_requires_actual_pair_inventory_and_mixer() {
     let before = packet();
     let mut after = before.clone();

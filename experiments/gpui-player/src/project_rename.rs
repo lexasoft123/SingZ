@@ -88,6 +88,12 @@ fn rename_with_sync(dir: &Path, expected: &str, name: &str, store: crate::sync_d
     mark("rename");
     let result = rename_using_authorized(dir, expected, name, crate::project_store::commit_locked, Some(&store));
     mark("rename (finished)");
+    if let Ok(renamed) = &result
+        && renamed.dir != old
+    {
+        crate::diagnostics::info("app", format!("project renamed: {} → {}",
+            crate::diagnostics::short_path(&old), crate::diagnostics::short_path(&renamed.dir)));
+    }
     result
 }
 #[cfg(test)]

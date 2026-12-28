@@ -545,10 +545,20 @@ fn run_with_publication_hook(
                     target.display()
                 )
             })?;
+            crate::diagnostics::info("export", format!("track exported: {}",
+                crate::diagnostics::short_path(&target)));
             files.push(target);
         }
         Ok(())
     })();
+    if let Err(error) = &result {
+        if cancel() {
+            crate::diagnostics::info("export", format!("track export cancelled · {} tracks completed", files.len()));
+        } else {
+            crate::diagnostics::event("export", format!("track export failed · {} tracks completed · {error:#}", files.len()),
+                crate::diagnostics::Level::Warn);
+        }
+    }
     EventKind::Finished {
         files,
         cancelled: cancel(),
@@ -617,7 +627,7 @@ fn encode(
         .args(sources)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -628,9 +638,12 @@ fn encode(
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000200);
     }
-    let child = command
+    let mut child = command
         .spawn()
         .context("Native audio export helper is unavailable")?;
+    if let Some(stderr) = child.stderr.take() {
+        crate::diagnostics::child_stderr("export", stderr);
+    }
     let mut process = Process {
         child,
         reader: None,

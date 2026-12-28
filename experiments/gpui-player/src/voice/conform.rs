@@ -306,8 +306,11 @@ impl OneShot {
             .arg(&request_path)
             .stdin(Stdio::null())
             .stdout(stdout)
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()?)?;
+        if let Some(stderr) = child.child.stderr.take() {
+            crate::diagnostics::child_stderr("voice-take", stderr);
+        }
         let started = Instant::now();
         loop {
             cancel.check()?;
@@ -342,8 +345,11 @@ pub(crate) fn recover_header(executable: &Path, path: &Path) -> Result<(u64, u32
         .arg(path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()?)?;
+    if let Some(stderr) = child.child.stderr.take() {
+        crate::diagnostics::child_stderr("voice-take", stderr);
+    }
     let deadline = Instant::now() + Duration::from_secs(10);
     let status = loop {
         if let Some(status) = child.try_wait()? { break status; }

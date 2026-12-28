@@ -16,6 +16,9 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+#[path = "diagnostics_system.rs"]
+mod system;
+pub use system::startup;
 pub const MAX_ENTRIES: usize = 4000;
 pub const MAX_SESSION_BYTES: u64 = 8 * 1024 * 1024;
 const READ_LIMIT: u64 = MAX_SESSION_BYTES + 1024;
@@ -139,7 +142,7 @@ impl Sink {
             timestamp_ms: Some(Utc::now().timestamp_millis()),
             level,
             source: source.into(),
-            line: truncate_line(line),
+            line: truncate_line(&shareable(line)),
         };
         append_live(&self.0, entry.clone());
         if self.0.tx.try_send(Request::Line(entry)).is_err() {
@@ -178,6 +181,180 @@ pub fn event(source: &str, line: impl Into<String>, level: Level) {
 }
 pub fn chunk(source: &str, text: &str, skip: Option<&Regex>) {
     log_chunk(source, text, skip);
+}
+
+/// Keep home-relative paths useful and remove common credentials and network
+/// identifiers before either the live ring or the session file sees a line.
+/// Callers handling downloads, auth and remote searches must still project
+/// typed operational facts; free-form responses can contain unmarked secrets.
+fn shareable(line: &str) -> String {
+    static PRIVATE: OnceLock<Regex> = OnceLock::new();
+    static HOME_PATH: OnceLock<Regex> = OnceLock::new();
+    let private = PRIVATE.get_or_init(|| {
+        Regex::new(concat!(
+            r#"(?ix)(?:https?|socks[45]?|magnet)[:][^\s"'<>]+"#,
+            r#"|\b[\w.%+\-]+@[\w.\-]+\.[a-z]{2,}\b"#,
+            r#"|\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b"#,
+            r#"|\[(?:[a-f0-9]{0,4}:){2,}[a-f0-9:]{0,32}\]"#,
+            r#"|\b(?:bearer\s+|(?:access[\x20_\-]?token|refresh[\x20_\-]?token|client[\x20_\-]?secret|authorization|set-cookie|cookie|password)['"]?\s*[:=]\s*).*$"#
+        )).unwrap()
+    });
+    // A name followed by a separator may contain spaces. One that ends the path
+    // may not, because the words after it belong to the message.
+    let home = HOME_PATH.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?i)(?:[a-z]:)?[/\\]+(?:users|home)[/\\]+",
+            r#"(?:[^/\\\r\n]*[^/\\\s]([/\\]+)|[^/\\\s"'<>|:;,()\[\]]+)"#
+        )).unwrap()
+    });
+    let line = home.replace_all(line, |found: &regex::Captures| {
+        if found.get(1).is_some() { "~/" } else { "~" }
+    });
+    private.replace_all(&line, "[redacted]").replace(['\r', '\n'], " ")
+}
+
+pub fn short_path(path: &Path) -> String {
+    let home = dirs::home_dir();
+    if let Some(relative) = home.as_deref().and_then(|home| path.strip_prefix(home).ok()) {
+        return Path::new("~").join(relative).display().to_string();
+    }
+    if !path.is_absolute() {
+        return path.display().to_string();
+    }
+    path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned()
+}
+
+pub fn info(source: &str, line: impl Into<String>) {
+    event(source, line, Level::Info);
+}
+
+pub fn elapsed_ms(started: Instant) -> f64 {
+    started.elapsed().as_secs_f64() * 1000.
+}
+
+pub fn open_step(epoch: u64, step: &str, started: Instant) {
+    info("app", format!("open · generation {epoch} · {step} · {:.1} ms", elapsed_ms(started)));
+}
+
+/// Drain complete stderr lines off the transport and UI threads. Discard
+/// overlong lines as a whole and strip progress before they enter the log.
+pub fn child_stderr(source: &'static str, reader: impl Read + Send + 'static) {
+    thread::spawn(move || {
+        let _ = std::io::copy(&mut observe_child_stderr(source, reader), &mut std::io::sink());
+    });
+}
+
+const MAX_CHILD_LINE: usize = 4096;
+
+#[derive(Default)]
+struct ChildLines {
+    line: Vec<u8>,
+    overflow: bool,
+}
+impl ChildLines {
+    fn push(&mut self, bytes: &[u8], mut result: impl FnMut(&str)) {
+        for &byte in bytes {
+            if matches!(byte, b'\n' | b'\r') {
+                self.finish(&mut result);
+            } else if self.line.len() < MAX_CHILD_LINE {
+                self.line.push(byte);
+            } else {
+                self.overflow = true;
+            }
+        }
+    }
+    fn finish(&mut self, mut result: impl FnMut(&str)) {
+        if !self.overflow && !self.line.is_empty() {
+            result(&String::from_utf8_lossy(&self.line));
+        }
+        self.line.clear();
+        self.overflow = false;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ChildOutput {
+    Shareable,
+    Private,
+    Silent,
+}
+
+pub struct ChildLog {
+    source: &'static str,
+    output: ChildOutput,
+    lines: ChildLines,
+    private_notice: bool,
+}
+impl ChildLog {
+    pub fn engine(source: &'static str) -> Self {
+        Self::new(source, ChildOutput::Shareable)
+    }
+    /// Archive and download stderr may contain unmarked names, titles and cookies.
+    /// Only the curl error number and the fact of stderr output can leave this boundary.
+    pub fn private(source: &'static str) -> Self {
+        Self::new(source, ChildOutput::Private)
+    }
+    /// For a probe that is expected to fail many times: nothing reaches the log.
+    pub fn silent() -> Self {
+        Self::new("", ChildOutput::Silent)
+    }
+    fn new(source: &'static str, output: ChildOutput) -> Self {
+        Self { source, output, lines: ChildLines::default(), private_notice: false }
+    }
+    pub fn keeps_stderr_private(&self) -> bool { self.output != ChildOutput::Shareable }
+    pub fn push(&mut self, bytes: &[u8]) {
+        if self.output == ChildOutput::Silent { return; }
+        let private = self.keeps_stderr_private();
+        let (source, notice) = (self.source, &mut self.private_notice);
+        self.lines.push(bytes, |line| child_line(source, private, notice, line));
+    }
+    pub fn finish(&mut self) {
+        let private = self.keeps_stderr_private();
+        let (source, notice) = (self.source, &mut self.private_notice);
+        self.lines.finish(|line| child_line(source, private, notice, line));
+    }
+}
+impl Drop for ChildLog {
+    fn drop(&mut self) { self.finish(); }
+}
+
+fn private_child_message(line: &str) -> Option<String> {
+    let tail = line.trim_start().strip_prefix("curl: (")?;
+    let (code, _) = tail.split_once(')')?;
+    Some(format!("curl stderr · error {}", code.parse::<u8>().ok()?))
+}
+
+fn child_line(source: &str, private: bool, notice: &mut bool, line: &str) {
+    static PROGRESS: OnceLock<Regex> = OnceLock::new();
+    let progress = PROGRESS.get_or_init(|| Regex::new(
+        r"(?i)^\s*(?:progress |prog |p\s+\d|chunk\s+\d+\s*/\s*\d+)|%\||it/s|B/s"
+    ).unwrap());
+    if private {
+        if let Some(message) = private_child_message(line) {
+            info(source, message);
+        } else if !*notice && !line.trim().is_empty() && !progress.is_match(line) {
+            *notice = true;
+            info(source, "child stderr · content omitted");
+        }
+    } else {
+        chunk(source, line, Some(progress));
+    }
+}
+
+pub fn observe_child_stderr(source: &'static str, reader: impl Read) -> impl Read {
+    struct Observed<R>(R, ChildLog);
+    impl<R: Read> Read for Observed<R> {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let count = self.0.read(buffer)?;
+            if count > 0 {
+                self.1.push(&buffer[..count]);
+            } else if !buffer.is_empty() {
+                self.1.finish();
+            }
+            Ok(count)
+        }
+    }
+    Observed(reader, ChildLog::engine(source))
 }
 static GLOBAL: OnceLock<Mutex<Weak<Shared>>> = OnceLock::new();
 pub fn install_global_sink(sink: &Sink) {
@@ -285,10 +462,10 @@ impl Service {
                                         timestamp_ms: Some(Utc::now().timestamp_millis()),
                                         level: Level::Info,
                                         source: "app".into(),
-                                        line: truncate_line(&format!(
+                                        line: truncate_line(&shareable(&format!(
                                             "log saved to {}",
-                                            dest.display()
-                                        )),
+                                            short_path(&dest)
+                                        ))),
                                     };
                                     append_live(&state, saved.clone());
                                     store.push(saved);
@@ -410,6 +587,11 @@ fn iso(ms: i64) -> String {
         .unwrap_or_default()
         .to_rfc3339_opts(SecondsFormat::Millis, true)
 }
+pub fn format_utc(ms: Option<i64>) -> String {
+    ms.filter(|ms| DateTime::<Utc>::from_timestamp_millis(*ms).is_some())
+        .map(iso)
+        .unwrap_or_default()
+}
 pub fn format_local(ms: Option<i64>) -> String {
     ms.and_then(DateTime::<Utc>::from_timestamp_millis)
         .map(|d| d.with_timezone(&Local).format("%H:%M:%S").to_string())
@@ -421,7 +603,7 @@ pub fn format_copy(entries: &[Entry]) -> String {
         .map(|e| {
             format!(
                 "{} [{}] {}: {}",
-                format_local(e.timestamp_ms),
+                format_utc(e.timestamp_ms),
                 e.level.as_str(),
                 e.source,
                 e.line

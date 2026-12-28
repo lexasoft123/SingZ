@@ -425,6 +425,35 @@ mod gated_fixture_tests {
 mod provider_control;
 pub use provider_control::ProviderSnapshot;
 
+fn output_log_format(reply: &Value) -> Option<String> {
+    use std::fmt::Write;
+    let rate = reply["sampleRate"].as_f64().filter(|rate| *rate > 0.)?;
+    let buffer = reply["outputBufferFrames"].as_u64()?;
+    let mut format = format!("{rate} Hz · {buffer} frames");
+    if let Some(channels) = reply["outputChannels"].as_u64().filter(|n| u32::try_from(*n).is_ok()) {
+        let _ = write!(format, " · {channels} out");
+    }
+    if let Some(latency) = reply["outputLatencyFrames"].as_u64() {
+        let _ = write!(format, " · {latency} frames of output latency");
+    }
+    Some(format)
+}
+
+fn log_buffer_receipt(reply: &Value) {
+    if ["outputRequestedFrames", "outputBufferFrames", "inputRequestedFrames", "inputBufferFrames"]
+        .iter().all(|key| reply[*key].as_u64().is_some_and(|n| u32::try_from(n).is_ok()))
+    {
+        let status = crate::audio_buffer::Status::parse(reply);
+        let pending = if status.pending { " · pending" } else { "" };
+        // Nothing has opened the microphone yet, so there is no size to report.
+        let input_obtained = if status.input_obtained == 0 { "not open".into() } else { status.input_obtained.to_string() };
+        crate::diagnostics::info("audio-process", format!(
+            "Audio buffer · frames requested/obtained · output {}/{} · input {}/{input_obtained}{pending}",
+            status.output_requested, status.output_obtained, status.input_requested,
+        ));
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Status {
     pub graph_snapshot: Option<Arc<crate::playback_graph::Snapshot>>,
@@ -1763,7 +1792,7 @@ fn measure_new_track(path: &Path, cancel: &dyn Fn() -> bool, helper: &Path) -> R
         .arg(&source)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -1774,9 +1803,12 @@ fn measure_new_track(path: &Path, cancel: &dyn Fn() -> bool, helper: &Path) -> R
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000200);
     }
-    let child = command
+    let mut child = command
         .spawn()
         .context("Cannot validate audio; rebuild the native helper")?;
+    if let Some(stderr) = child.stderr.take() {
+        crate::diagnostics::child_stderr("audio-process", stderr);
+    }
     let mut process = MeasureProcess {
         child,
         done: false,
@@ -2510,6 +2542,7 @@ impl Connection {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x08000000);
         }
+        let startup_started = Instant::now();
         let (helper, output) = Helper::spawn(&mut command, provider_retired)
             .context("Native audio helper is missing; build with scripts/build-gpui-audio.sh")?;
         let (tx, rx) = mpsc::sync_channel(4);
@@ -2573,6 +2606,13 @@ impl Connection {
         anyhow::ensure!(status.training_only && status.graph_generation==0 && status.lane_ids.is_empty(),
             "Native helper did not start without a project");
         verify_restored_output(&startup, output_uid, &status.output_uid)?;
+        if let Ok(pid) = connection.helper.id() {
+            crate::diagnostics::info("dsp", format!(
+                "audio process ready · pid {pid} · main {} · {:.1} ms · {} protocol {}",
+                std::process::id(), crate::diagnostics::elapsed_ms(startup_started), provider.as_str(), startup["protocol"],
+            ));
+        }
+        log_buffer_receipt(&startup["startupBuffers"]);
         let value=if let Some(project)=project {
             connection.load_project(project,epoch,graph_manifest)?
         }else {startup};
@@ -2618,6 +2658,8 @@ impl Connection {
         // receipts cannot become either telemetry or inventory for this load.
         self.epoch=epoch;self.load_id=epoch;self.pending_inventory=None;
         self.lane_revision=0;self.carry_revision=0;self.ownership=Value::Null;
+        let staging_started = Instant::now();
+        crate::diagnostics::info("dsp", format!("preparing graph · generation {epoch} · {} lanes", sources.len()));
         self.raw_command_for(&format!("project-begin {epoch} {} {} {}",project.tempo,project.transpose,sources.len()),Duration::from_secs(120))
             .and_then(|v|{project_reply(&v,project)?;Ok(v)})?;
         for (id,path) in sources {
@@ -2635,6 +2677,8 @@ impl Connection {
             anyhow::ensure!(command.len()<=4096,"Project graph command exceeds native bound");
             let v=self.raw_command_for(&command,Duration::from_secs(10))?;project_reply(&v,project)?;
         }
+        crate::diagnostics::open_step(epoch, "staged native lanes and graph", staging_started);
+        let graph_started = Instant::now();
         let value=self.raw_command_for("project-apply",Duration::from_secs(120))?;
         project_reply(&value,project)?;
         let status=Status::parse_prepare(&value)?;
@@ -2646,6 +2690,12 @@ impl Connection {
         anyhow::ensure!(status.explicit_graph==project.graph.is_some() && (!status.explicit_graph || (status.graph_nodes>0&&status.graph_nodes<=128&&status.graph_connections<=256)),"Native graph admission differs from the saved project request");
         self.take_lane = None;
         self.lane_revision=status.lane_revision;self.carry_revision=status.carry_revision;
+        let format = output_log_format(&value).unwrap_or_else(|| "no active output format".into());
+        crate::diagnostics::info("dsp", format!(
+            "graph ready · generation {} · {:.1} ms · {format} · {} · {} lanes · {:.3} s · {} nodes · {} connections",
+            status.graph_generation, crate::diagnostics::elapsed_ms(graph_started), status.output_label,
+            status.lane_ids.len(), status.duration, status.graph_nodes, status.graph_connections,
+        ));
         Ok(value)
     }
     fn read(&mut self, timeout: Duration) -> Result<Value> {
@@ -2736,6 +2786,34 @@ impl Connection {
             admit_carry_revision(&mut self.carry_revision,&retained)?;
             Ok((retained,reply,true))
         })();
+        let operation = command.split_ascii_whitespace().next().unwrap_or("");
+        if matches!(operation, "play" | "pause" | "stop" | "seek") {
+            match &result {
+                Ok((status, reply, false)) => {
+                    if operation == "play" {
+                        if let Some(format) = output_log_format(reply) {
+                            crate::diagnostics::info("dsp", format!(
+                                "open output · generation {} · {} · {format}",
+                                status.graph_generation, status.output_label,
+                            ));
+                        }
+                    }
+                    let target = command.strip_prefix("seek ").and_then(|value| value.parse::<f64>().ok())
+                        .filter(|value| value.is_finite())
+                        .map(|value| format!(" · requested {value:.3} s")).unwrap_or_default();
+                    crate::diagnostics::info("dsp", format!(
+                        "{operation} · generation {} · state {} · position {:.3} s{target}",
+                        status.graph_generation, status.transport_state, status.position,
+                    ));
+                }
+                Ok((status, _, true)) => crate::diagnostics::event("dsp", format!(
+                    "{operation} refused · generation {}", status.graph_generation,
+                ), crate::diagnostics::Level::Warn),
+                Err(_) => crate::diagnostics::event("dsp", format!(
+                    "{operation} failed · generation {}", self.epoch,
+                ), crate::diagnostics::Level::Error),
+            }
+        }
         match result {
             Ok((retained,reply,true)) => CommandOutcome::Refused {error:NativeFailure::report(&native_reply_error(&reply)),retained},
             Ok((status,_reply,false)) => CommandOutcome::Applied(status),
@@ -2860,14 +2938,29 @@ impl Connection {
         let before=self.raw_command("status").map_err(|e|RateFailure::Transport(e.to_string()))?;
         let old=Status::parse(&before).map_err(|e|RateFailure::Transport(e.to_string()))?;
         admit_lane_revision(&mut self.lane_revision,&old).and_then(|_|admit_carry_revision(&mut self.carry_revision,&old)).map_err(|e|RateFailure::Transport(e.to_string()))?;
+        let format = output_log_format(&before).unwrap_or_else(|| "no active output format".into());
+        crate::diagnostics::info("dsp", format!(
+            "preparing graph · seam from {} · {} lanes · {format} · tempo {rate} · transpose {transpose:+} semitones",
+            old.graph_generation, old.lane_ids.len(),
+        ));
+        let started = Instant::now();
         let reply=self.raw_command(&format!("rate {rate} {transpose}")).map_err(|e|RateFailure::Transport(format!("Native tempo update could not be confirmed: {e:#}")))?;
         if reply["protocol"]==1&&reply["ok"]==true{
             let status=accepted_rate(&before,&reply,rate,transpose).map_err(|e|RateFailure::Transport(format!("Native tempo update could not be confirmed: {e:#}")))?;
-            admit_lane_revision(&mut self.lane_revision,&status).and_then(|_|admit_carry_revision(&mut self.carry_revision,&status)).map_err(|e|RateFailure::Transport(e.to_string()))?;return Ok(status);
+            admit_lane_revision(&mut self.lane_revision,&status).and_then(|_|admit_carry_revision(&mut self.carry_revision,&status)).map_err(|e|RateFailure::Transport(e.to_string()))?;
+            crate::diagnostics::info("dsp", format!(
+                "graph ready · generation {} · {:.1} ms · {format} · tempo {} · transpose {:+} semitones",
+                status.graph_generation, crate::diagnostics::elapsed_ms(started), status.rate, status.transpose,
+                format = output_log_format(&reply).unwrap_or_else(|| "no active output format".into()),
+            ));
+            return Ok(status);
         }
         if reply["protocol"]!=1||reply["ok"]!=false||!reply["state"].as_u64().is_some_and(|n|n<=5)||Status::reported(&reply).is_err(){return Err(RateFailure::Transport("Native output failed while changing tempo or transpose".into()));}
         let after=self.raw_command("status").map_err(|e|RateFailure::Transport(e.to_string()))?;
         retained_rate(&before,&after).map_err(|e|RateFailure::Transport(format!("The rejected tempo update did not retain verified playback: {e:#}")))?;
+        crate::diagnostics::event("dsp", format!(
+            "graph build refused · seam from {} · {:.1} ms", old.graph_generation, crate::diagnostics::elapsed_ms(started),
+        ), crate::diagnostics::Level::Warn);
         let failure = NativeFailure::for_reply(&reply, "Tempo or transpose was refused");
         Err(RateFailure::Refused(NativeFailure::report(&failure.into())))
     }

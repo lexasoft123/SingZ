@@ -30,11 +30,14 @@ impl Helper {
         command: &mut Command,
         retired: Arc<AtomicU64>,
     ) -> io::Result<(Self, ChildStdout)> {
-        let child = command
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::piped())
             .spawn()?;
+        if let Some(stderr) = child.stderr.take() {
+            crate::diagnostics::child_stderr("audio-process", stderr);
+        }
         Self::adopt(child, retired)
     }
     pub(super) fn adopt(

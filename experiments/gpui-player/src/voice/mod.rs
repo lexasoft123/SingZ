@@ -377,6 +377,7 @@ impl<H: Helper> Service<H> {
             self.disarm()?;
         }
         let generation = next_generation()?;
+        let started = std::time::Instant::now();
         let result = self.client.call(Command::CaptureBegin {
             generation,
             uid: uid.into(),
@@ -386,6 +387,12 @@ impl<H: Helper> Service<H> {
             require_ok(&v)?;
             if counter(&v, "generation")? != generation {
                 return Err(invalid("Stale capture begin"));
+            }
+            if let (Some(rate), Some(buffer)) = (v["sampleRate"].as_f64(), v["bufferFrames"].as_u64()) {
+                crate::diagnostics::info("mic", format!(
+                    "startup · capture ready · {:.1} ms total · shared native host · channel {} · {rate} Hz · {buffer} frames",
+                    crate::diagnostics::elapsed_ms(started), u64::from(channel) + 1,
+                ));
             }
             Ok(())
         });
@@ -516,8 +523,14 @@ impl<H: Helper> Service<H> {
         {
             return Err(invalid("Invalid recording request"));
         }
-        let (capture, ready_point, latency, estimate) =
-            self.ready(generation, request.playback_generation, wait)?;
+        let readiness = std::time::Instant::now();
+        let ready = self.ready(generation, request.playback_generation, wait);
+        crate::diagnostics::info("voice-take", format!(
+            "readiness · take {take_id} · ready {} · placement estimated {} · {:.1} ms",
+            ready.is_ok(), ready.as_ref().is_ok_and(|(_, _, _, estimate)| estimate.is_some()),
+            crate::diagnostics::elapsed_ms(readiness),
+        ));
+        let (capture, ready_point, latency, estimate) = ready?;
         let reservation = self.store.reserve(&request.song_id, take_id)?;
         let created = chrono::Utc::now().to_rfc3339();
         let sidecar = Sidecar::recovered(&request.song_id, take_id, capture.rate as u32, 0, 0, &created)?.edit(|v| {
@@ -572,6 +585,7 @@ impl<H: Helper> Service<H> {
             }
         }
         // Freeze the actual first writer sample, never the readiness sample.
+        let first_sample_started = std::time::Instant::now();
         let placed = (|| -> Result<()> {
             for _ in 0..20 {
                 let capture = self.capture(generation)?;
@@ -600,6 +614,11 @@ impl<H: Helper> Service<H> {
                             v["timelineApproximate"] = active.approximate.into();
                         })?;
                         active.reservation.publish(&active.sidecar)?;
+                        crate::diagnostics::info("voice-take", format!(
+                            "placed · take {take_id} · first sample {first} ns · {:.1} ms wait · {:.3} s · {} Hz · latency input {} frames, output {} frames, graph {} frames",
+                            crate::diagnostics::elapsed_ms(first_sample_started), p.song_seconds, capture.rate,
+                            latency.input_frames, latency.output_frames, latency.graph_frames,
+                        ));
                         return Ok(());
                     }
                     if p.paused || p.non_affine {
@@ -622,6 +641,10 @@ impl<H: Helper> Service<H> {
             Err(invalid("First take sample unavailable"))
         })();
         if let Err(e) = placed {
+            crate::diagnostics::event("voice-take", format!(
+                "first sample unavailable or placement failed · take {take_id} · {:.1} ms",
+                crate::diagnostics::elapsed_ms(first_sample_started),
+            ), crate::diagnostics::Level::Warn);
             self.active.as_mut().unwrap().fault = true;
             let _ = self.stop(None);
             return Err(e);
@@ -901,7 +924,9 @@ impl<H: Helper> Service<H> {
                 .ok_or_else(|| invalid("No active take"));
         };
         active.note = active.note.or(note);
+        let take_id = active.sidecar.take_id().to_owned();
         if active.finished.is_none() {
+            crate::diagnostics::info("voice-take", format!("stop requested · take {take_id} · {:?}", active.note));
             let finish = self.client.call(Command::TakeFinish(active.generation))
                 .and_then(|receipt| active.accept_finish_receipt(receipt));
             if let Err(error) = finish {
@@ -967,6 +992,10 @@ impl<H: Helper> Service<H> {
                 v["timelineApproximate"] = active.approximate.into();
             })?;
             active.reservation.publish(&sidecar)?;
+            crate::diagnostics::info("voice-take", format!(
+                "finalized · take {take_id} · {status} · {:.3} s · {} Hz · {} frames · {} anchors",
+                wav.frames as f64 / wav.rate as f64, wav.rate, wav.frames, active.anchors.len(),
+            ));
             Ok(StopResult {
                 take: sidecar,
                 note: active.note,
@@ -981,6 +1010,9 @@ impl<H: Helper> Service<H> {
                 // The writer is closed. Give publication one retry without
                 // another helper command, then release the recovery files.
                 let retry_pending = !active.publication_attempted;
+                crate::diagnostics::event("voice-take", format!(
+                    "finalize failed · take {take_id} · retry pending {retry_pending}",
+                ), crate::diagnostics::Level::Warn);
                 let error = TakePublicationError {
                     song: active.sidecar.song_id().into(),
                     take: active.sidecar.take_id().into(),

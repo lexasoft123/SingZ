@@ -173,6 +173,7 @@ fn run_with_helper(
         .stderr
         .take()
         .context("Missing vocal envelope stderr")?;
+    let stderr = crate::diagnostics::observe_child_stderr("lyrics", stderr);
     let bytes = Arc::new(Mutex::new(Vec::new()));
     let errors = Arc::new(Mutex::new(Vec::new()));
     let overflow = Arc::new(AtomicBool::new(false));

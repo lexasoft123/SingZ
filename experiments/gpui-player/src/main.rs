@@ -730,6 +730,7 @@ struct Player {
     log_panel: Entity<log_panel::LogPanel>,
     diagnostics:Option<diagnostics::Service>,
     diagnostics_revision:u64,
+    diagnostics_open_started:Option<(u64,Instant)>,
     diagnostics_session:u64,
 
     #[cfg(feature="ui-tests")]
@@ -830,9 +831,17 @@ struct Player {
 impl Player {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let diagnostics=(!integration::fixture_mode()).then(||{
-            let service=diagnostics::Service::new(diagnostics::Config::native(audio_devices::directory().join("logs"),release_highlights::CURRENT_VERSION));
+            let user_data = audio_devices::directory();
+            let config = diagnostics::Config::native(user_data.join("logs"), release_highlights::CURRENT_VERSION);
+            let service=diagnostics::Service::new(config.clone());
+            let displays = cx.displays().into_iter().map(|display| {
+                let dimensions = display.bounds().size;
+                let scale = window.display(cx).filter(|active| active.id() == display.id())
+                    .map(|_| format!(" @{}x", window.scale_factor())).unwrap_or_default();
+                format!("{}x{}{scale}", f32::from(dimensions.width), f32::from(dimensions.height))
+            }).collect::<Vec<_>>().join(" · ");
+            diagnostics::startup(service.sink(), &config, &user_data, &displays);
             diagnostics::install_global_sink(&service.sink());
-            diagnostics::event("app","Native desktop started.",diagnostics::Level::Info);
             service
         });
         let track_name_input=cx.new(|cx|gpui_kit::component::input::InputState::new(window,cx));
@@ -1691,7 +1700,7 @@ impl Player {
             deferred_source_open: None,
             source_pending: None,
             log_panel,
-            diagnostics,diagnostics_revision:0,diagnostics_session:0,
+            diagnostics,diagnostics_revision:0,diagnostics_open_started:None,diagnostics_session:0,
             #[cfg(feature="ui-tests")]
             diagnostics_prompt_paths:Default::default(),
             #[cfg(feature="ui-tests")]
@@ -2873,7 +2882,8 @@ impl Player {
         if self.project_delete.read(cx).is_open() || self.delete_flight.delete.is_some() { return source_jobs::OpenAttempt::Deferred; }
         self.retain_source_edits();
         self.cancel_delete_inspection();
-        diagnostics::event("projects",format!("Opening saved project {}",path.display()),diagnostics::Level::Info);
+        let open_started = Instant::now();
+        diagnostics::info("app", format!("opening saved project {}", diagnostics::short_path(&path)));
         self.reset_transport_timing(cx);
         self.reset_carry(cx);
         self.detach_stem_export(cx);
@@ -2899,6 +2909,8 @@ impl Player {
                         source_jobs::discard_pending_working_copy(&pending_path, Some(&path), self.project.as_ref().map(|project| project.dir.as_path()));
                     }
                     self.native_epoch = epoch;
+                    self.diagnostics_open_started = Some((epoch, open_started));
+                    diagnostics::open_step(epoch, "request queued", open_started);
                     self.karaoke=false;
                     self.transport.update(cx,|transport,cx|transport.set_karaoke(false,cx));
                     self.settings.update(cx, |settings, cx| settings.set_playback_status(None, cx));
@@ -3246,7 +3258,7 @@ impl Player {
                     let split_handoff = if self.source_split_handoff.as_ref().is_some_and(|handoff| handoff.epoch == epoch) {
                         self.source_split_handoff.take()
                     } else { None };
-                    diagnostics::event("projects",format!("Loaded {}",project.name),diagnostics::Level::Info);
+                    let adoption_started = Instant::now();
                     self.track_rename=None;self.tracks_flight.tracks_pending.cancel();self.tracks_audio_failed=false;
                     self.playback_failure.clear();
                     self.settings.update(cx, |settings, cx| settings.set_playback_status(Some(&status), cx));
@@ -3432,6 +3444,10 @@ impl Player {
                     } else {
                         self.start_beat_detection(false, cx);
                     }
+                    diagnostics::open_step(epoch, "player adopted song and envelopes", adoption_started);
+                    if let Some((request, started)) = self.diagnostics_open_started.take().filter(|(request, _)| *request == epoch) {
+                        diagnostics::open_step(request, "song ready (total)", started);
+                    }
                 }
                 integration::Event::Status(epoch,status)=>{
                     let playing=status.playing;
@@ -3613,7 +3629,9 @@ impl Player {
                     }
                 }
                 integration::Event::Saved(epoch, seq, raw, hash, custom, warnings, stamps) if epoch == self.native_epoch => {
-                    diagnostics::event("projects","Project mix saved.",diagnostics::Level::Info);
+                    if let Some(project) = &self.project {
+                        diagnostics::info("app", format!("project saved: {}", diagnostics::short_path(&project.dir)));
+                    }
                     self.saving = false;
                     self.saved_seq = seq;
                     if let Some(project) = &mut self.project {
@@ -3696,6 +3714,11 @@ impl Player {
                     }));
                 }
                 integration::Event::Error(epoch, error, severity) if epoch == self.native_epoch => {
+                    if self.loading
+                        && let Some((request, started)) = self.diagnostics_open_started.take().filter(|(request, _)| *request == epoch)
+                    {
+                        diagnostics::event("app", format!("open · generation {request} · failed · {:.1} ms", diagnostics::elapsed_ms(started)), diagnostics::Level::Warn);
+                    }
                     if let integration::Severity::Refused(command) = &severity {
                         if let integration::RefusedCommand::Seek { target } = command {
                             self.playhead.seek_rejected(*target);

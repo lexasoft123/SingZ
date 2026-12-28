@@ -233,6 +233,26 @@ fn action(
         &operation,
         Action::Resume | Action::AddSelected | Action::AddSong(_)
     );
+    let name = match &operation {
+        Action::Initialize { .. } => "initialize",
+        Action::Poll => "poll",
+        Action::Account => "account",
+        Action::Connect => "connect",
+        Action::OpenCheck { .. } => "check sign-in",
+        Action::Logout => "logout",
+        Action::Browse | Action::Downloads => "view",
+        Action::Kind(_) | Action::Format(_) => "filter",
+        Action::SongSearch { .. } | Action::MoreSongs => "search songs",
+        Action::ReleaseSearch(_) | Action::MoreReleases => "search releases",
+        Action::Choose(_) | Action::Select(_) => "select",
+        Action::AddSelected | Action::AddSong(_) => "add",
+        Action::Pause => "pause",
+        Action::Resume => "resume",
+        Action::Cancel(_) => "cancel",
+        Action::Remove(_) => "remove",
+        Action::Open(_) => "open",
+    };
+    let started = Instant::now();
     let file = flow.dispatch(operation, cancel, |state| {
         let _ = update.send_blocking(Update::Progress(id, state.clone()));
     });
@@ -254,6 +274,11 @@ fn action(
         }
         Err(_) => None,
     });
+    if name != "poll" {
+        let outcome = if cancel.cancelled() { "cancelled" } else if flow.state.error.is_some() { "failed" } else { "completed" };
+        crate::diagnostics::info("torrent", format!("{name} {outcome} · {} queued · {:.1} ms",
+            flow.state.queue.downloads.len(), crate::diagnostics::elapsed_ms(started)));
+    }
     let _ = update.send_blocking(Update::ActionDone(id, flow.state.clone(), file));
 }
 

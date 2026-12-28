@@ -606,6 +606,7 @@ fn delete_with(
     }
     // Durable dirty intent is the commit boundary. Cancellation/navigation after
     // it cannot turn an accepted deletion into a stale/failed receipt.
+    crate::diagnostics::info("app", format!("project deleted: {}", crate::diagnostics::short_path(&target.dir)));
     if let Some(warning) = retirement_warning {
         return Ok(Outcome { dir: target.dir.clone(), name: target.name.clone(),
             warning: Some(format!("{warning}; hidden cleanup remains at {}", crate::i18n::shown_path(&hidden))) });

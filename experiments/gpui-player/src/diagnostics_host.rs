@@ -4,6 +4,7 @@ use super::*;
 fn row(entry: &diagnostics::Entry) -> log_panel::LogRow {
     log_panel::LogRow {
         time: diagnostics::format_local(entry.timestamp_ms),
+        copy_time: diagnostics::format_utc(entry.timestamp_ms),
         source: entry.source.clone(),
         message: entry.line.clone(),
         level: entry.level.as_str(),

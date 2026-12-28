@@ -140,6 +140,8 @@ fn run_melody(
         "Vocal source changed after project loading"
     );
     let exe = crate::analyze_provenance::resolve()?;
+    let started = Instant::now();
+    crate::diagnostics::info("analyze", format!("core: one pass, want melody ({})", crate::diagnostics::short_path(source)));
     let mut command = Command::new(exe);
     command
         .args(["analyze", "--melody", "--vocals"])
@@ -175,6 +177,9 @@ fn run_melody(
                 "Pitch analysis superseded"
             );
             if let Some(status) = child.try_wait()? {
+                if !status.success() {
+                    crate::diagnostics::event("analyze", format!("singz-analyze exited with {status}"), crate::diagnostics::Level::Warn);
+                }
                 ensure!(status.success(), "Native pitch analysis failed ({status})");
                 break;
             }
@@ -201,6 +206,11 @@ fn run_melody(
     let _ = child.wait();
     let _ = reader.join();
     let _ = progress_reader.join();
+    crate::diagnostics::info("analyze", format!(
+        "melody {} · {:.1} ms",
+        if result.is_ok() { "ready" } else { "did not complete" },
+        crate::diagnostics::elapsed_ms(started),
+    ));
     result
 }
 fn progress_value(line: &[u8]) -> Option<f32> {
@@ -216,9 +226,9 @@ fn progress_value(line: &[u8]) -> Option<f32> {
         .filter(|p| p.is_finite())
         .map(|p| p.min(1.))
 }
-fn read_progress(mut source: impl Read, emit: &dyn Fn(f32)) {
-    // Drain diagnostics without retaining arbitrary log lines or blocking the
-    // analyzer's progress pipe. Only its existing melody protocol is adopted.
+fn read_progress(source: impl Read, emit: &dyn Fn(f32)) {
+    let mut source = crate::diagnostics::observe_child_stderr("analyze", source);
+    // Keep the existing bound on the analyzer's melody progress protocol.
     let mut chunk = [0u8; 1024];
     let mut line = Vec::with_capacity(256);
     let mut overflow = false;
