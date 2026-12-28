@@ -22,8 +22,9 @@ and copyright notices. The six archives have no separate upstream NOTICE.
 
 SingZ modifies gpui 0.3.0. The changes in gpui.patch cover fractional layout,
 CSS text scaling and baselines, glyph masks, dictionary line breaks, pinch
-hit testing, typed active drag inspection, repaint and accessibility test hooks,
-and live-region metadata in the accessibility dump.
+hit testing, tooltips of covered controls, border-only pill outlines, typed
+active drag inspection, repaint and accessibility test hooks, and live-region
+metadata in the accessibility dump.
 
   Added: FRACTIONAL_LAYOUT.md, src/layout_precision.rs, src/singz_core_tests.rs.
   Modified: src/app.rs, src/elements/div.rs, src/elements/text.rs, src/gpui.rs,

@@ -310,8 +310,6 @@ pub struct LibraryScreen {
     entry_time: Option<f32>,
     animate_entry: bool,
     #[cfg(target_os = "macos")]
-    system_reduce_motion: bool,
-    #[cfg(target_os = "macos")]
     _motion_observer: Subscription,
     scroll: ScrollHandle,
     _search_subscription: Subscription,
@@ -399,8 +397,6 @@ impl LibraryScreen {
             drop_mounted_at: None,
             entry_time: None,
             animate_entry: false,
-            #[cfg(target_os = "macos")]
-            system_reduce_motion: objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion(),
             #[cfg(target_os = "macos")]
             _motion_observer: Self::observe_system_motion(cx),
             scroll: ScrollHandle::new(),
@@ -814,7 +810,7 @@ impl LibraryScreen {
     }
 
     pub(crate) fn set_bar_scene(&mut self, scene: Option<BarScene>, animate: bool, cx: &mut Context<Self>) {
-        let animate = animate && !self.reduce_motion(cx);
+        let animate = animate && !cx.reduce_motion();
         self.animate_entry = animate;
         let covered = crate::overlay_gate::topmost().is_some();
         if self.cards_covered != covered {
@@ -833,18 +829,14 @@ impl LibraryScreen {
         self.equalizer.update(cx, |bars, cx| bars.set_scene(bars.scene, false, cx));
     }
 
-    fn reduce_motion(&self, cx: &App) -> bool {
-        #[cfg(target_os = "macos")]
-        if self.system_reduce_motion { return true; }
-        cx.reduce_motion()
-    }
-
+    /// Every animation in the app asks `App::reduce_motion`; this keeps it equal to the system setting.
     #[cfg(target_os = "macos")]
     fn observe_system_motion(cx: &mut Context<Self>) -> Subscription {
         use block2::RcBlock;
         use objc2_app_kit::{NSWorkspace, NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification};
         use objc2_foundation::NSNotification;
 
+        cx.set_reduce_motion(NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion());
         let center = NSWorkspace::sharedWorkspace().notificationCenter();
         let (send, receive) = async_channel::bounded(1);
         let block = RcBlock::new(move |_: std::ptr::NonNull<NSNotification>| {
@@ -860,12 +852,7 @@ impl LibraryScreen {
         let task = cx.spawn(async move |library, cx| {
             while receive.recv().await.is_ok() {
                 let reduced = NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
-                if library.update(cx, |library, cx| {
-                    if library.system_reduce_motion != reduced {
-                        library.system_reduce_motion = reduced;
-                        cx.refresh_windows();
-                    }
-                }).is_err() { break; }
+                if library.update(cx, |_, cx| cx.set_reduce_motion(reduced)).is_err() { break; }
             }
         });
         Subscription::new(move || {
@@ -889,7 +876,7 @@ impl LibraryScreen {
     }
 
     fn entry_elapsed(&self, cx: &App) -> f32 {
-        if self.reduce_motion(cx) { 0.78 } else {
+        if cx.reduce_motion() { 0.78 } else {
             self.entry_time.unwrap_or_else(|| {
                 self.drop_mounted_at.map_or(0.78, |start| start.elapsed().as_secs_f32())
             })
@@ -1384,6 +1371,7 @@ impl Render for LibraryScreen {
                     .child(
                         div()
                             .when(self.search_visible(), |header| header.h(px(29.)))
+                            .when(true, |d| self.guides.track_box(d, "saved", [1.; 4]))
                             .flex_shrink_0()
                             .flex()
                             .items_center()
@@ -1418,7 +1406,6 @@ impl Render for LibraryScreen {
                             .flex_shrink_0()
                             .h(px(53.5))
                             .w_full()
-                            .when(true, |d| self.guides.track_box(d, "saved", [1.; 4]))
                             .rounded(px(13.))
                             .border_1()
                             .border_color(rgba(0xffffff0d))

@@ -876,8 +876,12 @@ fn publish_resolved_lyrics(project:&Project,mut proposal:crate::lyrics_resolutio
 }
 #[derive(Clone,Copy,Debug,PartialEq)]
 pub enum RefusedCommand { Seek { target:f64 }, Other }
-#[derive(Clone,Copy,Debug,PartialEq)]
-pub enum Severity { Fatal, Refused(RefusedCommand) }
+#[derive(Clone, Debug, PartialEq)]
+pub enum Severity {
+    Fatal,
+    OpenPlayback { path: PathBuf, kind: Option<NativeFailureKind>, lane: Option<FailureLane> },
+    Refused(RefusedCommand),
+}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OpenStage {
     #[default]
@@ -2118,11 +2122,30 @@ const PLAYBACK_FAILURE_COPY: &[(&str, &str)] = &[
     ("unsupported-format", "player.failure.format"),
 ];
 
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct FailureLane {
+    id: String,
+    label: String,
+    format: String,
+}
+
+impl FailureLane {
+    pub(super) fn copy(&self) -> String {
+        let lane = match self.id.as_str() {
+            "vocals" | "drums" | "bass" | "guitar" | "piano" | "other" => {
+                crate::i18n::t(&format!("stem.{}", self.id))
+            }
+            _ => self.label.clone(),
+        };
+        crate::i18n::tv("player.failure.lane", &[("lane", lane), ("format", self.format.clone())])
+    }
+}
+
 #[derive(Debug)]
 struct NativeFailure {
     kind: Option<NativeFailureKind>,
     detail: String,
-    lane: Option<(String, String)>,
+    lane: Option<FailureLane>,
 }
 
 impl NativeFailure {
@@ -2147,31 +2170,27 @@ impl NativeFailure {
     fn attach_lane(&mut self, value: &Value, lanes: &[crate::tracks::Lane]) {
         let Some(id) = value["failedLaneId"].as_str() else { return };
         let Some(lane) = lanes.iter().find(|lane| lane.id == id) else { return };
-        let name = match lane.id.as_str() {
-            "vocals" | "drums" | "bass" | "guitar" | "piano" | "other" => {
-                crate::i18n::t(&format!("stem.{}", lane.id))
-            }
-            _ => lane.label.clone(),
-        };
         let format = lane.file.extension().and_then(|ext| ext.to_str())
             .filter(|ext| !ext.is_empty() && ext.len() <= 8 && ext.bytes().all(|b| b.is_ascii_alphanumeric()))
-            .map_or_else(|| "—".into(), str::to_ascii_uppercase);
-        self.lane = Some((name, format));
+            .map_or_else(|| "—".into(), str::to_owned);
+        self.lane = Some(FailureLane { id: lane.id.clone(), label: lane.label.clone(), format });
+    }
+
+    fn from_error(error: &anyhow::Error) -> Option<&Self> {
+        error.downcast_ref::<Self>()
+            .or_else(|| error.downcast_ref::<ProjectLoadRefused>().map(|failure| &failure.0))
     }
 
     fn report(error: &anyhow::Error) -> String {
-        let failure = error.downcast_ref::<Self>()
-            .or_else(|| error.downcast_ref::<ProjectLoadRefused>().map(|failure| &failure.0));
+        let failure = Self::from_error(error);
         if let Some(failure) = failure
             && let Some(kind) = failure.kind
         {
             crate::diagnostics::event("audio", format!("{}: {error:#}", kind.code), crate::diagnostics::Level::Warn);
             let mut message = crate::i18n::t(kind.key);
-            if let Some((lane, format)) = &failure.lane {
+            if let Some(lane) = &failure.lane {
                 message.push('\n');
-                message.push_str(&crate::i18n::tv("player.failure.lane", &[
-                    ("lane", lane.clone()), ("format", format.clone()),
-                ]));
+                message.push_str(&lane.copy());
             }
             message
         } else {
@@ -2282,7 +2301,7 @@ fn project_decode_refusal_names_only_a_lane_from_the_owned_project() {
     });
     let reason = crate::i18n::t("player.failure.decode");
     let line = crate::i18n::tv("player.failure.lane", &[
-        ("lane", crate::i18n::t("stem.vocals")), ("format", "FLAC".into()),
+        ("lane", crate::i18n::t("stem.vocals")), ("format", "flac".into()),
     ]);
     for (reply, expected) in [(packet(&lane.id), format!("{reason}\n{line}")),
                               (packet("foreign-lane"), reason)] {

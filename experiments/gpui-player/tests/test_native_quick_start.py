@@ -142,9 +142,9 @@ with tempfile.TemporaryDirectory(prefix='singz-native-guide-') as temp:
   assert child.returncode==0 and (folder/'result.json').is_file(),(folder/'guide.log').read_text()
   result=json.loads((folder/'result.json').read_text())
   if name=='main':
-   assert all(result[k] for k in ['welcome','keyboardTrap','back','modalInputBlocked','cutoutTargetPixelExact','helpEntry','settingsEntry','escape','hidden','muted']);assert result['sizes']==2 and result['librarySteps']==4 and result['playerSteps']==8
-   images=list(folder.glob('*.png'));assert len(images)==32,len(images)
-   states=[json.loads(p.read_text()) for p in folder.glob('*.state.json')];assert len(states)==30 and sorted({tuple(s['viewport']) for s in states})==[(1060.,640.),(1280.,800.)]
+   assert all(result[k] for k in ['welcome','keyboardTrap','back','modalInputBlocked','cutoutTargetPixelExact','helpEntry','settingsEntry','escape','hidden','muted']);assert result['sizes']==2 and result['librarySteps']==4 and result['playerSteps']==7
+   images=list(folder.glob('*.png'));assert len(images)==30,len(images)
+   states=[json.loads(p.read_text()) for p in folder.glob('*.state.json')];assert len(states)==28 and sorted({tuple(s['viewport']) for s in states})==[(1060.,640.),(1280.,800.)]
   else:assert result=={'restart':True,'manualReplay':True}
   assert json.loads((root/'prefs/quick-start.json').read_text())=={'version':1,'seen':True}
  (out/'fixture.json').write_text(json.dumps({'appSha256':sha(app),'sourceCopySha256':sha(Path(__file__).parents[1]/'src/quick_start_copy.json'),'hidden':True,'muted':True,'noNode':True,'demo':True,'microphoneCaptureDisabled':True,'viewportSizes':[[1280,800],[1060,640]],'scale':2,'locale':'en','reference':'production captures absent; new states are candidates'},indent=2))

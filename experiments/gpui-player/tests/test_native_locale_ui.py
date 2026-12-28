@@ -8,8 +8,10 @@ import importlib.util
 import json
 import math
 import os
+from datetime import datetime
 from pathlib import Path
 import platform
+import re
 import struct
 import subprocess
 import sys
@@ -42,16 +44,17 @@ spec = importlib.util.spec_from_file_location('locale_perf', Path(__file__).with
 perf = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(perf)
 def shipped_languages():
-    # The menu rows are Language::ALL: System, then Locale::ALL in menu order,
-    # labelled with Locale::endonym(); read them from the same Rust source.
-    import re
-    source = (Path(__file__).resolve().parents[1]/'src/i18n.rs').read_text()
-    variants = dict(re.findall(r'Self::(\w+) => "([\w-]+)",', source[source.index('pub fn as_str(self)'):source.index('pub fn parse(value')]))
-    order = re.search(r'pub const ALL: \[Self; (\d+)\] = \[(.*?)\];', source, re.S)
-    names = re.findall(r'Self::(\w+)', order.group(2))
-    assert len(names) == int(order.group(1))
-    endonyms = dict(re.findall(r'Self::(\w+) => "([^"]+)",', source[source.index('pub fn endonym(self)'):source.index('pub fn code(self)')]))
-    return [('system', None)] + [(variants[name], endonyms[name]) for name in names]
+    # Compare against the shared menu order and endonyms used by Electron.
+    source = (repository/'src/shared/i18n/index.ts').read_text(encoding='utf-8')
+    declaration = source.split('export const LOCALES:', 1)[1]
+    lines = declaration.split('= [', 1)[1].split('\n]', 1)[0].strip().splitlines()
+    rows = []
+    for line in lines:
+        row = re.fullmatch(r"\s*\{ value: '([^']+)', label: '([^']+)', code: '[^']+' \},?\s*", line)
+        assert row, line
+        rows.append(row.groups())
+    assert rows and len({value for value, _ in rows}) == len(rows)
+    return [('system', None), *rows]
 LANGUAGES = shipped_languages()
 
 
@@ -204,6 +207,7 @@ with tempfile.TemporaryDirectory(prefix='singz-locale-ui-') as temporary:
     helper = app.with_name('singz-gpui-audio.exe' if os.name == 'nt' else 'singz-gpui-audio')
     sources = [repository/'src/renderer/src/components/LanguageControl.tsx',
         repository/'src/renderer/src/components/Flags.tsx', repository/'src/shared/i18n/rules.ts',
+        repository/'src/shared/i18n/index.ts',
         uikit/'src/primitives/LanguageSwitcher.tsx', uikit/'src/styles/primitives.css',
         uikit/'gpui/src/language_controls.rs', repository/'experiments/gpui-player/src/language_menu.rs',
         repository/'experiments/gpui-player/src/header.rs', repository/'experiments/gpui-player/src/pitch_strip.rs',
@@ -363,8 +367,19 @@ with tempfile.TemporaryDirectory(prefix='singz-locale-ui-') as temporary:
             for locale in ('en','ru'):
                 log = capture(out/stage, f'log-{locale}-{width}', (width,height))
                 assert log['locale']['locale'] == locale and log['log']['open'] and log['log']['copied']
-                assert log['log']['copyText'] == '\n'.join(
-                    f"{row['time']} [{row['level']}] {row['source']}: {row['message']}" for row in log['log']['rows'])
+                # The panel shows the local time; Copy writes the full UTC time, like Electron.
+                copied = log['log']['copyText']
+                for index, row in enumerate(log['log']['rows']):
+                    if index:
+                        assert copied.startswith('\n'), (index, copied[:200])
+                        copied = copied[1:]
+                    stamp = copied[:24]
+                    assert re.fullmatch(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z', stamp), (index, copied[:200])
+                    assert datetime.fromisoformat(stamp[:-1] + '+00:00').astimezone().strftime('%H:%M:%S') == row['time'], (stamp, row)
+                    line = f"{stamp} [{row['level']}] {row['source']}: {row['message']}"
+                    assert copied.startswith(line), (line, copied[:200])
+                    copied = copied[len(line):]
+                assert log['log']['rows'] and not copied, copied[:200]
                 training = capture(out/stage, f'training-{locale}-{width}', (width,height))
                 tour = capture(out/stage, f'tour-{locale}-{width}', (width,height))
                 notes = capture(out/stage, f'release-{locale}-{width}', (width,height))

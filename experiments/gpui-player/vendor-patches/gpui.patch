@@ -97,7 +97,7 @@ index f1a55cb..7b81ed8 100644
      pub fn active_drag_cursor_style(&self) -> Option<CursorStyle> {
          self.active_drag.as_ref().and_then(|drag| drag.cursor_style)
 diff --git a/src/elements/div.rs b/src/elements/div.rs
-index 7d67693..0e9d425 100644
+index 7d67693..c1f30e4 100644
 --- a/src/elements/div.rs
 +++ b/src/elements/div.rs
 @@ -410,7 +410,12 @@ impl Interactivity {
@@ -114,7 +114,27 @@ index 7d67693..0e9d425 100644
                      (listener)(event, window, cx);
                  }
              }));
-@@ -2569,14 +2574,13 @@ impl Interactivity {
+@@ -2484,16 +2489,14 @@ impl Interactivity {
+                             };
+ 
+                             // Window prepaint checks whether the active tooltip is still hovered
+-                            // after this, so it needs the bounds from this frame rather than the
+-                            // ones from when the tooltip was scheduled.
++                            // after this, using the current frame's hitbox and occlusion.
+                             if self.tooltip_builder.is_some()
+-                                && let Some(hitbox) = hitbox.as_ref()
+                                 && let Some(element_state) = element_state.as_mut()
+                             {
+                                 element_state
+-                                    .tooltip_source_bounds
++                                    .tooltip_source_hitbox
+                                     .get_or_insert_with(Default::default)
+-                                    .set(hitbox.bounds.intersect(&hitbox.content_mask.bounds));
++                                    .set(hitbox.as_ref().map(|hitbox| hitbox.id));
+                             }
+ 
+                             let scroll_offset =
+@@ -2569,14 +2572,13 @@ impl Interactivity {
                  .map(|handle| handle.0.borrow_mut());
  
              let rem_size = window.rem_size();
@@ -133,6 +153,57 @@ index 7d67693..0e9d425 100644
              let padding_size = size(padding.left + padding.right, padding.top + padding.bottom);
              // The floating point values produced by Taffy and ours often vary
              // slightly after ~5 decimal places. This can lead to cases where after
+@@ -3323,17 +3325,15 @@ impl Interactivity {
+                 let build_tooltip = Rc::new(move |window: &mut Window, cx: &mut App| {
+                     Some(((tooltip_builder.build)(window, cx), tooltip_is_hoverable))
+                 });
+-                // Use bounds instead of testing hitbox since this is called during prepaint. They
+-                // are updated every prepaint, so the check follows the element when it moves.
++                // Follow the current hitbox across layout changes and overlay occlusion.
+                 let check_is_hovered_during_prepaint = Rc::new({
+                     let pending_mouse_down = pending_mouse_down.clone();
+-                    let source_bounds = element_state.tooltip_source_bounds.clone();
++                    let source_hitbox = element_state.tooltip_source_hitbox.clone();
+                     move |window: &Window| {
+                         !window.last_input_was_keyboard()
+                             && pending_mouse_down.borrow().is_none()
+-                            && source_bounds.as_ref().is_some_and(|bounds| {
+-                                bounds.get().contains(&window.mouse_position())
+-                            })
++                            && source_hitbox.as_ref().and_then(|hitbox| hitbox.get())
++                                .is_some_and(|id| id.is_hovered(window))
+                     }
+                 });
+                 let check_is_hovered = Rc::new({
+@@ -3747,9 +3747,9 @@ pub struct InteractiveElementState {
+     pub(crate) scroll_offset: Option<Rc<RefCell<Point<Pixels>>>>,
+     ongoing_scroll: Option<Rc<RefCell<OngoingScroll>>>,
+     pub(crate) active_tooltip: Option<Rc<RefCell<Option<ActiveTooltip>>>>,
+-    /// The bounds of the element's hitbox in the latest prepaint, used to check whether a pending
+-    /// or visible tooltip is still hovered after the element has moved.
+-    tooltip_source_bounds: Option<Rc<Cell<Bounds<Pixels>>>>,
++    /// The latest hitbox, used to check whether a pending or visible tooltip
++    /// still has an exposed source after layout or occlusion changes.
++    tooltip_source_hitbox: Option<Rc<Cell<Option<HitboxId>>>>,
+     long_press_tooltip_active: Option<Rc<Cell<bool>>>,
+ }
+ 
+@@ -3939,13 +3939,8 @@ pub(crate) fn register_tooltip_mouse_handlers(
+ ///
+ /// The mouse hovering logic also relies on being called from window prepaint in order to handle the
+ /// case where the element the tooltip is on is not rendered - in that case its mouse listeners are
+-/// also not registered. During window prepaint, the hitbox information is not available, so
+-/// `check_is_hovered_during_prepaint` is used which bases the check off of the absolute bounds of
+-/// the element.
+-///
+-/// TODO: There's a minor bug due to the use of absolute bounds while checking during prepaint - it
+-/// does not know if the hitbox is occluded. In the case where a tooltip gets displayed and then
+-/// gets occluded after display, it will stick around until the mouse exits the hover bounds.
++/// also not registered. The window resolves the underlying hit test before
++/// evaluating active tooltips, so a covered control cannot keep a tooltip open.
+ fn handle_tooltip_mouse_move(
+     active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>,
+     build_tooltip: &Rc<dyn Fn(&mut Window, &mut App) -> Option<(AnyView, bool)>>,
 diff --git a/src/elements/text.rs b/src/elements/text.rs
 index 096e304..364532d 100644
 --- a/src/elements/text.rs
@@ -1625,7 +1696,7 @@ index e184c3f..c7888f0 100644
      // Numeric properties.
      if let Some(v) = node.numeric_value() {
 diff --git a/src/window.rs b/src/window.rs
-index 1e993e6..6b2e634 100644
+index 1e993e6..7aae38e 100644
 --- a/src/window.rs
 +++ b/src/window.rs
 @@ -13,8 +13,8 @@ use crate::{
@@ -1795,7 +1866,21 @@ index 1e993e6..6b2e634 100644
      }
  
      #[inline]
-@@ -5645,7 +5724,8 @@ impl Window {
+@@ -4520,7 +4599,12 @@ impl Window {
+             active_drag_element = Some(element);
+             cx.active_drag = Some(active_drag);
+         } else {
+-            tooltip_element = self.prepaint_tooltip(cx);
++            // Tooltip admission must use the hitboxes of this frame, including
++            // any scrim that appeared without the pointer moving.
++            if !self.next_frame.tooltip_requests.is_empty() {
++                self.mouse_hit_test = self.next_frame.hit_test(self.mouse_position);
++                tooltip_element = self.prepaint_tooltip(cx);
++            }
+         }
+ 
+         self.mouse_hit_test = self.next_frame.hit_test(self.mouse_position);
+@@ -5645,7 +5729,8 @@ impl Window {
          let scale_factor = self.scale_factor();
          let height = style.thickness;
          let bounds = Bounds {
@@ -1805,7 +1890,7 @@ index 1e993e6..6b2e634 100644
              size: size(self.snap_stroke(width), self.snap_stroke(height)),
          };
          let opacity = self.element_opacity();
-@@ -5683,17 +5763,33 @@ impl Window {
+@@ -5683,17 +5768,33 @@ impl Window {
          let scale_factor = self.scale_factor();
          let glyph_origin = origin.scale(scale_factor);
  
@@ -1848,7 +1933,7 @@ index 1e993e6..6b2e634 100644
          let subpixel_rendering = self.should_use_subpixel_rendering(font_id, font_size);
          let dilation = self.text_system().glyph_dilation_for_color(color);
          let params = RenderGlyphParams {
-@@ -5703,6 +5799,7 @@ impl Window {
+@@ -5703,6 +5804,7 @@ impl Window {
              subpixel_variant,
              scale_factor,
              is_emoji: false,
@@ -1856,7 +1941,7 @@ index 1e993e6..6b2e634 100644
              subpixel_rendering,
              dilation,
          };
-@@ -5790,6 +5887,7 @@ impl Window {
+@@ -5790,6 +5892,7 @@ impl Window {
              subpixel_variant: Default::default(),
              scale_factor,
              is_emoji: true,
@@ -1864,7 +1949,7 @@ index 1e993e6..6b2e634 100644
              subpixel_rendering: false,
              dilation: 0,
          };
-@@ -6271,7 +6369,9 @@ impl Window {
+@@ -6271,7 +6374,9 @@ impl Window {
              .unwrap()
              .layout_bounds(layout_id, scale_factor)
              .map(Into::into);
@@ -1875,7 +1960,7 @@ index 1e993e6..6b2e634 100644
          bounds.origin += snapped_offset;
          bounds
      }
-@@ -8065,6 +8165,15 @@ impl Window {
+@@ -8065,6 +8170,15 @@ impl Window {
              .push((action, Box::new(listener)));
      }
  
@@ -1891,7 +1976,29 @@ index 1e993e6..6b2e634 100644
      #[cfg(not(target_family = "wasm"))]
      pub(crate) fn handle_a11y_action(&mut self, request: accesskit::ActionRequest, cx: &mut App) {
          // Take listeners out temporarily so the closures can borrow Window
-@@ -9788,6 +9897,7 @@ mod tests {
+@@ -8853,10 +8967,19 @@ pub fn quad(
+     border_color: impl Into<Hsla>,
+     border_style: BorderStyle,
+ ) -> PaintQuad {
++    let mut corner_radii = corner_radii.into();
++    let background = background.into();
++    if background.is_transparent()
++        && corner_radii == Corners::all(corner_radii.top_left)
++    {
++        // A uniform border-only pill outline can use CSS's large radius
++        // sentinel. Resolve it to the actual pill before shader evaluation.
++        corner_radii = corner_radii.clamp_radii_for_quad_size(bounds.size);
++    }
+     PaintQuad {
+         bounds,
+-        corner_radii: corner_radii.into(),
+-        background: background.into(),
++        corner_radii,
++        background,
+         border_widths: border_widths.into(),
+         border_color: border_color.into(),
+         border_style,
+@@ -9788,6 +9911,7 @@ mod tests {
              subpixel_variant: Point::default(),
              scale_factor: 2.0,
              is_emoji: false,
@@ -1899,7 +2006,7 @@ index 1e993e6..6b2e634 100644
              subpixel_rendering: false,
              dilation: 0,
          };
-@@ -12045,6 +12155,7 @@ mod tests {
+@@ -12045,6 +12169,7 @@ mod tests {
              subpixel_variant: Point::default(),
              scale_factor: initial_scale,
              is_emoji: false,

@@ -7,7 +7,7 @@
       "version": "0.3.0",
       "archive_sha256": "92c8921628e3982138048a3f759d156040a440ca299c99977a8472e4c311035c",
       "patch": "gpui.patch",
-      "patch_sha256": "954f69df5cb0b15e78831fea6529f6d722b26f79e0d2c6de3bbd1b029a797357"
+      "patch_sha256": "19bf8745799007b4842d0e71be86a2db2dafbdf9d30d8df634b562dad81ba8bb"
     },
     {
       "name": "gpui_platform_apple",

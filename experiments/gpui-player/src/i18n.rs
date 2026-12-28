@@ -43,7 +43,7 @@ pub enum Locale {
     PtBr,
 }
 impl Locale {
-    /// Source LOCALES menu order (distinct from registration order).
+    /// Discriminant order used by the atomic locale state.
     pub const ALL: [Self; 15] = [
         Self::En,
         Self::Tr,
@@ -131,24 +131,7 @@ pub enum Language {
     Locale(Locale),
 }
 impl Language {
-    pub const ALL: [Self; 16] = [
-        Self::System,
-        Self::Locale(Locale::En),
-        Self::Locale(Locale::Tr),
-        Self::Locale(Locale::Ru),
-        Self::Locale(Locale::ZhCn),
-        Self::Locale(Locale::Hi),
-        Self::Locale(Locale::Ja),
-        Self::Locale(Locale::Ko),
-        Self::Locale(Locale::Th),
-        Self::Locale(Locale::Id),
-        Self::Locale(Locale::Vi),
-        Self::Locale(Locale::Fil),
-        Self::Locale(Locale::Ms),
-        Self::Locale(Locale::ZhTw),
-        Self::Locale(Locale::Es419),
-        Self::Locale(Locale::PtBr),
-    ];
+    pub const ALL: [Self; 16] = include!(concat!(env!("OUT_DIR"), "/language-menu-order.rs"));
     pub fn as_str(self) -> &'static str {
         match self {
             Self::System => "system",

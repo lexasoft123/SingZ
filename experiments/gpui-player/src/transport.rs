@@ -111,6 +111,7 @@ pub struct Transport {
     last_focus_recovery_scope_owned: Option<bool>,
     progress: Option<crate::source_jobs::SplitProgress>,
     progress_started: std::time::Instant,
+    progress_rail: crate::shell_motion::SplitRail,
     #[cfg(feature = "ui-tests")]
     pub progress_phase: Option<f32>,
     split_trigger: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
@@ -214,6 +215,7 @@ impl Transport {
             last_focus_recovery_scope_owned:None,
             progress: None,
             progress_started: std::time::Instant::now(),
+            progress_rail: Default::default(),
             #[cfg(feature = "ui-tests")]
             progress_phase: None,
             split_trigger: Default::default(),
@@ -224,6 +226,12 @@ impl Transport {
             #[cfg(feature = "ui-tests")]
             bounds: Default::default(),
         }
+    }
+    pub fn primary_split_visible(&self) -> bool {
+        !self.split && self.progress.is_none()
+    }
+    pub fn karaoke_control_visible(&self) -> bool {
+        self.split && self.progress.is_none()
     }
     fn control_enabled(&self,id:&str)->bool {
         match id {
@@ -564,6 +572,7 @@ impl Transport {
             if self.progress.is_none() {
                 self.progress_started = std::time::Instant::now();
             }
+            self.progress_rail.update(progress.as_ref().map(|progress| progress.percent / 100.));
             self.progress = progress;
             if self.progress.is_some() {
                 self.split_open = false;
@@ -802,7 +811,8 @@ impl Transport {
         let clip_hint=crate::i18n::t("player.volume.peakTitle");
         let fader=singz_uikit::song_output_fader("transport-output-slider",song_fader_db(self.volume),move|db,_,cx|{
             let _=weak.update(cx,|s,cx|s.output_db(db,cx));
-        }).aria_label(crate::i18n::t("player.volume.title"))
+        }).child(crate::shell_motion::slider_focus_ring(self.output_focus.clone(), 1., 5.5))
+            .aria_label(crate::i18n::t("player.volume.title"))
             .aria_description(crate::i18n::t("player.volume.sliderTitle"))
             .track_focus(&self.output_focus).tab_index(0);
         let mute_owner=cx.entity().downgrade();
@@ -901,6 +911,20 @@ impl Render for Transport {
             .bg(rgba(0x1b1814b8))
             .font_family("SingZ Display 400")
             .text_color(rgb(TEXT))
+            .when_some(self.progress.as_ref(), |footer, progress| {
+                let fraction = if cx.reduce_motion() { progress.percent / 100. } else { self.progress_rail.value() };
+                footer.child(crate::a11y::progress(
+                    div().id("split-progress-rail").absolute().top(px(-1.)).left_0()
+                        .w(relative(fraction.clamp(0., 1.))).h(px(2.))
+                        .bg(linear_gradient(90.,
+                            linear_color_stop(rgb(singz_uikit::tokens::ACCENT_DEEP), 0.),
+                            linear_color_stop(rgb(0xffd489), 1.),
+                        ))
+                        .shadow(vec![singz_uikit::glow(0xffaa3c, 0.7, 12.)]),
+                    progress.label.clone(),
+                    progress.percent / 100.,
+                ))
+            })
             .child(
                 div()
                     .flex()

@@ -87,7 +87,10 @@ impl LanguageMenu {
         let os=if cfg!(target_os="windows") {"Windows"}else if cfg!(target_os="macos") {"macOS"}else{"Linux"};
         std::iter::once(Row {value:Language::System,label:i18n::t("lang.system"),
             hint:Some(i18n::tv("lang.systemHint",&[("os",os.into()),("name",self.system_locale.endonym().into())]))})
-            .chain(Locale::ALL.into_iter().map(|locale| {
+            .chain(Language::ALL.into_iter().filter_map(|value| match value {
+                Language::System => None,
+                Language::Locale(locale) => Some(locale),
+            }).map(|locale| {
                 let label=locale.endonym().to_owned();let named=i18n::t(&format!("lang.{}",locale.as_str()));
                 Row {value:Language::Locale(locale),hint:(named!=label).then_some(named),label}
             })).collect()
@@ -138,25 +141,17 @@ impl Render for LanguageMenu {
         self.bounds.borrow_mut().clear();
         if !self.open {return div().into_any_element();}
         let rows=self.rows();let viewport=window.viewport_size();
-        let width=ui::language_menu_width(&rows.iter().map(|r|(r.label.clone(),r.hint.clone())).collect::<Vec<_>>(),window)
-            .min((f32::from(viewport.width)-24.).max(0.));
+        let width=340_f32.min((f32::from(viewport.width)-24.).max(0.));
         let left=(f32::from(self.trigger.right())-width).max(12.).min((f32::from(viewport.width)-width-12.).max(0.));
         let top=f32::from(self.trigger.bottom())+6.;
         let natural=ui::language_menu_natural_height(rows.iter().map(|r|r.hint.is_some()));
-        // Source's header popup has no viewport cap. Bound its overflow in the
-        // smaller native viewport so all14real choices remain reachable.
-        let height=natural.min((f32::from(viewport.height)-top-12.).max(0.));
+        let height=natural.min((f32::from(viewport.height)-90.).max(0.));
         let mut list=ui::language_menu_rows(&self.scroll);
         for (index,row) in rows.iter().enumerate() {
             let id=format!("language-option-{}",row.value.as_str());let focus=self.controls[index].clone();
             let mouse_focus=focus.clone();
-            let tag=match row.value {Language::System=>None,Language::Locale(locale)=>Some(locale.as_str())};
-            let d=ui::language_menu_row(id.clone(),tag,row.label.clone(),row.hint.clone(),row.value==self.language,
-                self.keyboard.get()&&focus.is_focused(window),window)
-                .when(row.value == Language::System, |row| {
-                    row.child(div().flex_none().text_size(px(11.)).text_color(rgb(ui::tokens::DIM))
-                        .child(i18n::t("lang.auto")))
-                })
+            let d=language_row(id.clone(), row, row.value == self.language,
+                self.keyboard.get() && focus.is_focused(window))
                 .track_focus(&focus)
                 .role(gpui_kit::accesskit::Role::MenuItemRadio).accessibility_id(id.clone()).aria_label(row.label.clone());
             let d=crate::a11y::chosen(d,row.value==self.language)
@@ -194,4 +189,33 @@ impl Render for LanguageMenu {
             .child(ui::language_menu_entrance(self.probe("language-menu".into(),menu),elapsed/0.18)))
             .into_any_element()
     }
+}
+
+
+fn language_row(id: String, row: &Row, selected: bool, keyboard_focus: bool) -> Stateful<Div> {
+    use ui::tokens::*;
+    let glyph_color = if selected { ACCENT } else { DIM };
+    let flag = div().w(px(32.)).h(px(24.)).flex_none().rounded(px(7.)).border_1()
+        .border_color(rgba(if selected { ACCENT_LINE } else { LINE }))
+        .when(selected, |cell| cell.bg(rgba(ACCENT_SOFT)))
+        .flex().items_center().justify_center()
+        .child(match row.value {
+            Language::Locale(locale) => ui::language_row_flag(locale.as_str()).into_any_element(),
+            Language::System => svg().path("language-system").size(px(14.))
+                .text_color(rgb(glyph_color)).into_any_element(),
+        });
+    let text = div().flex_1().min_w_0().flex().flex_col().gap(px(1.))
+        .child(div().font_family(DISPLAY_600).text_size(px(13.)).line_height(px(16.25)).child(row.label.clone()))
+        .when_some(row.hint.as_ref(), |text, hint| text.child(
+            div().font_family(DISPLAY_400).text_size(px(11.)).line_height(px(14.3)).text_color(rgb(DIM))
+                .whitespace_normal().child(hint.clone()),
+        ));
+    div().id(id).flex_none().w_full().flex().items_center().gap(px(10.)).pl(px(7.)).pr(px(9.)).py(px(7.))
+        .rounded(px(9.)).relative().cursor_pointer()
+        .hover(|style| style.bg(rgba(ACCENT_SOFT)))
+        .when(keyboard_focus, |row| row.bg(rgba(ACCENT_SOFT)).child(
+            div().absolute().inset_0().rounded(px(9.)).border_2().border_color(rgba(FOCUS_RING))))
+        .child(flag).child(text)
+        .child(svg().path("language-check").size(px(14.)).flex_none().text_color(rgb(ACCENT))
+            .opacity(if selected { 1. } else { 0. }))
 }

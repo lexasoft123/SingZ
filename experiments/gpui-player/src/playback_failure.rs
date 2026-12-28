@@ -71,13 +71,35 @@ impl Diagnostic {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum RetryOpen {
+    Source(std::path::PathBuf),
+    Project(std::path::PathBuf),
+}
+
+impl RetryOpen {
+    /// `input` is the file behind the song of its epoch. Another file may be opening by now; Retry
+    /// must reopen the one that failed.
+    pub(super) fn after_failure(
+        epoch: u64,
+        path: std::path::PathBuf,
+        input: Option<(u64, std::path::PathBuf)>,
+    ) -> Self {
+        match input {
+            Some((opened, input)) if opened == epoch => Self::Source(input),
+            _ => Self::Project(path),
+        }
+    }
+}
+
 struct Failure {
     epoch: u64,
     diagnostic: Diagnostic,
     expanded: bool,
     copied: bool,
     focus_retry: bool,
+    retry_open: Option<RetryOpen>,
+    lane: Option<integration::FailureLane>,
 }
 
 pub(super) struct Panel {
@@ -104,7 +126,7 @@ impl Panel {
     }
 
     pub(super) fn show(&mut self, epoch: u64, diagnostic: Diagnostic, user_initiated: bool) {
-        if self.failure.is_some_and(|failure| failure.epoch != epoch) {
+        if self.failure.as_ref().is_some_and(|failure| failure.epoch != epoch) {
             self.clear();
         }
         let failure = self.failure.get_or_insert(Failure {
@@ -113,6 +135,8 @@ impl Panel {
             expanded: false,
             copied: false,
             focus_retry: false,
+            retry_open: None,
+            lane: None,
         });
         if failure.diagnostic != diagnostic {
             failure.diagnostic = diagnostic;
@@ -121,12 +145,32 @@ impl Panel {
         failure.focus_retry |= user_initiated;
     }
 
+    pub(super) fn show_failed_open(
+        &mut self,
+        epoch: u64,
+        diagnostic: Diagnostic,
+        target: RetryOpen,
+        lane: Option<integration::FailureLane>,
+    ) {
+        self.clear();
+        self.show(epoch, diagnostic, true);
+        let failure = self.failure.as_mut().unwrap();
+        failure.retry_open = Some(target);
+        failure.lane = lane;
+    }
+
+    pub(super) fn clear_failed_open(&mut self) {
+        if self.failure.as_ref().is_some_and(|failure| failure.retry_open.is_some()) {
+            self.clear();
+        }
+    }
+
     pub(super) fn clear(&mut self) {
         self.failure = None;
     }
 
-    fn failure(&self, epoch: u64) -> Option<Failure> {
-        self.failure.filter(|failure| failure.epoch == epoch)
+    fn failure(&self, epoch: u64) -> Option<&Failure> {
+        self.failure.as_ref().filter(|failure| failure.epoch == epoch)
     }
 }
 
@@ -140,11 +184,14 @@ enum Action {
 
 impl Player {
     fn playback_failure_visible(&self) -> bool {
-        self.screen == Screen::Player
-            && self.project.is_some()
-            && self.tracks_audio_failed
-            && self.playback_failure.failure(self.native_epoch).is_some()
-            && overlay_gate::may_focus_player()
+        overlay_gate::may_focus_player()
+            && self.playback_failure.failure(self.native_epoch).is_some_and(|failure| {
+                if failure.retry_open.is_some() {
+                    self.screen == Screen::Library && !self.loading && self.source_job.is_none()
+                } else {
+                    self.screen == Screen::Player && self.project.is_some() && self.tracks_audio_failed
+                }
+            })
     }
 
     fn playback_retry_busy(&self) -> bool {
@@ -184,7 +231,11 @@ impl Player {
         match action {
             Action::Retry => {
                 failure.focus_retry = true;
-                self.retry_output(cx);
+                match failure.retry_open.clone() {
+                    Some(RetryOpen::Source(path)) => self.open_source(path, cx),
+                    Some(RetryOpen::Project(path)) => self.open_project(path, cx),
+                    None => self.retry_output(cx),
+                }
             }
             Action::Device => {
                 self.open_desktop_settings(window, cx);
@@ -235,7 +286,7 @@ impl Player {
         if retry_enabled && std::mem::take(&mut panel.failure.as_mut().unwrap().focus_retry) {
             panel.retry.focus(window, cx);
         }
-        let failure = panel.failure.unwrap();
+        let failure = panel.failure.as_ref().unwrap();
         let title = i18n::t("player.failure.title");
         let retry = Self::failure_control(
             training_primary(
@@ -373,6 +424,11 @@ impl Player {
                                     .line_height(px(21.))
                                     .child(reason),
                             )
+                            .when_some(failure.lane.as_ref(), |column, lane| {
+                                let text = lane.copy();
+                                column.child(a11y::text_region("playback-failure-lane", text.clone())
+                                    .line_height(px(21.)).child(text))
+                            })
                             .child(disclosure),
                     )
                     .child(
@@ -444,5 +500,21 @@ impl Panel {
     #[cfg(feature = "ui-tests")]
     pub(super) fn retry_focused(&self, window: &Window) -> bool {
         self.retry.is_focused(window)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RetryOpen;
+
+    #[test]
+    fn retry_reopens_the_file_behind_the_song_that_failed() {
+        let (working, chosen) = ("/tmp/working-copy", "/music/chosen.mp3");
+        assert_eq!(RetryOpen::after_failure(7, working.into(), Some((7, chosen.into()))),
+            RetryOpen::Source(chosen.into()));
+        assert_eq!(RetryOpen::after_failure(7, "/songs/saved".into(), Some((6, chosen.into()))),
+            RetryOpen::Project("/songs/saved".into()));
+        assert_eq!(RetryOpen::after_failure(7, "/songs/saved".into(), None),
+            RetryOpen::Project("/songs/saved".into()));
     }
 }

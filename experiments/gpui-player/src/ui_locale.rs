@@ -30,13 +30,18 @@ fn shot(view:&Entity<Player>,w:&mut Window,cx:&mut App,out:&Path,name:&str)->any
  w.render_to_image()?.save(out.join(format!("{name}.png")))?;
  std::fs::write(out.join(format!("{name}.json")),serde_json::to_vec_pretty(&state(view,w,cx))?)?;Ok(())
 }
+/// The player shows the Voice track instead of the monitor chip; the catalog shows the chip, but not "Projects".
 fn header_fit(view: &Entity<Player>, w: &Window, cx: &App) -> anyhow::Result<()> {
     let header = view.read(cx).header.read(cx);
-    anyhow::ensure!(header.engine_checking() && header.voice_monitor_chip()["delay"].is_string(),
-        "Expected the checking engine and voice monitor delay");
+    let (chip, player) = (header.voice_monitor_chip(), view.read(cx).screen == Screen::Player);
+    anyhow::ensure!(header.engine_checking() && chip["visible"] == !player && chip["delay"].is_string() == !player,
+        "Expected the checking engine, and the voice monitor delay only away from the player: {chip}");
+    // The catalog's own Downloads button is measured under the same name as the one in the title bar.
+    let absent: &[&str] = if player { &["voice-monitor"] } else { &["projects", "downloads"] };
     let mut placed = Vec::new();
     for id in ["version", "songs", "training", "catalog", "downloads", "rename", "voice-monitor",
         "save", "projects", "log", "engine", "language", "help", "settings"] {
+        if absent.contains(&id) { continue; }
         let b = if id == "rename" { header.rename_bounds.get() } else { header.guides.get(id) }
             .ok_or_else(|| anyhow::anyhow!("Header {id} missing"))?;
         anyhow::ensure!(b.left() >= px(0.) && b.right() <= w.viewport_size().width + px(0.5)
@@ -132,6 +137,10 @@ pub fn run(handle:AnyWindowHandle,view:Entity<Player>,out:PathBuf,cx:&mut App){l
         header_fit(&view, w, cx)?;
         view.read(cx).pitch_strip.read(cx).check_info_layout(w)?;
         shot(&view, w, cx, &out, &format!("player-1240-{}", language.as_str()))?;
+        view.update(cx, |p, cx| { p.screen = Screen::Library; cx.notify(); });
+        draw(w, cx);
+        header_fit(&view, w, cx)?;
+        view.update(cx, |p, cx| { p.screen = Screen::Player; cx.notify(); });
         settings.update(cx, |s, cx| s.set_voice_fixture(None, None, cx));
         draw(w, cx);
         anyhow::ensure!(header.read(cx).voice_monitor_chip()["visible"] == false, "Voice chip still shown");

@@ -894,12 +894,14 @@ pub(super) fn run(
                     continue;
                 }
                 let adoption_started = Instant::now();
+                let mut opening_audio = false;
                 let result = (|| -> Result<(Project, Status, Vec<Vec<f32>>)> {
                     // Validate the recovery path before releasing the previous project.
                     if let Some(target) = confirmed.as_ref() {
                         verify_delete_recovery_path(&path, target)?;
                     }
                     let _ = events.send(Event::OpenName(epoch, project.name.clone()));
+                    opening_audio = true;
                     if connection.is_none() {
                         let (mut child,_)=Connection::open(
                             None,epoch,latest.clone(),alive.clone(),copy_handoff.clone(),
@@ -1028,7 +1030,17 @@ pub(super) fn run(
                             publish_connection_failure(&mut connection,&events,Event::TransportFailed(epoch,error.clone()));
                         }
                         let message = NativeFailure::report(&e);
-                        let _ = events.send(Event::Error(epoch, message, Severity::Fatal));
+                        let severity = if opening_audio && confirmed.is_none() {
+                            let failure = NativeFailure::from_error(&e);
+                            Severity::OpenPlayback {
+                                path,
+                                kind: failure.and_then(|failure| failure.kind),
+                                lane: failure.and_then(|failure| failure.lane.clone()),
+                            }
+                        } else {
+                            Severity::Fatal
+                        };
+                        let _ = events.send(Event::Error(epoch, message, severity));
                     }
                 }
             }

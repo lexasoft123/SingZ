@@ -67,7 +67,15 @@ fn system_resolution_walks_preferred_tags_and_explicit_pick_wins() {
 }
 #[test]
 fn language_string_serde_and_source_menu_metadata_are_complete() {
-    assert_eq!(&Locale::ALL[..3], &[Locale::En, Locale::Tr, Locale::Ru]);
+    assert_eq!(
+        &Language::ALL[..4],
+        &[Language::System, Language::Locale(Locale::En), Language::Locale(Locale::Es419),
+            Language::Locale(Locale::PtBr)],
+    );
+    assert_eq!(Language::ALL.last(), Some(&Language::Locale(Locale::ZhTw)));
+    for locale in Locale::ALL {
+        assert_eq!(Language::ALL.iter().filter(|&&value| value == Language::Locale(locale)).count(), 1);
+    }
     for language in Language::ALL {
         assert_eq!(Language::parse(language.as_str()), Some(language));
         let json = serde_json::to_string(&language).unwrap();

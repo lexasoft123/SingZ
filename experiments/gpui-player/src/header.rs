@@ -54,6 +54,7 @@ pub struct Header {
     save_status: u8,
     save_feedback: Option<(u64, std::time::Instant, Task<()>)>,
     save_enabled: bool,
+    opened_saved: bool,
     saved_project: bool,
     project_epoch: u64,
     dirty: bool,
@@ -66,9 +67,14 @@ pub struct Header {
     import_available: bool,
     downloads: crate::downloads_view::Badge,
     engine_ready: bool,
+    overlay_open: bool,
     engine_checked: bool,
+    engine_setup_started: std::time::Instant,
+    /// Redraws the title bar while the setup dot pulses.
+    engine_pulse: Option<Task<()>>,
     engine_command: Option<(String, Option<&'static str>)>,
     editing: bool,
+    reveal_title_caret: bool,
     rename_enabled: bool,
     update: Option<UpdateChip>,
     title_input: Entity<InputState>,
@@ -101,6 +107,7 @@ impl Header {
             native_audio_ready: false,
             save_status: 0,
             save_feedback: None,
+            opened_saved: false,
             save_enabled: true,
             saved_project: false,
             project_epoch: 0,
@@ -112,10 +119,14 @@ impl Header {
             review_fixture: false,
             import_available: false,
             downloads: Default::default(),
+            overlay_open: false,
             engine_ready: false,
+            engine_setup_started: std::time::Instant::now(),
+            engine_pulse: None,
             engine_checked: false,
             engine_command: None,
             editing: false,
+            reveal_title_caret: false,
             rename_enabled: true,
             update: None,
             title_input: input,
@@ -151,6 +162,7 @@ impl Header {
             return;
         }
         self.editing = true;
+        self.reveal_title_caret = true;
         let value = self.title.clone();
         self.title_input.update(cx, |input, cx| {
             input.set_value(value, window, cx);
@@ -236,6 +248,9 @@ impl Header {
     }
     pub fn set_engine_status(&mut self, ready: bool, command: Option<(String, Option<&'static str>)>, cx: &mut Context<Self>) {
         if !self.engine_checked || self.engine_ready != ready || self.engine_command != command {
+            if !ready && (!self.engine_checked || self.engine_ready) {
+                self.engine_setup_started = std::time::Instant::now();
+            }
             self.engine_checked = true;
             self.engine_ready = ready;
             self.engine_command = command;
@@ -263,12 +278,21 @@ impl Header {
         if self.saved_project != saved_project || self.dirty != dirty || self.project_epoch != epoch {
             self.saved_project = saved_project;
             self.dirty = dirty;
+            if dirty || !saved_project {
+                self.opened_saved = false;
+            }
             self.project_epoch = epoch;
             cx.notify();
         }
     }
 
+    pub fn project_opened(&mut self, saved: bool, cx: &mut Context<Self>) {
+        self.opened_saved = saved;
+        cx.notify();
+    }
+
     pub fn save_completed(&mut self, epoch: u64, cx: &mut Context<Self>) {
+        self.opened_saved = false;
         let duration = std::time::Duration::from_millis(2500);
         let expires_at = std::time::Instant::now() + duration;
         let clear = cx.spawn(async move |header, cx| {
@@ -290,7 +314,13 @@ impl Header {
             return t("app.save.save");
         }
         let feedback = self.save_feedback.as_ref().map(|&(epoch, expires_at, _)| (epoch, expires_at));
-        t(save_label_key(self.save_status, feedback, self.project_epoch, std::time::Instant::now()))
+        t(save_label_key(
+            self.save_status,
+            self.saved_project && self.opened_saved,
+            feedback,
+            self.project_epoch,
+            std::time::Instant::now(),
+        ))
     }
 
     fn rename_label(&self) -> String {
@@ -298,6 +328,13 @@ impl Header {
     }
     #[cfg(feature="ui-tests")]
     pub fn engine_ready(&self)->bool{self.engine_ready}
+    pub fn set_overlay_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.overlay_open != open {
+            self.overlay_open = open;
+            cx.notify();
+        }
+    }
+
     pub fn set_training(&mut self, training: bool, cx: &mut Context<Self>) {
         if self.training != training {
             self.training = training;
@@ -341,6 +378,31 @@ impl Header {
         if self.voice_monitor != chip {
             self.voice_monitor = chip;
             cx.notify();
+        }
+    }
+    /// The dot can pulse for as long as no engine is installed. Ten steps a second look the same on
+    /// seven pixels and leave the display rate to what really moves.
+    fn pulse_engine_dot(&mut self, pulsing: bool, window: &Window, cx: &mut Context<Self>) {
+        if !pulsing {
+            self.engine_pulse = None;
+        } else if self.engine_pulse.is_none() {
+            self.engine_pulse = Some(cx.spawn_in(window, async move |header, cx| {
+                loop {
+                    cx.background_executor().timer(std::time::Duration::from_millis(100)).await;
+                    let step = header.update_in(cx, |header, window, cx| {
+                        let visible = window.is_visible();
+                        if visible {
+                            cx.notify();
+                        } else {
+                            header.engine_pulse = None;
+                        }
+                        visible
+                    });
+                    if !step.unwrap_or(false) {
+                        break;
+                    }
+                }
+            }));
         }
     }
     #[cfg(feature = "ui-tests")]
@@ -574,13 +636,14 @@ impl Header {
 }
 fn save_label_key(
     status: u8,
+    opened_saved: bool,
     feedback: Option<(u64, std::time::Instant)>,
     project_epoch: u64,
     now: std::time::Instant,
 ) -> &'static str {
     match status {
         1 => "app.save.saving",
-        2 if feedback.is_some_and(|(epoch, expires_at)| epoch == project_epoch && now < expires_at) => "app.save.saved",
+        2 if opened_saved || feedback.is_some_and(|(epoch, expires_at)| epoch == project_epoch && now < expires_at) => "app.save.saved",
         _ => "app.save.save",
     }
 }
@@ -591,15 +654,17 @@ mod save_label_tests {
     use std::time::{Duration, Instant};
 
     #[test]
-    fn save_label_only_confirms_a_recent_save_for_this_song() {
+    fn save_label_tracks_the_initial_snapshot_and_recent_manual_save() {
         let now = Instant::now();
         let expires_at = now + Duration::from_millis(2500);
         let feedback = Some((4, expires_at));
-        assert_eq!(save_label_key(2, None, 4, now), "app.save.save");
-        assert_eq!(save_label_key(2, feedback, 4, now), "app.save.saved");
-        assert_eq!(save_label_key(2, feedback, 4, expires_at), "app.save.save");
-        assert_eq!(save_label_key(2, feedback, 5, now), "app.save.save");
-        assert_eq!(save_label_key(1, feedback, 4, now), "app.save.saving");
+        assert_eq!(save_label_key(2, true, None, 4, expires_at), "app.save.saved");
+        assert_eq!(save_label_key(0, true, None, 4, now), "app.save.save");
+        assert_eq!(save_label_key(2, false, None, 4, now), "app.save.save");
+        assert_eq!(save_label_key(2, false, feedback, 4, now), "app.save.saved");
+        assert_eq!(save_label_key(2, false, feedback, 4, expires_at), "app.save.save");
+        assert_eq!(save_label_key(2, false, feedback, 5, now), "app.save.save");
+        assert_eq!(save_label_key(1, false, feedback, 4, now), "app.save.saving");
     }
 }
 
@@ -632,12 +697,18 @@ impl Render for Header {
         let compact_song = self.loaded && window.viewport_size().width <= px(1320.);
         let icon_only = compact || compact_song;
         let compact_badge = if self.loaded { window.viewport_size().width <= px(1100.) } else { compact };
+        let reveal_title_caret = self.editing && std::mem::take(&mut self.reveal_title_caret);
         let catalog = self.catalog;
         let engine_ready = crate::integration::fixture_mode() || self.engine_ready;
-        let show_engine_label = if engine_ready {
-            !(compact_song || compact || tight)
+        let show_engine_label = !engine_ready || !tight;
+        let engine_color = if engine_ready { 0x58d68a } else if self.engine_checked { ACCENT } else { FAINT };
+        let engine_pulsing = self.engine_checked && !engine_ready && !cx.reduce_motion();
+        self.pulse_engine_dot(engine_pulsing && !self.overlay_open && window.is_visible(), window, cx);
+        let engine_dot_opacity = if engine_pulsing {
+            let phase = (self.engine_setup_started.elapsed().as_secs_f32() / 1.6).fract();
+            1. - 0.55 * crate::shell_motion::cubic_bezier(1. - (2. * phase - 1.).abs(), [0.42, 0., 0.58, 1.])
         } else {
-            !compact || self.loaded
+            1.
         };
         let engine_label = t(if engine_ready {
             "app.engine.ready"
@@ -703,7 +774,7 @@ impl Render for Header {
                             ),
                     )
                     .child(
-                        self.guides.track(text_link("header-version", ""),"version")
+                        with_tooltip(self.guides.track(text_link("header-version", ""),"version")
                             .aria_label(format!("{} {}", crate::i18n::t("app.whatsNew.title"), if self.review_fixture {"dev"} else {crate::release_highlights::CURRENT_VERSION}))
                             .ml(px(7.))
                             .mt(px(version_top))
@@ -712,7 +783,7 @@ impl Render for Header {
                             .font_family("SingZ Display 500")
                             .text_color(rgb(FAINT))
                             .child(singz_uikit::tracked_label(if self.review_fixture {"dev"} else {crate::release_highlights::CURRENT_VERSION}, 0.04))
-                            .when(true,|d|self.action_control("header-version",d,HeaderEvent::WhatsNew,cx)),
+                            .when(true,|d|self.action_control("header-version",d,HeaderEvent::WhatsNew,cx)), t("app.whatsNew.title")),
                     ),
             )
             .child(
@@ -760,6 +831,43 @@ impl Render for Header {
             .when(crate::downloads_view::show_entries(), |d| {
                 d.child(self.downloads_button(icon_only, compact_badge, tight, cx))
             })
+            .when_some(self.update.clone(), |d, chip| {
+                let (control, hint) = match chip {
+                    UpdateChip::Ready => (
+                        self.action_control(
+                            "header-update",
+                            singz_uikit::training_primary("header-update", t("app.update.restart"))
+                                .h(px(28.)).px(px(12.)).py(px(6.)).rounded_full()
+                                .text_size(px(12.)).line_height(px(14.)).ml(px(4.)).flex_shrink_0(),
+                            HeaderEvent::Update,
+                            cx,
+                        ),
+                        t("app.update.restartTitle"),
+                    ),
+                    UpdateChip::Available(version) => (
+                        self.right_button(
+                            "header-update",
+                            crate::i18n::tv("app.update.get", &[("version", version)]),
+                            HeaderEvent::Update,
+                            tight,
+                            cx,
+                        ).ml(px(4.)),
+                        t("app.update.availableTitle"),
+                    ),
+                    UpdateChip::Downloading(percent) => (
+                        status_chip("header-update-progress", "")
+                            .role(gpui_kit::accesskit::Role::Status)
+                            .ml(px(4.))
+                            .flex_none()
+                            .child(div().size(px(7.)).flex_none().rounded_full().bg(rgb(FAINT)))
+                            .child(singz_uikit::tracked_label(
+                                crate::i18n::tv("app.update.downloading", &[("percent", percent.to_string())]), 0.02,
+                            )),
+                        t("app.update.downloadingTitle"),
+                    ),
+                };
+                d.child(with_tooltip(control.aria_label(hint.clone()), hint))
+            })
             .when(self.loaded, |d| {
                 d.child(
                     div()
@@ -802,7 +910,24 @@ impl Render for Header {
                                     .child(singz_uikit::title_input(
                                         &self.title_input,
                                         f32::from(window.viewport_size().width),
-                                    ).accessibility_id("header-title").aria_label(self.rename_label()).w_full())
+                                    ).accessibility_id("header-title").aria_label(self.rename_label()).w_full().border_color(rgb(ACCENT)))
+                                    .when(reveal_title_caret, |editor| {
+                                        let header = cx.weak_entity();
+                                        editor.relative().child(canvas(move |_, window, _| {
+                                            window.on_next_frame(move |window, cx| {
+                                                let _ = header.update(cx, |header, cx| {
+                                                    if header.editing && header.title_input_focused(window, cx) {
+                                                        header.title_input.update(cx, |input, cx| {
+                                                            if input.cursor() == input.value().len() {
+                                                                let end = input.cursor_position();
+                                                                input.set_cursor_position(end, window, cx);
+                                                            }
+                                                        });
+                                                    }
+                                                });
+                                            });
+                                        }, |_, (), _, _| {}).absolute().inset_0())
+                                    })
                                     .when(cfg!(feature = "ui-tests"), |editor| {
                                         self.guides.track(editor, "title-editor")
                                     }),
@@ -914,31 +1039,6 @@ impl Render for Header {
                             }),
                         )
                     })
-                    .when_some(self.update.clone(), |d, chip| match chip {
-                        UpdateChip::Ready => d.child(
-                            self.right_button("header-update", t("app.update.restart"), HeaderEvent::Update, tight, cx)
-                                .aria_label(t("app.update.restartTitle")),
-                        ),
-                        UpdateChip::Available(version) => d.child(
-                            self.right_button(
-                                "header-update",
-                                crate::i18n::tv("app.update.get", &[("version", version)]),
-                                HeaderEvent::Update,
-                                tight,
-                                cx,
-                            )
-                            .aria_label(t("app.update.availableTitle")),
-                        ),
-                        UpdateChip::Downloading(percent) => d.child(
-                            div()
-                                .id("header-update-progress")
-                                .flex_none()
-                                .text_size(px(11.))
-                                .text_color(rgb(FAINT))
-                                .aria_label(t("app.update.downloadingTitle"))
-                                .child(crate::i18n::tv("app.update.downloading", &[("percent", percent.to_string())])),
-                        ),
-                    })
                     .child(with_tooltip(self.right_button(
                         "header-log",
                         t("app.titlebar.log"),
@@ -951,6 +1051,7 @@ impl Render for Header {
                             .aria_label(engine_label.clone())
                             .when(true, |d| self.guides.track_box(d,"engine",[1.;4]))
                             .flex_none()
+                            .when(!show_engine_label, |chip| chip.gap_0())
                             // 7 px dot and gap, 11 px padding and 1 px border on each side.
                             .when(show_engine_label, |chip| chip.min_w(px(38.)).flex_shrink_1())
                             .when_some(self.engine_command.as_ref().filter(|_| self.engine_ready), |chip, (command, key)| {
@@ -962,24 +1063,23 @@ impl Render for Header {
                                     .size(px(7.))
                                     .flex_none()
                                     .rounded_full()
-                                    .bg(rgb(if engine_ready { 0x58d68a } else { FAINT }))
-                                    .shadow(
-                                        if engine_ready {
-                                            vec![glow(0x58d68a, 0.7, 8.)]
-                                        } else {
-                                            vec![]
-                                        },
-                                    ),
+                                    .bg(rgb(engine_color))
+                                    .opacity(engine_dot_opacity)
+                                    .when(engine_ready || self.engine_checked, |dot| {
+                                        dot.shadow(vec![glow(engine_color, 0.7, 8.)])
+                                    }),
                             )
                             .when(show_engine_label, |d| {
                                 d.child(
                                     div()
                                         .min_w_0()
-                                        .truncate()
+                                        .when(compact, |label| label.truncate())
+                                        .when(!compact, |label| label.whitespace_nowrap().overflow_hidden())
                                         .child(singz_uikit::tracked_label(engine_label, 0.02)),
                                 )
                             })
-                            .when(true,|d|self.action_control("header-engine",d,HeaderEvent::Engine,cx)),
+                            .when(engine_ready || self.engine_checked, |d|self.action_control("header-engine",d,HeaderEvent::Engine,cx))
+                            .when(!engine_ready && !self.engine_checked, |d|d.role(gpui_kit::accesskit::Role::Status)),
                     )
                     .child(
                         self.button("header-language", "", HeaderEvent::Language, cx)
@@ -988,15 +1088,15 @@ impl Render for Header {
                             .when(true,|d|self.guides.track_box(d,"language",[1.;4]))
                             .child(singz_uikit::language_header_flag(crate::i18n::current().as_str())),
                     )
-                    .child(self.right_button(
+                    .child(with_tooltip(self.right_button(
                         "header-help",
                         "?",
                         HeaderEvent::Help,
                         tight,
                         cx,
-                    ).aria_label(crate::i18n::t("quickStart.title")).when(true,|d|self.guides.track_box(d,"help",[1.;4])))
+                    ).aria_label(t("quickStart.title")).when(true,|d|self.guides.track_box(d,"help",[1.;4])), t("quickStart.title")))
                     .child(
-                        self.button("header-settings", "", HeaderEvent::Settings, cx)
+                        with_tooltip(self.button("header-settings", "", HeaderEvent::Settings, cx)
                             .aria_label(crate::i18n::t("app.titlebar.settings"))
                             .when(true, |d| self.guides.track_box(d, "settings", [1.; 4]))
                             .px(px(8.))
@@ -1005,7 +1105,7 @@ impl Render for Header {
                                     .path("header-gear")
                                     .size(px(13.))
                                     .text_color(rgb(TEXT)),
-                            ),
+                            ), t("app.titlebar.settings")),
                     ),
             )
     }

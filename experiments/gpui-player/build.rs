@@ -68,6 +68,26 @@ fn main() {
     let dictionaries = build_i18n::extract(&i18n_root)
         .expect("Source i18n dictionaries must remain literal string objects");
     check_referenced_i18n_keys(&dictionaries);
+    let source = fs::read_to_string(i18n_root.join("index.ts")).unwrap();
+    let menu = source.split_once("export const LOCALES:").unwrap().1;
+    let (_, entries) = menu.split_once("= [").unwrap();
+    let entries = entries.split_once(']').unwrap().0;
+    let mut order = String::from("[Self::System,");
+    for entry in entries.split("{ value: '").skip(1) {
+        let tag = entry.split_once('\'').unwrap().0;
+        let mut variant = String::new();
+        for part in tag.split('-') {
+            let mut letters = part.chars();
+            variant.extend(letters.next().unwrap().to_uppercase());
+            variant.extend(letters.map(|c| c.to_ascii_lowercase()));
+        }
+        order.push_str(&format!("Self::Locale(Locale::{variant}),"));
+    }
+    order.push(']');
+    fs::write(
+        PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("language-menu-order.rs"),
+        order,
+    ).unwrap();
     fs::write(
         PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("i18n.json"),
         serde_json::to_vec(&dictionaries).unwrap(),

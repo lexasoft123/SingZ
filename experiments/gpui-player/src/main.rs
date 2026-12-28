@@ -16,6 +16,7 @@ mod gated_env;
 mod a11y;
 mod desktop_drop;
 mod notice;
+mod shell_motion;
 mod text_context_menu;
 use crate::a11y::DialogSurface as _;
 use notice::Notice;
@@ -560,6 +561,7 @@ struct Player {
     focus_player: bool,
     lyric_document: Arc<project_lyrics::Document>,
     success_toast: Entity<singz_uikit::Toast>,
+    rename_error: Entity<notice::ErrorToast>,
     stem_export_dialog: Entity<stem_export_dialog::Dialog>,
     stem_export_service: Option<stem_export::Service>,
     stem_export_open: bool,
@@ -726,6 +728,10 @@ struct Player {
     source_working: bool,
     source_target: Option<source_jobs::Target>,
     deferred_source_open: Option<(source_jobs::Output, Option<SourceResume>, u64)>,
+    /// The file the running source job opens.
+    source_open_input: Option<std::path::PathBuf>,
+    /// The file behind the song of this epoch, for Retry when its audio cannot start.
+    source_open_retry: Option<(u64, std::path::PathBuf)>,
     source_pending: Option<(u64, bool, Option<source_jobs::Target>, Option<SourceResume>, std::path::PathBuf)>,
     log_panel: Entity<log_panel::LogPanel>,
     diagnostics:Option<diagnostics::Service>,
@@ -1517,7 +1523,7 @@ impl Player {
             stem_export_finished_ids:vec![],
             stem_export_dialog,stem_export_service,stem_export_open:false,stem_export_lanes:vec![],stem_export_session:0,stem_export_prompt:false,stem_export_close_pending:false,stem_export_job:None,
             native_carry_revision:0,carry:Default::default(),carry_open:false,carry_popover,carry_document:None,carry_mask:None,
-            success_toast,library_import,library_import_open:false,library_import_root:None,library_import_epoch:0,import_pending:None,
+            success_toast,rename_error:cx.new(|_| notice::ErrorToast::default()),library_import,library_import_open:false,library_import_root:None,library_import_epoch:0,import_pending:None,
             project_picker,project_picker_open:false,project_picker_session:0,project_picker_prompt_serial:0,project_picker_prompt:None,project_library_service,project_library_pending:None,project_library_moving:false,project_library_snapshot:None,catalog_root:integration::library_root(),
             project_delete,delete_target:None,
             microphone,
@@ -1698,6 +1704,8 @@ impl Player {
             source_working: false,
             source_target: None,
             deferred_source_open: None,
+            source_open_input: None,
+            source_open_retry: None,
             source_pending: None,
             log_panel,
             diagnostics,diagnostics_revision:0,diagnostics_open_started:None,diagnostics_session:0,
@@ -1903,14 +1911,14 @@ impl Player {
             }
             Screen::Player => {
                 let mut ids = vec![];
-                if self.source_split.is_none() {
+                if self.transport.read(cx).primary_split_visible() {
                     ids.push("split");
                 }
                 ids.push("stems");
                 if self.karaoke {
                     ids.push("lyrics");
                 }
-                if self.source_split.is_none() {
+                if self.transport.read(cx).karaoke_control_visible() {
                     ids.push("karaoke");
                 }
                 ids.extend(["loop", "tempo"]);
@@ -1949,8 +1957,14 @@ impl Player {
             self.native_command("pause".into(), cx);
         }
         if let Some(service) = &self.source_service {
+            let input = match &job {
+                source_jobs::Job::Open(path) => Some(path.clone()),
+                _ => None,
+            };
             match service.start(job) {
                 Ok(id) => {
+                    self.source_open_input = input;
+                    self.playback_failure.clear_failed_open();
                     self.source_lyrics_fingerprint = self.project.as_ref().map(|p|p.lyrics_fingerprint.clone());
                     self.source_job = Some(id);
                     self.source_open_title = opening;
@@ -2412,6 +2426,7 @@ impl Player {
         self.transport_flight.native_rate_save_requested=rate_save;
         if self.native_epoch != epoch {
             if let Some(title) = title { self.open_title = title; }
+            self.source_open_retry = self.source_open_input.take().map(|input| (self.native_epoch, input));
             self.source_pending = Some((self.native_epoch, output.working, output.target, resume, pending_path));
             if let Some(mut handoff) = handoff {
                 handoff.epoch = self.native_epoch;
@@ -2513,14 +2528,18 @@ impl Player {
             self.edit_seq = u64::from(resume.dirty);
         }
     }
+    fn show_rename_error(&self, message: String, cx: &mut Context<Self>) {
+        let parent = cx.weak_entity();
+        self.rename_error.update(cx, |toast, cx| toast.show(message, parent, cx));
+        cx.notify();
+    }
     fn rename_title(&mut self, name: String, cx: &mut Context<Self>) {
         // Validate the name the user means, as Electron does (`raw.trim()` before `safeName`): a
         // typed title keeps its surrounding spaces until here, and a trailing one is not part of it.
         let name = match source_jobs::typed_title(&name) {
             Ok(trimmed) => trimmed,
             Err(error) => {
-                self.notice = Some(Notice::error(error.to_string()));
-                cx.notify();
+                self.show_rename_error(error.to_string(), cx);
                 return;
             }
         };
@@ -2587,7 +2606,7 @@ impl Player {
                     target,
                 })
             }
-            Err(error) => self.notice = Some(Notice::error(error.to_string())),
+            Err(error) => self.show_rename_error(error.to_string(), cx),
         }
         cx.notify();
     }
@@ -2825,6 +2844,7 @@ impl Player {
         self.open_project_verified(path,None,cx);
     }
     fn open_project_verified(&mut self, path: std::path::PathBuf, confirmed:Option<project_delete::Target>,cx:&mut Context<Self>) {
+        self.source_open_input = None;
         self.open_project_with_overlay(path,confirmed,None,cx);
     }
     fn opening_title(&self, path: &std::path::Path, cx: &App) -> SharedString {
@@ -2911,6 +2931,7 @@ impl Player {
                     self.native_epoch = epoch;
                     self.diagnostics_open_started = Some((epoch, open_started));
                     diagnostics::open_step(epoch, "request queued", open_started);
+                    self.playback_failure.clear_failed_open();
                     self.karaoke=false;
                     self.transport.update(cx,|transport,cx|transport.set_karaoke(false,cx));
                     self.settings.update(cx, |settings, cx| settings.set_playback_status(None, cx));
@@ -3255,6 +3276,7 @@ impl Player {
                     if epoch == self.native_epoch =>
                 {
                     self.helper_recovery_budget.reset(epoch);
+                    self.source_open_retry = None;
                     let split_handoff = if self.source_split_handoff.as_ref().is_some_and(|handoff| handoff.epoch == epoch) {
                         self.source_split_handoff.take()
                     } else { None };
@@ -3309,6 +3331,9 @@ impl Player {
                         if working {
                             self.edit_seq = 1;
                         }
+                    }
+                    if resume.is_none() {
+                        self.header.update(cx, |header, cx| header.project_opened(!self.source_working, cx));
                     }
                     if self.source_working {
                         let split = resume.as_ref().is_some_and(|resume| resume.mode.is_some());
@@ -3558,7 +3583,9 @@ impl Player {
                             Some(pending.resume),
                             cx,
                         );
-                        self.notice = warning.map(Notice::information);
+                        if let Some(warning) = warning {
+                            self.show_rename_error(warning, cx);
+                        }
                         if let Some(dir) = renamed_dir {
                             let message = i18n::tv("app.project.renamed", &[("dir", dir)]);
                             self.success_toast.update(cx, |toast, cx| toast.show(message, cx));
@@ -3803,8 +3830,19 @@ impl Player {
                     pitch_strip::clear_labels();
                     *self.layout_cache.borrow_mut() = None;
                     self.lyric_hits.borrow_mut().clear();
+                    self.library.update(cx, |library, cx| library.set_open_song(None, cx));
                     self.enter_desktop_catalog(cx);
-                    self.notice = Some(Notice::error(error));
+                    let input = self.source_open_retry.take();
+                    if let integration::Severity::OpenPlayback { path, kind, lane } = severity {
+                        let target = playback_failure::RetryOpen::after_failure(self.native_epoch, path, input);
+                        self.notice = None;
+                        self.playback_failure.show_failed_open(self.native_epoch,
+                            kind.map_or(playback_failure::Diagnostic::Transport, playback_failure::Diagnostic::Native),
+                            target, lane,
+                        );
+                    } else {
+                        self.notice = Some(Notice::error(error));
+                    }
                 }
                 _ => {}
             }
@@ -5641,7 +5679,7 @@ impl Player {
                                         cx.notify();
                                     });
                                 }
-                            }))),
+                            }).child(shell_motion::slider_focus_ring(self.track_gain_focus[i].clone(), 0., 0.)))),
                     ),
             )
             .child(
@@ -5968,6 +6006,7 @@ impl Render for Player {
                 .then(|| (i18n::t("player.voice.monitorChip"), view.badge.map(|badge| badge.0)))
         };
         self.header.update(cx, |header, cx| {
+            header.set_overlay_open(modal_open, cx);
             header.set_voice_monitor(voice_chip,cx);
             header.set_import_available(!self.rate_busy()&&self.tracks_flight.tracks_pending.is_none()&&!self.tracks_audio_failed&&self.project.as_ref().is_some_and(|p|!self.source_working&&!p.dir.starts_with(&self.catalog_root)),cx);
             header.set_rename_enabled(
@@ -6219,7 +6258,8 @@ impl Render for Player {
             self.library.read(cx).opening_view(title, &i18n::t(step), fraction, cx).into_any_element()
         } else { match base_screen {
             Screen::Training => self.training.clone().into_any_element(),
-            Screen::Library => self.library.clone().into_any_element(),
+            Screen::Library => div().flex().flex_col().flex_1().min_h_0()
+                .child(self.library.clone()).children(playback_failure).into_any_element(),
             Screen::Settings | Screen::Log | Screen::Models => unreachable!(),
             Screen::Player => div().flex().flex_col().flex_1().min_h_0()
                 .child(div().flex().flex_1().min_h_0()
@@ -6529,7 +6569,9 @@ impl Render for Player {
                     root
                 }
             })
-            .when(self.notice.is_none(),|root|root.child(self.success_toast.clone()))
+            .when(self.notice.is_none(), |root| root
+                .when(!self.rename_error.read(cx).visible(), |root| root.child(self.success_toast.clone()))
+                .child(self.rename_error.clone()))
             .when(self.whats_new.read(cx).is_open() && self.release_surface_available(cx),|root|{
                 root.child(self.whats_new.clone())
             })
@@ -6686,6 +6728,8 @@ impl AssetSource for Assets {
             "header-gear" => include_bytes!("../assets/icons/header-gear.svg"),
             "header-catalog" => include_bytes!("../assets/icons/header-catalog.svg"),
             "header-downloads" => include_bytes!("../assets/icons/header-downloads.svg"),
+            "language-system" => include_bytes!("../assets/icons/language-system.svg"),
+            "language-check" => include_bytes!("../assets/icons/language-check.svg"),
             "play" => include_bytes!("../assets/icons/play.svg"),
             "pause" => include_bytes!("../assets/icons/pause.svg"),
             "restart" => include_bytes!("../assets/icons/restart.svg"),

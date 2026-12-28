@@ -136,8 +136,9 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
   }
   handle.update(cx,|_,w,cx|->anyhow::Result<()>{anyhow::ensure!(!view.read(cx).quick_start.read(cx).is_open(),"Got it did not close tour");view.update(cx,|p,cx|{p.screen=Screen::Player;p.loaded_song=true;p.karaoke=true;p.started=Instant::now()-Duration::from_secs(2);cx.notify();});draw(w,cx);view.read(cx).header.clone().update(cx,|_,cx|cx.emit(header::HeaderEvent::Help));Ok(())})??;
   cx.background_executor().timer(Duration::from_millis(100)).await;
-  for index in 0..8 {
-   handle.update(cx,|_,w,cx|->anyhow::Result<()>{draw(w,cx);let state=view.read(cx).quick_start.read(cx).snapshot();anyhow::ensure!(state["index"]==index&&state["targets"].as_array().unwrap().len()==8,"Wrong player tour: {state}");capture(&view,w,cx,&out,&format!("player-{index}-{width}"))?;if state["targets"][index as usize]=="loop" {let before=view.read(cx).looping;let target=view.read(cx).quick_start.read(cx).anchors.get("loop").unwrap();let at=target.center();click(w,cx,at);anyhow::ensure!(view.read(cx).looping==before,"Highlighted control accepted input behind modal");
+  for index in 0..7 {
+   handle.update(cx,|_,w,cx|->anyhow::Result<()>{draw(w,cx);let state=view.read(cx).quick_start.read(cx).snapshot();// A song that is already separated has nothing to split.
+    anyhow::ensure!(state["index"]==index&&state["targets"]==serde_json::json!(["stems","lyrics","karaoke","loop","tempo","training","settings"]),"Wrong player tour: {state}");capture(&view,w,cx,&out,&format!("player-{index}-{width}"))?;if state["targets"][index as usize]=="loop" {let before=view.read(cx).looping;let target=view.read(cx).quick_start.read(cx).anchors.get("loop").unwrap();let at=target.center();click(w,cx,at);anyhow::ensure!(view.read(cx).looping==before,"Highlighted control accepted input behind modal");
     w.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent{position:point(px(-1000.),px(-1000.)),pressed_button:None,modifiers:Default::default()}),cx);draw(w,cx);let shaded=w.render_to_image()?;
     let guide=view.read(cx).quick_start.clone();guide.update(cx,|g,cx|{g.shade_visible=false;cx.notify();});draw(w,cx);let underlay=w.render_to_image()?;
     let scale=w.scale_factor();let x=(f32::from(target.left())*scale).ceil() as u32;let y=(f32::from(target.top())*scale).ceil() as u32;let width=(f32::from(target.size.width)*scale).floor() as u32;let height=(f32::from(target.size.height)*scale).floor() as u32;
@@ -152,7 +153,7 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
   cx.background_executor().timer(Duration::from_millis(100)).await;
   handle.update(cx,|_,w,cx|->anyhow::Result<()>{anyhow::ensure!(view.read(cx).screen==Screen::Player&&view.read(cx).quick_start.read(cx).is_open(),"Settings replay did not return to workspace");capture(&view,w,cx,&out,&format!("settings-entry-{width}"))?;key(w,cx,"escape");anyhow::ensure!(!view.read(cx).quick_start.read(cx).is_open()&&view.read(cx).screen==Screen::Player,"Escape leaked into workspace navigation");Ok(())})??;
  }
- std::fs::write(out.join("result.json"),b"{\"welcome\":true,\"librarySteps\":4,\"playerSteps\":8,\"sizes\":2,\"keyboardTrap\":true,\"back\":true,\"modalInputBlocked\":true,\"cutoutTargetPixelExact\":true,\"helpEntry\":true,\"settingsEntry\":true,\"escape\":true,\"hidden\":true,\"muted\":true}")?;Ok(())
+ std::fs::write(out.join("result.json"),b"{\"welcome\":true,\"librarySteps\":4,\"playerSteps\":7,\"sizes\":2,\"keyboardTrap\":true,\"back\":true,\"modalInputBlocked\":true,\"cutoutTargetPixelExact\":true,\"helpEntry\":true,\"settingsEntry\":true,\"escape\":true,\"hidden\":true,\"muted\":true}")?;Ok(())
  }.await;
  match result{Ok(())=>eprintln!("QUICK_START passed"),Err(e)=>eprintln!("QUICK_START failed: {e:#}")};let _=cx.update(|cx|cx.quit());
 }).detach();
