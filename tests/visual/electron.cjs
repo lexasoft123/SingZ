@@ -25,7 +25,7 @@ const chord = key => (key.endsWith('--') ? [...key.slice(0, -2).split('-'), '-']
 async function main() {
   fs.mkdirSync(dir, { recursive: true })
   const app = await _electron.launch({
-    executablePath: require('electron'), args: [path.join(root, 'out/main/index.js')],
+    executablePath: require('electron'), args: ['-r', path.join(__dirname, 'offline.cjs'), '--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE localhost , EXCLUDE 127.0.0.1', path.join(root, 'out/main/index.js')],
     env: {
       ...process.env, ...scratchProfileEnv({ dir: profile, projectsRoot: library, settings: { language: lang } }),
       SINGZ_MUTE: '1', SINGZ_NO_SYNC: '1', SINGZ_E2E_HOOKS: '1', SINGZ_E2E_HIDDEN: '1', SINGZ_FAKE_MIC: '1',

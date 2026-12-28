@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Drive the native app and the Electron reference side by side, hidden and muted.
+"""Drive the native app and the Electron reference side by side, hidden, muted and offline.
 
     compare.py start DIR            make two identical fixture libraries and launch both apps
     compare.py do DIR SIDE JSON…    send actions to 'native', 'electron' or 'both'
@@ -167,6 +167,7 @@ esac
         "HOME": str(native / "home"), "TMPDIR": str(native / "tmp"), "SINGZ_NO_SYSTEM_ENGINES": "1", "SINGZ_GPUI_BACKGROUND": "1",
         "SINGZ_GPUI_TEST_NO_CAPTURE": "1", "SINGZ_GPUI_AUDIO_HELPER": str(helper), "SINGZ_GPUI_CONFIG_DIR": str(native / "profile"),
         "SINGZ_GPUI_PROJECTS_ROOT": str(native / "library"), "SINGZ_PACK_DIR": str(native / "no-pack"), "SINGZ_MODELS_DIR": str(native / "no-models"),
+        "HTTPS_PROXY": "http://127.0.0.1:9", "HTTP_PROXY": "http://127.0.0.1:9", "ALL_PROXY": "http://127.0.0.1:9", "NO_PROXY": "127.0.0.1,localhost",
         "SINGZ_GPUI_REMOTE": str(native / "control"), **json.loads(os.environ.get("VISUAL_NATIVE_ENV", "{}"))})
     launch("electron", electron, ["node", str(ROOT / "tests/visual/electron.cjs"), str(electron / "control"), str(electron / "library"), str(electron / "profile")],
            json.loads(os.environ.get("VISUAL_ELECTRON_ENV", "{}")))
