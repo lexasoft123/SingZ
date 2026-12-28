@@ -108,25 +108,35 @@ pub(super) fn prepare(
     provider:crate::audio_devices::Provider,
     provider_retired:Arc<AtomicU64>,
     manifest:Option<jobs::Manifest>,
-    existing:Option<Connection>,
+    existing:&mut Option<Connection>,
     restore_saved_output:bool,
-) -> Result<(Connection, Status, RecoveredMedia)> {
+) -> Result<(Status, RecoveredMedia)> {
     anyhow::ensure!(
         uid.len() <= 2000 && !uid.contains('\0'),
         "Invalid output device"
     );
     let mut project = request.project.clone();
-    let mut child=if let Some(child)=existing {child}else {
-        Connection::open(None,StartupEpoch::Project(epoch),latest.clone(),alive.clone(),handoff,uid,provider,provider_retired,None)?.0
-    };
+    if existing.is_none() {
+        *existing = Some(Connection::open(None,StartupEpoch::Project(epoch),latest.clone(),alive.clone(),handoff,uid,provider,provider_retired,None)?.0);
+    }
+    let child = existing.as_mut().unwrap();
     child.epoch=epoch;
+    let retain_route = request.restore_saved_output && child.load_id == epoch
+        && child.project_dir.as_ref().is_some_and(|dir| dir != &project.dir);
     // Provider/output is established before master, then the paused project.
     // A healthy same-project recovery uses the existing in-process route seam.
     if child.ownership["parked"]==true {child.command("unpark")?;}
-    if !restore_saved_output {
+    if !restore_saved_output && !retain_route {
         child.output_route(uid).map_err(|error|anyhow::anyhow!("{}",match error {
             OutputRouteFailure::Refused { detail, .. } | OutputRouteFailure::Disconnected(detail) => detail,
         }))?;
+    } else if retain_route {
+        child.command("pause")?;
+        let receipt = settle_playback_receipt(child.ownership.clone(), Duration::from_secs(2),
+            || alive.load(Ordering::Acquire) && latest.load(Ordering::Acquire) == epoch,
+            || child.raw_command_for("status", Duration::from_secs(10)))?;
+        anyhow::ensure!(matches!(receipt, PlaybackReceipt::Applied(status) if !status.playing),
+            "Native playback did not pause for the saved media rebind");
     }
     child.command(&format!("master {}",project.master))?;
     let receipt=if child.load_id==epoch {
@@ -136,6 +146,8 @@ pub(super) fn prepare(
         if child.project_dir.as_ref()!=Some(&project.dir) {
             child.replace_lanes(&project).map_err(|error|anyhow::anyhow!("{}",match error {
                 LaneReplaceFailure::Refused(e)|LaneReplaceFailure::Disconnected(e)|LaneReplaceFailure::Committed(e)=>e}))?;
+            // Same open song and take owner. A new load clears this in-memory alias.
+            if child.voice_song_dir.is_none() { child.voice_song_dir = child.project_dir.clone(); }
             child.project_dir=Some(project.dir.clone());child.loaded_stamps=project.lane_stamps.clone();
             child.loaded_lanes=project.lanes.iter().filter_map(|(slot,_)|project.lane_specs.iter().find(|lane|lane.slot==*slot).cloned()).collect();
         }
@@ -166,7 +178,7 @@ pub(super) fn prepare(
         if let Some(plan) = open_carry_plan(&mut project, initial.duration as f64)? {
             child.carry_with_arming(&plan, false)?;
         }
-        settled_seek(&mut child, request.position)?
+        settled_seek(child, request.position)?
     } else {
         let status = child.command("status")?;
         anyhow::ensure!(
@@ -183,7 +195,7 @@ pub(super) fn prepare(
         // The replacement starts with the saved preference; validate the
         // effective route against the inventory used by project prepare.
         verify_restored_output(&receipt, uid, &status.output_uid)?;
-    } else {
+    } else if !retain_route {
         anyhow::ensure!(uid.is_empty() || status.output_uid == uid,
             "Native output differs from the selected device");
     }
@@ -191,7 +203,7 @@ pub(super) fn prepare(
         alive.load(Ordering::Acquire) && latest.load(Ordering::Acquire) == epoch,
         "Output recovery superseded"
     );
-    Ok((child, status, media))
+    Ok((status, media))
 }
 
 fn effective_loop(project: &Project, duration: f64) -> Option<(f64, f64)> {

@@ -1019,7 +1019,13 @@ impl Player {
                             false,
                             blocked,
                         )
-                        .on_click(cx.listener(|this, _, _, cx| this.edit_take(Edit::Move(0.), cx))),
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let editing = this.voice_takes.editing();
+                            this.edit_take(Edit::Move(0.), cx);
+                            if !editing && this.voice_takes.editing() {
+                                this.focus_player = true;
+                            }
+                        })),
                     )
                 })
                 .child(

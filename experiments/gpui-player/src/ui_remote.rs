@@ -44,7 +44,11 @@ fn number(command: &serde_json::Value, key: &str) -> anyhow::Result<f32> {
 /// `probe` names a control the UI tests already track; otherwise `x` and `y` in window points.
 fn target(command: &serde_json::Value, player: &Player, cx: &App) -> anyhow::Result<Point<Pixels>> {
     if let Some(probe) = command["probe"].as_str() {
-        return player.track_bounds.borrow().get(probe).copied().or_else(|| player.transport.read(cx).bounds(probe)).map(|b| b.center())
+        return player.track_bounds.borrow().get(probe).copied()
+            .or_else(|| player.transport.read(cx).bounds(probe))
+            .or_else(|| player.metronome_open.then(|| player.metronome_ui.read(cx).bounds.borrow().get(probe).copied()).flatten())
+            .or_else(|| player.stem_export_open.then(|| player.stem_export_dialog.read(cx).bounds(probe)).flatten())
+            .map(|b| b.center())
             .ok_or_else(|| anyhow::anyhow!("no control named '{probe}' on screen"));
     }
     Ok(point(px(number(command, "x")?), px(number(command, "y")?)))

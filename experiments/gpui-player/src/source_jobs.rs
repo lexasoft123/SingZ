@@ -113,7 +113,7 @@ impl<T: Clone> SplitHandoff<T> {
         Some(SplitProgress::running(label, percent, self.cancelling))
     }
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Target {
     pub dir: PathBuf,
     pub fingerprint: String,
@@ -197,7 +197,13 @@ pub struct Service {
 }
 impl Service {
     pub fn new() -> Self {
-        let service = Self::new_unchecked();
+        let service = Self::new_with_start_hook(|| {
+            let root = crate::integration::library_root();
+            if let Err(error) = clean_abandoned_saves(&root) {
+                crate::diagnostics::failure("projects", crate::diagnostics::Level::Warn,
+                    "Could not clean up interrupted saves", &error);
+            }
+        });
         let _ = service.check();
         service
     }
@@ -340,7 +346,10 @@ impl Service {
                 if let Err(error) = &result {
                     report_job_failure(operation, generation.load(Ordering::Acquire) != id, error);
                 }
-                if generation.load(Ordering::Acquire) == id {
+                // Cancellation can race the final rename. A durable Save still
+                // owns its publication receipt even after cancellation.
+                if generation.load(Ordering::Acquire) == id
+                    || result.as_ref().is_ok_and(|output| output.publication_hash.is_some()) {
                     match result {
                         Ok(result) => {
                             crate::diagnostics::event(
@@ -510,6 +519,7 @@ fn cache_values() -> &'static Mutex<Vec<CopyValue>> {
     VALUES.get_or_init(Default::default)
 }
 const RETAINED: &str = ".singz-native-source-retained";
+const SAVE_INTERRUPTED: &str = ".singz-native-source-interrupted-save";
 pub(crate) fn report_split_failure(tag: &str, error: &anyhow::Error) {
     crate::diagnostics::failure(tag, crate::diagnostics::Level::Error, "split failed", error);
 }
@@ -657,6 +667,63 @@ pub(crate) fn retain_edited_working_copy(path: &Path) {
         if !value.retained { value.retained = true; mark_retained(path, value.split); }
     }
 }
+
+pub(crate) fn retain_interrupted_save(path: &Path, target: Option<&Target>) -> Result<()> {
+    retain_edited_working_copy(path);
+    let bytes = serde_json::to_vec(&target)?;
+    let marker = path.join(SAVE_INTERRUPTED);
+    if marker.is_file() { return Ok(()); }
+    let mut file = OpenOptions::new().write(true).create_new(true).open(marker)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    crate::diagnostics::info("projects", "Save interrupted during exit; working copy retained");
+    Ok(())
+}
+
+pub(crate) fn clear_interrupted_save(path: &Path) {
+    if let Err(error) = fs::remove_file(path.join(SAVE_INTERRUPTED))
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        cache_skip("clear interrupted Save marker for", path, error);
+    }
+}
+
+pub(crate) fn interrupted_save() -> Result<Option<Output>> {
+    let root = cache();
+    if !root.is_dir() { return Ok(None); }
+    let (root, _cache_lease) = lock_cache(&root)?;
+    let mut candidates = Vec::new();
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() || source_token_pid(&entry.file_name().to_string_lossy()).is_none() {
+            continue;
+        }
+        let path = entry.path();
+        let marker = path.join(SAVE_INTERRUPTED);
+        if let Ok(meta) = fs::symlink_metadata(&marker)
+            && meta.is_file() && meta.len() <= 16 * 1024
+        {
+            candidates.push((meta.modified()?, path, marker));
+        }
+    }
+    candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    for (_, path, marker) in candidates {
+        let active = path.join(".source-work-active");
+        if !fs::symlink_metadata(&active).is_ok_and(|meta| meta.is_file()) { continue; }
+        let file = OpenOptions::new().read(true).write(true).open(active)?;
+        let Ok(owner) = crate::file_lease::Lease::movable(file) else { continue; };
+        let result = fs::read(marker).context("Could not read the interrupted Save")
+            .and_then(|bytes| serde_json::from_slice::<Option<Target>>(&bytes).map_err(Into::into));
+        match result {
+            Ok(target) => {
+                cache_leases().lock().unwrap_or_else(|e| e.into_inner()).push((path.clone(), owner));
+                return Ok(Some(Output { publication_hash: None, path, working: true, target }));
+            }
+            Err(error) => cache_skip("read interrupted Save marker for", &path, error),
+        }
+    }
+    Ok(None)
+}
 // A cancelled writer can retire after navigation. Release its former UI copy
 // only once the source service is idle, preserving all remaining UI references.
 pub(crate) fn release_unowned_working_copies(keep: &[PathBuf]) {
@@ -718,6 +785,36 @@ pub(crate) fn legacy_owner_alive(pid: u32) -> bool {
     let queried = unsafe { GetExitCodeProcess(handle, &mut code) } != 0;
     unsafe { CloseHandle(handle); }
     !queried || code == 259
+}
+#[cfg(unix)]
+fn legacy_owner_alive(pid: u32) -> bool {
+    let Ok(pid) = i32::try_from(pid) else { return true; };
+    pid == 0 || unsafe { libc::kill(pid, 0) } == 0
+        || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+fn source_token_pid(token: &str) -> Option<u32> {
+    let mut fields = token.split('-');
+    let pid = fields.next()?.parse().ok()?;
+    fields.next()?.parse::<u64>().ok()?;
+    fields.next()?.parse::<u64>().ok()?;
+    fields.next().is_none().then_some(pid)
+}
+fn clean_abandoned_saves(root: &Path) -> Result<()> {
+    if !root.is_dir() { return Ok(()); }
+    crate::project_publish::writable_filesystem(root)?;
+    let _lease = crate::project_import::root_lease(root)?;
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let pid = name.to_str().and_then(|name| name.strip_prefix(".native-import-")).and_then(source_token_pid);
+        if let Some(pid) = pid && entry.file_type()?.is_dir() && !legacy_owner_alive(pid) {
+            match fs::remove_dir_all(entry.path()) {
+                Ok(()) => crate::diagnostics::info("projects", "Removed staging from an interrupted Save"),
+                Err(error) => cache_skip("remove interrupted Save staging", &entry.path(), error),
+            }
+        }
+    }
+    Ok(())
 }
 fn prune_cache(root: &Path) -> Result<usize> {
     prune_cache_at(root, std::time::SystemTime::now())
@@ -832,15 +929,18 @@ fn reclaim_cache_limits(root: &Path, budget: u64, reserve: u64, entry_limit: usi
     anyhow::bail!("{}", crate::i18n::t("main.error.sourceCacheFull"))
 }
 fn allocate_cache(root: &Path) -> Result<PathBuf> { allocate_cache_with_budget(root, CACHE_BYTES, 8 * 1024 * 1024 * 1024) }
-fn allocate_cache_with_budget(root: &Path, budget: u64, reserve: u64) -> Result<PathBuf> {
-    fs::create_dir_all(root)?;
+fn lock_cache(root: &Path) -> Result<(PathBuf, crate::file_lease::Lease)> {
     ensure!(!fs::symlink_metadata(root)?.file_type().is_symlink(), "{}", crate::i18n::t("main.error.linkedFilesystemPath"));
     let root = root.canonicalize()?;
     crate::project_publish::writable_filesystem(&root)?;
     let lock_path = root.join(".cache.lock");
     ensure!(!fs::symlink_metadata(&lock_path).is_ok_and(|m| m.file_type().is_symlink()), "{}", crate::i18n::t("main.error.linkedFilesystemPath"));
     let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lock_path)?;
-    let _lease = crate::file_lease::Lease::acquire(file)?;
+    Ok((root, crate::file_lease::Lease::acquire(file)?))
+}
+fn allocate_cache_with_budget(root: &Path, budget: u64, reserve: u64) -> Result<PathBuf> {
+    fs::create_dir_all(root)?;
+    let (root, _lease) = lock_cache(root)?;
     cache_leases().lock().unwrap_or_else(|e| e.into_inner()).retain(|(path, _)| path.exists());
     prune_cache(&root)?;
     cache_values().lock().unwrap_or_else(|e| e.into_inner()).retain(|value| value.path.exists());
@@ -1825,17 +1925,7 @@ fn execute_with_engine(
             // Only the log of the working copies needs to know that this song was downloaded.
             raw.as_object_mut().context("Project must be an object")?.remove("privateDownloadSource");
             #[cfg(feature = "ui-tests")]
-            if let Some(gate) = std::env::var_os("SINGZ_GPUI_SOURCE_SAVE_PREPARE_GATE")
-                .map(PathBuf::from)
-                .filter(|p| p.exists())
-            {
-                fs::write(gate.with_extension("ready"), b"saving")?;
-                let deadline = Instant::now() + Duration::from_secs(8);
-                while gate.exists() && Instant::now() < deadline {
-                    cancelled(serial, id)?;
-                    thread::sleep(Duration::from_millis(10));
-                }
-            }
+            hold_save_fixture("SINGZ_GPUI_SOURCE_SAVE_PREPARE_GATE", serial, id)?;
             if let Some(target) = target {
                 return publish_target(&source, &mut raw, target, &custom, serial, id);
             }
@@ -1843,17 +1933,21 @@ fn execute_with_engine(
         }
         job => job,
     };
-    let dir = if matches!(&job, Job::Save { target: None, .. }) {
+    let staging = if matches!(&job, Job::Save { target: None, .. }) {
         let root = crate::integration::library_root();
         fs::create_dir_all(&root)?;
         crate::project_publish::writable_filesystem(&root)?;
+        let root = root.canonicalize()?;
+        let lease = crate::project_import::root_lease(&root)?;
+        Some((root, lease))
+    } else { None };
+    let dir = if let Some((root, _)) = &staging {
         let dir = root.join(format!(".native-import-{}", token()));
         fs::create_dir(&dir)?;
         dir
     } else {
         allocate_cache(&cache())?
     };
-    let dir = dir.canonicalize()?;
     let mut pending = Pending(dir.clone());
     WORK_DIRECTORY.with(|path| *path.borrow_mut() = Some(dir.clone()));
     let _budget = WorkBudget;
@@ -2071,6 +2165,8 @@ fn execute_with_engine(
             target: _,
         } => {
             clone_project(&source, &dir, serial, id)?;
+            #[cfg(feature = "ui-tests")]
+            hold_save_fixture("SINGZ_GPUI_SOURCE_SAVE_STAGING_GATE", serial, id)?;
             let materialized = crate::project_store::materialize_custom(
                 &source,
                 &dir,
@@ -2096,16 +2192,7 @@ fn execute_with_engine(
             let metadata = serde_json::to_vec_pretty(&raw)?;
             let publication_hash = crate::project_store::fingerprint(&metadata);
             fs::write(dir.join("project.json"), metadata)?;
-            let root = crate::integration::library_root();
-            fs::create_dir_all(&root)?;
-            let lock = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(root.join(".singz-native-import.lock"))?;
-            let _lease = crate::file_lease::Lease::acquire(lock)
-                .context("Another song is being saved to the library")?;
+            let (root, _) = staging.as_ref().context("Missing first Save staging lease")?;
             let name = raw["name"].as_str().unwrap_or("Song");
             let mut suffix = 1;
             let destination = loop {
@@ -2123,9 +2210,10 @@ fn execute_with_engine(
             // Publication already succeeded. A directory flush failure must not
             // turn the real saved destination into an apparent failed Save.
             #[cfg(unix)]
-            if let Err(error) = File::open(&root).and_then(|file| file.sync_all()) {
+            if let Err(error) = File::open(root).and_then(|file| file.sync_all()) {
                 crate::diagnostics::event("projects", format!("Saved project directory flush failed: {error}"), crate::diagnostics::Level::Warn);
             }
+            pending.0.clear();
             return Ok(Output {
                 publication_hash: Some(publication_hash),
                 path: destination,
@@ -2142,6 +2230,20 @@ fn execute_with_engine(
     if completed_split && result.working { adopt_working_copy_with_value(&dir, true); }
     pending.0.clear();
     Ok(result)
+}
+#[cfg(feature = "ui-tests")]
+fn hold_save_fixture(name: &str, serial: &AtomicU64, id: u64) -> Result<()> {
+    if let Some(gate) = std::env::var_os(name)
+        .map(PathBuf::from).filter(|path| path.exists())
+    {
+        fs::write(gate.with_extension("ready"), b"saving")?;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while gate.exists() && Instant::now() < deadline {
+            cancelled(serial, id)?;
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    Ok(())
 }
 // These helpers are worker-only and accept an explicit store so publication
 // tests cannot accidentally write the user's durable sync ledger.

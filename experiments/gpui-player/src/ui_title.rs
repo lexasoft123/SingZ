@@ -111,24 +111,21 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
     anyhow::ensure!(!covered&&reached,"Opening a song blocked the title bar: covered {covered}, Tab reached it {reached}");
     Ok(())
   })??;
-  // The first Save of a loose song does cover the app. The root owns focus and a Tab must not walk the page behind
-  // it: the root Tab handler stands behind the same predicate that makes the app treat the state as modal.
-  handle.update(cx,|_,w,cx|{draw(w,cx);Ok::<_,anyhow::Error>(())})??;
+  // First Save leaves the title bar reachable and removes Save from the tab order.
   handle.update(cx,|_,w,cx|->anyhow::Result<()>{
     view.update(cx,|p,cx|{p.source_job=Some(u64::MAX);p.source_saving=true;p.focus_player=true;cx.notify();});draw(w,cx);
-    let held=view.read(cx).focus_handle.is_focused(w);
-    let covered_before=view.read(cx).output_covered(cx);
-    let header_before=view.read(cx).header.read(cx).focused_control(w);
     key(w,cx,"tab");draw(w,cx);
-    let tab_moved=view.read(cx).header.read(cx).focused_control(w).is_some()||!view.read(cx).focus_handle.is_focused(w);
+    let p=view.read(cx);
+    let header=p.header.read(cx);
+    anyhow::ensure!(!p.output_covered(cx)&&header.focused_control(w).is_some(),"First Save blocked keyboard access to the header");
+    anyhow::ensure!(!header.save_enabled()&&!header.save_control_focused(w),"First Save still offered another Save");
+    let reached=header.focused_control(w);
     key(w,cx,"shift-tab");draw(w,cx);
-    let (saving_after,covered_after)=(view.read(cx).first_save_running(),view.read(cx).output_covered(cx));
-    let header_focus=view.read(cx).header.read(cx).focused_control(w);
-    let root_focus=view.read(cx).focus_handle.is_focused(w);
-    let moved=tab_moved||header_focus.is_some()||!root_focus;
+    anyhow::ensure!(view.read(cx).header.read(cx).focused_control(w)!=reached,"First Save trapped header focus");
     view.update(cx,|p,cx|{p.source_job=None;p.source_saving=false;cx.notify();});draw(w,cx);
-    anyhow::ensure!(held&&covered_before&&covered_after,"The root should hold focus under the first Save: held {held}, covered {covered_before} then {covered_after}");
-    anyhow::ensure!(!moved,"A root Tab walked the header behind the first Save: header {header_focus:?}, root focused {root_focus}, covered before the Tab {covered_before}, header focus before the Tab {header_before:?}, saving after {saving_after}, covered after {covered_after}");Ok(())})??;
+    anyhow::ensure!(view.read(cx).header.read(cx).save_enabled(),"Save stayed disabled after the writer finished");
+    Ok(())
+  })??;
   handle.update(cx,|_,_,cx|view.update(cx,|p,cx|{p.focus_player=true;cx.notify();}))?;
   handle.update(cx,|_,_,cx|view.update(cx,|p,cx|{p.native_transport(transport::TransportEvent::Loop,cx);p.native_transport(transport::TransportEvent::Play,cx);}))?;wait!(|p:&Player|p.playing);
   handle.update(cx,|_,w,cx|{edit(&view,w,cx,"Playing rename")?;key(w,cx,"enter");Ok::<_,anyhow::Error>(())})??;
@@ -158,7 +155,7 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
   handle.update(cx,|_,_,cx|view.update(cx,|p,cx|p.save_project(cx)))?;
   wait!(|p:&Player|!p.loading&&p.source_job.is_none()&&!p.source_working&&p.song_title.as_str()=="Unsaved named source");
   let imported=handle.update(cx,|_,_,cx|view.read(cx).project.as_ref().unwrap().dir.clone())?;capture!("saved-title-1280.png");
-  std::fs::write(out.join("result.json"),serde_json::to_vec_pretty(&serde_json::json!({"keyboardPencilOpen":true,"escape":true,"blank":true,"enter":true,"blur":true,"savedFolderRename":saved,"unsavedSavedProject":imported,"collisionRefused":true,"externalEditRefused":true,"mixAndPausedPositionRetained":true,"playingRetained":true,"libraryRouteAndSearchFocusRetained":true,"hidden":true,"muted":true}))?)?;
+  std::fs::write(out.join("result.json"),serde_json::to_vec_pretty(&serde_json::json!({"keyboardPencilOpen":true,"escape":true,"blank":true,"enter":true,"blur":true,"savedFolderRename":saved,"unsavedSavedProject":imported,"collisionRefused":true,"externalEditRefused":true,"mixAndPausedPositionRetained":true,"playingRetained":true,"firstSaveHeaderReachable":true,"firstSaveDisabledSave":true,"libraryRouteAndSearchFocusRetained":true,"hidden":true,"muted":true}))?)?;
   Ok(())
  }.await;
  match result {Ok(())=>eprintln!("NATIVE_TITLE passed"),Err(e)=>eprintln!("NATIVE_TITLE failed: {e:#}")};let _=cx.update(|cx|cx.quit());

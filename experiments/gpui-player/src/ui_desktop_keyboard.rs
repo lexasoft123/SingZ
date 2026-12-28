@@ -448,6 +448,12 @@ pub fn run(
                 handle.update(cx,|_,w,cx|{for _ in 0..3 {key(w,cx,"right");}})?;
                 wait!(p,w,app => p.gain[0]==53&&p.playhead.seek_count()==seek_count
                     &&native_gain(p).is_some_and(|gain|(gain-0.53).abs()<0.00001));
+                handle.update(cx,|_,w,cx|key(w,cx,"pageup"))?;
+                wait!(p,w,app => p.gain[0]==63&&p.playhead.seek_count()==seek_count
+                    &&native_gain(p).is_some_and(|gain|(gain-0.63).abs()<0.00001));
+                handle.update(cx,|_,w,cx|key(w,cx,"pagedown"))?;
+                wait!(p,w,app => p.gain[0]==53&&p.playhead.seek_count()==seek_count
+                    &&native_gain(p).is_some_and(|gain|(gain-0.53).abs()<0.00001));
                 stem_receipts.push(handle.update(cx,|_,w,cx|state(view.read(cx),w,cx))?);
                 handle.update(cx,|_,w,cx|key(w,cx,"space"))?;
                 wait!(p,w,app => p.playing&&p.transport_flight.native_play.is_none()&&p.track_gain_focus[0].is_focused(w)
@@ -658,9 +664,18 @@ pub fn run(
                     let (position,count)=handle.update(cx,|_,_,cx|{let p=view.read(cx);(p.playhead.position(),p.playhead.seek_count())})?;
                     handle.update(cx,|_,w,cx|->anyhow::Result<()>{
                         anyhow::ensure!(view.read(cx).transport.read(cx).focused_control(w).as_deref()==Some("split-stems"),"Split opening did not focus the first enabled action");Ok(())})??;
-                    handle.update(cx,|_,w,cx|->anyhow::Result<()>{for stroke in ["home","down","end","up","tab","shift-tab","right","left"]{
+                    handle.update(cx,|_,w,cx|->anyhow::Result<()>{for stroke in ["home","down","end","up","right","left"]{
                         key(w,cx,stroke);super::ui_training_run::draw(w,cx);let state=view.read(cx).transport.read(cx).keyboard_state(w,cx);
                         anyhow::ensure!(state["focusedControl"]=="split-stems","Disabled split action received keyboard focus after {stroke}; rawFocus={:?}; keyboard={state}",w.focused(cx));}Ok(())})??;
+                    handle.update(cx,|_,w,cx|key(w,cx,"tab"))?;
+                    wait!(p,w,app => !p.transport.read(app).split_open() && p.transport.read(app).focused_control(w).as_deref()==Some("transport-stem-files"));
+                    handle.update(cx,|_,w,cx|tab_footer(&view,w,cx,"transport-split"))??;
+                    handle.update(cx,|_,w,cx|key(w,cx,"enter"))?;
+                    wait!(p,w,app => p.transport.read(app).split_focused(w,app));
+                    handle.update(cx,|_,w,cx|key(w,cx,"shift-tab"))?;
+                    wait!(p,w,app => !p.transport.read(app).split_open() && p.transport.read(app).focused_control(w).as_deref()==Some("transport-split"));
+                    handle.update(cx,|_,w,cx|key(w,cx,"enter"))?;
+                    wait!(p,w,app => p.transport.read(app).split_focused(w,app));
                     wait!(p,w,app => !p.playing&&p.playhead.seek_count()==count&&(p.playhead.position()-position).abs()<0.03&&p.source_job.is_none());
                     handle.update(cx,|_,w,cx|footer_capture(&view,w,cx,&out,&format!("footer-split-{}",width as u32)))??;
                     handle.update(cx,|_,w,cx|->anyhow::Result<()>{
@@ -722,7 +737,7 @@ pub fn run(
                 "arrowsFromButtonSeek":true,"enterStillActivatesLogAndSave":true,"logOwnsTransportKeys":true,
                 "titleSpaceAndArrowsStayText":true,"outputDialogSliderOwnsKeys":true,"restoredBaseline":true,
                 "stemFaderTabReachable":true,"stemFaderPointerFocus":true,"stemFaderBurstKeysAccumulate":true,
-                "stemFaderHomeEndClamp":true,"stemFaderKeysReachNativeGainWithoutSeeking":true,"stemFaderSpaceRetainsFocusAndGain":true,
+                "stemFaderHomeEndClamp":true,"stemFaderPageStep":true,"stemFaderKeysReachNativeGainWithoutSeeking":true,"stemFaderSpaceRetainsFocusAndGain":true,
                 "stemReceipts":stem_receipts,
                 "cases":cases,"sizes":[[1280,800],[1060,640]],"liveFps":"unmeasured",
                 "scope":"actual Tab/keydown/keyup and app-local clicks; Player ordinary buttons, title input, native mute/solo buttons, stem ranges and existing output dialog; native observed mix receipts, no physical microphone/output qualification"

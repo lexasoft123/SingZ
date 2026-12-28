@@ -77,6 +77,17 @@ fn snapshot(
     )?;
     Ok(())
 }
+fn draw_custom_lanes(view: &Entity<Player>, window: &mut Window, cx: &mut App) -> anyhow::Result<()> {
+    draw(window, cx);
+    let player = view.read(cx);
+    let tracks = player.project.as_ref().unwrap().custom_tracks();
+    let bounds = player.track_bounds.borrow();
+    anyhow::ensure!(!tracks.is_empty(), "First paint requires a custom lane");
+    for lane in tracks {
+        anyhow::ensure!(bounds.contains_key(&format!("title-{}", lane.slot)), "Custom lane title did not draw");
+    }
+    Ok(())
+}
 fn rename_project(
     view: &Entity<Player>,
     w: &mut Window,
@@ -111,6 +122,7 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
                 let epoch=handle.update(cx,|_,_,cx|view.read(cx).native_epoch)?;
                 handle.update(cx,|_,w,cx|press(&view,w,cx,"add"))??;
                 wait!(p,cx=>p.tracks_flight.tracks_pending.is_none()&&p.project.as_ref().is_some_and(|s|s.custom_tracks().len()==2));
+                handle.update(cx,|_,w,cx|draw_custom_lanes(&view,w,cx))??;
                 let first=handle.update(cx,|_,_,cx|->anyhow::Result<tracks::Lane>{let p=view.read(cx);anyhow::ensure!(p.notice.as_ref().is_some_and(|s|s.to_lowercase().contains("broken")),"Mixed picker batch did not report its rejected audio");anyhow::ensure!(p.native_epoch==epoch&&p.playing&&p.duration>=6.&&p.edit_seq!=p.saved_seq&&p.project.as_ref().is_some_and(|s|s.pitch.f0.len()==300)&&p.pitch_strip.read(cx).native_duration()==Some(p.duration),"Add lost native playback/epoch or duration");Ok(p.project.as_ref().unwrap().custom_tracks()[0].clone())})??;
                 handle.update(cx,|_,_,cx|view.update(cx,|p,cx|{p.notice=None;cx.notify();}))?;
                 // Record settled rows, then exercise visible controls. This is
@@ -133,6 +145,7 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
                 std::fs::write(out.join(format!("saved-media-{}.json",width as u32)),serde_json::to_vec_pretty(&hashes)?)?;
                 handle.update(cx,|_,_,cx|view.update(cx,|p,cx|p.open_project(project.clone(),cx)))?;
                 wait!(p,cx=>!p.loading&&p.project.as_ref().is_some_and(|s|s.custom_tracks().len()==2));
+                handle.update(cx,|_,w,cx|draw_custom_lanes(&view,w,cx))??;
                 let specs=handle.update(cx,|_,_,cx|view.read(cx).project.as_ref().unwrap().custom_tracks())?;
                 anyhow::ensure!(handle.update(cx,|_,_,cx|view.read(cx).project.as_ref().unwrap().pitch.f0.len()==300)?,"Long custom lane invalidated saved vocal pitch");
                 anyhow::ensure!(specs.iter().any(|l|l.id==first.id&&l.label=="Renamed harmony 🎤"&&l.file.starts_with(&project)),"Save/reopen lost stable ID/name/owned path");

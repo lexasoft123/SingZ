@@ -34,11 +34,9 @@ fn bounded_progress(before: &integration::Status, after: &integration::Status) -
 }
 fn button(view: &Entity<Player>, w: &mut Window, cx: &mut App, id: &str) -> anyhow::Result<()> {
     draw(w, cx);
-    let b = view
-        .read(cx)
-        .transport
-        .read(cx)
-        .bounds(id)
+    let player = view.read(cx);
+    let b = player.transport.read(cx).bounds(id)
+        .or_else(|| player.track_bounds.borrow().get(id).copied())
         .ok_or_else(|| anyhow::anyhow!("Missing {id}"))?;
     anyhow::ensure!(
         b.top() >= px(0.) && b.bottom() <= w.viewport_size().height,
@@ -48,6 +46,57 @@ fn button(view: &Entity<Player>, w: &mut Window, cx: &mut App, id: &str) -> anyh
     click(w, cx, b.center());
     Ok(())
 }
+fn observed_mix(p: &Player, gain: u8, muted: bool, solo: bool) -> bool {
+    observed_lane(p, "vocals", gain, muted, solo)
+}
+
+fn observed_lane(p: &Player, id: &str, gain: u8, muted: bool, solo: bool) -> bool {
+    p.last_playback_status.as_ref()
+        .and_then(|status| status.observed_lanes.as_array())
+        .and_then(|lanes| lanes.iter().find(|lane| lane["id"] == id))
+        .is_some_and(|lane| lane["gain"].as_f64().is_some_and(|value| (value - f64::from(gain) / 100.).abs() < 0.0001)
+            && lane["muted"] == muted && lane["solo"] == solo)
+}
+
+fn click_mix(view: &Entity<Player>, window: &mut Window, cx: &mut App, controls: &[&str]) -> anyhow::Result<()> {
+    view.read(cx).stem_scroll_handle.set_offset(point(px(0.), px(0.)));
+    draw(window, cx);
+    anyhow::ensure!(!view.read(cx).modal_was_open, "First Save covered the mixer");
+    for control in controls {
+        super::ui_custom_tracks::press(view, window, cx, control)?;
+    }
+    Ok(())
+}
+
+fn observed_master(p: &Player, gain: f32) -> bool {
+    (p.master_volume - gain).abs() < 0.0001 && p.last_playback_status.as_ref()
+        .is_some_and(|status| status.observed_master_gain == Some(0.)
+            && status.accepted_master_command.is_some_and(|actual| (actual - gain).abs() < 0.0001))
+}
+
+fn key(window: &mut Window, cx: &mut App, key: &'static str) {
+    let keystroke = Keystroke::parse(key).unwrap();
+    window.dispatch_event(PlatformInput::KeyDown(KeyDownEvent {
+        keystroke: keystroke.clone(), is_held: false, prefer_character_input: false,
+    }), cx);
+    window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+}
+
+fn set_master(view: &Entity<Player>, window: &mut Window, cx: &mut App, at: f32) -> anyhow::Result<()> {
+    button(view, window, cx, "transport-output")?;
+    draw(window, cx);
+    let slider = view.read(cx).transport.read(cx).bounds("transport-output-slider")
+        .context("Song output slider did not mount")?;
+    click(window, cx, point(slider.left() + slider.size.width * at, slider.center().y));
+    Ok(())
+}
+
+fn capture_current(window: &mut Window, cx: &mut App, path: &std::path::Path) -> anyhow::Result<()> {
+    draw(window, cx);
+    window.render_to_image()?.save(path)?;
+    Ok(())
+}
+
 pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut App) {
     cx.spawn(async move|cx|{
  let result:anyhow::Result<()>=async{
@@ -55,11 +104,202 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
  macro_rules! wait {($predicate:expr)=>{{eprintln!("SOURCE_WAIT {}",stringify!($predicate));let deadline=Instant::now()+Duration::from_secs(if fake.is_some(){25}else{240});loop{cx.background_executor().timer(Duration::from_millis(30)).await;let ready=handle.update(cx,|_,_,cx|->anyhow::Result<bool>{let p=view.read(cx);anyhow::ensure!(p.notice.is_none(),"{:?}",p.notice);Ok(($predicate)(p))})??;if ready{eprintln!("SOURCE_READY {}",stringify!($predicate));break;}if Instant::now()>=deadline {let state=handle.update(cx,|_,_,cx|{let p=view.read(cx);format!("job={:?} loading={} working={} screen={:?} status={:?} native={:?} resume={:?} pendingSeek={:?} pausedSeek={:?}",p.source_job,p.loading,p.source_working,p.screen as u8,p.source_status,p.last_playback_status,p.source_resume_probe,p.playhead.pending_seek(),p.source_seek_receipt)})?;std::fs::write(out.join("wait-timeout.txt"),&state)?;anyhow::bail!("Source state timeout: {}: {state}",stringify!($predicate));}}}};}
  macro_rules! press {($id:expr)=>{{cx.background_executor().timer(Duration::from_millis(80)).await;handle.update(cx,|_,w,cx|button(&view,w,cx,$id))??;cx.background_executor().timer(Duration::from_millis(80)).await;}};}
  macro_rules! capture {($name:expr)=>{{cx.background_executor().timer(Duration::from_millis(1200)).await;handle.update(cx,|_,w,cx|->anyhow::Result<()>{draw(w,cx);w.render_to_image()?.save(out.join($name))?;Ok(())})??}};}
- macro_rules! split {($id:expr)=>{{press!("transport-split");handle.update(cx,|_,w,cx|->anyhow::Result<()>{draw(w,cx);w.render_to_image()?.save(out.join(format!("menu-{}.png",$id)))?;Ok(())})??;press!($id);}};}
+ macro_rules! split {($id:expr)=>{{
+     // Opening a split project can immediately schedule a detected-grid Save.
+     // Split is intentionally disabled while that write is in flight.
+     wait!(|p: &Player| !p.save_in_flight() && p.source_publication.is_none()
+         && p.beat_job.is_none() && !p.beat_auto_save && p.metronome_flight.metronome.is_none()
+         && !p.metronome_flight.metronome_save_requested && !p.metronome_flight.metronome_save_waiting);
+     press!("transport-split");
+     handle.update(cx,|_,w,cx|->anyhow::Result<()>{draw(w,cx);w.render_to_image()?.save(out.join(format!("menu-{}.png",$id)))?;Ok(())})??;
+     press!($id);
+ }};}
+ if std::env::var("SINGZ_GPUI_SOURCE_SAVE_EXIT_TEST").as_deref() == Ok("reopen") {
+     wait!(|p: &Player| p.source_working && !p.loading && p.project.as_ref().is_some_and(|s| !s.original && s.lanes.len() == 7));
+     std::fs::write(out.join("reopened"), b"seven retained lanes reopened")?;
+     return Ok(());
+ }
  handle.update(cx,|_,w,cx|{w.resize(size(px(1280.),px(800.)));draw(w,cx);let at=point(px(500.),px(400.));w.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Entered{position:at,paths:ExternalPaths(vec![source.clone()].into())}),cx);draw(w,cx);w.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Submit{position:at}),cx);})?;
  wait!(|p:&Player|p.source_job.is_none()&&!p.loading&&p.project.is_some());
  let original=handle.update(cx,|_,_,cx|->anyhow::Result<PathBuf>{let p=view.read(cx);anyhow::ensure!(p.source_working&&p.project.as_ref().unwrap().original&&p.edit_seq>p.saved_seq,"Dropped source was not an unsaved original mix");Ok(p.project.as_ref().unwrap().dir.clone())})??;
  capture!("original-1280.png");
+ if let Ok(case) = std::env::var("SINGZ_GPUI_SOURCE_SAVE_VOICE_TEST") {
+     wait!(|p: &Player| p.voice_take_status()["fake"] == true && p.voice_take_status()["song"].is_string());
+     if case == "stop" {
+         press!("take-arm");
+         wait!(|p: &Player| p.voice_take_status()["armed"] == true);
+     }
+     press!("transport-record");
+     wait!(|p: &Player| p.voice_take_status()["recording"] == true);
+     let (epoch, graph, song) = handle.update(cx, |_, _, cx| {
+         let p = view.read(cx);
+         (p.native_epoch, p.native_graph, p.voice_take_status()["song"].clone())
+     })?;
+     handle.update(cx, |_, _, cx| view.update(cx, |p, cx| p.save_project(cx)))?;
+     wait!(|p: &Player| p.publication_waiting_for_take());
+     anyhow::ensure!(integration::library_root().read_dir()?.filter_map(|entry| entry.ok())
+         .any(|entry| entry.path().join("project.json").is_file()), "First Save did not publish while recording");
+     handle.update(cx, |_, w, cx| -> anyhow::Result<()> {
+         let p = view.read(cx);
+         anyhow::ensure!(p.voice_take_status()["recording"] == true && p.native_graph == graph && p.native_epoch == epoch
+             && p.audio_recovery.is_none(), "First Save interrupted the recording graph");
+         capture_current(w, cx, &out.join("recording-after-save.png"))
+     })??;
+     match case.as_str() {
+         "quit" => {
+             std::fs::write(out.join("voice-save.json"), serde_json::to_vec_pretty(&serde_json::json!({"case": case, "song": song}))?)?;
+             handle.update(cx, |_, _, cx| view.update(cx, |p, cx| p.request_desktop_exit(desktop_actions::DesktopExit::Quit, cx)))?;
+             std::future::pending::<()>().await;
+         }
+         "open" => {
+             let next = source.with_file_name("Successor.wav");
+             std::fs::copy(&source, &next)?;
+             handle.update(cx, |_, _, cx| view.update(cx, |p, cx| p.open_source(next, cx)))?;
+             wait!(|p: &Player| p.native_epoch > epoch && !p.loading && p.source_publication.is_none()
+                 && !p.tracks_audio_failed && p.voice_take_status()["song"].is_string() && p.voice_take_status()["song"] != song);
+         }
+         "input-loss" => {
+             handle.update(cx, |_, _, cx| view.read(cx).backend.as_ref().unwrap()
+                 .control(epoch, "test-voice-input-loss".into()))??;
+             wait!(|p: &Player| !p.source_working && p.source_publication.is_none() && p.audio_recovery.is_none()
+                 && !p.tracks_audio_failed && p.voice_take_status()["recording"] == false);
+         }
+         _ => {
+             press!("transport-record");
+             wait!(|p: &Player| !p.source_working && p.audio_recovery.is_none() && !p.tracks_audio_failed
+                 && p.voice_take_status()["ready"] == true && p.voice_take_status()["count"] == 1);
+             // The saved-project toast contains the temporary fixture path.
+             cx.background_executor().timer(Duration::from_secs(6)).await;
+             handle.update(cx, |_, w, cx| -> anyhow::Result<()> {
+                 let p = view.read(cx);
+                 let take = p.voice_take_status();
+                 anyhow::ensure!(take["song"] == song && take["recording"] == false && take["armed"] == true
+                     && p.project.as_ref().unwrap().dir != original && p.native_epoch == epoch,
+                     "The rebound song lost the completed take or its armed input: {take}");
+                 capture_current(w, cx, &out.join("complete-take-after-rebind.png"))
+             })??;
+             press!("transport-play");
+             wait!(|p: &Player| p.last_playback_status.as_ref().is_some_and(|s| s.playing && s.audible_current
+                 && s.lane_ids.iter().any(|id| id == voice::TAKE_LANE)));
+         }
+     }
+     std::fs::write(out.join("voice-save.json"), serde_json::to_vec_pretty(&serde_json::json!({"case": case, "song": song}))?)?;
+     return Ok(());
+ }
+ if let Some(gate) = std::env::var_os("SINGZ_GPUI_SOURCE_REBIND_GATE").map(PathBuf::from) {
+     for intent in ["pause", "catalog", "space"] {
+         if intent != "pause" {
+             handle.update(cx, |_, _, cx| view.update(cx, |p, cx| p.open_source(source.clone(), cx)))?;
+             wait!(|p: &Player| p.source_job.is_none() && !p.loading && p.source_working);
+         }
+         if intent != "space" {
+             handle.update(cx, |_, _, cx| view.update(cx, |p, cx| p.native_command("play".into(), cx)))?;
+             wait!(|p: &Player| p.last_playback_status.as_ref().is_some_and(|s| s.playing && s.audible_current));
+         }
+         let ready = gate.with_extension("ready");
+         if ready.exists() { std::fs::remove_file(&ready)?; }
+         std::fs::write(&gate, b"hold native rebind")?;
+         handle.update(cx, |_, _, cx| view.update(cx, |p, cx| p.save_project(cx)))?;
+         wait!(|p: &Player| p.audio_recovery.is_some() && ready.is_file());
+         let prior = handle.update(cx, |_, _, cx| view.read(cx).transport_flight.native_play.serial())?;
+         match intent {
+             "pause" => press!("transport-play"),
+             "catalog" => {
+                 let toggle = |view: &Entity<Player>, cx: &mut App| {
+                     view.read(cx).header.clone().update(cx, |_, cx| cx.emit(header::HeaderEvent::Catalog));
+                 };
+                 handle.update(cx, |_, _, cx| toggle(&view, cx))?;
+                 wait!(|p: &Player| p.screen == Screen::Library);
+                 handle.update(cx, |_, _, cx| toggle(&view, cx))?;
+                 wait!(|p: &Player| p.screen == Screen::Player);
+             }
+             _ => handle.update(cx, |_, w, cx| {
+                 view.update(cx, |p, cx| p.focus_handle.focus(w, cx));
+                 key(w, cx, "space");
+             })?,
+         }
+         let queued = handle.update(cx, |_, w, cx| -> anyhow::Result<_> {
+             let p = view.read(cx);
+             let serial = p.transport_flight.native_play.serial();
+             anyhow::ensure!(serial > prior && p.publication_play_intent() == Some(intent == "space"),
+                 "{intent} did not supersede playback while rebinding (serial {prior} → {serial}, requested {:?})",
+                 p.publication_play_intent());
+             capture_current(w, cx, &out.join(format!("rebind-{intent}.png")))?;
+             Ok(serial)
+         })??;
+         std::fs::remove_file(&gate)?;
+         wait!(|p: &Player| !p.tracks_audio_failed && p.audio_recovery.is_none() && !p.source_working
+             && p.last_playback_status.as_ref().is_some_and(|s| s.playing == (intent == "space")));
+         let serial = handle.update(cx, |_, _, cx| view.read(cx).transport_flight.native_play.serial())?;
+         anyhow::ensure!((intent == "space" && serial > queued) || (intent != "space" && serial == queued),
+             "A displaced playback intent ran after {intent}");
+     }
+     std::fs::write(out.join("rebind-test.json"), br#"{"pauseWins":true,"catalogPauseWins":true,"spacePlayWins":true}"#)?;
+     return Ok(());
+ }
+ if let Ok(case) = std::env::var("SINGZ_GPUI_SOURCE_SAVE_EXIT_TEST") {
+     let gate = if case == "hanging-quit" { "SINGZ_GPUI_SOURCE_SAVE_STAGING_GATE" }
+         else { "SINGZ_GPUI_SOURCE_SAVE_PREPARE_GATE" };
+     let writer = PathBuf::from(std::env::var_os(gate).context("Missing exit writer gate")?);
+     let reader = PathBuf::from(std::env::var_os("SINGZ_GPUI_PUBLICATION_READ_GATE").context("Missing exit reader gate")?);
+     if case == "hanging-quit" {
+         split!("split-combined");
+         wait!(|p: &Player| p.source_working && !p.loading && p.source_job.is_none()
+             && p.project.as_ref().is_some_and(|s| !s.original && s.lanes.len() == 7));
+     }
+     std::fs::write(&writer, b"hold exit fixture save")?;
+     if case == "complete" { std::fs::write(&reader, b"hold exit fixture read")?; }
+     handle.update(cx, |_, _, cx| view.update(cx, |p, cx| p.save_project(cx)))?;
+     wait!(|p: &Player| p.source_saving && writer.with_extension("ready").is_file());
+     if case == "hanging-quit" {
+         anyhow::ensure!(std::fs::read_dir(integration::library_root())?.filter_map(|entry| entry.ok())
+             .any(|entry| entry.file_name().to_string_lossy().starts_with(".native-import-")
+                 && entry.path().join("stems/vocals.wav").is_file()), "The held Save did not reach copied staging");
+     }
+     handle.update(cx, |_, w, cx| view.update(cx, |p, cx| -> anyhow::Result<()> {
+         let prior = p.update_snapshot.replace(updater_host::Snapshot {
+             view: updater_host::View::Ready { version: "fixture".into() }, beta: false, rolled_back: None, revision: 1,
+         });
+         p.activate_update(cx);
+         anyhow::ensure!(p.notice.as_ref().is_some_and(|notice| notice.contains(&i18n::t("app.save.saving")))
+             && p.desktop_exit.is_none() && p.source_saving, "Update activation did not refuse while the writer was held");
+         p.notice = None;
+         p.update_snapshot = prior;
+         let exit = if case == "hanging" { desktop_actions::DesktopExit::Close(w.window_handle()) }
+             else { desktop_actions::DesktopExit::Quit };
+         p.request_desktop_exit(exit, cx);
+         anyhow::ensure!(p.exit_after_save.is_some() && p.desktop_exit.is_none() && p.backend.is_some(),
+             "Window exit retired the audio owner before Save could finish");
+         Ok(())
+     }))??;
+     std::fs::write(out.join("result.json"), serde_json::to_vec_pretty(&serde_json::json!({
+         "case": case, "updateRefused": true, "exitDeferred": true,
+     }))?)?;
+     if case == "complete" {
+         std::fs::remove_file(&writer)?;
+         wait!(|p: &Player| p.source_publication.is_some() && reader.with_extension("ready").is_file());
+         handle.update(cx, |_, _, cx| -> anyhow::Result<()> {
+             let p = view.read(cx);
+             anyhow::ensure!(p.exit_after_save.is_some() && p.desktop_exit.is_none(), "Quit overtook publication adoption");
+             std::fs::write(out.join("read-held"), b"quit deferred through read")?;
+             Ok(())
+         })??;
+         std::fs::remove_file(&reader)?;
+     }
+     if case == "hanging" {
+         // Closing the last window may leave a desktop app alive for reopen.
+         // Quit the test process only after its requested window is gone.
+         let deadline = Instant::now() + Duration::from_secs(7);
+         while handle.update(cx, |_, _, _| ()).is_ok() {
+             anyhow::ensure!(Instant::now() < deadline, "Close did not retire the window after the Save deadline");
+             cx.background_executor().timer(Duration::from_millis(25)).await;
+         }
+         std::fs::write(out.join("close-complete"), b"window retired")?;
+         return Ok(());
+     }
+     // The Quit variant must leave through the queued application action.
+     std::future::pending::<()>().await;
+ }
  if std::env::var_os("SINGZ_GPUI_SOURCE_PHASE_PARITY_TEST").is_some() {
   let control=fake.as_ref().context("Phase parity requires the explicit fault-injection fixture")?;
   let gate=PathBuf::from(std::env::var_os("SINGZ_GPUI_SPLIT_LOAD_GATE").context("Missing owned split load gate")?);
@@ -220,8 +460,233 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
  cx.background_executor().timer(Duration::from_millis(150)).await;
  handle.update(cx,|_,w,cx|{w.dispatch_event(PlatformInput::Scroll(ScrollEvent{position:point(px(700.),px(350.)),delta:ScrollDelta::Pixels(point(px(0.),px(-500.))),..Default::default()}),cx);})?;
  capture!("backing-lane-1060.png");
+ if let (Some(writer), Some(reader)) = (
+     std::env::var_os("SINGZ_GPUI_SOURCE_SAVE_PREPARE_GATE").map(PathBuf::from),
+     std::env::var_os("SINGZ_GPUI_PUBLICATION_READ_GATE").map(PathBuf::from),
+ ) {
+     let library = integration::library_root();
+     std::fs::create_dir_all(&library)?;
+     let parked = library.with_extension("before-save");
+     let (working, original_gain, original_mute, original_solo, save_seq) = handle.update(cx, |_, _, cx| {
+         let p = view.read(cx);
+         (p.project.as_ref().unwrap().dir.clone(), p.gain[0], p.muted[0], p.solo[0], p.edit_seq)
+     })?;
+     let working_metadata = std::fs::read(working.join("project.json"))?;
+     std::fs::rename(&library, &parked)?;
+     std::fs::write(&library, b"cannot publish into a file")?;
+     std::fs::write(&writer, b"hold failed publication")?;
+     handle.update(cx, |_, _, cx| view.update(cx, |p, cx| p.save_project(cx)))?;
+     wait!(|p: &Player| p.source_saving && writer.with_extension("ready").is_file());
+     handle.update(cx, |_, w, cx| click_mix(&view, w, cx, &["mute-0"]))??;
+     wait!(|p: &Player| p.edit_seq == save_seq + 1 && observed_mix(p, original_gain, !original_mute, original_solo));
+     std::fs::remove_file(&writer)?;
+     let deadline = Instant::now() + Duration::from_secs(8);
+     loop {
+         cx.background_executor().timer(Duration::from_millis(25)).await;
+         if handle.update(cx, |_, _, cx| view.read(cx).notice.is_some())? { break; }
+         anyhow::ensure!(Instant::now() < deadline, "First Save failure did not arrive");
+     }
+     handle.update(cx, |_, _, cx| view.update(cx, |p, cx| -> anyhow::Result<()> {
+         anyhow::ensure!(p.source_working && p.source_job.is_none() && p.source_publication.is_none()
+             && p.muted[0] != original_mute && p.edit_seq == save_seq + 1
+             && observed_mix(p, original_gain, !original_mute, original_solo), "Failed Save lost the live mixer edit");
+         p.notice = None;
+         cx.notify();
+         Ok(())
+     }))??;
+     anyhow::ensure!(std::fs::read(&library)? == b"cannot publish into a file"
+         && std::fs::read(working.join("project.json"))? == working_metadata, "Failed Save changed project files");
+     std::fs::remove_file(&library)?;
+     std::fs::rename(&parked, &library)?;
+     std::fs::remove_file(writer.with_extension("ready"))?;
+     std::fs::write(&writer, b"hold first Save writer")?;
+     std::fs::write(&reader, b"hold first Save adoption")?;
+     handle.update(cx, |_, _, cx| view.update(cx, |p, cx| { p.native_command("play".into(), cx); }))?;
+     wait!(|p: &Player| p.last_playback_status.as_ref().is_some_and(|s| s.playing && s.audible_current));
+     let (save_snapshot_seq, play_serial) = handle.update(cx, |_, w, cx| view.update(cx, |p, cx| -> anyhow::Result<_> {
+         let custom = p.project.as_ref().unwrap().lane_specs.iter().find(|lane| lane.custom).context("Missing backing lane")?.slot;
+         p.begin_track_name(custom, w, cx);
+         p.track_name_input.update(cx, |input, cx| input.set_value("Typed before Save", w, cx));
+         let (seq, serial) = (p.edit_seq + 1, p.transport_flight.native_play.serial());
+         p.save_project(cx);
+         anyhow::ensure!(p.track_rename.is_none() && p.source_save_seq == seq,
+             "Save took its snapshot before committing the typed lane name");
+         Ok((seq, serial))
+     }))??;
+     wait!(|p: &Player| p.source_saving && writer.with_extension("ready").is_file());
+     handle.update(cx, |_, _, cx| -> anyhow::Result<()> {
+         let p = view.read(cx);
+         anyhow::ensure!(p.playing && p.transport_flight.native_play.serial() == play_serial,
+             "First Save paused playback before the rebind");
+         Ok(())
+     })??;
+     let (initial_master, drums_gain, drums_mute, drums_solo, initial_loop, initial_rate, initial_pitch) =
+         handle.update(cx, |_, _, cx| { let p = view.read(cx);
+             (p.master_volume, p.gain[1], p.muted[1], p.solo[1], p.looping, p.tempo, p.transpose)
+         })?;
+     handle.update(cx, |_, w, cx| -> anyhow::Result<()> {
+         view.update(cx, |p, cx| { p.focus_handle.focus(w, cx); });
+         capture_current(w, cx, &out.join("first-save-writer.png"))?;
+         button(&view, w, cx, "transport-split")?;
+         anyhow::ensure!(!view.read(cx).transport.read(cx).has_popover(), "Split opened during first Save");
+         key(w, cx, "space");
+         Ok(())
+     })??;
+     wait!(|p: &Player| p.last_playback_status.as_ref().is_some_and(|s| !s.playing) && p.transport_flight.native_play.is_none());
+     handle.update(cx, |_, w, cx| key(w, cx, "space"))?;
+     wait!(|p: &Player| p.last_playback_status.as_ref().is_some_and(|s| s.playing && s.audible_current));
+     let before_restart = handle.update(cx, |_, _, cx| view.read(cx).last_playback_status.as_ref().unwrap().seek_count)?;
+     press!("transport-restart");
+     wait!(|p: &Player| p.last_playback_status.as_ref().is_some_and(|s| s.seek_count > before_restart));
+     press!("transport-loop");
+     wait!(|p: &Player| p.looping != initial_loop && !p.region_busy());
+     press!("transport-tempo-up");
+     wait!(|p: &Player| !p.rate_busy() && p.tempo > initial_rate);
+     press!("transport-transpose-up");
+     wait!(|p: &Player| !p.rate_busy() && p.transpose == initial_pitch + 1);
+     press!("transport-karaoke");
+     wait!(|p: &Player| p.karaoke);
+     press!("transport-karaoke");
+     wait!(|p: &Player| !p.karaoke);
+     press!("transport-met");
+     handle.update(cx, |_, w, cx| -> anyhow::Result<()> {
+         draw(w, cx);
+         let p = view.read(cx);
+         anyhow::ensure!(p.metronome_open, "Metronome did not open while first Save was held");
+         let b = p.metronome_ui.read(cx).bounds.borrow().get("met-count-1").copied()
+             .context("Metronome count-in control did not mount")?;
+         click(w, cx, b.center());
+         Ok(())
+     })??;
+     wait!(|p: &Player| p.metronome.count_in_bars == 1 && p.metronome_flight.metronome.is_none());
+     handle.update(cx, |_, w, cx| key(w, cx, "escape"))?;
+     let before_writer_mix = handle.update(cx, |_, _, cx| view.read(cx).edit_seq)?;
+     handle.update(cx, |_, w, cx| -> anyhow::Result<()> {
+         click_mix(&view, w, cx, &["mute-1", "solo-1"])?;
+         view.read(cx).stem_scroll_handle.set_offset(point(px(0.), px(0.)));
+         draw(w, cx);
+         let lane = view.read(cx).track_bounds.borrow().get("gain-0").copied().context("Vocal level not mounted")?;
+         click(w, cx, point(lane.left() + lane.size.width * 0.3, lane.center().y));
+         set_master(&view, w, cx, 0.68)
+     })??;
+     let (writer_gain, writer_master) = handle.update(cx, |_, _, cx| { let p = view.read(cx); (p.gain[0], p.master_volume) })?;
+     anyhow::ensure!(writer_gain != original_gain && writer_master != initial_master, "Writer mixer controls did not move");
+     wait!(|p: &Player| p.source_saving && p.edit_seq == before_writer_mix + 4
+         && observed_mix(p, writer_gain, !original_mute, original_solo)
+         && observed_lane(p, "drums", drums_gain, !drums_mute, !drums_solo) && observed_master(p, writer_master));
+     handle.update(cx, |_, w, cx| key(w, cx, "escape"))?;
+     std::fs::remove_file(&writer)?;
+     wait!(|p: &Player| p.source_publication.is_some() && reader.with_extension("ready").is_file());
+     let before_reader_mix = handle.update(cx, |_, w, cx| view.update(cx, |p, cx| -> anyhow::Result<u64> {
+         let project = p.project.as_ref().unwrap();
+         let before = project.lane_specs.clone();
+         let name = p.song_title.clone();
+         let custom = project.lane_specs.iter().find(|lane| lane.custom).context("Missing backing lane")?.slot;
+         p.add_custom_tracks(vec![source.clone()], cx);
+         anyhow::ensure!(p.tracks_flight.tracks_pending.is_none(), "Add track was accepted during publication read");
+         p.remove_custom_track(custom, cx);
+         anyhow::ensure!(p.tracks_flight.tracks_pending.is_none(), "Remove track was accepted during publication read");
+         p.begin_track_name(custom, w, cx);
+         anyhow::ensure!(p.track_rename.is_none(), "Lane rename opened during publication read");
+         p.rename_title("Blocked publication rename".into(), cx);
+         anyhow::ensure!(p.rename_pending.is_none() && p.song_title == name && p.project.as_ref().unwrap().lane_specs == before,
+             "Project rename or lane structure changed during publication read");
+         Ok(p.edit_seq)
+     }))??;
+     handle.update(cx, |_, w, cx| -> anyhow::Result<()> {
+         click_mix(&view, w, cx, &["mute-0", "solo-0", "gain-0"])?;
+         set_master(&view, w, cx, 0.78)
+     })??;
+     let (gain, master) = handle.update(cx, |_, _, cx| { let p = view.read(cx); (p.gain[0], p.master_volume) })?;
+     anyhow::ensure!(gain != writer_gain && master != writer_master, "Reader mixer controls did not move");
+     wait!(|p: &Player| p.source_publication.is_some() && p.edit_seq == before_reader_mix + 4
+         && observed_mix(p, gain, original_mute, !original_solo) && observed_master(p, master));
+     handle.update(cx, |_, _, cx| view.update(cx, |p, cx| -> anyhow::Result<()> {
+         let serial = p.beat_job_serial + 1;
+         p.beat_job_serial = serial;
+         p.beat_job = Some((serial, p.beat_mutation, false));
+         p.stage_detected_beat(beat_analysis::Output {
+             epoch: p.native_epoch, revision: serial, grid: Some(beat::Beats::constant(137., 0., p.duration, 4)?),
+             warnings: Vec::new(), used_ml: false,
+         });
+         // Mark the current detector grid replaceable, like a missing grid on a loose song.
+         p.beats = None;
+         p.flush_beat_detection(cx);
+         Ok(())
+     }))??;
+     wait!(|p: &Player| p.metronome_flight.metronome.is_none() && p.beats.as_ref().is_some_and(|grid| grid.bpm == 137.));
+     let reader_edit_seq = handle.update(cx, |_, _, cx| view.read(cx).edit_seq)?;
+     anyhow::ensure!(reader_edit_seq == before_reader_mix + 5, "The grid was not an unsaved edit");
+     handle.update(cx, |_, w, cx| capture_current(w, cx, &out.join("first-save-reader-output.png")))??;
+     handle.update(cx, |_, w, cx| key(w, cx, "escape"))?;
+     if !handle.update(cx, |_, _, cx| view.read(cx).playing)? {
+         handle.update(cx, |_, _, cx| view.update(cx, |p, cx| { p.playhead.seek(0.); p.seek_native(cx); }))?;
+         wait!(|p: &Player| p.playhead.pending_seek().is_none());
+         handle.update(cx, |_, _, cx| view.update(cx, |p, cx| { p.native_command_with_origin("play-flat".into(), false, cx); }))?;
+     }
+     wait!(|p: &Player| p.source_publication.is_some() && p.last_playback_status.as_ref().is_some_and(|s| s.playing && s.audible_current));
+     std::fs::remove_file(&reader)?;
+     wait!(|p: &Player| !p.source_working && p.source_publication.is_none() && p.audio_recovery.is_none()
+         && !p.tracks_audio_failed && observed_mix(p, gain, original_mute, !original_solo)
+         && observed_lane(p, "drums", drums_gain, !drums_mute, !drums_solo) && observed_master(p, master));
+     wait!(|p: &Player| p.last_playback_status.as_ref().is_some_and(|s| s.playing && s.audible_current));
+     press!("transport-play");
+     wait!(|p: &Player| !p.playing);
+     let (saved, gap) = handle.update(cx, |_, _, cx| -> anyhow::Result<_> {
+         let p = view.read(cx);
+         anyhow::ensure!(p.saved_seq == save_snapshot_seq && p.edit_seq == reader_edit_seq && !p.beat_auto_save,
+             "An arriving beat grid cleared newer mix edits after first Save");
+         let gap = p.source_rebind_gap.and_then(|(_, gap)| gap).context("No native playback receipt after the rebind")?;
+         Ok((p.project.as_ref().unwrap().dir.clone(), gap))
+     })??;
+     let metadata = || -> anyhow::Result<serde_json::Value> {
+         Ok(serde_json::from_slice(&std::fs::read(saved.join("project.json"))?)?)
+     };
+     let snapshot = metadata()?;
+     anyhow::ensure!(snapshot["settings"]["beat"]["bpm"] != 137., "Detected beat grid rewrote the first Save snapshot");
+     anyhow::ensure!(snapshot["settings"]["custom"].as_array().is_some_and(|lanes|
+         lanes.iter().any(|lane| lane["label"] == "Typed before Save")), "First Save lost the pending lane name");
+     let track = &snapshot["settings"]["tracks"]["vocals"];
+     anyhow::ensure!(track["muted"] == !original_mute && track["solo"] == original_solo
+         && track["volume"].as_f64().is_some_and(|value| (value - f64::from(original_gain) / 100.).abs() < 0.0001),
+         "First Save did not publish its captured mixer state");
+     anyhow::ensure!(snapshot["settings"]["masterVolume"].as_f64().is_some_and(|value| (value - f64::from(initial_master)).abs() < 0.0001),
+         "First Save altered its captured master gain");
+     handle.update(cx, |_, _, cx| view.update(cx, |p, cx| p.save_project(cx)))?;
+     wait!(|p: &Player| !p.saving && p.saved_seq == p.edit_seq && observed_mix(p, gain, original_mute, !original_solo));
+     let final_mix = metadata()?;
+     anyhow::ensure!(final_mix["settings"]["beat"]["bpm"] == 137., "Explicit second Save lost the accepted beat grid");
+     let track = &final_mix["settings"]["tracks"]["vocals"];
+     anyhow::ensure!(track["muted"] == original_mute && track["solo"] == !original_solo
+         && track["volume"].as_f64().is_some_and(|value| (value - f64::from(gain) / 100.).abs() < 0.0001),
+         "Second Save lost a mixer edit");
+     let drums = &final_mix["settings"]["tracks"]["drums"];
+     anyhow::ensure!(drums["muted"] == !drums_mute && drums["solo"] == !drums_solo
+         && final_mix["settings"]["masterVolume"].as_f64().is_some_and(|value| (value - f64::from(master)).abs() < 0.0001),
+         "Second Save lost the master output or drum mix");
+     anyhow::ensure!(final_mix["settings"]["metronome"]["countInBars"] == 1
+         && final_mix["settings"]["transpose"] == initial_pitch + 1
+         && final_mix["settings"]["tempo"].as_f64().is_some_and(|rate| rate > f64::from(initial_rate))
+         && final_mix["settings"]["loop"].as_bool().unwrap_or(false) != initial_loop,
+         "Publication lost a transport edit");
+     std::fs::write(out.join("first-save-mixer.json"), serde_json::to_vec_pretty(&serde_json::json!({
+         "failedSaveRetainedMixerAndFiles": true, "editsReachedHelperDuringWriter": true,
+         "editsReachedHelperDuringAdoption": true, "firstSaveSequence": save_snapshot_seq,
+         "finalEditSequence": reader_edit_seq, "publicationStructuralEditsRefused": 4,
+         "typedLaneNameSaved": true, "beatAndLiveMixerWaitedForSecondSave": true,
+         "playedThroughWriterAndReader": true, "rebindToAudibleReceiptMs": gap.as_secs_f64() * 1000.,
+         "writerMaster": writer_master, "readerMaster": master, "secondSaveMaster": final_mix["settings"]["masterVolume"], "publishedSnapshot": snapshot["settings"]["tracks"]["vocals"],
+         "secondSave": track
+     }))?)?;
+     handle.update(cx, |_, _, cx| view.update(cx, |p, cx| {
+         let mut met = p.metronome.clone();
+         met.count_in_bars = 0;
+         p.apply_metronome(met, p.beats.clone(), cx);
+     }))?;
+     wait!(|p: &Player| p.metronome.count_in_bars == 0 && p.metronome_flight.metronome.is_none());
+ }
  handle.update(cx,|_,_,cx|view.update(cx,|p,cx|p.save_project(cx)))?;
- wait!(|p:&Player|p.source_job.is_none()&&!p.loading&&!p.source_working&&!p.tracks_audio_failed&&p.audio_recovery.is_none()&&p.source_publication.is_none()&&p.project.as_ref().is_some_and(|s|s.lanes.len()==7));
+ wait!(|p:&Player|p.source_job.is_none()&&!p.saving&&!p.loading&&!p.source_working&&!p.tracks_audio_failed&&p.audio_recovery.is_none()&&p.source_publication.is_none()&&p.project.as_ref().is_some_and(|s|s.lanes.len()==7));
  let mut saved=handle.update(cx,|_,_,cx|->anyhow::Result<PathBuf>{let p=view.read(cx);let project=p.project.as_ref().unwrap();anyhow::ensure!(project.dir.starts_with(integration::library_root().canonicalize()?)&&p.muted[6]&&p.gain[6]==42&&p.edit_seq==p.saved_seq,"Save did not publish/reopen the seventh-lane mix");Ok(project.dir.clone())})??;
  capture!("saved-seven-lanes-1060.png");
  handle.update(cx,|_,_,cx|view.update(cx,|p,cx|p.native_transport(transport::TransportEvent::Play,cx)))?;wait!(|p:&Player|p.playing);cx.background_executor().timer(Duration::from_millis(120)).await;handle.update(cx,|_,_,cx|view.update(cx,|p,cx|p.native_transport(transport::TransportEvent::Play,cx)))?;wait!(|p:&Player|!p.playing);
@@ -249,6 +714,10 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
   std::fs::write(saved.join("notes.txt"),b"unrelated file")?;
   handle.update(cx,|_,_,cx|view.update(cx,|p,cx|p.open_project(saved.clone(),cx)))?;wait!(|p:&Player|!p.loading&&!p.source_working);
   split!("split-stems");wait!(|p:&Player|p.source_job.is_none()&&!p.loading&&p.source_working);
+  wait!(|p: &Player| !p.rate_busy() && !p.region_busy() && p.beat_job.is_none()
+      && p.metronome_flight.metronome.is_none() && p.carry_flight.carry.is_none()
+      && !p.metronome_flight.metronome_save_requested && !p.metronome_flight.metronome_save_waiting
+      && !p.transport_flight.counting_in && !p.tracks_audio_failed);
   handle.update(cx,|_,_,cx|view.update(cx,|p,cx|p.rename_title("Renamed split result".into(),cx)))?;
   wait!(|p:&Player|!p.loading&&p.rename_pending.is_none()&&p.source_working&&p.song_title.as_str()=="Renamed split result");
   saved=handle.update(cx,|_,_,cx|->anyhow::Result<PathBuf>{let p=view.read(cx);let target=p.source_target.as_ref().ok_or_else(||anyhow::anyhow!("Rename lost working-copy destination"))?;anyhow::ensure!(target.dir.file_name().unwrap()=="Renamed split result"&&p.project.as_ref().unwrap().dir!=target.dir,"Rename replaced unsaved split with saved audio");Ok(target.dir.clone())})??;

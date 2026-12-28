@@ -122,7 +122,7 @@ pub fn update_mix(mut raw: Value, mix: &Mix) -> Result<Value> {
             }
         }
         object.extend(value.as_object().unwrap().clone());
-    } else if settings
+    } else if !mix.original && settings
         .get("beat")
         .is_some_and(|v| crate::beat::Beats::sanitize(v).is_some())
     {
@@ -995,6 +995,10 @@ mod tests {
         let cleared = update_mix(saved.clone(), &m).unwrap();
         assert!(cleared["settings"].get("beat").is_none());
         assert_eq!(cleared["settings"]["metronome"]["future"]["token"], 7);
+        m.original = true;
+        m.lanes = vec![5];
+        let unsplit = update_mix(saved.clone(), &m).unwrap();
+        assert_eq!(unsplit["settings"]["beat"], saved["settings"]["beat"]);
         m.metronome.volume = f64::NAN;
         assert!(update_mix(saved, &m).is_err());
     }

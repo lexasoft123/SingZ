@@ -551,129 +551,6 @@ fn press(window: &mut Window, cx: &mut App, name: &'static str) {
         cx,
     );
 }
-/// The first Save coming up OVER a full page must take focus from the page (opening a song is no overlay and leaves
-/// the pages usable): the page's own key handler would otherwise keep walking and activating its controls
-/// behind it. Settings is up with a control focused; start the overlay; Tab, Shift+Tab and Enter must move and
-/// change nothing in Settings.
-fn overlay_over_settings(view: &Entity<Player>, window: &mut Window, cx: &mut App) -> anyhow::Result<()> {
-    let overlay = "first save";
-    draw(window, cx);
-    let settings = view.read(cx).settings.clone();
-    settings.update(cx, |s, cx| s.focus_first_control(window, cx));
-    draw(window, cx);
-    anyhow::ensure!(view.read(cx).settings.read(cx).focused_control(window, cx).is_some(), "{overlay}: Settings has no focused control to start from");
-    let before = view.read(cx).settings.read(cx).native_snapshot();
-    let before = (before.1, before.2, before.3);
-    view.update(cx, |p, cx| {
-        p.source_job = Some(u64::MAX);
-        p.source_saving = true;
-        cx.notify();
-    });
-    draw(window, cx);
-    let focus_left = view.read(cx).settings.read(cx).focused_control(window, cx).is_none() && view.read(cx).focus_handle.is_focused(window);
-    for key in ["tab", "shift-tab", "tab", "enter"] { press(window, cx, key); draw(window, cx); }
-    let walked = view.read(cx).settings.read(cx).focused_control(window, cx);
-    let after = view.read(cx).settings.read(cx).native_snapshot();
-    let after = (after.1, after.2, after.3);
-    let intact = view.read(cx).screen == Screen::Settings && view.read(cx).notice.is_none();
-    view.update(cx, |p, cx| { p.source_job = None; p.source_saving = false; cx.notify(); });
-    draw(window, cx);
-    anyhow::ensure!(focus_left, "{overlay}: the overlay did not take focus from the Settings control");
-    anyhow::ensure!(walked.is_none(), "{overlay}: a Tab walked to the Settings control {walked:?} behind the overlay");
-    anyhow::ensure!(after == before && intact, "{overlay}: a key changed Settings behind the overlay");
-    Ok(())
-}
-
-/// The source overlay is up first and the Models page mounts afterwards (an automatic Models open while a source Open
-/// runs): the page's pending focus must wait, the root keeps focus, and its keys do nothing.
-fn models_mounts_under_overlay(view: &Entity<Player>, window: &mut Window, cx: &mut App) -> anyhow::Result<()> {
-    view.update(cx, |p, cx| { p.source_job = Some(u64::MAX); p.source_saving = true; cx.notify(); });
-    draw(window, cx);
-    view.update(cx, |p, cx| p.open_models(models::Origin::Manual, cx));
-    for _ in 0..3 { draw(window, cx); }
-    let root_first = view.read(cx).focus_handle.is_focused(window);
-    for key in ["tab", "shift-tab", "tab", "enter"] { press(window, cx, key); draw(window, cx); }
-    let root_after = view.read(cx).focus_handle.is_focused(window);
-    let on_models = view.read(cx).screen == Screen::Models;
-    view.update(cx, |p, cx| { p.source_job = None; p.source_saving = false; cx.notify(); });
-    for _ in 0..3 { draw(window, cx); }
-    let restored = view.read(cx).models.read(cx).keyboard_snapshot(window, cx)["focusInside"] == true;
-    view.update(cx, |p, cx| { p.screen = Screen::Settings; cx.notify(); });
-    draw(window, cx);
-    anyhow::ensure!(on_models, "models-under-overlay: the fixture did not reach the Models page");
-    anyhow::ensure!(restored, "models-under-overlay: the Models page never took its deferred focus once the overlay cleared");
-    anyhow::ensure!(root_first, "models-under-overlay: the Models page took focus from the root while an overlay owned input");
-    anyhow::ensure!(root_after, "models-under-overlay: a key moved focus into the Models page behind the overlay");
-    Ok(())
-}
-/// A notice over Settings is replaced by a source scrim (a file dropped while the notice was up: the source start
-/// clears the notice and starts the scrim in one step). Closing the notice must not restore the saved Settings control.
-fn notice_replaced_by_source_over_settings(view: &Entity<Player>, window: &mut Window, cx: &mut App) -> anyhow::Result<()> {
-    draw(window, cx);
-    let settings = view.read(cx).settings.clone();
-    settings.update(cx, |s, cx| s.focus_first_control(window, cx));
-    draw(window, cx);
-    let held = view.read(cx).settings.read(cx).focused_control(window, cx);
-    anyhow::ensure!(held.is_some(), "notice-to-source: Settings has no focused control to start from");
-    view.update(cx, |p, cx| { p.notice = Some(Notice::error("Focus fixture")); cx.notify(); });
-    draw(window, cx);
-    view.update(cx, |p, cx| { p.notice = None; p.source_job = Some(u64::MAX); p.source_saving = true; cx.notify(); });
-    draw(window, cx);
-    let focus_left = view.read(cx).settings.read(cx).focused_control(window, cx).is_none() && view.read(cx).focus_handle.is_focused(window);
-    for key in ["tab", "shift-tab", "enter"] { press(window, cx, key); draw(window, cx); }
-    let walked = view.read(cx).settings.read(cx).focused_control(window, cx);
-    view.update(cx, |p, cx| { p.source_job = None; p.source_saving = false; cx.notify(); });
-    for _ in 0..3 { draw(window, cx); }
-    let back = view.read(cx).settings.read(cx).focused_control(window, cx);
-    anyhow::ensure!(focus_left, "notice-to-source: closing the notice restored focus to the Settings control under the scrim");
-    anyhow::ensure!(walked.is_none(), "notice-to-source: a key reached the Settings control {walked:?} behind the scrim");
-    anyhow::ensure!(back == held, "notice-to-source: once the scrim finished, focus did not return to the Settings control ({back:?}, was {held:?})");
-    Ok(())
-}
-/// The Log page opened while a source scrim is up: it must not take focus (nor act on keys) behind the scrim, and
-/// takes its deferred focus once the scrim clears.
-fn log_opened_under_scrim(view: &Entity<Player>, window: &mut Window, cx: &mut App) -> anyhow::Result<()> {
-    view.update(cx, |p, cx| { p.screen = Screen::Player; p.focus_player = true; cx.notify(); });
-    draw(window, cx);
-    view.update(cx, |p, cx| { p.source_job = Some(u64::MAX); p.source_saving = true; cx.notify(); });
-    draw(window, cx);
-    view.update(cx, |p, cx| p.open_diagnostics(cx));
-    draw_once(window, cx);
-    let inside_first_frame = view.read(cx).log_panel.read(cx).state(window, cx)["focusInside"] == true;
-    for _ in 0..4 { draw(window, cx); }
-    let root_held = view.read(cx).focus_handle.is_focused(window);
-    let inside = inside_first_frame || view.read(cx).log_panel.read(cx).state(window, cx)["focusInside"] == true;
-    for key in ["tab", "shift-tab", "enter"] { press(window, cx, key); draw(window, cx); }
-    let still_open = view.read(cx).screen == Screen::Log && view.read(cx).log_panel.read(cx).state(window, cx)["open"] == true;
-    let inside_after_keys = view.read(cx).log_panel.read(cx).state(window, cx)["focusInside"] == true;
-    view.update(cx, |p, cx| { p.source_job = None; p.source_saving = false; cx.notify(); });
-    for _ in 0..4 { draw(window, cx); }
-    let took_it = view.read(cx).log_panel.read(cx).state(window, cx)["focusInside"] == true;
-    view.update(cx, |p, cx| { p.close_diagnostics(cx); p.screen = Screen::Settings; cx.notify(); });
-    draw(window, cx);
-    anyhow::ensure!(root_held && !inside, "log-under-scrim: the Log page took focus while a source scrim owned input");
-    anyhow::ensure!(still_open && !inside_after_keys, "log-under-scrim: a key reached the Log page behind the scrim");
-    anyhow::ensure!(took_it, "log-under-scrim: the Log page never took its deferred focus once the scrim cleared");
-    Ok(())
-}
-/// Settings mounting in the same render as an arriving source scrim: the page's pending focus waits for the scrim.
-fn settings_mounts_with_scrim(view: &Entity<Player>, window: &mut Window, cx: &mut App) -> anyhow::Result<()> {
-    view.update(cx, |p, cx| { p.screen = Screen::Player; p.focus_player = true; cx.notify(); });
-    draw(window, cx);
-    view.update(cx, |p, cx| { p.open_desktop_settings(window, cx); p.source_job = Some(u64::MAX); p.source_saving = true; cx.notify(); });
-    draw_once(window, cx);
-    let inside_first_frame = view.read(cx).settings.read(cx).scope_focused(window, cx);
-    for _ in 0..3 { draw(window, cx); }
-    let root_held = view.read(cx).focus_handle.is_focused(window);
-    let inside = inside_first_frame || view.read(cx).settings.read(cx).scope_focused(window, cx);
-    view.update(cx, |p, cx| { p.source_job = None; p.source_saving = false; cx.notify(); });
-    for _ in 0..3 { draw(window, cx); }
-    let took_it = view.read(cx).settings.read(cx).scope_focused(window, cx);
-    anyhow::ensure!(view.read(cx).screen == Screen::Settings, "settings-with-scrim: the fixture did not reach Settings");
-    anyhow::ensure!(root_held && !inside, "settings-with-scrim: Settings took focus in the render the scrim arrived in");
-    anyhow::ensure!(took_it, "settings-with-scrim: Settings never took its deferred focus once the scrim cleared");
-    Ok(())
-}
 /// The quick start is open but hidden behind a notice: the notice keeps focus, and a focus lost while it is up
 /// (the quick start's deferred heading focus, say) comes back to the notice.
 fn quick_start_hidden_under_notice(view: &Entity<Player>, window: &mut Window, cx: &mut App) -> anyhow::Result<()> {
@@ -723,44 +600,6 @@ fn busy_delete_under_notice(view: &Entity<Player>, window: &mut Window, cx: &mut
     anyhow::ensure!(lost.is_empty(), "busy-delete: the notice lost focus to the busy delete dialog in frames {lost:?}");
     anyhow::ensure!(stolen.is_empty(), "busy-delete: the dialog's deferred focus took it from the notice in frames {stolen:?}");
     anyhow::ensure!(served, "busy-delete: the dialog never took its deferred focus once the notice was gone");
-    Ok(())
-}
-/// A source file dropped while a dialog is open starts a Preparing scrim painted above the dialog: the scrim owns
-/// input (the player root holds focus, Tab and Enter do nothing in the dialog), and the dialog is served again when
-/// the scrim clears.
-fn dialog_under_dropped_source(view: &Entity<Player>, window: &mut Window, cx: &mut App, dialog: &str) -> anyhow::Result<()> {
-    view.update(cx, |p, cx| { p.screen = Screen::Player; p.focus_player = true; cx.notify(); });
-    draw(window, cx);
-    match dialog {
-        "project picker" => view.update(cx, |p, cx| p.open_project_picker(cx)),
-        _ => view.update(cx, |p, cx| p.open_drive_projects(window, cx)),
-    }
-    for _ in 0..4 { draw(window, cx); }
-    let open = |p: &Player| if dialog == "project picker" { p.project_picker_open } else { p.drive_projects_open };
-    anyhow::ensure!(open(view.read(cx)), "{dialog}-under-drop: the fixture did not open the dialog");
-    let inside = |view: &Entity<Player>, window: &Window, cx: &App| -> bool {
-        if dialog == "project picker" { view.read(cx).project_picker.read(cx).state(window, cx)["focusInside"] == true }
-        else { view.read(cx).drive_projects.read(cx).focus_inside(window, cx) }
-    };
-    let held_before = inside(view, window, cx);
-    view.update(cx, |p, cx| { p.source_job = Some(u64::MAX); p.source_saving = true; cx.notify(); });
-    for _ in 0..4 { draw(window, cx); }
-    let root_held = view.read(cx).focus_handle.is_focused(window);
-    let mut moved = Vec::new();
-    for key in ["tab", "shift-tab", "enter", "down"] {
-        press(window, cx, key); draw(window, cx);
-        if inside(view, window, cx) || !view.read(cx).focus_handle.is_focused(window) { moved.push(key); }
-    }
-    let still_open = open(view.read(cx));
-    view.update(cx, |p, cx| { p.source_job = None; p.source_saving = false; cx.notify(); });
-    for _ in 0..4 { draw(window, cx); }
-    let back = inside(view, window, cx);
-    view.update(cx, |p, cx| if dialog == "project picker" { p.project_picker_open = false; } else { p.drive_projects_open = false; });
-    for _ in 0..3 { draw(window, cx); }
-    anyhow::ensure!(held_before, "{dialog}-under-drop: the dialog did not hold focus before the drop");
-    anyhow::ensure!(root_held, "{dialog}-under-drop: the source scrim did not take focus from the dialog");
-    anyhow::ensure!(moved.is_empty() && still_open, "{dialog}-under-drop: keys {moved:?} reached the dialog behind the scrim");
-    anyhow::ensure!(back, "{dialog}-under-drop: the dialog did not get its focus back once the scrim cleared");
     Ok(())
 }
 /// Focus on the guide, an asynchronous notice arrives and closes: the guide unmounted while the notice was up, so
@@ -822,7 +661,7 @@ impl std::fmt::Debug for WalkCase {
 }
 fn walk_cases() -> Vec<WalkCase> {
     use crate::overlay_gate::{Layer, PAINT_ORDER};
-    let mut cases: Vec<WalkCase> = PAINT_ORDER.iter().filter(|l| !matches!(l, Layer::Page | Layer::SourceScrim | Layer::LanguageMenu | Layer::Notice)).map(|l| WalkCase::Layer(*l)).collect();
+    let mut cases: Vec<WalkCase> = PAINT_ORDER.iter().filter(|l| !matches!(l, Layer::Page | Layer::LanguageMenu | Layer::Notice)).map(|l| WalkCase::Layer(*l)).collect();
     cases.extend([Screen::Settings, Screen::Models, Screen::Log].map(WalkCase::Page));
     cases
 }
@@ -1475,16 +1314,8 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
                         && player.settings.read(app).native_snapshot().3.is_none()
                         && player.saved_seq == player.edit_seq);
                     shot!("retained-settings-retried-1280");
-                    handle.update(cx, |_, window, cx| overlay_over_settings(&view, window, cx))??;
-                    handle.update(cx, |_, window, cx| notice_replaced_by_source_over_settings(&view, window, cx))??;
-                    handle.update(cx, |_, window, cx| models_mounts_under_overlay(&view, window, cx))??;
-                    handle.update(cx, |_, window, cx| log_opened_under_scrim(&view, window, cx))??;
-                    handle.update(cx, |_, window, cx| settings_mounts_with_scrim(&view, window, cx))??;
                     handle.update(cx, |_, window, cx| quick_start_hidden_under_notice(&view, window, cx))??;
                     handle.update(cx, |_, window, cx| busy_delete_under_notice(&view, window, cx))??;
-                    for dialog in ["project picker", "drive projects"] {
-                        handle.update(cx, |_, window, cx| dialog_under_dropped_source(&view, window, cx, dialog))??;
-                    }
                     handle.update(cx, |_, window, cx| quick_start_resumes_after_notice(&view, window, cx))??;
                     handle.update(cx, |_, window, cx| whats_new_resumes_after_notice(&view, window, cx))??;
                     handle.update(cx, |_, window, cx| focusable_layers_resume_after_notice(&view, window, cx))??;

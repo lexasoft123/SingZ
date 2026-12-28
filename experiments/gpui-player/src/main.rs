@@ -507,6 +507,7 @@ struct Player {
     poll_hot: bool,
     desktop_shutdown_done: bool,
     desktop_exit: Option<desktop_actions::DesktopExit>,
+    exit_after_save: Option<desktop_actions::SaveExit>,
     desktop_window_state: Option<desktop_window_state::StateStore>,
     practice: Option<training_run::Run>,
     practice_reached: Option<(usize, usize)>,
@@ -542,6 +543,8 @@ struct Player {
     loading_play_refusals: u64,
     #[cfg(feature="ui-tests")]
     source_resume_probe: Option<ui_source::ResumeProbe>,
+    #[cfg(feature="ui-tests")]
+    source_rebind_gap: Option<(Instant, Option<Duration>)>,
     #[cfg(feature="ui-tests")]
     source_seek_receipt: Option<integration::Status>,
     #[cfg(feature="ui-tests")]
@@ -672,7 +675,7 @@ struct Player {
     beat_mutation: u64,
     beat_job: Option<(u64, u64, bool)>,
     beat_progress: f32,
-    beat_result: Option<beat_analysis::Output>,
+    beat_result: Option<(beat_analysis::Output, bool)>,
     beat_auto_serials: std::collections::HashSet<u64>,
     beat_auto_save: bool,
     metronome_ui: Entity<metronome::MetPopover>,
@@ -1368,7 +1371,7 @@ impl Player {
                 if this.loaded_song && this.audio_available()
                     && this.screen == Screen::Player
                     && !this.loading
-                    && !this.source_blocks_player()
+                    && !this.rate_busy() && !this.live_song_blocked()
                 {
                     this.carry_open=false;
                     this.metronome_open = !this.metronome_open;
@@ -1409,7 +1412,10 @@ impl Player {
                     this.lyric_scroll_handle.set_offset(point(px(0.), px(0.)));
                 }
                 Tempo(value) => this.tempo = value,
-                Volume(value) => this.master_volume = value,
+                Volume(value) => {
+                    this.master_volume = value;
+                    this.transport.update(cx, |transport, cx| transport.set_native_mix(value, cx));
+                }
                 Metronome | BpmClosed | Record => unreachable!(),
                 CarryLine => {
                     this.notice =
@@ -1506,16 +1512,32 @@ impl Player {
             })
             .detach();
             let mut args = desktop_lifecycle::startup_args();
-            while let Some(arg) = args.next() {
-                if arg == "--project" {
-                    if let Some(path) = args.next() {
-                        cx.spawn(async move |this, cx| {
-                            let _ = this.update(cx, |this, cx| this.open_source(path.into(), cx));
-                        })
-                        .detach();
+            if let Some(path) = args.find(|arg| arg == "--project").and_then(|_| args.next()) {
+                cx.spawn(async move |this, cx| {
+                    let _ = this.update(cx, |this, cx| this.open_source(path.into(), cx));
+                }).detach();
+            } else {
+                let interrupted = cx.background_spawn(async { source_jobs::interrupted_save() });
+                cx.spawn(async move |this, cx| {
+                    match interrupted.await {
+                        Ok(Some(output)) => {
+                            let path = output.path.clone();
+                            if !this.update(cx, |this, cx| {
+                                if this.native_epoch != 0 || this.source_writer_busy() || this.desktop_shutdown_done {
+                                    return false;
+                                }
+                                this.open_source_output(output, None, cx);
+                                diagnostics::info("projects", "Reopening the working copy from an interrupted Save");
+                                true
+                            }).unwrap_or(false) {
+                                source_jobs::discard_working_copy(&path);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => diagnostics::failure("projects", diagnostics::Level::Warn,
+                            "Could not reopen the working copy from an interrupted Save", &error),
                     }
-                    break;
-                }
+                }).detach();
             }
         }
         Self {
@@ -1527,7 +1549,7 @@ impl Player {
             delete_flight: Default::default(),
             diagnostics_flight: Default::default(),
             provider_flight: Default::default(),
-            desktop_shutdown_done:false,desktop_exit:None,desktop_window_state:None,
+            desktop_shutdown_done:false,desktop_exit:None,exit_after_save:None,desktop_window_state:None,
             locale_service:locale_service::Service::new(audio_devices::directory()),locale_revision:0,language_state:None,language_menu,
             drive_service,drive_snapshot:Default::default(),drive_root_waiting:None,
             drive_restore_service,drive_restore_snapshot:Default::default(),drive_projects,drive_projects_open:false,
@@ -1566,6 +1588,8 @@ impl Player {
             loading_play_refusals: 0,
             #[cfg(feature="ui-tests")]
             source_resume_probe: None,
+            #[cfg(feature="ui-tests")]
+            source_rebind_gap: None,
             #[cfg(feature="ui-tests")]
             source_seek_receipt: None,
             #[cfg(feature="ui-tests")]
@@ -1882,6 +1906,10 @@ impl Player {
     /// download page when this install cannot replace itself.
     fn activate_update(&mut self,cx:&mut Context<Self>){
         match self.update_snapshot.as_ref().map(|s|s.view.clone()) {
+            Some(updater_host::View::Ready{..}) if self.save_in_flight() => {
+                self.notice = Some(Notice::information(i18n::t("app.save.saving")));
+                cx.notify();
+            }
             Some(updater_host::View::Ready{..})=>match updater_host::begin_install() {
                 Ok(())=>self.request_desktop_exit(desktop_actions::DesktopExit::Quit,cx),
                 Err(_)=>{},
@@ -1974,7 +2002,7 @@ impl Player {
             source_jobs::Job::RefreshLyrics { .. } => self.source_split,
             _ => None,
         };
-        if split.is_none() && self.project.is_some() {
+        if !saving && split.is_none() && self.project.is_some() {
             self.native_command("pause".into(), cx);
         }
         if let Some(service) = &self.source_service {
@@ -1993,7 +2021,10 @@ impl Player {
                     self.source_job = Some(id);
                     self.source_open_title = opening;
                     self.source_saving=saving;
-                    if saving { self.source_save_seq=self.edit_seq; }
+                    if saving {
+                        self.source_save_seq = self.edit_seq;
+                        self.beat_auto_save = false;
+                    }
                     self.source_split = split;
                     self.source_split_combined = combined;
                     self.source_combined_next = None;
@@ -2110,7 +2141,13 @@ impl Player {
     }
     fn source_blocks_player(&self) -> bool { self.rate_busy() || self.source_blocks_except_rate() }
     fn source_blocks_except_rate(&self) -> bool {
-        (self.tracks_flight.tracks_pending.is_some()||self.carry_flight.carry.is_some()) || self.audio_recovery.is_some() || self.source_publication.is_some() || self.tracks_audio_failed || self.import_pending.is_some() || self.rename_pending.is_some() || (self.source_job.is_some() && self.source_split.is_none())
+        self.live_song_blocked() || self.source_saving || self.source_publication.is_some()
+    }
+    fn live_song_blocked(&self) -> bool {
+        self.tracks_flight.tracks_pending.is_some() || self.carry_flight.carry.is_some()
+            || self.audio_recovery.is_some() || self.tracks_audio_failed
+            || self.import_pending.is_some() || self.rename_pending.is_some()
+            || (self.source_job.is_some() && self.source_split.is_none() && !self.source_saving)
     }
     fn current_mix(&self, project: &integration::Project) -> project_store::Mix {
         project_store::Mix {
@@ -2152,7 +2189,7 @@ impl Player {
             return;
         }
 
-        if self.loading || self.source_job.is_some() {
+        if self.loading || self.source_job.is_some() || self.saving || self.source_publication.is_some() {
             return;
         }
         let Some(project) = &self.project else {
@@ -2209,6 +2246,7 @@ impl Player {
         }
     }
     fn poll_sources(&mut self, cx: &mut Context<Self>) {
+        self.finish_source_publication(cx);
         if self.deferred_source_open.as_ref().is_some_and(|(_, _, epoch)| *epoch != self.native_epoch) {
             self.discard_deferred_source_open();
         }
@@ -2369,6 +2407,9 @@ impl Player {
             if let Some(output) = &snapshot.result {
                 if was_splitting { a11y::announce(i18n::t("a11y.announce.splitDone")); }
                 if output.publication_hash.is_some() {
+                    if was_saving && self.source_working && let Some(project) = &self.project {
+                        source_jobs::clear_interrupted_save(&project.dir);
+                    }
                     self.adopt_source_publication(output, !self.tracks_audio_failed, cx);
                 } else {
                     self.open_source_output(output.clone(), resume, cx);
@@ -2574,6 +2615,7 @@ impl Player {
             || self.loading
             || self.saving
             || self.source_job.is_some()
+            || self.source_publication.is_some()
             || self.rename_pending.is_some()
             || self.metronome_flight.metronome.is_some()
             || self.metronome_flight.metronome_save_requested
@@ -2637,7 +2679,7 @@ impl Player {
     fn open_library_import(&mut self,cx:&mut Context<Self>){
         if (self.tracks_flight.tracks_pending.is_some()||self.carry_flight.carry.is_some()||self.rate_busy())||self.tracks_audio_failed{return;}
         if self.backend.is_none()||self.project_picker_open||self.lyrics_editor_open||self.library_import_open||self.stem_export_open
-            ||self.notice.is_some()||self.source_working||self.loading||self.import_pending.is_some()
+            ||self.notice.is_some()||self.source_working||self.loading||self.import_pending.is_some()||self.source_publication.is_some()
             ||self.project_library_pending.is_some()||matches!(self.screen,Screen::Settings|Screen::Log|Screen::Models|Screen::Training)
             ||self.quick_start.read(cx).is_open()||self.whats_new.read(cx).is_open(){return;}
         let Some(project)=&self.project else{return;};
@@ -2653,7 +2695,7 @@ impl Player {
         if !self.library_import_open||self.import_pending.is_some(){return;}
         let error=if self.native_epoch!=self.library_import_epoch||self.loading||self.source_working {
             Some("The project changed. Reopen Add to library before continuing.")
-        }else if self.saving||self.source_job.is_some()||self.rename_pending.is_some()
+        }else if self.saving||self.source_job.is_some()||self.source_publication.is_some()||self.rename_pending.is_some()
             ||self.metronome_flight.metronome.is_some()||self.metronome_flight.metronome_save_requested||self.metronome_flight.metronome_save_waiting
             ||self.transport_flight.counting_in||self.project_library_pending.is_some(){
             Some("Wait for the current project operation to finish before adding it to your library.")
@@ -2897,13 +2939,8 @@ impl Player {
         })
     }
 
-    /// A source job without a split that is not an Open: the first Save of a loose song.
-    fn first_save_running(&self) -> bool {
-        self.source_job.is_some() && self.source_split.is_none() && (self.source_saving || self.source_open_title.is_none())
-    }
-
     fn opening_content(&self) -> Option<(&str, &'static str, f32)> {
-        if self.source_job.is_some() && !self.first_save_running() {
+        if self.source_job.is_some() && !self.source_saving {
             if let Some(title) = &self.source_open_title {
                 return Some((title, "app.load.opening", 0.));
             }
@@ -3024,7 +3061,6 @@ impl Player {
             .with(Layer::Downloads, self.downloads.read(cx).is_open())
             .with(Layer::VoiceSettings, self.voice_settings_open())
             .with(Layer::Page, matches!(self.screen, Screen::Settings | Screen::Log | Screen::Models))
-            .with(Layer::SourceScrim, self.first_save_running())
             .with(Layer::QuickStart, self.quick_start_mounted(cx))
             .with(Layer::LanguageMenu, self.language_menu.read(cx).is_open())
             .with(Layer::Notice, self.notice.is_some())
@@ -3037,7 +3073,6 @@ impl Player {
         if held == self.notice_focus { return false; }
         match topmost {
             None => self.focus_handle.contains(&held, window),
-            Some(Layer::SourceScrim) => held == self.focus_handle,
             Some(Layer::WhatsNew) => self.whats_new.read(cx).focus_inside(window, cx),
             Some(Layer::EngineSetup) => self.engine_setup.read(cx).focus_inside(window, cx),
             Some(Layer::StemExport) => self.stem_export_dialog.read(cx).focus_inside(window, cx),
@@ -3082,7 +3117,7 @@ impl Player {
                 _ => return false,
             },
             Layer::VoiceSettings => self.request_voice_settings_focus(cx),
-            Layer::SourceScrim | Layer::LanguageMenu | Layer::Notice => return false,
+            Layer::LanguageMenu | Layer::Notice => return false,
         }
         true
     }
@@ -3529,7 +3564,7 @@ impl Player {
                     let auto_save = self.beat_auto_serials.remove(&serial);
                     match result {
                         Ok(_) if serial > self.metronome_flight.metronome_accepted => {
-                            self.beat_auto_save |= auto_save;
+                            self.beat_auto_save |= auto_save && !self.source_working;
                             self.metronome_flight.metronome_accepted = serial;
                             if self.metronome != met || self.beats != beat {
                                 self.edit_seq += 1;
@@ -3762,7 +3797,7 @@ impl Player {
                 integration::Event::BeatsDetected(epoch, serial, result) if epoch == self.native_epoch => {
                     if self.beat_job.is_some_and(|(id,_,_)|id == serial) {
                         match result {
-                            Ok(output) => self.beat_result = Some(output),
+                            Ok(output) => self.stage_detected_beat(output),
                             Err(error) => {
                                 self.beat_job = None;
                                 self.notice = Some(Notice::error(format!("Beat detection failed: {error}")));
@@ -3919,6 +3954,7 @@ impl Player {
         self.poll_drive(cx);
         self.poll_project_library(cx);
         self.poll_sources(cx);
+        self.poll_exit_after_save(cx);
         self.poll_stem_export(cx);
         self.poll_engine_setup(cx);
         self.poll_diagnostics(cx);
@@ -4175,9 +4211,10 @@ impl Player {
     fn native_command(&mut self, command: String, cx: &mut Context<Self>) {
         self.native_command_with_origin(command, true, cx);
     }
-    fn native_command_with_origin(&mut self, command: String, user_initiated: bool, cx: &mut Context<Self>) {
+    fn native_command_with_origin(&mut self, command: String, user_initiated: bool, cx: &mut Context<Self>) -> bool {
         let play_intent = match command.as_str() {"play"|"play-flat"=>Some(true),"pause"=>Some(false),_=>None};
         if play_intent==Some(false) {self.region.play_requested=false;}
+        if let Some(play) = play_intent && self.defer_publication_play(play, cx) { return true; }
         let serial=self.transport_flight.native_play.serial()+1;
         if play_intent==Some(false) && (self.rename_pending.is_some()
             || self.import_pending.as_ref().is_some_and(|pending|pending.mode==project_import::Mode::Move)) {
@@ -4186,11 +4223,11 @@ impl Player {
             // semantic intent rather than sending it to an unavailable graph.
             self.transport_flight.native_play.retire_at(serial);
             if self.playing {self.restart_cycle.reset();}
-            self.playing=false;self.playhead.stop_projection();cx.notify();return;
+            self.playing=false;self.playhead.stop_projection();cx.notify();return true;
         }
-        if !self.audio_available()&&!command.starts_with("master ")&&!command.starts_with("rate "){return;}
-        if (command != "pause" && (self.loading || self.source_blocks_except_rate())) || self.project.is_none() {
-            return;
+        if !self.audio_available() && !command.starts_with("master ") && !command.starts_with("rate ") {return false;}
+        if (command != "pause" && (self.loading || self.live_song_blocked())) || self.project.is_none() {
+            return false;
         }
         if let Some(backend) = &self.backend {
             let edited = command.starts_with("lane ")
@@ -4207,6 +4244,7 @@ impl Player {
                     if edited {
                         self.edit_seq += 1;
                     }
+                    return true;
                 }
                 Err(error) => {
                     self.notice = Some(Notice::error(error.to_string()));
@@ -4214,6 +4252,7 @@ impl Player {
                 }
             }
         }
+        false
     }
     fn mark_native_play_intent(&mut self, serial: u64, target: bool, user_initiated: bool) {
         self.transport_flight.native_play.begin_at(self.native_epoch, serial, target);
@@ -4621,7 +4660,7 @@ impl Player {
     fn start_beat_detection(&mut self, explicit: bool, cx: &mut Context<Self>) {
         if !self.audio_available(){return;}
         let Some(project) = &self.project else {return;};
-        if self.loading || self.source_blocks_player() || !project.lanes.iter().any(|(i,_)|*i == 1) {return;}
+        if self.loading || self.rate_busy() || self.live_song_blocked() || !project.lanes.iter().any(|(i,_)|*i == 1) {return;}
         let desired = if self.metronome_flight.metronome.is_some() {self.metronome_ui.read(cx).grid.as_ref()} else {self.beats.as_ref()};
         if !explicit && !beat_analysis::needed(desired) {return;}
         if let Some(backend) = &self.backend {
@@ -4641,10 +4680,17 @@ impl Player {
             self.beat_auto_serials.insert(self.metronome_flight.metronome.serial());
         }
     }
+    fn stage_detected_beat(&mut self, output: beat_analysis::Output) {
+        // A receipt can wait behind a rate change or publication. Its right
+        // to auto-save comes from the document that received it.
+        let auto_save = !self.source_working && self.source_publication.is_none()
+            && self.publication_play_intent().is_none();
+        self.beat_result = Some((output, auto_save));
+    }
     fn flush_beat_detection(&mut self, cx: &mut Context<Self>) {
         if (self.tracks_flight.tracks_pending.is_some()||self.carry_flight.carry.is_some()||self.rate_busy()||self.region_busy()){return;}
-        if self.metronome_flight.metronome.is_some() || self.loading {return;}
-        if let Some(output) = self.beat_result.take() {
+        if self.metronome_flight.metronome.is_some() || self.loading || self.audio_recovery.is_some() {return;}
+        if let Some((output, auto_save)) = self.beat_result.take() {
             if let Some((serial, mutation, explicit)) = self.beat_job.take() {
                 if output.epoch == self.native_epoch && output.revision == serial && mutation == self.beat_mutation
                     && (explicit || beat_analysis::needed(self.beats.as_ref())) {
@@ -4652,7 +4698,7 @@ impl Player {
                     if let Some(mut grid) = output.grid {
                         grid.user_bars = self.beats.as_ref().and_then(|g|g.user_bars.clone());
                         grid = grid.apply_user_bars();
-                        self.apply_beat_grid(grid, !explicit, cx);
+                        self.apply_beat_grid(grid, !explicit && auto_save, cx);
                     } else if explicit {self.notice = Some(Notice::information(i18n::t("app.beat.notFound")));}
                 }
             }
@@ -4672,7 +4718,7 @@ impl Player {
         if !self.audio_available(){return;}
         if self.backend.is_some()
             && (self.loading
-                || self.source_blocks_player()
+                || self.rate_busy() || self.live_song_blocked()
                 || self.project.is_none())
         {
             self.notice =
@@ -4772,7 +4818,7 @@ impl Player {
         }
     }
     fn save_project(&mut self, cx: &mut Context<Self>) {
-        if self.audio_recovery.is_some() || self.source_publication.is_some() { return; }
+        if self.audio_recovery.is_some() || self.source_publication.is_some() || self.exit_after_save.is_some() { return; }
         if self.drive_capture_busy(){self.metronome_flight.metronome_save_requested=true;cx.notify();return;}
         if self.rate_busy(){self.transport_flight.native_rate_save_requested=true;cx.notify();return;}
         if self.carry_flight.carry.is_some(){self.carry_flight.carry_save_requested=true;cx.notify();return;}
@@ -4802,6 +4848,7 @@ impl Player {
             cx.notify();
             return;
         }
+        self.commit_track_name(cx);
         if let (Some(backend), Some(project)) = (&self.backend, &self.project) {
             let mix = self.current_mix(project);
             if self.source_working {
@@ -4829,7 +4876,7 @@ impl Player {
     fn seek_native(&mut self, cx: &mut Context<Self>) {
         if !self.audio_available() { self.playhead.seek_refused(); return; }
         let requested = self.playhead.position();
-        if self.loading || self.source_blocks_except_rate() || self.project.is_none() {
+        if self.loading || self.live_song_blocked() || self.project.is_none() {
             self.playhead.seek_refused();
             return;
         }
@@ -4852,22 +4899,32 @@ impl Player {
         cx.notify();
     }
     fn sync_lane(&mut self, i: usize, cx: &mut Context<Self>) {
-        if (self.tracks_flight.tracks_pending.is_some()||self.carry_flight.carry.is_some())||self.tracks_audio_failed{return;}
-        if let Some(lane) = self
-            .project
-            .as_ref()
-            .and_then(|p| p.lanes.iter().position(|(index, _)| *index == i))
+        self.set_lane_mix(i, self.gain[i], self.muted[i], self.solo[i], cx);
+    }
+
+    fn set_lane_mix(&mut self, i: usize, gain: u8, muted: bool, solo: bool, cx: &mut Context<Self>) {
+        if self.loading || self.audio_recovery.is_some() || self.tracks_audio_failed
+            || self.tracks_flight.tracks_pending.is_some() || self.carry_flight.carry.is_some()
+            || self.import_pending.is_some() || self.rename_pending.is_some()
+            || (self.source_job.is_some() && self.source_split.is_none() && !self.source_saving)
         {
-            self.native_command(
-                format!(
-                    "lane {lane} {} {} {}",
-                    self.gain[i] as f32 / 100.,
-                    u8::from(self.muted[i]),
-                    u8::from(self.solo[i])
-                ),
-                cx,
-            );
+            return;
         }
+        if let Some(backend) = &self.backend {
+            let Some(lane) = self.project.as_ref()
+                .and_then(|project| project.lanes.iter().position(|(slot, _)| *slot == i)) else { return; };
+            let command = format!("lane {lane} {} {} {}", f32::from(gain) / 100., u8::from(muted), u8::from(solo));
+            if let Err(error) = backend.control(self.native_epoch, command) {
+                self.notice = Some(Notice::error(error.to_string()));
+                cx.notify();
+                return;
+            }
+            self.edit_seq += 1;
+        }
+        self.gain[i] = gain;
+        self.muted[i] = muted;
+        self.solo[i] = solo;
+        cx.notify();
     }
     fn mute_native_karaoke_guide(&mut self) -> bool {
         // Source openKaraoke leaves the guide under Carry's schedule when armed.
@@ -4906,12 +4963,25 @@ impl Player {
             }
             return;
         }
-        if !self.audio_available()&&!matches!(event,Volume(_)|Tempo(_)|Transpose(_)|CancelSplit){return;}
+        if let Volume(value) = event {
+            if self.native_command_with_origin(format!("master {value}"), true, cx) {
+                self.master_volume = value;
+            }
+            self.transport.update(cx, |transport, cx| transport.set_native_mix(self.master_volume, cx));
+            return;
+        }
         if matches!(event, CancelSplit) {
             self.cancel_source(cx);
             return;
         }
-        if self.loading || self.source_blocks_except_rate() || self.project.is_none() {
+        if matches!(event, Play) && let Some(play) = self.publication_play_intent() {
+            self.native_command(if play { "pause" } else { "play" }.into(), cx);
+            return;
+        }
+        if self.loading || self.live_song_blocked() || self.project.is_none() {
+            if matches!(event, Karaoke) {
+                self.transport.update(cx, |transport, cx| transport.set_karaoke(self.karaoke, cx));
+            }
             // The refusal itself, countable by the transport legs driver.
             #[cfg(feature="ui-tests")]
             if self.loading && matches!(event, Play) {
@@ -4919,6 +4989,7 @@ impl Player {
             }
             return;
         }
+        if !self.audio_available() { return; }
         match event {
             Record | CancelSplit => unreachable!(),
             Split(mode) => self.split_source(mode, cx),
@@ -4955,10 +5026,7 @@ impl Player {
                     self.request_region(region_gesture::Target{looping:!target.looping,..target},cx);
                 }
             }
-            Volume(value) => {
-                self.master_volume = value;
-                self.native_command(format!("master {value}"), cx);
-            }
+            Volume(_) => unreachable!(),
             Karaoke => {
                 if !self.karaoke && !self.mute_native_karaoke_guide() {
                     self.transport.update(cx, |transport, cx| transport.set_karaoke(self.karaoke, cx));
@@ -5619,21 +5687,29 @@ impl Player {
         let fade = self.fade[i];
         let waveform_owner = cx.entity().downgrade();
         let ordinal=self.project.as_ref().and_then(|p|p.lanes.iter().position(|(slot,_)|*slot==i)).unwrap_or(i);
+        let lane_count = self.project.as_ref().map_or(tracks::BUILTIN_SLOTS, |p| p.lanes.len());
+        let dense = lane_count >= 6;
+        let track_editable = !self.saving && !self.source_saving && self.source_publication.is_none();
         let elapsed=lane_spec.and_then(|lane|self.lane_entered.get(&lane.id)).unwrap_or(&self.started).elapsed().as_secs_f32();
-        let enter = ((elapsed - ordinal as f32 * 0.07) / 0.55).clamp(0., 1.);
-        let enter = 1. - (1. - enter).powi(3);
+        let entrance = |delay: f32| {
+            let phase = ((elapsed - ordinal as f32 * 0.07 - delay) / 0.55).clamp(0., 1.);
+            if cx.reduce_motion() { 1. }
+            else if phase == 0. || phase == 1. { phase }
+            else { library::cubic_bezier(phase, 0.2, 0.7, 0.2, 1.) }
+        };
+        let controls_enter = entrance(0.);
+        let enter = entrance(0.04);
         let geometry = Rc::new(Cell::new(None::<Bounds<Pixels>>));
         let hit = geometry.clone();
         let gain = self.gain[i] as f32 / 100.;
         div()
             .flex()
             .flex_1()
-            .min_h(px(if self.project.as_ref().is_some_and(|p| p.lanes.len() >= 6) { 48. } else { 64. }))
-            .opacity(enter)
-            .border_b_1()
-            .border_color(rgba(0xfff0d614))
+            .min_h(px(if dense { 48. } else { 64. }))
             .child(
                 div()
+                    .relative().top(px((1. - controls_enter) * 10.)).opacity(controls_enter)
+                    .border_b_1().border_color(rgba(0xfff0d614))
                     .w(px(timeline_host::LANE_CONTROLS_WIDTH))
                     .flex_shrink_0()
                     .pl(px(14.))
@@ -5641,7 +5717,7 @@ impl Player {
                     .flex()
                     .flex_col()
                     .justify_center()
-                    .gap(px(9.))
+                    .gap(px(if dense { 2. } else { 9. }))
                     .when(
                         i == self
                             .project
@@ -5670,12 +5746,17 @@ impl Player {
                                     }),
                             )
                             .when(editing,|row|row.child(singz_uikit::track_name_input(&self.track_name_input,color).accessibility_id("track-name").aria_label(i18n::tv("player.lane.nameOf", &[("track", lane_name.clone())]))))
-                            .when(!editing,|row|row.child(
-                                singz_uikit::track_name_label(("lane-name",i),label,if fade>0.5{TEXT}else{FAINT})
-                                    .when(custom,|d|d.aria_description(i18n::t("player.lane.renameTitle")).cursor_text().on_click(cx.listener(move|this,event:&ClickEvent,w,cx|{
-                                        if event.click_count()==2{this.begin_track_name(i,w,cx);}
-                                    }))),
-                            ))
+                            .when(!editing,|row| {
+                                let color = if fade > 0.5 { TEXT } else { FAINT };
+                                row.child(if custom {
+                                    custom_tracks_host::custom_track_name(i, label, color)
+                                        .when(track_editable, |name| name.on_click(cx.listener(move|this,event:&ClickEvent,w,cx|{
+                                            if event.click_count()==2{this.begin_track_name(i,w,cx);}
+                                        })))
+                                } else {
+                                    singz_uikit::track_name_label(("lane-name", i), label, color)
+                                })
+                            })
                             .when(your_turn && !editing, |row| row.child(
                                 a11y::text_region(("lane-your-turn", i), i18n::t("player.lane.yourTurn"))
                                     .ml(px(8.)).px(px(8.)).py(px(2.)).rounded_full()
@@ -5686,18 +5767,20 @@ impl Player {
                             .when(custom&&!editing,|row|row
                                 .child(self.track_probe(format!("edit-{i}"),singz_uikit::track_action(("lane-edit",i),"✎",false)
                                         .role(gpui_kit::accesskit::Role::Button).aria_label(i18n::tv("player.lane.rename",&[("track",lane_name.clone())])))
-                                    .track_focus(&self.track_action_focus[i][0]).tab_index(0)
-                                    .on_key_down(cx.listener(move|this,event:&KeyDownEvent,w,cx|{
-                                        if matches!(event.keystroke.key.as_str(),"enter"|"space"){this.begin_track_name(i,w,cx);cx.stop_propagation();}
-                                    }))
-                                    .on_click(cx.listener(move|this,_,w,cx|this.begin_track_name(i,w,cx))))
+                                    .when(track_editable, |button| button.track_focus(&self.track_action_focus[i][0]).tab_index(0)
+                                        .on_key_down(cx.listener(move|this,event:&KeyDownEvent,w,cx|{
+                                            if matches!(event.keystroke.key.as_str(),"enter"|"space"){this.begin_track_name(i,w,cx);cx.stop_propagation();}
+                                        }))
+                                        .on_click(cx.listener(move|this,_,w,cx|this.begin_track_name(i,w,cx))))
+                                    .when(!track_editable, |button| singz_uikit::disabled_control(singz_uikit::audio_control(button, false), false)))
                                 .child(self.track_probe(format!("remove-{i}"),singz_uikit::track_action(("lane-remove",i),"✕",true)
                                         .role(gpui_kit::accesskit::Role::Button).aria_label(i18n::tv("player.lane.remove",&[("track",lane_name.clone())])))
-                                    .track_focus(&self.track_action_focus[i][1]).tab_index(1)
-                                    .on_key_down(cx.listener(move|this,event:&KeyDownEvent,_,cx|{
-                                        if matches!(event.keystroke.key.as_str(),"enter"|"space"){this.remove_custom_track(i,cx);cx.stop_propagation();}
-                                    }))
-                                    .on_click(cx.listener(move|this,_,_,cx|this.remove_custom_track(i,cx)))))
+                                    .when(track_editable, |button| button.track_focus(&self.track_action_focus[i][1]).tab_index(1)
+                                        .on_key_down(cx.listener(move|this,event:&KeyDownEvent,_,cx|{
+                                            if matches!(event.keystroke.key.as_str(),"enter"|"space"){this.remove_custom_track(i,cx);cx.stop_propagation();}
+                                        }))
+                                        .on_click(cx.listener(move|this,_,_,cx|this.remove_custom_track(i,cx))))
+                                    .when(!track_editable, |button| singz_uikit::disabled_control(singz_uikit::audio_control(button, false), false))))
                     )
                     .child(
                         div()
@@ -5708,41 +5791,48 @@ impl Player {
                                 self.track_probe(format!("mute-{i}"),singz_uikit::stem_chip_with_focus(("m", i), "M", self.muted[i], color, self.track_mix_focus[i][0].clone(), {
                                     let entity=cx.entity().downgrade();
                                     move |_,cx| {let _=entity.update(cx,|this,cx| {
-                                        if (this.tracks_flight.tracks_pending.is_some()||this.carry_flight.carry.is_some()){return;}
-                                        this.muted[i] = !this.muted[i];
-                                        this.sync_lane(i, cx);
-                                        cx.notify();
+                                        this.set_lane_mix(i, this.gain[i], !this.muted[i], this.solo[i], cx);
                                     });}
                                 })),
                             )
-                            .child(
+                            .when(lane_count > 1, |row| row.child(
                                 self.track_probe(format!("solo-{i}"),singz_uikit::stem_chip_with_focus(("s", i), "S", self.solo[i], ACCENT, self.track_mix_focus[i][1].clone(), {
                                     let entity=cx.entity().downgrade();
                                     move |_,cx| {let _=entity.update(cx,|this,cx| {
-                                        if (this.tracks_flight.tracks_pending.is_some()||this.carry_flight.carry.is_some()){return;}
-                                        this.solo[i] = !this.solo[i];
-                                        this.sync_lane(i, cx);
-                                        cx.notify();
+                                        this.set_lane_mix(i, this.gain[i], this.muted[i], !this.solo[i], cx);
                                     });}
                                 })),
-                            )
+                            ))
                             .child(self.track_probe(format!("gain-{i}"),singz_uikit::stem_volume_with_focus(("gain", i), gain, color, self.track_gain_focus[i].clone(), {
                                 let entity = cx.entity().downgrade();
                                 move |value, _, cx| {
                                     let _ = entity.update(cx, |this, cx| {
-                                        if (this.tracks_flight.tracks_pending.is_some()||this.carry_flight.carry.is_some()){return;}
-                                        this.gain[i] = (value * 100.).round() as u8;
-                                        this.sync_lane(i, cx);
-                                        cx.notify();
+                                        this.set_lane_mix(i, (value * 100.).round() as u8, this.muted[i], this.solo[i], cx);
                                     });
                                 }
-                            }).child(shell_motion::slider_focus_ring(self.track_gain_focus[i].clone(), 0., 0.)))),
+                            }).child(shell_motion::slider_focus_ring(self.track_gain_focus[i].clone(), 0., 0.))).capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                                if !this.track_gain_focus[i].is_focused(window) {
+                                    return;
+                                }
+                                let step = match event.keystroke.key.as_str() {
+                                    "pageup" => 10,
+                                    "pagedown" => -10,
+                                    _ => return,
+                                };
+                                let next = (i16::from(this.gain[i]) + step).clamp(0, 100) as u8;
+                                if this.gain[i] != next {
+                                    this.set_lane_mix(i, next, this.muted[i], this.solo[i], cx);
+                                }
+                                window.prevent_default();
+                                cx.stop_propagation();
+                            }))),
                     ),
             )
             .child(
                 div()
                     .id(("wave", i))
-                    .when(your_turn, |wave| wave.opacity(0.35))
+                    .opacity(enter * if your_turn { 0.35 } else { 1. })
+                    .border_b_1().border_color(rgba(0xfff0d614))
                     .on_scroll(cx.listener(|this,event:&ScrollEvent,window,cx| {if let Some(bounds)=this.region.bounds.get(){this.timeline_scroll(event,bounds,window,cx);}}))
                     .on_pinch(cx.listener(|this,event:&PinchEvent,_,cx| {if let Some(bounds)=this.region.bounds.get(){this.timeline_pinch(event,bounds,cx);}}))
                     .flex_1()
@@ -5878,7 +5968,11 @@ impl Render for Player {
         let audio_available=self.audio_available();
         let can_reveal_stems=self.backend.is_none() || self.project.as_ref().is_some_and(|p|
             p.lane_id(0)==Some("vocals") && p.lanes.iter().any(|(slot,_)|*slot==0));
-        self.transport.update(cx,|t,cx|{t.set_audio_available(audio_available,cx);t.set_stem_reveal(can_reveal_stems,cx);});
+        let split_disabled = self.save_in_flight() || self.source_publication.is_some();
+        self.transport.update(cx,|t,cx|{t.set_audio_available(audio_available,cx);t.set_stem_reveal(can_reveal_stems,cx);t.set_split_disabled(split_disabled,cx);});
+        if split_disabled && (self.track_header_focus[0].is_focused(window)
+            || self.track_action_focus.iter().flatten().any(|focus| focus.is_focused(window)))
+        { self.focus_player = true; }
         if self.transport.update(cx,|t,_|t.take_focus_player(window)) && self.screen==Screen::Player {
             self.focus_player=true;
         }
@@ -5972,22 +6066,11 @@ impl Render for Player {
             if notice_open { self.save_overlay_restore(window,cx); self.notice_focus.focus(window,cx); }
             self.notice_was_open=notice_open;
         }
-        // While a notice or the first Save owns input, focus must not rest on the page behind it. The Save has no
-        // focusable owner, so the player root owns its keys. The control that held focus is saved once and restored
-        // when neither owns input.
-        match topmost {
-            Some(overlay_gate::Layer::Notice) if !self.notice_focus.is_focused(window) => {
-                self.save_overlay_restore(window, cx);
-                self.notice_focus.focus(window, cx);
-            }
-            Some(overlay_gate::Layer::SourceScrim) if !self.focus_handle.is_focused(window) => {
-                self.save_overlay_restore(window, cx);
-                self.focus_handle.focus(window, cx);
-            }
-            _ => {}
+        if notice_open && !self.notice_focus.is_focused(window) {
+            self.save_overlay_restore(window, cx);
+            self.notice_focus.focus(window, cx);
         }
-        let covered = matches!(topmost, Some(overlay_gate::Layer::Notice | overlay_gate::Layer::SourceScrim));
-        if self.overlay_restore.is_some() && !covered {
+        if self.overlay_restore.is_some() && !notice_open {
             if let Some((epoch, previous)) = self.overlay_restore.take() {
                 if !explicit_player_focus {
                     let restorable = epoch == self.native_epoch && self.focus_handle.contains(&previous, window);
@@ -6033,17 +6116,24 @@ impl Render for Player {
         let transport_rate = self.requested_rate();
         let region = self.region_target();
         let region_looping = region.looping;
-        let starting = self.transport_flight.native_play.payload() == Some(&true) && !self.playing;
+        // A queued Play while switching rates is still interruptible. The
+        // starting indicator belongs to starting the stopped native graph.
+        let starting = self.transport_flight.native_play.payload() == Some(&true)
+            && !self.rate_busy()
+            && self.transport_flight.timing_status.as_ref().is_none_or(|status| !status.playing);
         let output_mounted=(self.screen==Screen::Player
             ||(matches!(self.screen,Screen::Settings|Screen::Log|Screen::Models)&&self.previous_screen==Screen::Player))
             &&(!self.loading||self.source_pending.is_some()||self.audio_recovery.is_some());
         let record = self.voice_record_control(modal_open, cx);
+        let rebind_play = self.publication_play_intent();
+        let transport_playing = rebind_play.unwrap_or(self.playing);
         self.transport.update(cx, |transport, cx| {
             transport.set_record(record, cx);
+            transport.set_play_during_rebind(rebind_play.is_some(), cx);
             transport.set_output_mounted(output_mounted,self.master_volume,cx);
             transport.set_state(
                 self.display_position(),
-                self.playing,
+                transport_playing,
                 transport_rate.1,
                 region_looping,
                 cx,
@@ -6065,12 +6155,13 @@ impl Render for Player {
         self.header.update(cx, |header, cx| {
             header.set_overlay_open(modal_open, cx);
             header.set_voice_monitor(voice_chip,cx);
-            header.set_import_available(!self.rate_busy()&&self.tracks_flight.tracks_pending.is_none()&&!self.tracks_audio_failed&&self.project.as_ref().is_some_and(|p|!self.source_working&&!p.dir.starts_with(&self.catalog_root)),cx);
+            header.set_import_available(!self.rate_busy()&&self.tracks_flight.tracks_pending.is_none()&&!self.tracks_audio_failed&&self.source_publication.is_none()&&self.project.as_ref().is_some_and(|p|!self.source_working&&!p.dir.starts_with(&self.catalog_root)),cx);
             header.set_rename_enabled(
                 !self.rate_busy() && !self.loading
                     && self.tracks_flight.tracks_pending.is_none() && !self.tracks_audio_failed
                     && !self.saving
                     && self.source_job.is_none()
+                    && self.source_publication.is_none()
                     && self.rename_pending.is_none()
                     && self.metronome_flight.metronome.is_none()
                     && !self.metronome_flight.metronome_save_requested
@@ -6086,7 +6177,7 @@ impl Render for Player {
                 cx,
             );
             header.set_save_status(
-                if self.saving || self.source_saving || self.transport_flight.native_rate_save_requested || self.metronome_flight.metronome_save_requested || self.metronome_flight.metronome_save_waiting {
+                if self.save_in_flight() || self.transport_flight.native_rate_save_requested || self.metronome_flight.metronome_save_requested || self.metronome_flight.metronome_save_waiting {
                     1
                 } else if self.edit_seq == self.saved_seq && !self.rate_busy() {
                     2
@@ -6122,7 +6213,7 @@ impl Render for Player {
         demand.set(frame_demand::Source::Startup, self.started.elapsed().as_secs_f32() < 1.1);
         demand.set(frame_demand::Source::LyricsScroll, self.karaoke && self.lyric_scroll_active.get());
         demand.set(frame_demand::Source::LaneEnter,
-            self.project.as_ref().is_some_and(|project|project.lane_specs.iter().enumerate().any(|(ordinal,lane)|self.lane_entered.get(&lane.id).is_some_and(|entered|entered.elapsed().as_secs_f32()<0.55+ordinal as f32*0.07))));
+            !cx.reduce_motion() && self.project.as_ref().is_some_and(|project|project.lane_specs.iter().enumerate().any(|(ordinal,lane)|self.lane_entered.get(&lane.id).is_some_and(|entered|entered.elapsed().as_secs_f32()<0.59+ordinal as f32*0.07))));
         let solo = self.solo.iter().any(|s| *s);
         for i in 0..tracks::LANE_SLOTS {
             let target = if !self.muted[i] && (!solo || self.solo[i]) {
@@ -6325,7 +6416,7 @@ impl Render for Player {
                         .child(div().relative().flex_1().min_h_0().overflow_hidden().pl(px(10.)).pr(px(22.)).pt(px(4.)).pb(px(10.)).flex().flex_col()
                             .child(div().h(px(30.)).flex_shrink_0().flex()
                                 .child(div().w(px(timeline_host::LANE_CONTROLS_WIDTH)).pl(px(14.)).flex().gap(px(5.)).items_center()
-                                    .child(singz_uikit::song_button_with_focus(self.track_probe("add".into(),a11y::hint(a11y::button(singz_uikit::ruler_button("add-track",i18n::t("player.stack.addTrack"),false,false),i18n::t("player.stack.addTrack")), i18n::t("player.stack.addTrackTitle"))),self.track_header_focus[0].clone(),true,{
+                                    .child(singz_uikit::song_button_with_focus(self.track_probe("add".into(),a11y::hint(a11y::button(singz_uikit::ruler_button("add-track",i18n::t("player.stack.addTrack"),false,split_disabled),i18n::t("player.stack.addTrack")), i18n::t("player.stack.addTrackTitle"))),self.track_header_focus[0].clone(),!split_disabled,{
                                         let entity=cx.entity().downgrade();
                                         move|w,cx| {let _=entity.update(cx,|this,cx| {
                                             // Source Add blurs before invoking its chooser.
@@ -6340,9 +6431,13 @@ impl Render for Player {
                                             let entity=cx.entity().downgrade();
                                             singz_uikit::song_button_with_focus(button,self.track_reset_focus[i].clone(),!disabled,move|_,cx| {
                                                 let _=entity.update(cx,|this,cx| {
-                                                    if (this.tracks_flight.tracks_pending.is_some()||this.carry_flight.carry.is_some())||this.tracks_audio_failed{return;}
-                                                    if i==0 {this.muted=[false;tracks::LANE_SLOTS];}else{this.solo=[false;tracks::LANE_SLOTS];}
-                                                    for lane in 0..tracks::LANE_SLOTS{this.sync_lane(lane,cx);}cx.notify();
+                                                    for lane in 0..tracks::LANE_SLOTS {
+                                                        if i == 0 && this.muted[lane] {
+                                                            this.set_lane_mix(lane, this.gain[lane], false, this.solo[lane], cx);
+                                                        } else if i == 1 && this.solo[lane] {
+                                                            this.set_lane_mix(lane, this.gain[lane], this.muted[lane], false, cx);
+                                                        }
+                                                    }
                                                 });
                                             })
                                         }else{
@@ -6518,7 +6613,7 @@ impl Render for Player {
                 if event.keystroke.key=="escape" && this.dismiss_screen_on_escape(cx) {
                     cx.stop_propagation();return;
                 }
-                if this.source_blocks_except_rate() {
+                if this.live_song_blocked() {
                     if event.keystroke.key == "escape" {
                         this.cancel_source_from_escape(cx);
                     }
@@ -6690,39 +6785,6 @@ impl Render for Player {
         let root = root.when(self.text_phase_check, |root| {
             root.child(ui_text_phase::overlay())
         });
-        // The first Save of a loose song adopts the published copy when it ends. A mixer change made meanwhile
-        // would be shown but not saved, so the page stays covered.
-        let root = root.when(
-            self.first_save_running(),
-            |root| {
-                root.child(
-                    singz_uikit::modal_scrim().id("source-job-scrim").a11y_dialog(if self.source_status.label.is_empty() { i18n::t("app.load.opening") } else { self.source_status.label.clone() }).child(
-                        singz_uikit::modal_card()
-                            .w(px(440.))
-                            .flex()
-                            .flex_col()
-                            .gap(px(14.))
-                            .child(
-                                div()
-                                    .text_size(px(16.))
-                                    .font_family(singz_uikit::tokens::DISPLAY_700)
-                                    .child(if self.source_status.label.is_empty() {
-                                        i18n::t("app.load.opening")
-                                    } else {
-                                        self.source_status.label.clone()
-                                    }),
-                            )
-                            .child(singz_uikit::model_progress(self.source_status.percent))
-                            .child(
-                                div().flex().justify_end().when(!self.source_saving, |row| row.child(
-                                    singz_uikit::ghost_pill("source-cancel", i18n::t("player.transport.cancel"))
-                                        .on_click(cx.listener(|s, _, _, cx| s.cancel_source(cx))),
-                                )),
-                            ),
-                    ),
-                )
-            },
-        );
         let root = root.when(self.quick_start_mounted(cx), |root| root.child(self.quick_start.clone()));
         let root=root.when(self.language_menu.read(cx).is_open(),|root|root.child(self.language_menu.clone()));
         let root = root.when(self.screen == Screen::Log || self.engine_setup.read(cx).is_open(), |root| {

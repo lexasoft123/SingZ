@@ -80,7 +80,8 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, directory: PathBuf, cx
             if std::env::var_os("SINGZ_GPUI_TEST_GRAPH").is_some(){
                 handle.update(cx,|_,_,cx|->anyhow::Result<()>{let p=view.read(cx);
                     let status=p.last_playback_status.as_ref().ok_or_else(||anyhow::anyhow!("Missing native graph receipt"))?;
-                    anyhow::ensure!(p.project.as_ref().unwrap().graph.is_some()&&status.explicit_graph&&status.graph_nodes==14&&status.graph_connections==13,"Saved graph did not reach native playback");Ok(())})??;
+                    let expected = if std::env::var_os("SINGZ_GPUI_TEST_KEYBOARD").is_some() { (17, 16) } else { (14, 13) };
+                    anyhow::ensure!(p.project.as_ref().unwrap().graph.is_some()&&status.explicit_graph&&(status.graph_nodes,status.graph_connections)==expected,"Saved graph did not reach native playback");Ok(())})??;
             }
             if std::env::var_os("SINGZ_GPUI_TEST_ANALYSIS").is_some(){
                 let deadline=Instant::now()+Duration::from_secs(60);

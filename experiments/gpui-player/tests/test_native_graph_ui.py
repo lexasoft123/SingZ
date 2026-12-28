@@ -1,5 +1,5 @@
 """Hidden native saved-graph open/playback/Save/restart; no global input or Node."""
-import argparse, errno, hashlib, importlib.util, json, math, os, platform, shutil, signal, struct, subprocess, sys, tempfile, time, wave
+import argparse, copy, errno, hashlib, importlib.util, json, math, os, platform, shutil, signal, struct, subprocess, sys, tempfile, time, wave
 from pathlib import Path
 p=argparse.ArgumentParser();p.add_argument('app',type=Path);p.add_argument('out',type=Path);p.add_argument('--karaoke',action='store_true',help='Also prove production Karaoke event mutes native vocals and persists across Save/reopen');p.add_argument('--navigation',action='store_true',help='Also prove Songs/Catalog pause and Training remembered catalog through production header events');p.add_argument('--region',action='store_true',help='Also prove real region gestures, native stop/wrap and selection Save/reopen');p.add_argument('--output',action='store_true',help='Also verify native song output controls');p.add_argument('--catalog',action='store_true',help='Also verify fresh catalog scans and keyboard actions');p.add_argument('--timeline',action='store_true',help='Also verify actual native timeline wheel/pinch/seek/follow');p.add_argument('--lyrics-countdown',action='store_true',help='Verify native instrumental-gap lyric cues');p.add_argument('--keyboard',action='store_true',help='Verify transport keys from focused controls');p.add_argument('--footer-keyboard',action='store_true',help='Verify footer focus, native actions and owned Split menu keys');a=p.parse_args();app=a.app.resolve(strict=True);out=a.out.resolve();out.mkdir(parents=True,exist_ok=True)
 assert not any(out.iterdir()),'Native graph UI tests require a fresh OUT'
@@ -115,7 +115,24 @@ with tempfile.TemporaryDirectory(prefix='singz-native-graph-ui-') as tmp:
  source=project/'stems/vocals.wav'
  with wave.open(str(source),'wb') as w:
   w.setparams((1,2,48000,0,'NONE','not compressed'));w.writeframes(b''.join(struct.pack('<h',round(8000*math.sin(i*math.tau*220/48000))) for i in range(48000))*12)
- graph=Path(__file__).resolve().parents[3]/'tests/shared/native-playback-graph.json';(project/'graph.json').write_bytes(graph.read_bytes());graph_hash={'format':1,'size':graph.stat().st_size,'md5':hashlib.md5(graph.read_bytes()).hexdigest(),'mtimeMs':0}
+ graph=Path(__file__).resolve().parents[3]/'tests/shared/native-playback-graph.json'
+ graph_bytes=graph.read_bytes()
+ if a.keyboard:
+  # Solo is reachable only when there are two lanes. Keep the explicit graph
+  # and give its keyboard fixture a second, silent source.
+  with wave.open(str(project/'stems/other.wav'),'wb') as w:
+   w.setparams((1,2,48000,0,'NONE','not compressed'));w.writeframes(bytes(48000*12*2))
+  document=json.loads(graph_bytes)
+  for index, node in enumerate(copy.deepcopy(document['nodes'][:3]),start=15):
+   node['id']=str(index)
+   node['binding']['laneId']='other'
+   document['nodes'].append(node)
+  document['nodes'][3]['ports']['inputs'].append({'id':'lane:other','channels':2})
+  for source_id,target_id,port in [('15','16','in'),('16','17','in'),('17','4','lane:other')]:
+   document['connections'].append({'from':{'node':source_id,'port':'out'},'to':{'node':target_id,'port':port}})
+  graph_bytes=json.dumps(document).encode()
+ (project/'graph.json').write_bytes(graph_bytes)
+ graph_hash={'format':1,'size':len(graph_bytes),'md5':hashlib.md5(graph_bytes).hexdigest(),'mtimeMs':0}
  original={'version':2,'name':'Native graph fixture','foreign':{'preserve':'opaque project data'},'graphHash':graph_hash,'settings':{'tracks':{'vocals':{'volume':.7,'muted':False}},'masterVolume':.6,'tempo':1,'transpose':0,'metronome':{'click':False,'countInBars':0,'volume':.7,'accent':True}}}
  (project/'project.json').write_text(json.dumps(original));source_hash=sha(source)
  if a.catalog:
@@ -158,7 +175,7 @@ with tempfile.TemporaryDirectory(prefix='singz-native-graph-ui-') as tmp:
   for image in folder.glob('*.png'):
    state=json.loads((image.with_suffix('.state.json') if image.stem.startswith('footer-') else image.with_suffix('.json')).read_text());assert state['viewport']==([1060,640] if image.stem.endswith('-1060') else [1280,800]) and state['hidden'],state
    assert Image.open(image).size==tuple(round(value*state['scale']) for value in state['viewport'])
-  saved=json.loads((project/'project.json').read_text());assert saved['graphHash']==graph_hash and saved['foreign']==original['foreign'];assert sha(source)==source_hash and (project/'graph.json').read_bytes()==graph.read_bytes()
+  saved=json.loads((project/'project.json').read_text());assert saved['graphHash']==graph_hash and saved['foreign']==original['foreign'];assert sha(source)==source_hash and (project/'graph.json').read_bytes()==graph_bytes
   assert saved['settings']['tracks']['vocals']['muted']==(True if a.karaoke else stage=='first')
   if a.karaoke:
    assert 'NATIVE_KARAOKE passed:' in text,text[-5000:]
@@ -229,7 +246,7 @@ with tempfile.TemporaryDirectory(prefix='singz-native-graph-ui-') as tmp:
   if a.keyboard:
    assert 'NATIVE_DESKTOP_KEYBOARD passed:' in text,text[-5000:]
    proof=json.loads((folder/'keyboard.json').read_text())
-   for flag in ('actualTabToButton','spaceFromButtonPlaysPauses','spaceBlursButtonAndKeyupDoesNotActivate','arrowsFromButtonSeek','enterStillActivatesLogAndSave','logOwnsTransportKeys','titleSpaceAndArrowsStayText','outputDialogSliderOwnsKeys','stemFaderTabReachable','stemFaderPointerFocus','stemFaderBurstKeysAccumulate','stemFaderHomeEndClamp','stemFaderKeysReachNativeGainWithoutSeeking','stemFaderSpaceRetainsFocusAndGain','restoredBaseline'):assert proof.get(flag) is True,(flag,proof)
+   for flag in ('actualTabToButton','spaceFromButtonPlaysPauses','spaceBlursButtonAndKeyupDoesNotActivate','arrowsFromButtonSeek','enterStillActivatesLogAndSave','logOwnsTransportKeys','titleSpaceAndArrowsStayText','outputDialogSliderOwnsKeys','stemFaderTabReachable','stemFaderPointerFocus','stemFaderBurstKeysAccumulate','stemFaderHomeEndClamp','stemFaderPageStep','stemFaderKeysReachNativeGainWithoutSeeking','stemFaderSpaceRetainsFocusAndGain','restoredBaseline'):assert proof.get(flag) is True,(flag,proof)
    for flag in ('mixerButtonsTabReachable','mixerButtonsPointerFocus','mixerButtonsEnterReachesNativeMuteSolo','mixerButtonsSpaceIsTransportOnly','mixerButtonsArrowsSeekWithFocus','mixerButtonsRestoredAndSaved','mixerResetTabReachable','mixerResetEnterAndPointerReachNative','mixerResetDisabledSkipped','mixerResetDisabledFocusReturnsToRoot','mixerResetSpaceIsTransportOnly','mixerResetArrowsSeekWithFocus','trackHeaderTabReachable','trackHeaderSpaceIsTransportOnly','trackHeaderArrowsSeekWithFocus','trackHeaderExportEnterEscape'):assert proof.get(flag) is True,(flag,proof)
    assert proof['sizes']==[[1280,800],[1060,640]]
    assert 'NATIVE_METRONOME_KEYBOARD passed:' in text,text[-5000:]
@@ -274,6 +291,6 @@ with tempfile.TemporaryDirectory(prefix='singz-native-graph-ui-') as tmp:
    # Controlled next-launch fixture preparation, after the real Save proof
    # above has already been retained in first/project-after.json.
    before_preparation=sha(project/'project.json');prepared=json.loads(json.dumps(saved));prepared['settings']['tracks']['vocals']['muted']=False
-   (project/'project.json').write_text(json.dumps(prepared));assert sha(source)==source_hash and sha(project/'lyrics.json')==lyrics_hash and (project/'graph.json').read_bytes()==graph.read_bytes()
+   (project/'project.json').write_text(json.dumps(prepared));assert sha(source)==source_hash and sha(project/'lyrics.json')==lyrics_hash and (project/'graph.json').read_bytes()==graph_bytes
    (folder/'restart-fixture-preparation.json').write_text(json.dumps({'fixturePreparationOnly':True,'firstStageSavedGuideMuted':saved['settings']['tracks']['vocals']['muted'],'nextLaunchGuideMuted':False,'onlyChangedField':'settings.tracks.vocals.muted','beforeProjectSha256':before_preparation,'afterProjectSha256':sha(project/'project.json'),'graphAudioLyricsUnchanged':True},indent=2))
-(out/'result.json').write_text(json.dumps({'passed':True,'appSha256':sha(app),'helperSha256':sha(app.with_name('singz-gpui-audio.exe' if platform.system()=='Windows' else 'singz-gpui-audio')),'graphSha256':sha(graph),'catalogRefreshAndKeyboardActions':a.catalog,'timelineNavigation':a.timeline,'lyricsGapCountdown':a.lyrics_countdown,'focusedButtonTransportKeys':a.keyboard,'footerKeyboardControls':a.footer_keyboard,'mixerKeyboardControls':a.keyboard,'nonmodalMetronomeKeyboardControls':a.keyboard,'songOutputControls':a.output,'regionGesturesNativeBoundariesAndPersistence':a.region,'actualGraphAdmission':True,'actualSaveAndRestart':True,'karaokeRestoredOnMutesInitiallyEnabledGuide':a.karaoke,'karaokeEscapePersistsOff':a.karaoke,'karaokePreferencePersistenceAndRelaunch':a.karaoke,'karaokeNativeMuteAndPersistence':a.karaoke,'karaokeScope':'Production native_transport event route; real native vocals lane; Save/reopen/restart; no measured Karaoke button click' if a.karaoke else 'not exercised','navigationNativePauseAndRememberedCatalog':a.navigation,'navigationScope':'Production Header entity events and transport subscription; native pause receipts; no measured header button clicks' if a.navigation else 'not exercised','savedLyricsFixtureSha256':lyrics_hash,'stages':results,'muted':True,'hidden':True,'newProductionParity':'unqualified','liveFps':'unmeasured'},indent=2))
+(out/'result.json').write_text(json.dumps({'passed':True,'appSha256':sha(app),'helperSha256':sha(app.with_name('singz-gpui-audio.exe' if platform.system()=='Windows' else 'singz-gpui-audio')),'graphSha256':hashlib.sha256(graph_bytes).hexdigest(),'catalogRefreshAndKeyboardActions':a.catalog,'timelineNavigation':a.timeline,'lyricsGapCountdown':a.lyrics_countdown,'focusedButtonTransportKeys':a.keyboard,'footerKeyboardControls':a.footer_keyboard,'mixerKeyboardControls':a.keyboard,'nonmodalMetronomeKeyboardControls':a.keyboard,'songOutputControls':a.output,'regionGesturesNativeBoundariesAndPersistence':a.region,'actualGraphAdmission':True,'actualSaveAndRestart':True,'karaokeRestoredOnMutesInitiallyEnabledGuide':a.karaoke,'karaokeEscapePersistsOff':a.karaoke,'karaokePreferencePersistenceAndRelaunch':a.karaoke,'karaokeNativeMuteAndPersistence':a.karaoke,'karaokeScope':'Production native_transport event route; real native vocals lane; Save/reopen/restart; no measured Karaoke button click' if a.karaoke else 'not exercised','navigationNativePauseAndRememberedCatalog':a.navigation,'navigationScope':'Production Header entity events and transport subscription; native pause receipts; no measured header button clicks' if a.navigation else 'not exercised','savedLyricsFixtureSha256':lyrics_hash,'stages':results,'muted':True,'hidden':True,'newProductionParity':'unqualified','liveFps':'unmeasured'},indent=2))

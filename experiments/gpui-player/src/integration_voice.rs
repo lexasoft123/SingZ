@@ -251,9 +251,14 @@ impl Connection {
         Ok(())
     }
 
+    pub(super) fn take_song_id(&self) -> Result<String> {
+        let directory = self.project_dir.as_ref().context("No song loaded")?;
+        let path = self.voice_song_dir.as_ref().unwrap_or(directory).to_str().context("No song loaded")?;
+        Ok(voice::song_id::stable_song_id(path, Some(path)))
+    }
+
     fn start_voice(&mut self, take: voice::Start) -> Result<()> {
-        let path = self.project_dir.as_ref().and_then(|path| path.to_str()).context("No song loaded")?;
-        let song_id = voice::song_id::stable_song_id(path, Some(path));
+        let song_id = self.take_song_id()?;
         let receipt = self.raw_command_for("status", Duration::from_secs(10))?;
         let (playback_generation, transport) = transport(&receipt, self.load_id)?;
         let request = StartRequest {

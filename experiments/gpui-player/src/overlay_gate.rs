@@ -50,14 +50,12 @@ pub enum Layer {
     VoiceSettings,
     /// Settings, Log and Models: full-screen pages, painted above the dialogs.
     Page,
-    /// The first Save of a loose song. Opening a song has no layer: it is page content.
-    SourceScrim,
     QuickStart,
     LanguageMenu,
     Notice,
 }
 
-pub const PAINT_ORDER: [Layer; 15] = [
+pub const PAINT_ORDER: [Layer; 14] = [
     Layer::WhatsNew,
     Layer::EngineSetup,
     Layer::StemExport,
@@ -69,7 +67,6 @@ pub const PAINT_ORDER: [Layer; 15] = [
     Layer::Downloads,
     Layer::VoiceSettings,
     Layer::Page,
-    Layer::SourceScrim,
     Layer::QuickStart,
     Layer::LanguageMenu,
     Layer::Notice,
@@ -152,7 +149,7 @@ mod tests {
 
     /// The source text each layer is added by in `Player::render`; every marker is unique in `main.rs`, and the
     /// layers must appear in exactly `PAINT_ORDER`.
-    const MARKERS: [(Layer, &[&str]); 15] = [
+    const MARKERS: [(Layer, &[&str]); 14] = [
         (Layer::WhatsNew, &["root.child(self.whats_new.clone())"]),
         (Layer::EngineSetup, &["root.child(self.engine_setup.clone())"]),
         (Layer::StemExport, &["root.child(self.stem_export_dialog.clone())"]),
@@ -164,7 +161,6 @@ mod tests {
         (Layer::Downloads, &["root.child(self.downloads.clone())"]),
         (Layer::VoiceSettings, &["root.child(self.voice_track_dialog(cx))"]),
         (Layer::Page, &[".child(self.settings.clone())", "root.child(self.log_panel.clone())", "root.child(self.models.clone())"]),
-        (Layer::SourceScrim, &["id(\"source-job-scrim\")"]),
         (Layer::QuickStart, &["root.child(self.quick_start.clone())"]),
         (Layer::LanguageMenu, &["root.child(self.language_menu.clone())"]),
         (Layer::Notice, &["key_context(\"SingZNotice\")"]),
@@ -192,11 +188,6 @@ mod tests {
         let all = PAINT_ORDER.iter().fold(Active::default(), |a, l| a.with(*l, true));
         assert_eq!(topmost_of(all), Some(Layer::Notice));
         assert_eq!(topmost_of(Active::default()), None);
-        // The regression: a source scrim is painted above every dialog, so it owns input.
-        for dialog in [Layer::ProjectPicker, Layer::DriveProjects, Layer::ProjectDelete, Layer::LibraryImport, Layer::Downloads] {
-            let a = Active::default().with(dialog, true).with(Layer::SourceScrim, true);
-            assert_eq!(topmost_of(a), Some(Layer::SourceScrim), "{dialog:?} under a source scrim");
-        }
         // A notice is above the quick start and everything else.
         let a = Active::default().with(Layer::QuickStart, true).with(Layer::Notice, true).with(Layer::ProjectDelete, true);
         assert_eq!(topmost_of(a), Some(Layer::Notice));

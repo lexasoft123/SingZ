@@ -312,7 +312,9 @@ fn run(requests: Receiver<Job>, dispatcher: Sender, context: Context) {
                 if !adopt_current(epoch, None, &latest, &alive) {
                     continue;
                 }
-                let result = recovery::verify_media(&project)
+                let result = crate::project_import::test_gate("SINGZ_GPUI_SOURCE_REBIND_GATE",
+                    &|| !alive.load(Ordering::Acquire) || epoch != latest.load(Ordering::Acquire))
+                    .and_then(|_| recovery::verify_media(&project))
                     .map(|_| recovered)
                     .map_err(|e| format!("{e:#}"));
                 if adopt_current(epoch, None, &latest, &alive) {
@@ -403,6 +405,16 @@ fn run(requests: Receiver<Job>, dispatcher: Sender, context: Context) {
                 #[cfg(test)]
                 hooks.enter("preparation", &alive);
                 let result = (|| -> Result<Project> {
+                    #[cfg(feature = "ui-tests")]
+                    if let Some(gate) = std::env::var_os("SINGZ_GPUI_PUBLICATION_READ_GATE")
+                        .map(PathBuf::from).filter(|gate| gate.exists())
+                    {
+                        fs::write(gate.with_extension("ready"), b"reading")?;
+                        let deadline = Instant::now() + Duration::from_secs(8);
+                        while gate.exists() && alive.load(Ordering::Acquire) && Instant::now() < deadline {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                    }
                     anyhow::ensure!(
                         alive.load(Ordering::Acquire) && latest.load(Ordering::Acquire) == epoch,
                         "Publication adoption superseded"

@@ -6,6 +6,12 @@ pub(super) struct PendingRecovery {
     epoch: u64,
     serial: u64,
     notice: Option<Notice>,
+    publication_playback: Option<PublicationPlayback>,
+}
+struct PublicationPlayback {
+    play_serial: u64,
+    was_playing: bool,
+    requested: Option<bool>,
 }
 pub(super) struct PendingPublication {
     epoch: u64,
@@ -15,9 +21,53 @@ pub(super) struct PendingPublication {
     recover: bool,
     route: Option<String>,
     reading: bool,
+    completed: Option<Box<integration::Project>>,
 }
 
 impl Player {
+    pub(super) fn publication_play_intent(&self) -> Option<bool> {
+        let playback = self.audio_recovery.as_ref()?.publication_playback.as_ref()?;
+        Some(playback.requested.unwrap_or_else(|| playback.was_playing
+            && playback.play_serial == self.transport_flight.native_play.serial()))
+    }
+
+    pub(super) fn defer_publication_play(&mut self, play: bool, cx: &mut Context<Self>) -> bool {
+        let Some(playback) = self.audio_recovery.as_mut().and_then(|pending| pending.publication_playback.as_mut())
+            else { return false; };
+        playback.requested = Some(play);
+        let serial = self.transport_flight.native_play.serial() + 1;
+        self.transport_flight.native_play.retire_at(serial);
+        cx.notify();
+        true
+    }
+
+    pub(super) fn save_in_flight(&self) -> bool {
+        self.saving || self.source_saving
+            || self.source_publication.as_ref().is_some_and(|pending| pending.reading)
+                && !self.publication_waiting_for_take()
+    }
+
+    pub(super) fn publication_waiting_for_take(&self) -> bool {
+        self.source_publication.as_ref().is_some_and(|pending| pending.completed.is_some())
+            && self.voice_capture_in_progress()
+    }
+
+    fn publication_audio_pending(&self) -> bool {
+        self.rate_busy() || self.region_busy() || self.metronome_flight.metronome.is_some()
+            || self.transport_flight.native_play.is_some() || self.transport_flight.counting_in
+            || self.playhead.pending_seek().is_some() || self.voice_capture_in_progress()
+    }
+
+    pub(super) fn finish_source_publication(&mut self, cx: &mut Context<Self>) {
+        if self.source_job.is_some() || self.publication_audio_pending() { return; }
+        if let Some(pending) = &mut self.source_publication {
+            if let Some(project) = pending.completed.take() {
+                let (epoch, serial) = (pending.epoch, pending.serial);
+                self.source_publication_read(epoch, serial, Ok(*project), cx);
+            }
+        }
+    }
+
     pub(super) fn playback_recovery_pending(&self) -> bool {
         self.audio_recovery.is_some()
             || self.source_publication.as_ref().is_some_and(|p| p.route.is_some() && p.reading)
@@ -161,6 +211,7 @@ impl Player {
                     epoch: self.native_epoch,
                     serial,
                     notice: self.notice.clone(),
+                    publication_playback: None,
                 });
                 self.settings.update(cx, |s, cx| s.route_applying(cx));
             }
@@ -271,6 +322,15 @@ impl Player {
                 if self.notice == pending.notice {
                     self.notice = recovered.preference_error.map(Notice::error);
                 }
+                if self.screen == Screen::Player && let Some(playback) = pending.publication_playback {
+                    match playback.requested {
+                        Some(true) => self.native_transport(transport::TransportEvent::Play, cx),
+                        None if playback.was_playing && playback.play_serial == self.transport_flight.native_play.serial() => {
+                            self.native_command_with_origin("play-flat".into(), false, cx);
+                        }
+                        _ => {}
+                    }
+                }
             }
             Err(error) => {
                 self.settings
@@ -323,10 +383,8 @@ impl Player {
             recover,
             route: None,
             reading: false,
+            completed: None,
         });
-        self.tracks_audio_failed = true;
-        self.playing = false;
-        self.playhead.stop_projection();
         #[cfg(feature = "ui-tests")]
         if let Some(receipt) = self.source_publication_fault.take() {
             ui_audio_recovery::quarantine_publication(output, &receipt)
@@ -388,6 +446,13 @@ impl Player {
             }
             return;
         }
+        // The writer is durable. Keep the current graph and take owner until
+        // capture and native edits settle before binding the published media.
+        if result.is_ok() && (self.source_job.is_some() || self.publication_audio_pending()) {
+            pending.completed = result.ok().map(Box::new);
+            self.source_publication = Some(pending);
+            return;
+        }
         match result {
             Ok(mut published) => {
                 let previous = self.project.as_ref().unwrap();
@@ -404,6 +469,7 @@ impl Player {
                 }
                 raw["settings"]["custom"] = published.raw["settings"]["custom"].clone();
                 published.raw = raw;
+                published.selection = previous.selection;
                 published.pitch = previous.pitch.clone();
                 published.vocal_duration = previous.vocal_duration;
                 published.lyrics = previous.lyrics.clone();
@@ -435,14 +501,33 @@ impl Player {
                 if !sidebar_retained && !self.lyric_document.lines.is_empty() {
                     self.sidebar_ready(None, cx);
                 }
+                // Keep the live lanes editable through the metadata read.
+                // Recovery now binds the newest mix to the published paths.
+                let playback = PublicationPlayback {
+                    play_serial: self.transport_flight.native_play.serial(),
+                    was_playing: self.playing,
+                    requested: None,
+                };
+                #[cfg(feature = "ui-tests")]
+                { self.source_rebind_gap = playback.was_playing.then(|| (Instant::now(), None)); }
+                self.playing = false;
+                self.playhead.stop_projection();
+                self.tracks_audio_failed = true;
                 if let Some(uid) = pending.route {
                     self.begin_audio_recovery(uid, false, cx);
                 } else if pending.recover {
                     let uid = self.settings.read(cx).output_uid();
                     self.begin_audio_recovery(uid, true, cx);
+                    if let Some(recovery) = &mut self.audio_recovery {
+                        recovery.publication_playback = Some(playback);
+                    }
                 }
             }
             Err(error) => {
+                if self.playing { self.native_command_with_origin("pause".into(), false, cx); }
+                self.tracks_audio_failed = true;
+                self.playing = false;
+                self.playhead.stop_projection();
                 pending.reading = false;
                 let message = format!(
                     "Project was saved to {}, but its publication could not be adopted: {error}. Retry the output route in Settings; the working document is retained.",

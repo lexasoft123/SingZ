@@ -174,6 +174,7 @@ for line in sys.stdin:
         loaded_lanes: vec![],
         loaded_stamps: vec![],
         project_dir: None,
+        voice_song_dir: None,
         helper,
         ownership: serde_json::json!({"graphGeneration":1,"laneSetRevision":1,"carryRevision":1}),
         starvation: StarvationWatch::default(),

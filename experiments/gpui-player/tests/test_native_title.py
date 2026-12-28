@@ -36,7 +36,7 @@ with tempfile.TemporaryDirectory(prefix='singz-native-title-') as temp, lyrics_m
  elapsed=json.loads((out/'process-exit.json').read_text())['wallSeconds']
  (out/'performance.json').write_text(json.dumps({'scope':observation['scope'],'wallSeconds':elapsed,'samples':resources,'liveFps':{'available':False,'reason':'hidden window cadence unmeasured; static captures do not prove smoothness'}},indent=2))
  assert (out/'result.json').is_file(),(out/'title.log').read_text()
- result=json.loads((out/'result.json').read_text());assert all(result[k] for k in ['keyboardPencilOpen','escape','blank','enter','blur','collisionRefused','externalEditRefused','mixAndPausedPositionRetained','playingRetained','libraryRouteAndSearchFocusRetained','hidden','muted'])
+ result=json.loads((out/'result.json').read_text());assert all(result[k] for k in ['keyboardPencilOpen','escape','blank','enter','blur','collisionRefused','externalEditRefused','mixAndPausedPositionRetained','playingRetained','firstSaveHeaderReachable','firstSaveDisabledSave','libraryRouteAndSearchFocusRetained','hidden','muted'])
  saved=Path(result['savedFolderRename']);imported=Path(result['unsavedSavedProject']);assert saved.parent.samefile(project.parent) and saved.name=='Playing rename' and not project.exists()
  raw=json.loads((saved/'project.json').read_text());assert raw['name']=='Playing rename' and raw['foreign']=={'keep':True} and raw['externalChange']=='keep'
  assert sha(saved/'song.wav')==original and (saved/'notes.txt').read_text()=='keep notes';assert list((root/'external/Occupied').iterdir())==[];assert not (root/'external/Refused stale rename').exists()

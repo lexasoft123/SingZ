@@ -366,6 +366,11 @@ async fn exercise(
         s["offset"] == 0. && s["busy"] == false
     })
     .await?;
+    handle.update(cx, |_, window, app| {
+        ui_training_run::draw(window, app);
+        ensure!(view.read(app).focus_handle.is_focused(window), "Reset placement left focus on its unmounted control");
+        Ok::<_, anyhow::Error>(())
+    })??;
     let drag = |handle: AnyWindowHandle, cx: &mut AsyncApp, cancel: bool| -> Result<()> {
         handle.update(cx, |_, window, app| -> Result<()> {
         ui_training_run::draw(window, app);

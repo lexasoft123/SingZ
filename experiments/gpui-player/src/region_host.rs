@@ -34,12 +34,12 @@ impl Player {
         if resize!=self.region.resize_hover {self.region.resize_hover=resize;cx.notify();}
     }
     pub(super) fn begin_region(&mut self, x:f32, bounds:Bounds<Pixels>, cx:&mut Context<Self>) {
-        if self.loading || self.source_blocks_player() || !self.audio_available() || self.screen!=Screen::Player {return;}
+        if self.loading || self.rate_busy() || self.live_song_blocked() || !self.audio_available() || self.screen!=Screen::Player {return;}
         self.region.gesture=Gesture::begin(self.native_epoch,x,f32::from(bounds.left()),f32::from(bounds.size.width),self.view_start*self.duration,self.view_end*self.duration,self.region_target().selection);
         cx.notify();
     }
     pub(super) fn move_region(&mut self, x:f32, cx:&mut Context<Self>) {
-        if self.loading || self.source_blocks_player() || self.screen!=Screen::Player {
+        if self.loading || self.rate_busy() || self.live_song_blocked() || self.screen!=Screen::Player {
             self.region.gesture=None;return;
         }
         let Some(gesture)=self.region.gesture.as_mut() else{return;};
@@ -53,7 +53,7 @@ impl Player {
     }
     pub(super) fn end_region(&mut self, cx:&mut Context<Self>) {
         let Some(gesture)=self.region.gesture.take() else{return;};
-        if gesture.epoch!=self.native_epoch || self.loading || self.source_blocks_player() || self.screen!=Screen::Player {return;}
+        if gesture.epoch!=self.native_epoch || self.loading || self.rate_busy() || self.live_song_blocked() || self.screen!=Screen::Player {return;}
         if let Some(position)=gesture.clicked() {
             if self.region_target().selection.is_none() {self.edit_seq+=1;}
             self.request_region(Target{selection:None,..self.region_target()},cx);
@@ -62,7 +62,7 @@ impl Player {
         cx.notify();
     }
     pub(super) fn request_region(&mut self, target:Target, cx:&mut Context<Self>) {
-        if self.loading || self.source_blocks_player() || !self.audio_available() || self.project.is_none() {return;}
+        if self.loading || self.rate_busy() || self.live_song_blocked() || !self.audio_available() || self.project.is_none() {return;}
         if target==self.region_target() {return;}
         self.region.requested=Some(target);
         if self.region.pending.is_none() {self.dispatch_region(cx);}

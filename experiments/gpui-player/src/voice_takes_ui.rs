@@ -300,6 +300,10 @@ fn read_library(
 }
 
 impl Player {
+    pub(super) fn voice_capture_in_progress(&self) -> bool {
+        self.voice_takes.capture_busy()
+    }
+
     pub(super) fn has_native_take_lane(&self) -> bool {
         self.voice_takes.native_lane == Some((self.native_epoch, self.native_lane_revision))
     }
@@ -502,8 +506,10 @@ impl Player {
     pub(super) fn take_focus_removed(&mut self, window: &Window) -> bool {
         let takes = &mut self.voice_takes;
         let clip = takes.removed_focus.drain(..).any(|focus| focus.is_focused(window));
-        clip || !takes.focused && ["take-delete", "take-reset"].iter()
-            .any(|id| takes.lane_focus[id].is_focused(window))
+        let visible = takes.audible().filter(|_| takes.focused);
+        clip || visible.is_none() && takes.lane_focus["take-delete"].is_focused(window)
+            || visible.is_none_or(|take| take.user_offset_sec == 0.)
+                && takes.lane_focus["take-reset"].is_focused(window)
     }
 
     pub(super) fn can_guide_voice_record(&self, cx: &App) -> bool {

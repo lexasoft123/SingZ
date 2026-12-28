@@ -236,18 +236,11 @@ fn read_project_mode_overlay(path:&Path,full:bool,overlay:Option<&OpenCustomOver
         Ok(Some((s, e)))
     };
     let metronome = crate::beat::Metronome::sanitize(&settings["metronome"]);
-    let beat = full
-        .then(|| crate::beat::Beats::sanitize(&settings["beat"]))
-        .flatten();
-    // Refuse unsupported native timelines before replacing the working song.
-    if full {
-        crate::beat::commands(&metronome, beat.as_ref())?;
-    }
     let mut project = Project {
         graph,
         carry:crate::carry_line::Desired::from_settings(&settings["training"]),
         metronome,
-        beat,
+        beat: None,
         vocal_stamp: None,
         vocal_duration:None,
         lane_stamps: vec![],
@@ -285,52 +278,54 @@ fn read_project_mode_overlay(path:&Path,full:bool,overlay:Option<&OpenCustomOver
         master: number(settings.get("masterVolume"), 1., 0., 4.)?,
     };
     if !explicit_empty {
-    for (i, id) in STEMS.iter().take(crate::tracks::BUILTIN_SLOTS).enumerate() {
-        let track = &settings["tracks"][id];
-        project.gain[i] = number(track.get("volume"), 1., 0., 1.)?;
-        project.muted[i] = track["muted"].as_bool().unwrap_or(false);
-        project.solo[i] = track["solo"].as_bool().unwrap_or(false);
-        for extension in ["flac", "wav"] {
-            let relative = format!("stems/{id}.{extension}");
-            let source = dir.join(&relative);
-            if source.is_file() {
-                let source = source.canonicalize()?;
-                if !source.starts_with(&dir) {
-                    bail!("Audio source leaves project folder")
-                }
-                if let Some(expected) =
-                    meta["stemHashes"][format!("{id}.{extension}")]["size"].as_u64()
-                {
-                    if source.metadata()?.len() != expected {
-                        bail!("Damaged stem: {id}")
-                    }
-                }
-                project.lane_specs.push(crate::tracks::Lane::builtin(i,source.clone())?);
-                project.lanes.push((i, source));
-                break;
+    let original = (|| -> Result<PathBuf> {
+        let relative = meta["songFile"].as_str().context("Project contains no playable audio")?;
+        let source = dir.join(relative).canonicalize().context("Project audio is missing")?;
+        anyhow::ensure!(source.starts_with(&dir) && source.is_file(), "Audio source leaves project folder or is not a file");
+        Ok(source)
+    })();
+    let original_allowed = !(settings["nativeOriginalDisabled"] == true
+        || stored_empty || overlay.is_some_and(|o| !o.mix.original));
+    // Electron prefers FLAC and requires all four core stems before replacing
+    // an available original. Guitar and piano add lanes to a complete split.
+    let sources = crate::tracks::BUILTIN_IDS.map(|id| {
+        ["flac", "wav"].into_iter().find_map(|extension| {
+            let name = format!("{id}.{extension}");
+            let source = dir.join("stems").join(&name);
+            source.is_file().then_some((name, source))
+        })
+    });
+    let complete = [0, 1, 2, 5].into_iter().all(|slot| sources[slot].is_some());
+    if complete || !original_allowed || original.is_err() {
+        for (i, (id, source)) in crate::tracks::BUILTIN_IDS.into_iter().zip(sources).enumerate() {
+            let track = &settings["tracks"][id];
+            project.gain[i] = number(track.get("volume"), 1., 0., 1.)?;
+            project.muted[i] = track["muted"].as_bool().unwrap_or(false);
+            project.solo[i] = track["solo"].as_bool().unwrap_or(false);
+            let Some((name, source)) = source else { continue; };
+            let source = source.canonicalize()?;
+            anyhow::ensure!(source.starts_with(&dir), "Audio source leaves project folder");
+            if let Some(expected) = meta["stemHashes"][name]["size"].as_u64() {
+                anyhow::ensure!(source.metadata()?.len() == expected, "Damaged stem: {id}");
             }
+            project.lane_specs.push(crate::tracks::Lane::builtin(i, source.clone())?);
+            project.lanes.push((i, source));
         }
-    }
-    if let Some(hashes) = meta["stemHashes"].as_object() {
-        for name in hashes.keys() {
-            if STEMS
-                .iter().take(crate::tracks::BUILTIN_SLOTS)
-                .any(|stem| name == &format!("{stem}.flac") || name == &format!("{stem}.wav"))
-                && !dir.join("stems").join(name).is_file()
-            {
-                bail!("Project stem is missing: {name}")
+        if let Some(hashes) = meta["stemHashes"].as_object() {
+            for name in hashes.keys() {
+                if crate::tracks::BUILTIN_IDS.iter()
+                    .any(|stem| name == &format!("{stem}.flac") || name == &format!("{stem}.wav"))
+                    && !dir.join("stems").join(name).is_file()
+                {
+                    bail!("Project stem is missing: {name}")
+                }
             }
         }
     }
     let mut custom=crate::tracks::resolve_custom(&dir,&settings["custom"])?;
     if let Some(overlay)=overlay{custom.lanes=overlay_custom_lanes(&project,&custom.lanes,overlay)?;}
     project.track_warnings=custom.warnings;
-    if project.lanes.is_empty() && !(settings["nativeOriginalDisabled"]==true||stored_empty||overlay.is_some_and(|o|!o.mix.original)) {
-        let original=(||->Result<PathBuf>{
-            let relative=meta["songFile"].as_str().context("Project contains no playable audio")?;
-            let source=dir.join(relative).canonicalize().context("Project audio is missing")?;
-            anyhow::ensure!(source.starts_with(&dir)&&source.is_file(),"Audio source leaves project folder or is not a file");Ok(source)
-        })();
+    if project.lanes.is_empty() && original_allowed {
         match original {
             Ok(source)=>{
                 project.original=true;let track=&settings["tracks"]["original"];
@@ -355,6 +350,10 @@ fn read_project_mode_overlay(path:&Path,full:bool,overlay:Option<&OpenCustomOver
     anyhow::ensure!(project.empty_tracks||!project.lanes.is_empty(),"Project contains no playable audio and has no explicit empty intent");
     anyhow::ensure!(project.lanes.len()<=crate::tracks::MAX_ACTIVE_LANES,"The native player supports at most sixteen active tracks");
     if full {
+        if !project.original {
+            project.beat = crate::beat::Beats::sanitize(&settings["beat"]);
+        }
+        crate::beat::commands(&project.metronome, project.beat.as_ref())?;
         project.lane_stamps = project.lanes.iter().map(|(_,p)| crate::project_analysis::stamp(p)).collect::<Result<_>>()?;
         if let Some((_, source)) = project.lanes.iter().find(|(i, _)| *i == 0) {
             project.vocal_stamp = Some(crate::project_analysis::stamp(source)?);
@@ -472,6 +471,8 @@ pub struct Status {
     pub observed_lanes: serde_json::Value,
     #[cfg(feature="ui-tests")]
     pub observed_master_gain: Option<f64>,
+    #[cfg(feature="ui-tests")]
+    pub accepted_master_command: Option<f32>,
     #[cfg(feature="ui-tests")]
     pub observed_download_audio: Option<(u64, u64, u64)>,
     #[cfg(feature="ui-tests")]
@@ -651,6 +652,8 @@ impl Status {
             observed_lanes: v["lanes"].clone(),
             #[cfg(feature="ui-tests")]
             observed_master_gain: v["masterGain"].as_f64(),
+            #[cfg(feature="ui-tests")]
+            accepted_master_command: None,
             #[cfg(feature="ui-tests")]
             observed_download_audio: v["baseCallbacks"].as_u64()
                 .zip(v["baseHostXruns"].as_u64())
@@ -2418,7 +2421,7 @@ impl VoiceLeases {
     fn active(&self)->bool {self.armed||self.monitoring||self.take_generation.is_some()}
 }
 #[derive(Clone,Copy,Debug)]
-enum ConnectionEnd { CommandFailure, HelperExit, QuarantineExpired, RecoveryTransfer, ProviderChange, Quit }
+enum ConnectionEnd { CommandFailure, HelperExit, QuarantineExpired, RecoveryTransfer, PublicationRebind, ProviderChange, Quit }
 // Every actor path that could destroy/transfer its live Connection goes through
 // this policy. Project/route failures retain voice; EOF, app quit or expiry of
 // a timed-out pipe's bounded quarantine may end its physical owner.
@@ -2433,7 +2436,10 @@ fn take_connection(connection:&mut Option<Connection>,reason:ConnectionEnd)->Res
         // Operation-specific failures may already have converted the pipe
         // error to text. Pipe health remains authoritative across every site.
         let reason=if child.pipe_closed.load(Ordering::Acquire) {ConnectionEnd::HelperExit}else{reason};
-        if child.voice_busy() && !matches!(reason,ConnectionEnd::HelperExit|ConnectionEnd::QuarantineExpired|ConnectionEnd::Quit)
+        let can_rebind = matches!(reason, ConnectionEnd::PublicationRebind)
+            && !child.voice_recording() && child.voice.take_generation.is_none()
+            && child.awaiting_late_reply.is_none() && child.voice_cleanup.is_none();
+        if child.voice_busy() && !can_rebind && !matches!(reason,ConnectionEnd::HelperExit|ConnectionEnd::QuarantineExpired|ConnectionEnd::Quit)
             && (!matches!(reason,ConnectionEnd::CommandFailure)||PRESERVE_VOICE_ON_FAILURE) {
             return Err(provider_control::VoiceActive.into());
         }
@@ -2624,6 +2630,8 @@ impl StarvationWatch {
     }
 }
 struct Connection {
+    #[cfg(feature="ui-tests")]
+    accepted_master_command: Option<f32>,
     // The reader publishes EOF (including a terminal framing/parse error)
     // independently of the typed error the actor eventually receives.
     pipe_closed: Arc<AtomicBool>,
@@ -2642,6 +2650,7 @@ struct Connection {
     loaded_lanes:Vec<crate::tracks::Lane>,
     loaded_stamps:Vec<(u64,std::time::SystemTime)>,
     project_dir: Option<PathBuf>,
+    voice_song_dir: Option<PathBuf>,
     helper: Helper,
     ownership: Value,
     starvation: StarvationWatch,
@@ -2733,6 +2742,8 @@ impl Connection {
             }
         });
         let mut connection = Self {
+            #[cfg(feature="ui-tests")]
+            accepted_master_command: None,
             pipe_closed,
             awaiting_late_reply:None,
             voice: VoiceLeases::default(),
@@ -2749,6 +2760,7 @@ impl Connection {
             loaded_lanes: project.map(|p|p.lanes.iter().filter_map(|(slot,_)|p.lane_specs.iter().find(|lane|lane.slot==*slot).cloned()).collect()).unwrap_or_default(),
             loaded_stamps:project.map(|p|p.lane_stamps.clone()).unwrap_or_default(),
             project_dir: project.map(|p|p.dir.clone()),
+            voice_song_dir: None,
             helper,
             ownership:Value::Null,
             starvation: StarvationWatch::default(),
@@ -2853,6 +2865,7 @@ impl Connection {
         // receipts cannot become either telemetry or inventory for this load.
         let requested_output = output_log_format(&self.ownership).unwrap_or_else(|| self.provider.as_str().into());
         self.epoch=epoch;self.load_id=epoch;self.pending_inventory=None;
+        self.voice_song_dir = None;
         self.lane_revision=0;self.carry_revision=0;self.ownership=Value::Null;
         let staging_started = Instant::now();
         crate::diagnostics::info("dsp", format!("preparing graph · generation {epoch} · {} lanes · fresh start · {requested_output}", sources.len()));
@@ -3018,7 +3031,11 @@ impl Connection {
         }
         match result {
             Ok((retained,reply,true)) => CommandOutcome::Refused {error:NativeFailure::report(&native_reply_error(&reply)),retained},
-            Ok((status,_reply,false)) => CommandOutcome::Applied(status),
+            Ok((status,_reply,false)) => {
+                #[cfg(feature="ui-tests")]
+                let status = self.with_master_receipt(command, status);
+                CommandOutcome::Applied(status)
+            },
             Err(error) => CommandOutcome::Fault(error),
         }
     }
@@ -3049,7 +3066,21 @@ impl Connection {
         if command=="status" {self.old_status_test_gate()?;}
         let value=self.read(Duration::from_secs(if command.starts_with("output "){120}else{10}))?;
         let status=Status::parse(&value)?;
-        admit_lane_revision(&mut self.lane_revision,&status)?;admit_carry_revision(&mut self.carry_revision,&status)?;Ok(status)
+        admit_lane_revision(&mut self.lane_revision,&status)?;
+        admit_carry_revision(&mut self.carry_revision,&status)?;
+        #[cfg(feature="ui-tests")]
+        let status = self.with_master_receipt(command, status);
+        Ok(status)
+    }
+    #[cfg(feature="ui-tests")]
+    fn with_master_receipt(&mut self, command: &str, mut status: Status) -> Status {
+        // SINGZ_MUTE clamps physical masterGain to zero. Retain the argument
+        // only after the actual helper acknowledges the command successfully.
+        if let Some(gain) = command.strip_prefix("master ").and_then(|value| value.parse::<f32>().ok()) {
+            self.accepted_master_command = Some(gain);
+        }
+        status.accepted_master_command = self.accepted_master_command;
+        status
     }
     fn output_route(&mut self,uid:&str)->std::result::Result<Status,OutputRouteFailure> {
         crate::audio_devices::validate_output_uid(self.provider,uid,cfg!(windows)).map_err(|e|OutputRouteFailure::Refused {
@@ -4095,6 +4126,48 @@ mod tests {
         }
         fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn original_yields_only_to_a_complete_split_and_leaves_cached_beat_untouched() {
+        let root = fixture("split-completeness");
+        fs::write(root.join("original.wav"), b"original").unwrap();
+        let beat = serde_json::json!({"bpm":100,"beats":[0,0.6,1.2,1.8,2.4],"beatsPerBar":4});
+        let metadata = serde_json::to_vec(&serde_json::json!({
+            "version": 2, "songFile": "original.wav", "settings": {
+                "beat": beat, "tracks": {"original":{"volume":0.65,"muted":true}}
+            }
+        })).unwrap();
+        fs::write(root.join("project.json"), &metadata).unwrap();
+        for (files, expected) in [
+            (&[][..], &["original"][..]),
+            (&["vocals.wav", "other.flac"][..], &["original"][..]),
+            (&["drums.wav", "bass.flac"][..], &["vocals", "drums", "bass", "other"][..]),
+            (&["guitar.wav", "piano.wav", "vocals.flac"][..], &["vocals", "drums", "bass", "guitar", "piano", "other"][..]),
+        ] {
+            for file in files {
+                fs::write(root.join("stems").join(file), file).unwrap();
+            }
+            let project = read_project(&root).unwrap();
+            assert_eq!(project.lane_specs.iter().map(|lane| lane.id.as_str()).collect::<Vec<_>>(), expected);
+            assert_eq!(project.raw["settings"]["beat"], beat);
+            if expected == ["original"] {
+                assert!(project.original && project.beat.is_none() && project.muted[5]);
+                assert_eq!(project.gain[5], 0.65);
+            } else {
+                assert!(!project.original);
+                assert_eq!(project.beat.unwrap().bpm, 100.);
+                assert_eq!(project.lanes[0].1.extension().unwrap(), if expected.len() == 4 { "wav" } else { "flac" });
+            }
+            assert_eq!(fs::read(root.join("project.json")).unwrap(), metadata);
+            for file in fs::read_dir(root.join("stems")).unwrap() {
+                let file = file.unwrap();
+                assert_eq!(fs::read(file.path()).unwrap(), file.file_name().to_str().unwrap().as_bytes());
+            }
+        }
+        assert_eq!(fs::read_dir(root.join("stems")).unwrap().count(), 7);
+        assert_eq!(fs::read(root.join("original.wav")).unwrap(), b"original");
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn catalog_retains_graph_projects_without_claiming_playback_support() {
         let root=fixture("catalog-graph");

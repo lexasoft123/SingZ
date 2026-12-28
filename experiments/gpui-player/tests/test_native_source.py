@@ -8,9 +8,15 @@ from pathlib import Path
 p=argparse.ArgumentParser()
 p.add_argument('app',type=Path);p.add_argument('out',type=Path)
 p.add_argument('--real',action='store_true')
+p.add_argument('--save-exit',choices=('complete','hanging','hanging-quit'),help='Exercise desktop exit and update refusal with a held first Save')
+p.add_argument('--rebind',action='store_true',help='Exercise Pause, Songs, and Space while first Save is rebinding')
+p.add_argument('--voice-save',choices=('stop','quit','open','input-loss'),help='Record with fake input while saving the working song')
 p.add_argument('--phase-parity',action='store_true',help='Run isolated split-stage, cancellation and native-load ownership faults')
 p.add_argument('--fresh-models',action='store_true',help='With --real, install the actual released host splitter pack into private empty caches before splitting')
 args=p.parse_args()
+if args.save_exit and (args.real or args.phase_parity):p.error('--save-exit uses the local first Save fixture')
+if args.rebind and (args.real or args.phase_parity or args.save_exit):p.error('--rebind uses the isolated first Save fixture')
+if args.voice_save and (args.real or args.phase_parity or args.save_exit or args.rebind):p.error('--voice-save uses the isolated fake-input fixture')
 if args.phase_parity and (args.real or args.fresh_models):p.error('--phase-parity uses only the explicit fault-injection fixture')
 if args.fresh_models and not args.real:p.error('--fresh-models requires --real; fixture installs cannot qualify released models')
 app=args.app.resolve();out=args.out.resolve();out.mkdir(parents=True,exist_ok=True);(out/'result.json').unlink(missing_ok=True)
@@ -25,17 +31,28 @@ def foreground():
  except (OSError,subprocess.TimeoutExpired) as error:return {'available':False,'reason':str(error)}
 with tempfile.TemporaryDirectory(prefix='singz-native-source-') as temp:
  root=Path(temp);source=root/'New native song.wav'
+ seconds=12 if args.voice_save else 2
  with wave.open(str(source),'wb') as audio:
-  audio.setparams((1,2,48000,0,'NONE','not compressed'));audio.writeframes(b''.join(struct.pack('<h',int(7000*math.sin(i*math.tau*220/48000))) for i in range(48000*2)))
+  audio.setparams((1,2,48000,0,'NONE','not compressed'));audio.writeframes(b''.join(struct.pack('<h',int(7000*math.sin(i*math.tau*220/48000))) for i in range(48000*seconds)))
  original=sha(source);helper=app.with_name('singz-gpui-audio.exe' if os.name=='nt' else 'singz-gpui-audio')
  rendered=root/'prepared.wav';r=subprocess.run([str(helper),'--render-input',str(source),str(rendered)],capture_output=True,text=True,timeout=30);assert r.returncode==0,r.stderr
- receipt=json.loads(r.stdout);assert receipt['frames']==88200 and receipt['channels']==2 and receipt['sampleRate']==44100
+ receipt=json.loads(r.stdout);assert receipt['frames']==44100*seconds and receipt['channels']==2 and receipt['sampleRate']==44100
  with wave.open(str(rendered),'rb') as audio:
-  assert audio.getparams()[:4]==(2,2,44100,88200);data=audio.readframes(audio.getnframes());samples=struct.unpack('<'+'h'*(len(data)//2),data);assert samples[::2]==samples[1::2] and max(samples)>5000
+  assert audio.getparams()[:4]==(2,2,44100,44100*seconds);data=audio.readframes(audio.getnframes());samples=struct.unpack('<'+'h'*(len(data)//2),data);assert samples[::2]==samples[1::2] and max(samples)>5000
  encoded=sha(rendered);r=subprocess.run([str(helper),'--render-input',str(source),str(rendered)],capture_output=True,timeout=30);assert r.returncode!=0 and sha(rendered)==encoded,'Offline helper overwrote an existing destination'
  bad=root/'bad.wav';bad.write_bytes(b'not audio');r=subprocess.run([str(helper),'--render-input',str(bad),str(root/'bad-output.wav')],capture_output=True,timeout=30);assert r.returncode!=0 and not (root/'bad-output.wav').exists()
  env={k:v for k,v in os.environ.items() if not k.startswith('SINGZ_GPUI_') and k not in ['SINGZ_PACK_DIR','SINGZ_MODELS_DIR']}
  env.update(SINGZ_MUTE='1',SINGZ_GPUI_BACKGROUND='1',SINGZ_GPUI_TEST_NO_CAPTURE='1',SINGZ_GPUI_CONFIG_DIR=str(root/'prefs'),SINGZ_GPUI_PROJECTS_ROOT=str(root/'library'),SINGZ_GPUI_SOURCE_FILE=str(source),SINGZ_GPUI_SOURCE_TEST=str(out))
+ if not args.real and not args.phase_parity:
+  env.update(SINGZ_GPUI_SOURCE_SAVE_PREPARE_GATE=str(root/'first-save-writer'), SINGZ_GPUI_PUBLICATION_READ_GATE=str(root/'first-save-reader'))
+ if args.save_exit:env['SINGZ_GPUI_SOURCE_SAVE_EXIT_TEST']=args.save_exit
+ if args.save_exit=='hanging-quit':env['SINGZ_GPUI_SOURCE_SAVE_STAGING_GATE']=str(root/'first-save-staging')
+ if args.rebind:env['SINGZ_GPUI_SOURCE_REBIND_GATE']=str(root/'first-save-rebind')
+ if args.voice_save:
+  wrapper=root/'fake-voice-audio'
+  wrapper.write_text(f'#!{sys.executable}\nimport os,sys\nhelper={str(helper)!r}\nargs=sys.argv[1:]\nif not args or args[0] in ("--output", "--provider", "--devices"): args=["--test-fake-host",*args]\nos.execv(helper,[helper,*args])\n')
+  wrapper.chmod(0o700)
+  env.update(SINGZ_GPUI_AUDIO_HELPER=str(wrapper),SINGZ_GPUI_SOURCE_SAVE_VOICE_TEST=args.voice_save)
  if args.phase_parity:env.update(SINGZ_GPUI_SOURCE_PHASE_PARITY_TEST='1',SINGZ_GPUI_SPLIT_LOAD_GATE=str(root/'split-load-gate'))
  pack_fixture=None
  if args.fresh_models:
@@ -153,8 +170,52 @@ else:
     (out/'foreground.json').write_text(json.dumps({'before':front_before,'after':front_after,'samples':front_samples,'allAvailable':front_available,'unchanged':front_unchanged,'verdict':front_verdict,'scope':'Read-only front application identity during the same hidden process; no activation/global input'},indent=2))
   result=child
  (out/'performance.json').write_text(json.dumps({'scope':'main GPUI process; excludes separate inference/helper CPU','wallSeconds':time.monotonic()-started,'wallScope':'workflow including screenshot settlement; not inference benchmark','samples':resources,'liveFps':{'available':False,'reason':'not measured in this hidden event-driven workflow; stepped captures do not establish live display cadence'},'inferenceCpu':{'available':False,'reason':'separate workers not sampled'}},indent=2))
+ if args.rebind:
+  assert result.returncode==0 and (out/'rebind-test.json').is_file(),(out/'source.log').read_text()
+  assert json.loads((out/'rebind-test.json').read_text())=={'pauseWins':True,'catalogPauseWins':True,'spacePlayWins':True}
+  assert sha(source)==original
+  print('PASS: Pause, Songs and Space supersede first Save rebind playback')
+  sys.exit(0)
+ if args.voice_save:
+  evidence=out/'voice-save.json'
+  assert result.returncode==0 and evidence.is_file(),(out/'source.log').read_text()
+  record=json.loads(evidence.read_text());assert record['case']==args.voice_save and sha(source)==original
+  takes=root/'prefs'/'voice-takes'/record['song']
+  metadata=list(takes.glob('*.json'));audio=list(takes.glob('*.wav'))
+  assert len(metadata)==len(audio)==1,(metadata,audio)
+  sidecar=json.loads(metadata[0].read_text())
+  with wave.open(str(audio[0]),'rb') as wav:assert wav.getnframes()>0
+  assert sidecar['songId']==record['song'] and sidecar['durationSec']>0,sidecar
+  if args.voice_save=='stop':assert sidecar['status']=='complete',sidecar
+  evidence.write_text(json.dumps({**record,'durationSeconds':sidecar['durationSec'],'takeStatus':sidecar['status']},indent=2))
+  print('PASS: first Save with active recording, '+args.voice_save)
+  sys.exit(0)
  assert result.returncode==0 and (out/'result.json').is_file(),(out/'source.log').read_text()
  result=json.loads((out/'result.json').read_text())
+ if args.save_exit:
+  assert result == {'case':args.save_exit,'updateRefused':True,'exitDeferred':True},result
+  projects=list((root/'library').glob('*/project.json'))
+  elapsed=time.time()-(out/'result.json').stat().st_mtime
+  assert sha(source)==original and elapsed<8, f'Exit did not settle before the fixture writer released itself: {elapsed:.3f}s'
+  if args.save_exit=='complete':
+   assert (out/'read-held').is_file() and len(projects)==1,projects
+   saved=json.loads(projects[0].read_text()); assert (projects[0].parent/saved['songFile']).is_file(),saved
+  elif args.save_exit=='hanging':
+   assert (out/'close-complete').is_file() and elapsed>=2 and not projects, (elapsed,projects)
+  if args.save_exit=='hanging-quit':
+   library=root/'library';assert elapsed>=2 and not projects and not list(library.glob('.native-import-*')),(elapsed,projects)
+   copies=[marker.parent for marker in (root/'prefs'/'source-work').glob('*/.singz-native-source-interrupted-save')]
+   assert len(copies)==1 and (copies[0]/'stems'/'vocals.wav').is_file(),copies
+   dead=library/'.native-import-2147483647-1-1';live=library/f'.native-import-{os.getpid()}-1-1'
+   dead.mkdir();live.mkdir()
+   with (out/'reopen.log').open('w') as log:
+    resumed=subprocess.run([str(app)],env={**env,'SINGZ_GPUI_SOURCE_SAVE_EXIT_TEST':'reopen'},stdout=log,stderr=subprocess.STDOUT,timeout=25)
+   assert resumed.returncode==0 and (out/'reopened').is_file(),(out/'reopen.log').read_text()
+   assert not dead.exists() and live.is_dir(),'Startup staging cleanup removed a live folder or kept a dead one'
+   result.update(stagingRemoved=True,liveStagingPreserved=True,workingSplitReopened=True)
+  (out/'desktop-exit.json').write_text(json.dumps({**result,'elapsedAfterRequestSeconds':elapsed,'publishedProjects':len(projects)},indent=2))
+  print('PASS: update refusal and bounded desktop exit with first Save '+args.save_exit)
+  sys.exit(0)
  if args.phase_parity:
   assert all(result.get(key) is True for key in ('phaseParity','readinessDuringInference','cancelUntilRetirement','vocalFailureKeepsAcceptedStems','vocalCancelKeepsAcceptedStems','loadingCancelRestoresOriginal','loadingErrorPreservesOriginal','newerOpenRejectsLateHandoff','hidden','muted')),result
   assert result.get('realModels') is False and sha(source)==original and not list((root/'library').glob('*/project.json'))
@@ -183,7 +244,12 @@ else:
   if platform.system()=='Darwin' and not front_unchanged:print('Foreground observation unqualified: '+front_verdict+'; raw samples retained in foreground.json',file=sys.stderr)
   assert env['SINGZ_GPUI_SOURCE_LEGACY_PROJECT']==str(legacy),'Source workflow must reopen the saved project after visiting the legacy project'
 
- if not args.real:assert result['inlineSplitPlayback'] and result['splitHandoffRestored'] and result['workingSplitRename'] and result['settingsRetainedOnSplit']
+ if not args.real:
+  assert result['inlineSplitPlayback'] and result['splitHandoffRestored'] and result['workingSplitRename'] and result['settingsRetainedOnSplit']
+  mixer=json.loads((out/'first-save-mixer.json').read_text())
+  assert mixer['failedSaveRetainedMixerAndFiles'] and mixer['editsReachedHelperDuringWriter'] and mixer['editsReachedHelperDuringAdoption'],mixer
+  assert mixer['publicationStructuralEditsRefused']==4 and mixer['writerMaster']!=mixer['readerMaster'] and math.isclose(mixer['secondSaveMaster'],mixer['readerMaster'],abs_tol=.0001),mixer
+  assert mixer['typedLaneNameSaved'] and mixer['beatAndLiveMixerWaitedForSecondSave'] and mixer['playedThroughWriterAndReader'] and mixer['rebindToAudibleReceiptMs']>0,mixer
  saved=Path(result['savedProject']);raw=json.loads((saved/'project.json').read_text());assert raw['settings']['tracks']['custom-backing-vocals']['muted'] is True;assert raw['settings']['tracks']['custom-backing-vocals']['volume']==.42
  assert raw['settings']['custom'][0]['file']=='stems/custom-backing-vocals.wav' and raw['settings']['leadVocalSeparated'] is True
  assert all((saved/f'stems/{stem}.flac').is_file() for stem in ['drums','bass','guitar','piano','other']),'Saved instrument stems were not compacted'

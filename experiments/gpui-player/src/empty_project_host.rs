@@ -94,6 +94,11 @@ impl Player {
         self.transport_flight.timing_status=Some(status.clone());
         #[cfg(feature = "ui-tests")]
         {
+            if status.playing && status.audible_current && !self.source_working
+                && let Some((started, gap)) = &mut self.source_rebind_gap
+            {
+                gap.get_or_insert_with(|| started.elapsed());
+            }
             self.last_playback_status = Some(status.clone());
         }
         if status.empty_project {

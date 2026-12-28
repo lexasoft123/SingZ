@@ -31,15 +31,7 @@ impl Connection {
         mix: TakeMix,
     ) -> Result<Option<LaneOmission>> {
         cancellation.check()?;
-        let directory = self
-            .project_dir
-            .as_ref()
-            .and_then(|path| path.to_str())
-            .context("No song loaded")?;
-        ensure!(
-            crate::voice::song_id::stable_song_id(directory, Some(directory)) == song,
-            "Voice song changed"
-        );
+        ensure!(self.take_song_id()? == song, "Voice song changed");
         ensure!(!self.voice_recording(), "A take is recording or finalizing");
         if source.is_none() && self.take_lane.is_none() {
             return Ok(None);

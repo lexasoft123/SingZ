@@ -3,10 +3,10 @@
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use singz_uikit::tokens::{ACCENT, DIM, FAINT, LINE, TEXT};
+use singz_uikit::tokens::{ACCENT, ACCENT_DEEP, ACCENT_INK, ACCENT_LIFT, ACCENT_LINE, ACCENT_SOFT, DANGER, DIM, DISPLAY_400, DISPLAY_600, FAINT, LINE, LINE_STRONG, MONO_400, PANEL, PANEL_DEEP, SUCCESS, TEXT};
 use singz_uikit::{TransportIcon, colored_icon, tracked_label, tracked_text};
 use singz_uikit::{
-    disabled_bpm_field, ghost_pill, karaoke_pill, metronome_button, play_button,
+    disabled_bpm_field, ghost_pill, karaoke_pill, metronome_button,
     round_button, split_pill, transport_badge, transport_chip,
 };
 
@@ -40,6 +40,90 @@ fn reset_song_output_memory(previous:&mut f32,meter:&mut OutputMeter){
     *previous=1.;*meter=OutputMeter::default();
 }
 
+fn segmented_meter(peak: f32, clipped: bool, mini: bool) -> Div {
+    let segments = if mini { 16 } else { 40 };
+    let gap = if mini { 1. } else { 2. };
+    let level = ((song_db(peak) + 60.) / 60.).clamp(0., 1.) * segments as f32;
+    let trough = if clipped { rgb(DANGER).alpha(0.24) } else { rgb(FAINT).alpha(0.3) };
+    div().relative().h(px(if mini { 9. } else { 16. })).rounded(px(3.))
+        .bg(rgb(PANEL_DEEP)).overflow_hidden()
+        .when(mini, |meter| meter.w(px(56.)).flex_shrink_0())
+        .child(canvas(|b, _, _| b, move |_, b, w, _| {
+            let width = ((f32::from(b.size.width) - gap * (segments - 1) as f32) / segments as f32).max(0.);
+            for index in 0..segments {
+                let i = index as f32;
+                let origin = point(b.left() + px(i * (width + gap)), b.top());
+                let size_at = |fraction| size(px(width * fraction), b.size.height);
+                w.paint_quad(fill(Bounds::new(origin, size_at(1.)), trough).corner_radii(px(1.)));
+                let filled = (level - i).clamp(0., 1.);
+                if filled > 0. {
+                    let zone = (i + 0.5) / segments as f32;
+                    let color = if zone >= 0.95 { DANGER } else if zone >= 0.85 { 0xffd05b } else { SUCCESS };
+                    w.paint_quad(fill(Bounds::new(origin, size_at(filled)), rgb(color)).corner_radii(px(1.)));
+                }
+            }
+        }).size_full())
+}
+
+fn output_ticks(labels: &[(&str, f32)], gain: bool) -> Div {
+    div().relative().h(px(12.)).mt(px(9.)).font_family(MONO_400).text_size(px(9.)).text_color(rgb(FAINT))
+        .when(gain, |d| d.mx(px(7.5)))
+        .children(labels.iter().map(|&(label, fraction)| {
+            let tick = div().absolute().child(label.to_owned())
+                .when(gain && label == "0", |d| d.text_color(rgb(ACCENT)));
+            match fraction {
+                0. => tick.left_0(),
+                1. => tick.right_0(),
+                _ => tick.left(relative(fraction)).w(px(24.)).ml(px(-12.)).text_center(),
+            }
+        }))
+}
+
+fn primary_split(id: &'static str) -> Stateful<Div> {
+    ghost_pill(id, crate::i18n::t("player.split.button"))
+        .h(px(34.))
+        .px(px(16.))
+        .py_0()
+        .border_0()
+        .text_color(rgb(ACCENT_INK))
+        .bg(linear_gradient(180., linear_color_stop(rgb(ACCENT_LIFT), 0.), linear_color_stop(rgb(ACCENT_DEEP), 1.)))
+        .shadow(vec![
+            BoxShadow { color: rgba(0xffffff40).into(), offset: point(px(0.), px(1.)), blur_radius: px(0.), spread_radius: px(0.), inset: true },
+            BoxShadow { offset: point(px(0.), px(6.)), ..singz_uikit::glow(0xff9628, 0.28, 22.) },
+        ])
+}
+
+struct Transition {
+    from: f32,
+    to: f32,
+    started: std::time::Instant,
+}
+
+impl Transition {
+    fn new(value: f32) -> Self {
+        Self { from: value, to: value, started: std::time::Instant::now() }
+    }
+
+    fn moving(&self, seconds: f32) -> bool {
+        self.from != self.to && self.started.elapsed().as_secs_f32() < seconds
+    }
+
+    fn value(&self, seconds: f32, motion: bool) -> f32 {
+        if !motion || !self.moving(seconds) {
+            return self.to;
+        }
+        let phase = self.started.elapsed().as_secs_f32() / seconds;
+        let eased = crate::library::cubic_bezier(phase, 0.25, 0.1, 0.25, 1.);
+        self.from + (self.to - self.from) * eased
+    }
+
+    fn retarget(&mut self, to: f32, seconds: f32) {
+        if self.to != to {
+            *self = Self { from: self.value(seconds, true), to, started: std::time::Instant::now() };
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum TransportEvent {
     Play,
@@ -64,10 +148,14 @@ pub struct Transport {
     pub met_enabled: bool,
     has_selection: bool,
     starting: bool,
+    play_hover: bool,
+    play_pressed: bool,
+    play_scale: Transition,
     carry_enabled: bool,
     carry_ducking: bool,
     duration: f64,
     audio_available: bool,
+    play_during_rebind: bool,
     position: f64,
     playing: bool,
     record: Option<crate::voice_takes_ui::RecordControl>,
@@ -87,6 +175,7 @@ pub struct Transport {
     bpm_last_focused: bool,
     _bpm_subscription: Subscription,
     _bpm_focus_subscription: Subscription,
+    _split_focus_subscription: Subscription,
     volume: f32,
     output_open: bool,
     output_pre_mute:f32,
@@ -119,6 +208,7 @@ pub struct Transport {
     can_resplit: bool,
     can_backing: bool,
     can_reveal_stems: bool,
+    split_disabled: bool,
     #[cfg(feature = "ui-tests")]
     bounds: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, Bounds<Pixels>>>>,
 }
@@ -166,15 +256,26 @@ impl Transport {
                 s.finish_bpm_blur(cx);
             }
         });
+        let split_scope = cx.focus_handle();
+        let split_focus_subscription = cx.on_focus_out(&split_scope, w, |s, _, _, cx| {
+            if s.split_open && !s.split_focus_pending {
+                s.split_open = false;
+                cx.notify();
+            }
+        });
         Self {
             guides: Default::default(),
             met_enabled: false,
             has_selection: false,
             starting: false,
+            play_hover: false,
+            play_pressed: false,
+            play_scale: Transition::new(1.),
             carry_enabled: false,
             carry_ducking: false,
             duration: 192.,
             audio_available: true,
+            play_during_rebind: false,
             position: 64.,
             playing: false,
             record: None,
@@ -194,6 +295,7 @@ impl Transport {
             bpm_last_focused: false,
             _bpm_subscription: subscription,
             _bpm_focus_subscription: focus_subscription,
+            _split_focus_subscription: split_focus_subscription,
             volume: 1.,
             output_open: false,
             output_pre_mute:1.,
@@ -207,7 +309,7 @@ impl Transport {
             output_meter_tick:std::time::Instant::now(),
             split_open: false,
             footer_scope: cx.focus_handle(),
-            split_scope: cx.focus_handle(),
+            split_scope,
             control_focus: ["transport-restart","transport-play","transport-record","transport-loop","transport-output","transport-met","transport-carry","transport-transpose-down","transport-transpose-reset","transport-transpose-up","transport-tempo-down","transport-tempo-reset","transport-tempo-up","transport-bpm-down","transport-bpm-up","transport-karaoke","transport-split","split-cancel","transport-stem-files","split-vocals","split-stems","split-combined"].into_iter().map(|id|(id,cx.focus_handle().tab_stop(true))).collect(),
             footer_order: Default::default(),split_order:Default::default(),control_bounds:Default::default(),
             split_focus_pending:false,focus_player_pending:false,
@@ -223,6 +325,7 @@ impl Transport {
             can_resplit: true,
             can_backing: true,
             can_reveal_stems: true,
+            split_disabled: false,
             #[cfg(feature = "ui-tests")]
             bounds: Default::default(),
         }
@@ -236,12 +339,14 @@ impl Transport {
     fn control_enabled(&self,id:&str)->bool {
         match id {
             "transport-output"=>true,
+            "transport-play"=>(self.audio_available || self.play_during_rebind) && !self.starting,
             "transport-record"=>self.record.as_ref().is_some_and(|record| record.enabled()),
             "transport-transpose-down"|"transport-transpose-reset"|"transport-transpose-up"|"transport-tempo-down"|"transport-tempo-reset"|"transport-tempo-up"=>self.audio_available&&self.duration>0.,
             "transport-bpm-down"|"transport-bpm-up"=>self.bpm_enabled(),
             "split-cancel"=>self.progress.as_ref().is_some_and(|progress|progress.cancellable),
             "transport-karaoke"=>self.audio_available&&self.split&&self.progress.is_none(),
-            "transport-split"=>self.audio_available&&self.progress.is_none(),
+            "transport-carry"=>self.audio_available&&self.split&&!self.split_disabled,
+            "transport-split"=>self.audio_available&&self.progress.is_none()&&!self.split_disabled,
             "transport-stem-files"=>self.audio_available&&self.split&&self.can_reveal_stems&&self.progress.is_none(),
             "split-vocals"=>self.audio_available&&self.split&&self.can_backing&&self.split_open,
             "split-stems"=>self.audio_available&&self.split&&self.can_resplit&&self.split_open,
@@ -302,8 +407,14 @@ impl Transport {
         };
         let enabled=self.control_enabled(id);if enabled{if menu{self.split_order.borrow_mut().push(id);}else{self.footer_order.borrow_mut().push(id);}}
         let focus=self.control_focus[id].clone();let weak=cx.entity().downgrade();
+        let focus = if id == "transport-play" { focus.tab_stop(enabled) } else { focus };
         let callback=move|w:&mut Window,cx:&mut App|{let _=weak.update(cx,|s,cx|s.activate_control(id,w,cx));};
+        let starting_focus = (id == "transport-play" && self.starting && self.audio_available)
+            .then(|| focus.clone());
         let element=if menu{singz_uikit::settings_control_with_focus(element,focus,enabled,callback)}else{singz_uikit::song_button_with_focus(element,focus,enabled,callback)};
+        // Keep any existing keyboard focus through native prepare while the
+        // disabled Play button is skipped by Tab and cannot queue another Play.
+        let element = element.when_some(starting_focus, |d, focus| d.track_focus(&focus));
         let bounds=self.control_bounds.clone();element.relative().child(canvas(move|b,_,_|{bounds.borrow_mut().insert(id,b);b},|_,_,_,_|{}).absolute().inset_0())
     }
     fn close_split(&mut self,w:&mut Window,cx:&mut Context<Self>){
@@ -323,12 +434,39 @@ impl Transport {
         }else{self.split_scope.focus(w,cx);}
         cx.notify();
     }
+    fn tab_split(&mut self, backwards: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let at_edge = {
+            let order = self.split_order.borrow();
+            let edge = if backwards { order.first() } else { order.last() };
+            edge.is_none_or(|id| self.control_focus[id].is_focused(w))
+        };
+        if !at_edge {
+            self.move_split_focus(backwards, None, w, cx);
+        } else if backwards {
+            self.close_split(w, cx);
+        } else {
+            self.split_open = false;
+            self.split_focus_pending = false;
+            let next = {
+                let footer = self.footer_order.borrow();
+                footer.iter().position(|&id| id == "transport-split")
+                    .and_then(|index| footer.get(index + 1).copied())
+            };
+            if let Some(id) = next {
+                self.control_focus[id].focus(w, cx);
+            } else {
+                w.focus_next(cx);
+            }
+            cx.notify();
+        }
+    }
     fn split_key(&mut self,event:&KeyDownEvent,w:&mut Window,cx:&mut Context<Self>){
         if !self.split_open{return;}
         let key=event.keystroke.key.as_str();
         if key=="escape"{self.close_split(w,cx);}
-        else if matches!(key,"tab"|"up"|"down"|"left"|"right"|"home"|"end"){
-            let backwards=key=="up"||key=="left"||(key=="tab"&&event.keystroke.modifiers.shift);
+        else if key == "tab" { self.tab_split(event.keystroke.modifiers.shift, w, cx); }
+        else if matches!(key,"up"|"down"|"left"|"right"|"home"|"end"){
+            let backwards=key=="up"||key=="left";
             self.move_split_focus(backwards,match key{"home"=>Some(false),"end"=>Some(true),_=>None},w,cx);
         }else if matches!(key,"enter"|"space"){
             let order=self.split_order.borrow();if order.iter().any(|id|self.control_focus[id].is_focused(w)){return;}
@@ -425,6 +563,19 @@ impl Transport {
             })
             .collect::<Vec<_>>()
             .join(" ")
+    }
+    fn count_in_marks(&self, status: crate::transport_timing::CountIn) -> Stateful<Div> {
+        let groups = (status.total - 1) / status.per_bar;
+        let width = 9.5 + (status.total - 1) as f32 * 13. + groups as f32 * 5.;
+        div().id("countin-dots").flex_none().w(px(width)).h(px(13.))
+            .child(canvas(|b, _, _| b, move |_, b, w, _| {
+                for i in 0..status.total {
+                    let x = i as f32 * 13. + (i / status.per_bar) as f32 * 5.;
+                    let bounds = Bounds::new(point(b.left() + px(x), b.top() + px(1.75)), size(px(9.5), px(9.5)));
+                    w.paint_quad(quad(bounds, px(4.75), if i < status.done { rgb(ACCENT).alpha(1.) } else { rgb(ACCENT).alpha(0.) },
+                        px(1.25), rgb(ACCENT), BorderStyle::Solid));
+                }
+            }).size_full())
     }
     fn finish_bpm_blur(&mut self, cx: &mut Context<Self>) {
         // Both the input and direct FocusHandle can report the same transition.
@@ -593,6 +744,17 @@ impl Transport {
             cx.notify();
         }
     }
+    pub fn set_split_disabled(&mut self, disabled: bool, cx: &mut Context<Self>) {
+        if self.split_disabled != disabled {
+            self.split_disabled = disabled;
+            if disabled && self.split_open {
+                self.split_open = false;
+                self.split_focus_pending = false;
+                self.focus_player_pending = true;
+            }
+            cx.notify();
+        }
+    }
     pub fn set_split_state(
         &mut self,
         split: bool,
@@ -609,7 +771,7 @@ impl Transport {
     }
     #[cfg(feature = "ui-tests")]
     pub fn bounds(&self, id: &str) -> Option<Bounds<Pixels>> {
-        self.bounds.borrow().get(id).copied()
+        self.bounds.borrow().get(id).copied().or_else(|| self.control_bounds.borrow().get(id).copied())
     }
     pub fn dismiss_popovers(&mut self, cx: &mut Context<Self>) -> bool {
         let open = self.split_open || self.output_open;
@@ -675,12 +837,61 @@ impl Transport {
         }
     }
 
+    pub fn set_play_during_rebind(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.play_during_rebind != enabled {
+            self.play_during_rebind = enabled;
+            cx.notify();
+        }
+    }
+
     pub fn set_play_context(&mut self, has_selection: bool, starting: bool, cx: &mut Context<Self>) {
         if (self.has_selection, self.starting) != (has_selection, starting) {
             self.has_selection = has_selection;
             self.starting = starting;
             cx.notify();
         }
+    }
+
+    fn play_pose(&mut self, hover: Option<bool>, press: Option<bool>, cx: &mut Context<Self>) {
+        self.play_hover = hover.unwrap_or(self.play_hover);
+        self.play_pressed = press.unwrap_or(self.play_pressed);
+        let scale = if self.play_pressed { 0.94 } else if self.play_hover { 1.05 } else { 1. };
+        if self.play_scale.to != scale {
+            self.play_scale.retarget(scale, 0.15);
+            cx.notify();
+        }
+    }
+
+    fn play_control(&self, motion: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        let scale = if self.starting { 1. } else { self.play_scale.value(0.15, motion) };
+        let edge = px(48. * scale);
+        let inset = (px(48.) - edge) * 0.5;
+        let disc = div().absolute().left(inset).top(inset).size(edge).rounded_full()
+            .bg(linear_gradient(180., linear_color_stop(rgb(ACCENT_LIFT), 0.), linear_color_stop(rgb(ACCENT_DEEP), 1.)))
+            .shadow(vec![
+                BoxShadow { color: rgba(0xffffff4d).into(), offset: point(px(0.), px(1.)), blur_radius: px(0.), spread_radius: px(0.), inset: true },
+                BoxShadow { offset: point(px(0.), px(if self.playing { 0. } else { 6. })),
+                    ..if self.playing { singz_uikit::glow(ACCENT, 0.5, 30.) } else { singz_uikit::glow(0xff9628, 0.25, 22.) } },
+            ]);
+        let button = div().id("transport-play").accessibility_id("transport-play").role(gpui_kit::accesskit::Role::Button)
+            .relative().size(px(48.)).flex_none().flex().items_center().justify_center()
+            .when(self.starting, |button| button.cursor_default())
+            .when(!self.starting, |button| button.cursor_pointer())
+            .on_hover(cx.listener(|s, &hover, _, cx| s.play_pose(Some(hover), None, cx)))
+            .on_mouse_down(MouseButton::Left, cx.listener(|s, _, _, cx| s.play_pose(Some(true), Some(true), cx)))
+            .on_mouse_up(MouseButton::Left, cx.listener(|s, _, _, cx| s.play_pose(None, Some(false), cx)))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|s, _, _, cx| s.play_pose(Some(false), Some(false), cx)))
+            .child(disc);
+        let button = if self.starting && motion {
+            button.child(svg().path("play").size(px(16.)).text_color(rgb(ACCENT_INK)).ml(px(1.))
+                .with_animation("play-starting", Animation::new(std::time::Duration::from_millis(800)).repeat(),
+                    |icon, phase| icon.with_transformation(Transformation::rotate(radians(phase * std::f32::consts::TAU)))))
+        } else {
+            let pause = self.playing && !self.starting;
+            button.child(Self::icon(if pause { "pause" } else { "play" }, 16.)
+                .ml(px(if pause { 0. } else { 1. })))
+        };
+        self.probe("transport-play", singz_uikit::audio_control(self.footer_control("transport-play", button, cx), self.audio_available || self.play_during_rebind))
     }
 
     pub fn set_tempo(&mut self, tempo: f32, cx: &mut Context<Self>) {
@@ -781,9 +992,7 @@ impl Transport {
         }
     }
     fn output_gain(&mut self,gain:f32,cx:&mut Context<Self>){
-        self.volume=gain;
-        remember_song_gain(gain,&mut self.output_pre_mute);
-        cx.emit(TransportEvent::Volume(gain));cx.notify();
+        cx.emit(TransportEvent::Volume(gain));
     }
     fn output_db(&mut self,db:f32,cx:&mut Context<Self>){
         let db=((db*2.).round()/2.).clamp(-60.,12.);
@@ -837,19 +1046,52 @@ impl Transport {
             self.output_control_focus[3].clone(),true,move|_,cx|{
                 let _=clip_owner.update(cx,|s,cx|{s.output_meter.reset_clip(s.output_latest_clips);cx.notify();});
             }));
-        let panel=singz_uikit::song_output_panel(singz_uikit::SongOutputCopy{
-            title:crate::i18n::t("player.volume.title"),saved:crate::i18n::t("player.volume.saved"),
-            per_song:crate::i18n::t("player.volume.perSong"),peak:crate::i18n::t("player.volume.peak"),caption:crate::i18n::t("player.volume.caption")
-        },label.trim_end_matches(" dB").to_owned(),self.output_meter.held,mute,unity,self.probe("transport-output-slider",fader),clip)
-            .on_mouse_down_out(cx.listener(|s,event:&MouseDownEvent,_,cx|{
-                if !s.output_trigger.get().is_some_and(|b|b.contains(&event.position)){s.output_open=false;cx.notify();}
-            }));
+        let panel = self.output_open.then(|| {
+            let t = crate::i18n::t;
+            let peak = song_db(self.output_meter.held);
+            let peak_label = if peak.is_finite() { format!("{peak:.1}") } else { "−∞".into() };
+            div().occlude().relative().flex().flex_col().w(px(328.)).p(px(20.)).rounded(px(14.))
+                .border_1().border_color(rgba(LINE_STRONG)).bg(rgb(PANEL))
+                .shadow(vec![BoxShadow { offset: point(px(0.), px(20.)), ..singz_uikit::glow(0, 0.53, 60.) }])
+                .child(div().flex().items_start().justify_between().gap(px(12.))
+                    .child(div().child(div().font_family(DISPLAY_600).text_size(px(16.)).child(t("player.volume.title")))
+                        .child(div().mt(px(4.)).font_family(DISPLAY_400).text_size(px(11.)).text_color(rgb(DIM)).child(t("player.volume.saved"))))
+                    .child(div().px(px(7.)).py(px(4.)).border_1().border_color(rgba(LINE)).rounded(px(5.))
+                        .text_size(px(10.)).text_color(rgb(DIM)).whitespace_nowrap().child(t("player.volume.perSong"))))
+                .child(div().flex().items_center().gap(px(12.)).mt(px(24.)).mb(px(20.)).child(mute)
+                    .child(div().flex().items_baseline().font_family(MONO_400).text_size(px(28.)).whitespace_nowrap()
+                        .child(label.trim_end_matches(" dB").to_owned())
+                        .child(div().ml(px(7.)).text_size(px(12.)).text_color(rgb(DIM)).child("dB")))
+                    .child(div().ml_auto().child(unity)))
+                .child(div().relative().pb(px(19.)).child(self.probe("transport-output-slider", fader))
+                    .child(output_ticks(&[("−∞", 0.), ("−36", 1. / 3.), ("−12", 2. / 3.), ("0", 5. / 6.), ("+12", 1.)], true))
+                    .child(div().absolute().top(px(6.)).left(relative(5. / 6.)).ml(px(-5.)).w(px(1.)).h(px(4.)).bg(rgb(ACCENT).alpha(0.6))))
+                .child(div().pt(px(16.)).border_t_1().border_color(rgba(LINE))
+                    .child(div().flex().items_center().justify_between().gap(px(8.)).mb(px(11.)).text_size(px(11.)).text_color(rgb(DIM))
+                        .child(t("player.volume.peak"))
+                        .child(div().ml_auto().font_family(MONO_400).text_size(px(9.)).text_color(rgb(FAINT)).child(format!("{peak_label} dBFS")))
+                        .child(clip))
+                    .child(segmented_meter(self.output_meter.held, self.output_meter.clipped, false))
+                    .child(output_ticks(&[("−60", 0.), ("−36", 0.4), ("−18", 0.7), ("−6", 0.9), ("0", 1.)], false)))
+                .child(div().mt(px(15.)).font_family(DISPLAY_400).text_size(px(11.)).line_height(px(17.05)).text_color(rgb(DIM)).child(t("player.volume.caption")))
+                .id("song-output-panel")
+                .on_mouse_down_out(cx.listener(|s,event:&MouseDownEvent,_,cx|{
+                    if !s.output_trigger.get().is_some_and(|b|b.contains(&event.position)){s.output_open=false;cx.notify();}
+                }))
+        });
+        let button = ghost_pill("transport-output", "").gap(px(8.)).h(px(30.)).py_0().px(px(10.)).rounded(px(8.))
+            .when(self.output_open, |d| d.bg(rgba(ACCENT_SOFT)).border_color(rgba(ACCENT_LINE)))
+            .child(singz_uikit::song_output_speaker(self.volume == 0.))
+            .child(div().min_w(px(56.)).text_center().text_size(px(10.)).font_family(MONO_400)
+                .child(tracked_label(label.clone(), 0.012).normal_line_height()))
+            .when(!compact, |d| d.child(segmented_meter(self.output_meter.held, self.output_meter.clipped, true)))
+            .child(div().size(px(4.)).rounded_full().bg(rgba(if self.output_meter.clipped { (DANGER << 8) | 255 } else { LINE_STRONG })));
         div().relative().flex_shrink_0()
-            .child(self.probe("transport-output",self.footer_control("transport-output",singz_uikit::song_output_trigger_meter("transport-output",label,compact,self.volume==0.,self.output_open,self.output_meter.held,self.output_meter.clipped),cx)
+            .child(self.probe("transport-output",self.footer_control("transport-output",button,cx)
                 .tooltip(move|w,cx|gpui_kit::component::tooltip::Tooltip::new(trigger_hint.clone()).build(w,cx))
                 )
                 .relative().child(canvas(move|b,_,_|{trigger.set(Some(b));b},|_,_,_,_|{}).absolute().inset_0()))
-            .when(self.output_open,|d|d.child(deferred(panel.absolute().bottom_full().mb(px(12.)).left(px(-8.))).with_priority(120)))
+            .when_some(panel, |d, panel| d.child(deferred(panel.absolute().bottom_full().mb(px(12.)).left(px(-8.))).with_priority(120)))
     }
 
 }
@@ -884,13 +1126,15 @@ impl Render for Transport {
             }
         }
         let compact = window.viewport_size().width <= px(1100.);
+        let narrow = window.viewport_size().width <= px(1000.);
         let (_, clock_baseline) =
             singz_uikit::css_normal_line_metrics(window, "SingZ Mono 500", 21.);
         let (_, total_baseline) =
             singz_uikit::css_normal_line_metrics(window, "SingZ Mono 400", 11.);
         let transpose = self.transpose;
         let tempo = self.tempo;
-        if self.progress.is_some() {
+        let motion = !cx.reduce_motion() && crate::overlay_gate::may_focus_player();
+        if motion && (self.progress.is_some() || self.play_scale.moving(0.15)) {
             window.request_animation_frame();
         }
         let view=div()
@@ -902,9 +1146,9 @@ impl Render for Transport {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap_x(px(20.))
+            .gap_x(px(if narrow { 12. } else { 20. }))
             .gap_y(px(10.))
-            .px(px(24.))
+            .px(px(if narrow { 16. } else { 24. }))
             .py(px(12.))
             .border_t_1()
             .border_color(rgba(LINE))
@@ -929,22 +1173,14 @@ impl Render for Transport {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(14.))
-                    .min_w(px(if compact { 540.84375 } else { 576.84375 }))
+                    .gap(px(if narrow { 9. } else { 14. }))
                     .flex_shrink_0()
                     .child(
                         self.probe("transport-restart", singz_uikit::audio_control(self.footer_control("transport-restart",round_button("transport-restart", false),cx),self.audio_available)
                             .child(Self::icon("restart", 13.))
                             ),
                     )
-                    .child(
-                        self.probe("transport-play", singz_uikit::audio_control(self.footer_control("transport-play",play_button("transport-play", self.playing),cx),self.audio_available)
-                            .child(
-                                Self::icon(if self.playing { "pause" } else { "play" }, 16.)
-                                    .ml(px(if self.playing { 0. } else { 1. })),
-                            )
-                            ),
-                    )
+                    .child(self.play_control(motion, cx))
                     .when_some(self.record.as_ref(), |row, record| {
                         row.child(self.probe("transport-record", self.guides.track(
                             self.footer_control("transport-record", record.button(), cx), "record",
@@ -990,10 +1226,11 @@ impl Render for Transport {
                                 ),
                             ),
                     )
-                    .when(!self.count_in_text().is_empty(),|d|d.child(self.probe("countin-dots",singz_uikit::transport_count_in_dots("countin-dots",self.count_in_text()))))
+                    .when_some(self.count_in, |d, status| d.child(self.probe("countin-dots", self.count_in_marks(status))))
                     .child(
                         singz_uikit::audio_control(self.footer_control("transport-loop",round_button("transport-loop", self.looping),cx),self.audio_available).when(true,|d|self.guides.track_box(d,"loop",[1.;4]))
-                            .child(Self::icon("loop", 14.))
+                            .when(self.looping, |b| b.shadow(vec![singz_uikit::glow(ACCENT, 0.15, 14.)]))
+                            .child(div().size(px(14.)).child(colored_icon(TransportIcon::Loop, if self.looping { ACCENT } else { DIM })))
                             ,
                     )
                     .child(self.output(compact, cx))
@@ -1010,12 +1247,12 @@ impl Render for Transport {
                             )
                             ,
                     )
-                    .child(
-                        singz_uikit::audio_control(self.footer_control("transport-carry",singz_uikit::carry_line_trigger("transport-carry", self.carry_enabled, self.carry_ducking),cx),self.audio_available)
+                    .when(self.split, |row| row.child(
+                        singz_uikit::audio_control(self.footer_control("transport-carry",singz_uikit::carry_line_trigger("transport-carry", self.carry_enabled, self.carry_ducking),cx),self.control_enabled("transport-carry"))
                             .when(true,|d|self.guides.track_box(d,"carry",[1.;4]))
                             .child(if self.carry_enabled {div().size(px(14.)).flex_shrink_0().child(colored_icon(TransportIcon::CarryLine,if self.carry_ducking {singz_uikit::tokens::BG}else{ACCENT}))} else {Self::icon("transport-carry", 14.)})
                             ,
-                    ),
+                    )),
             )
             .child(
                 div()
@@ -1025,7 +1262,6 @@ impl Render for Transport {
                     .items_center()
                     .gap(px(10.))
                     .h(px(36.))
-                    .min_w(px(668.171875))
                     .flex_shrink_0()
                     .child(
                         div()
@@ -1077,20 +1313,26 @@ impl Render for Transport {
                     .when(self.progress.is_none(), |d| d
                     .when(self.split, |d| d.child(
                         self.probe("transport-karaoke", singz_uikit::audio_control(self.footer_control("transport-karaoke",karaoke_pill("transport-karaoke", "", self.karaoke),cx),self.audio_available).when(true,|d|self.guides.track_box(d,"karaoke",[1.;4]))
-                            .child(Self::icon("transport-mic", 13.))
+                            .child(div().size(px(13.)).child(colored_icon(TransportIcon::Mic, if self.karaoke { ACCENT } else { DIM })))
                             .child(tracked_label(crate::i18n::t("player.transport.karaoke"), 0.01))
                             ),
                     ))
                     .child(
                         div()
                             .relative()
-                            .child(self.probe("transport-split",singz_uikit::audio_control(self.footer_control("transport-split",split_pill("transport-split", crate::i18n::t("player.split.button")),cx),self.audio_available).when(true,|d|self.guides.track_box(d,"split",[1.;4]))
-                                    .child(Self::icon("transport-chevron", 8.))
+                            .child(self.probe("transport-split",singz_uikit::audio_control(self.footer_control("transport-split",if !self.split {
+                                        primary_split("transport-split")
+                                    } else if self.can_backing {
+                                        split_pill("transport-split", crate::i18n::t("player.split.button"))
+                                    } else {
+                                        ghost_pill("transport-split", crate::i18n::t("player.split.button"))
+                                    }.whitespace_nowrap().aria_expanded(self.split_open),cx),self.control_enabled("transport-split")).when(true,|d|self.guides.track_box(d,"split",[1.;4]))
+                                    .child(div().size(px(8.)).child(colored_icon(TransportIcon::Chevron, if self.split { if self.can_backing { 0xe2a53e } else { TEXT } } else { ACCENT_INK })))
                                     ))
                             .when(self.split_open, |v| {
                                 v.child(deferred(singz_uikit::transport_popover().track_focus(&self.split_scope).key_context("SingZTransportSplit")
-                                    .on_action(cx.listener(|s,_:&NextSplitFocus,w,cx|{s.move_split_focus(false,None,w,cx);w.prevent_default();cx.stop_propagation();}))
-                                    .on_action(cx.listener(|s,_:&PreviousSplitFocus,w,cx|{s.move_split_focus(true,None,w,cx);w.prevent_default();cx.stop_propagation();}))
+                                    .on_action(cx.listener(|s,_:&NextSplitFocus,w,cx|{s.tab_split(false,w,cx);w.prevent_default();cx.stop_propagation();}))
+                                    .on_action(cx.listener(|s,_:&PreviousSplitFocus,w,cx|{s.tab_split(true,w,cx);w.prevent_default();cx.stop_propagation();}))
                                     .capture_key_down(cx.listener(|s,event:&KeyDownEvent,w,cx|s.split_key(event,w,cx)))
                                     .on_key_up(|_,_,cx|cx.stop_propagation())
                                     .on_mouse_down_out(cx.listener(|s,event:&MouseDownEvent,_,cx|{if !s.split_trigger.get().is_some_and(|b|b.contains(&event.position)){s.split_open=false;cx.notify();}})).absolute().bottom_full().right_0().mb(px(12.)).w(px(320.))
@@ -1104,7 +1346,7 @@ impl Render for Transport {
                                     .when(!self.split,|d|d
                                         .child(div().text_size(px(13.)).line_height(px(19.5)).text_color(rgb(DIM)).mb(px(14.)).child(crate::i18n::t("player.split.explain")))
                                         .child(div().text_size(px(12.)).line_height(px(18.)).text_color(rgb(DIM)).mt(px(8.)).mb(px(16.)).child(crate::i18n::t("player.split.hint")))
-                                        .child(self.probe("split-combined",self.split_control("split-combined",singz_uikit::pill("split-combined",crate::i18n::t("player.split.button"),true),cx)))))
+                                        .child(div().flex().child(self.probe("split-combined",self.split_control("split-combined",primary_split("split-combined"),cx))))))
                                     .with_priority(120))
                             }),
                     )
@@ -1121,7 +1363,9 @@ impl Render for Transport {
         }
         if let Some(id)=self.focused_control(window){
             let menu=matches!(id.as_str(),"split-vocals"|"split-stems"|"split-combined");
-            let valid=if menu{self.split_open&&self.split_order.borrow().contains(&id.as_str())}else{self.footer_order.borrow().contains(&id.as_str())};
+            let valid=if menu{self.split_open&&self.split_order.borrow().contains(&id.as_str())}else{
+                self.footer_order.borrow().contains(&id.as_str()) || id == "transport-play" && self.starting && self.audio_available
+            };
             if !valid {
                 if menu&&self.split_open{self.split_scope.focus(window,cx);}
                 else if menu&&self.control_enabled("transport-split"){self.control_focus["transport-split"].focus(window,cx);}

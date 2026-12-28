@@ -106,6 +106,7 @@ void monitorResult(std::ostream& o,const VoiceMonitorResult& r) {
 // Its only callback work is filling stack storage and invoking the RT push.
 std::atomic<uint64_t> fakeOpens{0};
 std::atomic<bool> fakeConstant{false};
+std::atomic<bool> fakeInputLost{false};
 std::atomic<uint64_t> fakeClickNs{0};
 class FakeVoiceInput final : public AudioInputBackend {
  public:
@@ -136,7 +137,11 @@ class FakeVoiceInput final : public AudioInputBackend {
   }
   void setPositionPush(AudioInputPositionPush push) override {position_=push;}
   void stop() override {running_.store(false,std::memory_order_release);if(thread_.joinable())thread_.join();}
-  bool takeFailure(std::string&) override {return false;}
+  bool takeFailure(std::string& error) override {
+    if (!fakeInputLost.exchange(false)) return false;
+    error = "Fixture input disconnected";
+    return true;
+  }
  private:
   AudioInputResult result() const {auto r=AudioInputResult::success(AudioInputState::Running,48000,config_.channel);r.deviceUid=config_.deviceUid;r.deviceChannels=2;r.inputBufferFrames=128;r.inputLatencySource="device";return r;}
   AudioInputConfig config_;AudioInputPush push_{};AudioInputPositionPush position_{};void* context_{};
@@ -380,12 +385,13 @@ bool GpuiVoice::close() {
   s.armed=false;s.generation=0;s.capture.releasePrepared();return ok;
 }
 std::optional<std::string> GpuiVoice::command(const std::string& action,std::istream& in) {
-  const bool recognized=action=="mic-permission"||action=="inputs"||action.starts_with("capture-")||action.starts_with("take-")||action=="presentation"||action.starts_with("monitor-")||action=="buffers"||action.starts_with("buffers-")||action=="record"||action=="finish"||action=="test-voice-constant"||action=="test-monitor-loss"||action=="test-voice-click";
+  const bool recognized=action=="mic-permission"||action=="inputs"||action.starts_with("capture-")||action.starts_with("take-")||action=="presentation"||action.starts_with("monitor-")||action=="buffers"||action.starts_with("buffers-")||action=="record"||action=="finish"||action=="test-voice-constant"||action=="test-monitor-loss"||action=="test-voice-click"||action=="test-voice-input-loss";
   if(!recognized)return std::nullopt;
   const auto invalid=[] {return failure("invalid-command","Invalid voice command");};
   std::ostringstream o;o<<std::setprecision(17);
   try {
     if(action=="test-voice-constant"&&options_.fake&&end(in)) {fakeConstant.store(true);return "\"ok\":true";}
+    if(action=="test-voice-input-loss"&&options_.fake&&end(in)) {fakeInputLost.store(true);return "\"ok\":true";}
     if(action=="test-voice-click"&&options_.fake) {
       uint64_t ms=0;
       if(!(in>>ms)||!end(in)||ms>3600000)return invalid();

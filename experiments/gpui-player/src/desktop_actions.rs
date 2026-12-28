@@ -1,6 +1,16 @@
 //! Shared native desktop actions for window controls, menus and application exit.
 use super::*;
 
+const SAVE_EXIT_WAIT: Duration = Duration::from_secs(3);
+const SAVE_EXIT_CLEANUP_WAIT: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy)]
+pub(super) struct SaveExit {
+    requested: DesktopExit,
+    deadline: Instant,
+    cancelled_job: Option<u64>,
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum DesktopExit {
     Quit,
@@ -21,6 +31,55 @@ impl DesktopExit {
 
 impl Player {
     pub(super) fn request_desktop_exit(&mut self, exit: DesktopExit, cx: &mut Context<Self>) {
+        if let Some(queued) = &mut self.exit_after_save {
+            if matches!(exit, DesktopExit::Quit) { queued.requested = exit; }
+            return;
+        }
+        if self.save_in_flight() {
+            self.exit_after_save = Some(SaveExit {
+                requested: exit,
+                deadline: Instant::now() + SAVE_EXIT_WAIT,
+                cancelled_job: None,
+            });
+            cx.notify();
+            return;
+        }
+        self.finish_desktop_exit(exit, cx);
+    }
+
+    pub(super) fn poll_exit_after_save(&mut self, cx: &mut Context<Self>) {
+        let Some(mut pending) = self.exit_after_save else { return; };
+        let now = Instant::now();
+        if let Some(job) = pending.cancelled_job {
+            let retired = self.source_service.as_ref().is_none_or(|source| source.retired(job));
+            if !retired && now < pending.deadline { return; }
+            if !retired {
+                diagnostics::event("projects", "Save cleanup exceeded the exit deadline; staging will be checked on startup",
+                    diagnostics::Level::Warn);
+                if let Some(source) = self.source_service.take() {
+                    cx.background_spawn(async move { drop(source) }).detach();
+                }
+            }
+        } else if self.save_in_flight() {
+            if now < pending.deadline { return; }
+            if self.source_saving && let (Some(job), Some(source)) = (self.source_job, &self.source_service) {
+                if self.source_working && let Some(project) = &self.project
+                    && let Err(error) = source_jobs::retain_interrupted_save(&project.dir, self.source_target.as_ref())
+                {
+                    diagnostics::failure("projects", diagnostics::Level::Warn, "Could not mark working copy for reopening", &error);
+                }
+                source.cancel();
+                pending.cancelled_job = Some(job);
+                pending.deadline = now + SAVE_EXIT_CLEANUP_WAIT;
+                self.exit_after_save = Some(pending);
+                return;
+            }
+        }
+        self.exit_after_save = None;
+        self.finish_desktop_exit(pending.requested, cx);
+    }
+
+    fn finish_desktop_exit(&mut self, exit: DesktopExit, cx: &mut Context<Self>) {
         if self.desktop_exit.is_some() {
             // A quit requested while the window is closing still quits the app.
             if matches!(exit, DesktopExit::Quit) { self.desktop_exit = Some(exit); }
@@ -81,7 +140,6 @@ impl Player {
     /// A menu command must not navigate behind an overlay that owns user input.
     pub(super) fn toggle_desktop_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.desktop_shutdown_done
-            || self.first_save_running()
             || self.notice.is_some()
             || self.project_delete.read(cx).is_open()
             || self.lyrics_editor_open

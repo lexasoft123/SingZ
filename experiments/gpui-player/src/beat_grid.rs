@@ -13,8 +13,6 @@ struct Mark {
     bar: Option<i64>,
     mine: bool,
     odd: bool,
-    label: bool,
-    text: Option<ShapedLine>,
 }
 #[derive(Default)]
 pub struct Cache {
@@ -63,7 +61,6 @@ impl Cache {
                 v.get(i).is_some_and(|t| *t <= time + tol)
             })
         };
-        let mut label_x = -1e9;
         for i in g.beats.partition_point(|t| *t < start as f64)..g.beats.len() {
             let t = g.beats[i];
             if t > end as f64 {
@@ -83,18 +80,12 @@ impl Cache {
             }
             let x = (((t - start as f64) / span * width as f64 * scale as f64).round()
                 / scale as f64) as f32;
-            let label = down && x - label_x >= 34.;
-            if label {
-                label_x = x;
-            }
             self.marks.push(Mark {
                 x,
                 time: t,
                 bar,
                 mine,
                 odd,
-                label,
-                text: None,
             });
         }
         &mut self.marks
@@ -128,7 +119,7 @@ pub fn paint(
     b: Bounds<Pixels>,
     ruler: bool,
     w: &mut Window,
-    cx: &mut App,
+    _cx: &mut App,
 ) {
     let scale = w.scale_factor().min(2.);
     let hair = px(1. / scale);
@@ -165,30 +156,6 @@ pub fn paint(
             if let Ok(path) = p.build() {
                 w.paint_path(path, rgba(0xe84a4ae6));
             }
-        }
-        if let Some(bar) = m.bar.filter(|_| m.label) {
-            let label = bar.to_string();
-            let line = m.text.get_or_insert_with(|| {
-                w.text_system().shape_line(
-                    label.clone().into(),
-                    px(9.),
-                    &[TextRun {
-                        len: label.len(),
-                        font: Font {
-                            family: singz_uikit::tokens::MONO_400.into(),
-                            ..Default::default()
-                        },
-                        color: rgba(if m.mine { 0x78dc96d9 } else { 0xffa0286b }).into(),
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    }],
-                    None,
-                )
-            });
-            let h = line.ascent + line.descent;
-            let y = b.bottom() - px(5.) - w.text_baseline(line.ascent, line.descent, h);
-            let _ = line.paint(point(x + px(3.), y), h, TextAlign::Left, None, w, cx);
         }
     }
     if let Some(time) = cache.ghost.filter(|_| end > start) {

@@ -1546,7 +1546,10 @@ pub(super) fn run(
                             "Native output differs from the selected device");
                         (status, None, None)
                     } else {
-                        let mut existing=take_connection(&mut connection,ConnectionEnd::RecoveryTransfer)?;
+                        let rebind = connection.as_ref().is_some_and(|child|
+                            child.load_id == epoch && child.project_dir.as_ref().is_some_and(|dir| dir != &request.project.dir));
+                        let reason = if rebind { ConnectionEnd::PublicationRebind } else { ConnectionEnd::RecoveryTransfer };
+                        let mut existing=take_connection(&mut connection,reason)?;
                         let restore_saved_output=request.restore_saved_output && existing.is_none();
                         if existing.is_none() && voice_session.has_buffers() {
                             let (mut child, _) = Connection::open(
@@ -1560,7 +1563,7 @@ pub(super) fn run(
                         *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         active_training = None;
                         training_intent.store(0, Ordering::Release);
-                        let (child, status, media) = recovery::prepare(
+                        let prepared = recovery::prepare(
                             &request,
                             epoch,
                             latest.clone(),
@@ -1572,10 +1575,15 @@ pub(super) fn run(
                             ),
                             provider_retired.clone(),
                             manifest,
-                            existing,
+                            &mut existing,
                             restore_saved_output,
-                        )?;
-                        (status, Some(media), Some(child))
+                        );
+                        if let Err(error) = &prepared && rebind {
+                            connection = existing.take();
+                            retire_failed_connection(&mut connection, error);
+                        }
+                        let (status, media) = prepared?;
+                        (status, Some(media), existing)
                     };
                     anyhow::ensure!(
                         alive.load(Ordering::Acquire) && latest.load(Ordering::Acquire) == epoch,

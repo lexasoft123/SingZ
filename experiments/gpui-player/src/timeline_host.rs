@@ -49,19 +49,30 @@ impl Player {
         cx: &mut Context<Self>,
     ) {
         let delta = event.delta.pixel_delta(window.line_height());
+        let zoom = event.modifiers.control || event.modifiers.platform;
+        let max = self.stem_scroll_handle.max_offset().y;
+        if !zoom && max > px(0.) && delta.y.abs() >= delta.x.abs() {
+            // The scrub overlay is a sibling of the scrolling rows.
+            let offset = self.stem_scroll_handle.offset();
+            let next = (offset.y + delta.y).clamp(-max, px(0.));
+            if next != offset.y {
+                self.stem_scroll_handle.set_offset(point(offset.x, next));
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
         let width = f32::from(bounds.size.width) as f64;
         let anchor = ((f32::from(event.position.x - bounds.left()) as f64) / width).clamp(0., 1.);
         if let Some(input) = timeline_viewport::wheel_input(
             -f32::from(delta.x) as f64,
             -f32::from(delta.y) as f64,
-            event.modifiers.control || event.modifiers.platform,
+            zoom,
             Some(anchor),
             width,
         ) {
             self.timeline_input(input, cx);
         }
-        // As in the source overlay, wheel input over the timeline belongs to
-        // navigation rather than also scrolling the containing lane list.
         cx.stop_propagation();
     }
     pub(super) fn timeline_pinch(

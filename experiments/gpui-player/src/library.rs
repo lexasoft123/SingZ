@@ -130,7 +130,7 @@ fn bar_scale(index: usize, time: f32, period: f32) -> f32 {
     0.3 + 0.7 * cubic_bezier(phase, 0.42, 0., 0.58, 1.)
 }
 
-fn cubic_bezier(phase: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
+pub(super) fn cubic_bezier(phase: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
     let sample = |t: f32, a: f32, b: f32| {
         let u = 1. - t;
         3. * u * u * t * a + 3. * u * t * t * b + t * t * t

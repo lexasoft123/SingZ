@@ -56,7 +56,7 @@ impl Player {
             || self.project.is_none()
             || self.loading
             || self.saving
-            || self.source_blocks_except_rate()
+            || self.live_song_blocked()
             || self.metronome_flight.metronome.is_some()
             || self.delete_flight.delete.is_some()
             || self.project_delete.read(cx).is_open()

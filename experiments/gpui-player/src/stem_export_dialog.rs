@@ -407,8 +407,24 @@ impl Render for Dialog {
                     let id = format!("export-track-{}", row * 2 + column);
                     let check_id = id.clone();
                     let enabled = !self.busy;
+                    let checked = self.selected.contains(&t.id);
                     let checkbox =
-                        ui::checkbox(format!("{id}-check"), self.selected.contains(&t.id))
+                        ui::checkbox(format!("{id}-check"), checked && enabled)
+                            .size(px(13.))
+                            .when(!checked, |d| d.bg(rgb(0xffffff)).border_color(rgb(0x777777))
+                                .when(!enabled, |d| d.opacity(0.45)))
+                            .when(checked && !enabled, |d| {
+                                d.bg(rgb(0x9d9d9c)).border_color(rgb(0x9d9d9c))
+                                    .child(canvas(|b, _, _| b, |_, b, w, _| {
+                                        let mut mark = PathBuilder::stroke(b.size.height * 0.16);
+                                        mark.move_to(point(b.left() + b.size.width * 0.2, b.top() + b.size.height * 0.5));
+                                        mark.line_to(point(b.left() + b.size.width * 0.4, b.top() + b.size.height * 0.7));
+                                        mark.line_to(point(b.left() + b.size.width * 0.8, b.top() + b.size.height * 0.2));
+                                        if let Ok(path) = mark.build() {
+                                            w.paint_path(path, rgb(0xd7d7d7));
+                                        }
+                                    }).absolute().inset_0())
+                            })
                             .aria_label(Self::track_label(t))
                             .a11y_synthetic_children(|builder| builder.parent_node().set_hidden())
                             .on_click(cx.listener(move |s, _, _, cx| {

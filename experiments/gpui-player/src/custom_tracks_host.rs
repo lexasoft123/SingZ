@@ -2,6 +2,35 @@
 use super::*;
 use std::path::PathBuf;
 
+pub(super) fn custom_track_name(slot: usize, label: SharedString, color: u32) -> Stateful<Div> {
+    let hint = i18n::t("player.lane.renameTitle");
+    let tooltip: SharedString = format!("{label} · {hint}").into();
+    div()
+        .id(("lane-name", slot))
+        .role(gpui_kit::accesskit::Role::Label)
+        .aria_label(label.clone())
+        .aria_description(hint)
+        .min_w_0()
+        .flex_1()
+        .max_h(px(35.))
+        .overflow_hidden()
+        .text_size(px(14.5))
+        .line_height(px(17.5))
+        .line_clamp(2)
+        .font_family(singz_uikit::tokens::DISPLAY_700)
+        .font_weight(FontWeight::NORMAL)
+        .text_color(rgb(color))
+        .child(label)
+        .cursor_text()
+        .tooltip(move |window, cx| {
+            gpui_kit::component::tooltip::Tooltip::new(tooltip.clone())
+                .max_w(px(420.))
+                .font_family(singz_uikit::tokens::DISPLAY_400)
+                .text_size(px(12.))
+                .build(window, cx)
+        })
+}
+
 impl Player {
     pub(super) fn track_probe(&self, id: String, d: Stateful<Div>) -> Stateful<Div> {
         // These are the mounted lane controls' stable action IDs. Their names
@@ -111,7 +140,6 @@ impl Player {
         self.project
             .as_ref()
             .and_then(|p| p.lane_specs.iter().find(|l| l.slot == slot))
-            .filter(|l| l.custom)
             .and_then(|l| u32::from_str_radix(l.color.trim_start_matches('#'), 16).ok())
             .unwrap_or_else(|| COLORS.get(slot).copied().unwrap_or(0xc7e06a))
     }
@@ -137,6 +165,7 @@ impl Player {
             || self.carry_flight.carry.is_some()
             || self.tracks_flight.tracks_pending.is_some()
             || self.source_job.is_some()
+            || self.source_publication.is_some()
             || self.rename_pending.is_some()
             || self.import_pending.is_some()
             || self.project_library_moving
@@ -186,6 +215,7 @@ impl Player {
             return;
         }
         self.track_focus_after_name = true;
+        if self.source_publication.is_some() { cx.notify(); return; }
         let name = self.track_name_input.read(cx).value().trim().to_owned();
         if !name.is_empty() {
             if let Some(lane) = self

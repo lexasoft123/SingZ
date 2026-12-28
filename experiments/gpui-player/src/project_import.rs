@@ -166,13 +166,16 @@ fn ordinary_media(source: &Path, relative: &Path) -> Result<Option<fs::Metadata>
     }
     Ok(last.filter(|meta| meta.is_file()))
 }
-fn root_lease(root: &Path) -> Result<crate::file_lease::Lease> {
+pub(crate) fn root_lease(root: &Path) -> Result<crate::file_lease::Lease> {
+    let path = root.join(".singz-native-import.lock");
+    ensure!(!fs::symlink_metadata(&path).is_ok_and(|meta| !meta.is_file() || meta.file_type().is_symlink()),
+        "{}", crate::i18n::t("main.error.linkedFilesystemPath"));
     let file = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(root.join(".singz-native-import.lock"))?;
+        .open(path)?;
     crate::file_lease::Lease::acquire(file).context("Another project is being added to the library")
 }
 pub fn execute(input: &Input, cancel: &impl Fn() -> bool) -> Outcome {

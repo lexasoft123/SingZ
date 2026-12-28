@@ -35,7 +35,10 @@ pub(super) fn capture(
     w: &mut Window,
     cx: &mut Context<Player>,
 ) {
-    if p.backend.is_none() || p.screen != Screen::Player || p.opening_content().is_some() || p.source_blocks_except_rate() {
+    let rebind_space = event.keystroke.key == "space" && p.publication_play_intent().is_some();
+    if p.backend.is_none() || p.screen != Screen::Player || p.opening_content().is_some()
+        || !rebind_space && p.live_song_blocked()
+    {
         return;
     }
     // The owner list is `Player::active_layers` (paint order, `overlay_gate`); a page keeps its own keys.
@@ -65,7 +68,7 @@ pub(super) fn capture(
     };
     let voice_key = owner == Owner::Song
         || (owner == Owner::Slider && event.keystroke.key == "r");
-    if voice_key && p.take_keyboard(event, w, cx) {
+    if !p.loading && voice_key && p.take_keyboard(event, w, cx) {
         w.prevent_default();
         cx.stop_propagation();
         return;
@@ -73,6 +76,9 @@ pub(super) fn capture(
     let Some(action) = shortcut(&event.keystroke.key, owner) else {
         return;
     };
+    // A split's new graph is still loading behind the song page: Space meets
+    // the normal refusal there, and seeking waits.
+    if p.loading && action != Shortcut::Toggle { return; }
     w.prevent_default();
     if action == Shortcut::Toggle {
         // Browser source blurs an activatable ancestor so its keyup cannot
