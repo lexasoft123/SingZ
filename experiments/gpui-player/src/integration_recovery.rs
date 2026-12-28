@@ -117,7 +117,7 @@ pub(super) fn prepare(
     );
     let mut project = request.project.clone();
     let mut child=if let Some(child)=existing {child}else {
-        Connection::open(None,epoch,latest.clone(),alive.clone(),handoff,uid,provider,provider_retired,None)?.0
+        Connection::open(None,StartupEpoch::Project(epoch),latest.clone(),alive.clone(),handoff,uid,provider,provider_retired,None)?.0
     };
     child.epoch=epoch;
     // Provider/output is established before master, then the paused project.
@@ -164,16 +164,7 @@ pub(super) fn prepare(
             child.command(&format!("loop {start} {end}"))?;
         }
         if let Some(plan) = open_carry_plan(&mut project, initial.duration as f64)? {
-            child.carry_with_arming(&plan, false).map_err(|failure| {
-                anyhow::anyhow!(
-                    "{}",
-                    match failure {
-                        LaneReplaceFailure::Refused(e)
-                        | LaneReplaceFailure::Committed(e)
-                        | LaneReplaceFailure::Disconnected(e) => e,
-                    }
-                )
-            })?;
+            child.carry_with_arming(&plan, false)?;
         }
         settled_seek(&mut child, request.position)?
     } else {

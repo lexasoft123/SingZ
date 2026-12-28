@@ -42,7 +42,7 @@ fn fixture_connection_mode(backend: &Backend, log: Option<&Path>, mode: &str) ->
         let project = read_project(&root).unwrap();
         return Connection::open(
             Some(&project),
-            1,
+            StartupEpoch::Project(1),
             backend.epoch.clone(),
             backend.alive.clone(),
             backend.copy_handoff.clone(),
@@ -69,6 +69,10 @@ for line in sys.stdin:
  if len(sys.argv)>2 and sys.argv[2]!='-':
   with open(sys.argv[2],"a") as log:print(c,file=log,flush=True)
  if c=='quit':sys.exit(0)
+ if mode.startswith('held-carry-') and c == mode.removeprefix('held-'):
+  import pathlib,socket
+  port=int((pathlib.Path(sys.argv[2]).parent/'actor-port').read_text())
+  with socket.create_connection(('127.0.0.1',port),timeout=5) as gate:gate.recv(1)
  if mode.startswith('unload-') and unload:
   # Unread answers to an older status, project-cancel and refused command.
   if mode!='unload-disconnect':
@@ -98,6 +102,8 @@ for line in sys.stdin:
    with open(sys.argv[2]+'.wav','r+b') as f:
     f.seek(4);f.write(struct.pack('<I',36+2048));f.seek(40);f.write(struct.pack('<I',2048))
  reply=v.copy()
+ if mode=='held-carry-cancel' and c.startswith('carry-begin '):
+  reply.update(ok=False,error='Injected Carry staging refusal')
  if mode.startswith('voice') and c.startswith('take-finish '):reply.update(voiceCommand='take-finish',generation=int(c.split()[1]))
  if mode.startswith('voice') and c.startswith(('project-begin ','project-unload ','output ')):
   reply.update(ok=False,error='Injected project cleanup or route failure')
@@ -1884,7 +1890,7 @@ for line in sys.stdin:
     let retired = Arc::new(AtomicU64::new(0));
     let (mut child, _) = Connection::open(
         None,
-        1,
+        StartupEpoch::Project(1),
         Arc::new(AtomicU64::new(1)),
         Arc::new(AtomicBool::new(true)),
         Arc::new(AtomicU64::new(0)),
@@ -2093,6 +2099,95 @@ fn project_superseded_after_prepare_preserves_the_owned_pid() {
 }
 
 #[test]
+fn superseded_open_during_carry_restore_preserves_the_owned_pid() {
+    let Some(_root) = isolated("superseded_open_during_carry_restore_preserves_the_owned_pid") else { return; };
+    let cx = gpui_kit::TestAppContext::build(gpui_kit::TestDispatcher::new(467), None);
+    let backend = Backend::new(cx.text_system().clone());
+    backend.epoch.store(1, Ordering::Release);
+    let mut child = fixture_connection(&backend, None);
+    child.command("status").unwrap();
+    let pid = child.helper.id().unwrap();
+    let plan = crate::carry_line::Plan::capture(Default::default(), &[], None, 600., true).unwrap();
+
+    // The following read sees the successor Open's epoch while restoring Carry.
+    backend.epoch.store(2, Ordering::Release);
+    let carry: Result<Status> = child.carry_with_arming(&plan, false).map_err(Into::into);
+    let Err(error) = carry else { panic!("superseded Carry restore succeeded"); };
+    let mut connection = Some(child);
+    retire_failed_connection(&mut connection, &error);
+    assert_eq!(connection.as_ref().and_then(|child| child.helper.id().ok()), Some(pid));
+    assert!(error.is::<ReadCancelled>());
+}
+
+fn actor_socket_gate(root: &Path) -> Receiver<std::net::TcpStream> {
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    fs::write(root.join("actor-port"), listener.local_addr().unwrap().port().to_string()).unwrap();
+    let (entered, waiting) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        if let Ok((stream, _)) = listener.accept() {
+            let _ = entered.send(stream);
+        }
+    });
+    waiting
+}
+
+fn actor_event<T>(backend: &Backend, mut select: impl FnMut(Event) -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let event = backend.events.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap();
+        if let Some(result) = select(event) { return result; }
+    }
+}
+
+fn actor_owner_pid(backend: &Backend) -> Option<u32> {
+    let (reply, received) = mpsc::sync_channel(1);
+    backend.requests.send(Request::ProbeVoiceLeases(reply)).unwrap();
+    received.recv_timeout(Duration::from_secs(5)).unwrap().map(|(pid, ..)| pid)
+}
+
+#[test]
+fn superseded_carry_apply_receipt_preserves_actor_owner() {
+    superseded_carry_receipt("superseded_carry_apply_receipt_preserves_actor_owner", "carry-apply");
+}
+
+#[test]
+fn superseded_carry_cancel_receipt_preserves_actor_owner() {
+    superseded_carry_receipt("superseded_carry_cancel_receipt_preserves_actor_owner", "carry-cancel");
+}
+
+fn superseded_carry_receipt(name: &str, command: &str) {
+    let Some(root) = isolated(name) else { return; };
+    let cx = gpui_kit::TestAppContext::build(gpui_kit::TestDispatcher::new(467), None);
+    let backend = Backend::new(cx.text_system().clone());
+    backend.epoch.store(1, Ordering::Release);
+    let log = root.join("commands");
+    let waiting = actor_socket_gate(&root);
+    let mut child = fixture_connection_mode(&backend, Some(&log), &format!("held-{command}"));
+    child.command("status").unwrap();
+    let pid = child.helper.id().unwrap();
+    let (ack, installed) = mpsc::sync_channel(1);
+    backend.requests.send(Request::InstallTestConnection(child, ack)).unwrap();
+    installed.recv_timeout(Duration::from_secs(5)).unwrap();
+    let plan = crate::carry_line::Plan::capture(Default::default(), &[], None, 600., true).unwrap();
+    backend.carry(1, 1, plan).unwrap();
+
+    // The fixture received the exact command and is withholding its reply.
+    let gate = waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(fs::read_to_string(&log).unwrap().lines().any(|line| line == command));
+    backend.epoch.store(2, Ordering::Release);
+    let error = actor_event(&backend, |event| match event {
+        Event::Carry(1, 1, Err(message)) => Some(message),
+        Event::CarryTransportFailed(1, 1, message) | Event::CarryCommittedFailed(1, 1, _, message) => {
+            panic!("Cancelled {command} became a transport fault: {message}")
+        }
+        _ => None,
+    });
+    assert_eq!(error, ReadCancelled.to_string());
+    assert_eq!(actor_owner_pid(&backend), Some(pid), "the actor retired the healthy Carry helper");
+    drop(gate);
+}
+
+#[test]
 fn unload_waits_for_its_own_answer() {
     let Some(_root)=isolated("unload_waits_for_its_own_answer") else{return;};
     let cx=gpui_kit::TestAppContext::build(gpui_kit::TestDispatcher::new(449),None);
@@ -2138,6 +2233,216 @@ fn loaded_delete_case(name:&str,mode:&str) {
     }
     assert_eq!(backend.provider_retired.load(Ordering::Acquire),0);
     assert!(!dir.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn voice_startup_survives_open() {
+    use std::os::unix::fs::PermissionsExt;
+    use crate::voice::{Request as VoiceRequest, protocol::Command as VoiceCommand};
+
+    let Some(root) = isolated("voice_startup_survives_open") else { return; };
+    let helper = root.join("audio-helper");
+    let provider = crate::audio_devices::Provider::platform_default().as_str();
+    let script = r#"#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+root = Path(__file__).parent
+(root / 'pid').write_text(str(os.getpid()))
+print(json.dumps(dict(protocol=1, ok=True, loadId=0, graphGeneration=0,
+    provider='PLATFORM_PROVIDER', backendProvider='fake', fixture=True, voice=1,
+    captureArmed=False, monitorActive=False, takeActive=False,
+    captureGeneration=0, monitorGeneration=0,
+    trainingOnly=True, playing=False, laneIds=[], cueGeneration=0,
+    cueStartHostNs='0', cueEndHostNs='0', cueNowHostNs='0', cueActive=False,
+    cueOutputLatencyMs=0, cueNotes=[])), flush=True)
+for line in sys.stdin:
+    if line.strip() == 'quit':
+        break
+    (root / 'unexpected-command').write_text(line)
+"#;
+    fs::write(&helper, script.replace("PLATFORM_PROVIDER", provider)).unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+    let song = root.join("song");
+    fs::create_dir(&song).unwrap();
+    fs::write(song.join("project.json"), br#"{"version":2,"name":"Song","settings":{"nativeEmptyTracks":true,"custom":[]}}"#).unwrap();
+
+    let cx = gpui_kit::TestAppContext::build(gpui_kit::TestDispatcher::new(467), None);
+    let backend = Backend::new(cx.text_system().clone());
+    let (starting, release_start) = backend.requests.jobs.hooks.hold("voice-start", false);
+    let (_adopting, _release_adopt) = backend.requests.jobs.hooks.hold("open-adopt", true);
+    let stale = backend.voice(VoiceRequest::Native(VoiceCommand::Inputs)).unwrap();
+    starting.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(backend.open(song).unwrap(), 1);
+    release_start.send(()).unwrap();
+    let message = stale.recv_timeout(Duration::from_secs(5)).unwrap().err().expect("superseded voice request succeeded");
+    assert_eq!(message, ReadCancelled.to_string());
+
+    let (reply, received) = mpsc::sync_channel(1);
+    backend.requests.send(Request::ProbeVoiceLeases(reply)).unwrap();
+    let owner = received.recv_timeout(Duration::from_secs(5)).unwrap().expect("Open lost the helper started for voice");
+    let pid: u32 = fs::read_to_string(root.join("pid")).unwrap().parse().unwrap();
+    assert_eq!(owner, (pid, 0, 0, false));
+    assert!(!root.join("unexpected-command").exists(), "a superseded voice command reached the helper");
+    drop(backend);
+}
+
+#[cfg(unix)]
+fn install_startup_fixture(root: &Path) -> Receiver<std::net::TcpStream> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let waiting = actor_socket_gate(root);
+    let script = r#"#!/usr/bin/env python3
+import json, os, socket, sys
+from pathlib import Path
+root = Path(__file__).parent
+launches = root / 'launches'
+first = not launches.exists()
+with launches.open('a') as log:
+    print(os.getpid(), file=log)
+if first:
+    with socket.create_connection(('127.0.0.1', int((root / 'actor-port').read_text())), timeout=5) as gate:
+        gate.recv(1)
+status = dict(protocol=1, ok=True, loadId=0, graphGeneration=0, state=0,
+    provider='PLATFORM_PROVIDER', backendProvider='fake', fixture=True, voice=1,
+    captureArmed=False, monitorActive=False, takeActive=False, captureGeneration=0, monitorGeneration=0,
+    trainingOnly=True, playing=False, laneIds=[], cueGeneration=0, cueStartHostNs='0',
+    cueEndHostNs='0', cueNowHostNs='0', cueActive=False, cueOutputLatencyMs=0, cueNotes=[])
+print(json.dumps(status), flush=True)
+for line in sys.stdin:
+    command = line.strip()
+    with (root / 'commands').open('a') as log:
+        print(command, file=log)
+    if command == 'quit':
+        break
+    if command.startswith('project-begin '):
+        status.update(loadId=int(command.split()[1]))
+    if command == 'project-apply':
+        status.update(trainingOnly=False, emptyProject=True, laneSetRevision=1,
+            lanes=[], laneDurations=[], peaks=[], physicalOutputReleased=True,
+            cleanupProof=dict(neverClaimed=True, generation=0, physicalOwnershipRetained=False,
+                retainedBytes=0, parkedLaneBytes=0, quarantineBytes=0, quarantinePoisoned=False))
+    reply = dict(status, voiceCommand='inputs', devices=[]) if command == 'inputs' else status
+    if command.startswith('buffers-'):
+        reply = dict(status, voiceCommand=command.split()[0])
+    if command == 'buffers-apply':
+        # The device takes its buffer size from the first process and refuses it afterwards.
+        reply.update(dict(preferences={'mic': 128}) if first else dict(ok=False, reason='buffer-refused'))
+    print(json.dumps(reply), flush=True)
+"#;
+    let helper = root.join("audio-helper");
+    let provider = crate::audio_devices::Provider::platform_default().as_str();
+    fs::write(&helper, script.replace("PLATFORM_PROVIDER", provider)).unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+    waiting
+}
+
+#[cfg(unix)]
+#[test]
+fn cold_open_reuses_starting_helper() {
+    let Some(root) = isolated("cold_open_reuses_starting_helper") else { return; };
+    let waiting = install_startup_fixture(&root);
+    let first = root.join("first");
+    let second = root.join("second");
+    for (dir, name) in [(&first, "First"), (&second, "Second")] {
+        fs::create_dir(dir).unwrap();
+        fs::write(dir.join("project.json"), serde_json::json!({
+            "version": 2, "name": name, "settings": {"nativeEmptyTracks": true, "custom": []}
+        }).to_string()).unwrap();
+    }
+    let cx = gpui_kit::TestAppContext::build(gpui_kit::TestDispatcher::new(467), None);
+    let backend = Backend::new(cx.text_system().clone());
+    assert_eq!(backend.open(first).unwrap(), 1);
+    let gate = waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+    let pid: u32 = fs::read_to_string(root.join("launches")).unwrap().trim().parse().unwrap();
+
+    assert_eq!(backend.open(second).unwrap(), 2);
+    drop(gate);
+    let loaded = actor_event(&backend, |event| match event {
+        Event::Opened(2, project, _, _) => Some(project),
+        Event::Opened(1, ..) => panic!("the first song was loaded after the second Open"),
+        Event::Error(2, message, _) => panic!("the second Open failed: {message}"),
+        _ => None,
+    });
+    assert_eq!(loaded.name, "Second");
+    assert_eq!(actor_owner_pid(&backend), Some(pid), "the second song replaced the starting PID");
+    assert_eq!(fs::read_to_string(root.join("launches")).unwrap().lines().count(), 1);
+    let commands = fs::read_to_string(root.join("commands")).unwrap();
+    assert!(!commands.lines().any(|line| line.starts_with("project-begin 1 ")));
+    assert!(commands.lines().any(|line| line.starts_with("project-begin 2 ")));
+}
+
+#[cfg(unix)]
+#[test]
+fn refused_buffer_size_does_not_keep_a_song_from_opening() {
+    use crate::voice::{Notice, Request as VoiceRequest, protocol::Command as VoiceCommand};
+
+    let Some(root) = isolated("refused_buffer_size_does_not_keep_a_song_from_opening") else { return; };
+    let waiting = install_startup_fixture(&root);
+    let song = root.join("song");
+    fs::create_dir(&song).unwrap();
+    fs::write(song.join("project.json"), br#"{"version":2,"name":"Song","settings":{"nativeEmptyTracks":true,"custom":[]}}"#).unwrap();
+    let cx = gpui_kit::TestAppContext::build(gpui_kit::TestDispatcher::new(467), None);
+    let backend = Backend::new(cx.text_system().clone());
+    let send = |command| backend.voice(VoiceRequest::Native(command)).unwrap();
+    let begin = send(VoiceCommand::BuffersBegin(1));
+    drop(waiting.recv_timeout(Duration::from_secs(5)).unwrap());
+    begin.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    for command in [VoiceCommand::BuffersAdd { uid: "mic".into(), frames: 128 }, VoiceCommand::BuffersApply] {
+        send(command).recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    }
+    let first = actor_owner_pid(&backend).unwrap();
+    assert!(Command::new("kill").arg(first.to_string()).status().unwrap().success());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while actor_owner_pid(&backend) == Some(first) {
+        assert!(Instant::now() < deadline, "the ended helper kept its place");
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let epoch = backend.open(song).unwrap();
+    let mut refusals = 0;
+    actor_event(&backend, |event| match event {
+        Event::Voice(Notice::Failed(_)) => { refusals += 1; None }
+        Event::Opened(opened, ..) if opened == epoch => Some(()),
+        Event::Error(_, message, _) => panic!("the song did not open: {message}"),
+        _ => None,
+    });
+    let second = actor_owner_pid(&backend).expect("no helper after opening");
+    assert_ne!(second, first);
+    refusals += backend.drain().into_iter().filter(|event| matches!(event, Event::Voice(Notice::Failed(_)))).count();
+    assert_eq!(refusals, 1, "the refusal is told once per helper");
+    let commands = fs::read_to_string(root.join("commands")).unwrap();
+    assert_eq!(commands.lines().filter(|line| *line == "buffers-apply").count(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_open_reanchors_idle_voice_helper() {
+    use crate::voice::{Request as VoiceRequest, Response as VoiceResponse, protocol::Command as VoiceCommand};
+
+    let Some(root) = isolated("failed_open_reanchors_idle_voice_helper") else { return; };
+    let waiting = install_startup_fixture(&root);
+    let cx = gpui_kit::TestAppContext::build(gpui_kit::TestDispatcher::new(467), None);
+    let backend = Backend::new(cx.text_system().clone());
+    let stale = backend.voice(VoiceRequest::Native(VoiceCommand::Inputs)).unwrap();
+    let gate = waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+    let pid: u32 = fs::read_to_string(root.join("launches")).unwrap().trim().parse().unwrap();
+    assert_eq!(backend.open(root.join("missing")).unwrap(), 1);
+    drop(gate);
+    assert!(matches!(stale.recv_timeout(Duration::from_secs(5)).unwrap(),
+        Err(message) if message == ReadCancelled.to_string()));
+    actor_event(&backend, |event| match event {
+        Event::Error(1, _, Severity::Fatal) => Some(()),
+        Event::Opened(1, ..) => panic!("the missing song opened"),
+        _ => None,
+    });
+
+    let next = backend.voice(VoiceRequest::Native(VoiceCommand::Inputs)).unwrap();
+    let response = next.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    assert!(matches!(response, VoiceResponse::Native(packet) if packet["voiceCommand"] == "inputs" && packet["loadId"] == 0));
+    assert_eq!(actor_owner_pid(&backend), Some(pid));
+    assert_eq!(fs::read_to_string(root.join("launches")).unwrap().lines().count(), 1);
+    assert_eq!(fs::read_to_string(root.join("commands")).unwrap().lines().filter(|line| *line == "inputs").count(), 1);
 }
 
 #[test]
@@ -2471,7 +2776,7 @@ fn voice_actor_real_helper_runtime() {
     let local_epoch = Arc::new(AtomicU64::new(1));
     let project = read_project(&a).unwrap();
     let (mut child, prepared) = Connection::open(
-        Some(&project), 1, local_epoch, backend.alive.clone(), backend.copy_handoff.clone(), "",
+        Some(&project), StartupEpoch::Project(1), local_epoch, backend.alive.clone(), backend.copy_handoff.clone(), "",
         crate::audio_devices::Provider::platform_default(), backend.provider_retired.clone(), None,
     ).unwrap();
     let (send, _notice) = mpsc::channel();

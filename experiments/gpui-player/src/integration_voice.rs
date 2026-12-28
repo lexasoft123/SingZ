@@ -9,6 +9,12 @@ use crate::voice::{
 
 #[cfg(test)]
 pub(super) fn real_test_helper() -> Option<PathBuf> {
+    #[cfg(unix)]
+    if matches!(std::env::var("SINGZ_C17_CASE").as_deref(),
+        Ok("voice_startup_survives_open" | "cold_open_reuses_starting_helper" | "failed_open_reanchors_idle_voice_helper"
+            | "refused_buffer_size_does_not_keep_a_song_from_opening")) {
+        return Some(crate::audio_devices::directory().join("audio-helper"));
+    }
     matches!(std::env::var("SINGZ_C17_CASE").as_deref(),
         Ok("voice_actor_real_helper_runtime" | "replacement_helper_restores_missing_saved_output"))
         .then(|| std::env::var_os("SINGZ_WP3_NATIVE_AUDIO").map(PathBuf::from)).flatten()
@@ -298,21 +304,26 @@ pub(super) struct Session {
 }
 
 impl Session {
+    /// Offers the session's buffer sizes once to each helper process. A device may refuse its
+    /// size; the singer is told, and songs still open. Only a broken helper is an error.
     pub(super) fn restore_buffers(&mut self, child: &mut Connection, events: &mpsc::Sender<Event>) -> Result<()> {
         let Some(buffers) = &self.buffers else { return Ok(()); };
         if self.buffer_process == Some(child.voice_wire.epoch) { return Ok(()); }
         child.bind_voice(events)?;
-        child.with_voice(|service| {
-            let mut send = |command| voice::protocol::require_ok(&service.native(command)?);
-            send(VoiceCommand::BuffersBegin(buffers.len().try_into()?))?;
-            for (uid, frames) in buffers {
-                send(VoiceCommand::BuffersAdd { uid: uid.clone(), frames: *frames })?;
+        let refused = child.with_voice(|service| {
+            let mut stage = vec![VoiceCommand::BuffersBegin(buffers.len().try_into()?)];
+            stage.extend(buffers.iter().map(|(uid, frames)| VoiceCommand::BuffersAdd { uid: uid.clone(), frames: *frames }));
+            for command in stage {
+                if let Err(error) = voice::protocol::require_ok(&service.native(command)?) { return Ok(Some(error)); }
             }
             let receipt = service.native(VoiceCommand::BuffersApply)?;
             super::log_buffer_receipt(&receipt);
-            voice::protocol::require_ok(&receipt)
+            Ok(voice::protocol::require_ok(&receipt).err())
         })?;
         self.buffer_process = Some(child.voice_wire.epoch);
+        if let Some(error) = refused {
+            let _ = events.send(Event::Voice(voice::Notice::Failed(error.to_string())));
+        }
         Ok(())
     }
 

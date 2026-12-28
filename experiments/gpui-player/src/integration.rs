@@ -1957,6 +1957,34 @@ fn parse_peak_row(row:&Value)->Vec<f32>{
 }
 enum LaneReplaceFailure {Refused(String),Disconnected(String),Committed(String)}
 
+enum CarryFailure {
+    Cancelled,
+    Transaction(LaneReplaceFailure),
+}
+
+impl CarryFailure {
+    fn command(error: anyhow::Error, fault: impl FnOnce(anyhow::Error) -> LaneReplaceFailure) -> Self {
+        if error.is::<ReadCancelled>() { Self::Cancelled } else { fault(error).into() }
+    }
+}
+
+impl From<LaneReplaceFailure> for CarryFailure {
+    fn from(failure: LaneReplaceFailure) -> Self { Self::Transaction(failure) }
+}
+
+impl From<CarryFailure> for anyhow::Error {
+    fn from(failure: CarryFailure) -> Self {
+        match failure {
+            CarryFailure::Cancelled => ReadCancelled.into(),
+            CarryFailure::Transaction(
+                LaneReplaceFailure::Refused(message)
+                | LaneReplaceFailure::Disconnected(message)
+                | LaneReplaceFailure::Committed(message),
+            ) => anyhow::Error::msg(message),
+        }
+    }
+}
+
 enum OutputRouteFailure {
     Refused { detail: String, retained_device: bool },
     Disconnected(String),
@@ -2622,10 +2650,22 @@ struct Connection {
     alive: Arc<AtomicBool>,
     copy_handoff: Arc<AtomicU64>,
 }
+
+enum StartupEpoch {
+    Project(u64),
+    Shared(u64),
+}
+
+#[derive(Clone, Copy)]
+enum ReadFence {
+    Project(Option<u64>),
+    Startup,
+}
+
 impl Connection {
     fn open(
         project: Option<&Project>,
-        epoch: u64,
+        startup_epoch: StartupEpoch,
         latest: Arc<AtomicU64>,
         alive: Arc<AtomicBool>,
         copy_handoff: Arc<AtomicU64>,
@@ -2634,6 +2674,11 @@ impl Connection {
         provider_retired:Arc<AtomicU64>,
         graph_manifest:Option<jobs::Manifest>,
     ) -> Result<(Self, Value)> {
+        let (epoch, startup_fence) = match startup_epoch {
+            StartupEpoch::Project(epoch) => (epoch, ReadFence::Project(Some(0))),
+            // The parked common owner can finish starting while Open supersedes its caller.
+            StartupEpoch::Shared(epoch) => (epoch, ReadFence::Startup),
+        };
         crate::audio_devices::validate_output_uid(provider,output_uid,cfg!(windows))?;
         let mut command = Command::new(audio_helper_path()?);
         #[cfg(test)]
@@ -2711,8 +2756,12 @@ impl Connection {
             alive,
             copy_handoff,
         };
-        let startup = connection.read(Duration::from_secs(120)).inspect_err(|error|
-            crate::diagnostics::failure("dsp", crate::diagnostics::Level::Error, "audio process did not become ready", error))?;
+        let startup = connection.read_fenced(Duration::from_secs(120), startup_fence).inspect_err(|error| {
+            // Switching songs while the process starts is not a failure.
+            if !error.is::<ReadCancelled>() {
+                crate::diagnostics::failure("dsp", crate::diagnostics::Level::Error, "audio process did not become ready", error);
+            }
+        })?;
         connection.voice_capable=startup["voice"]==1;
         let status = Status::parse_prepare(&startup)?;
         anyhow::ensure!(status.training_only && status.graph_generation==0 && status.lane_ids.is_empty(),
@@ -2836,8 +2885,11 @@ impl Connection {
         Ok(value)
     }
     fn read(&mut self, timeout: Duration) -> Result<Value> {
+        self.read_fenced(timeout, ReadFence::Project(Some(self.load_id)))
+    }
+    fn read_fenced(&mut self, timeout: Duration, fence: ReadFence) -> Result<Value> {
         let provider=self.provider;
-        let value=read_inventory_reply_checked_fenced(&self.replies,self.epoch,&self.latest,&self.alive,&self.copy_handoff,timeout,&mut self.pending_inventory,Some(self.load_id),
+        let value=read_inventory_reply_checked_fenced(&self.replies,self.epoch,&self.latest,&self.alive,&self.copy_handoff,timeout,&mut self.pending_inventory,fence,
             |reply|crate::audio_devices::verify_provider_receipt(reply,provider),
             |reply,kind,current|crate::audio_devices::remember_native_inventory(reply,kind,current));
         if let Err(error)=&value {
@@ -3150,17 +3202,28 @@ impl Connection {
         if written.is_err() {self.pipe_closed.store(true,Ordering::Release);}
         written.map_err(Into::into)
     }
-    fn carry(&mut self,plan:&crate::carry_line::Plan)->std::result::Result<Status,LaneReplaceFailure>{self.carry_with_arming(plan,true)}
-    fn carry_with_arming(&mut self,plan:&crate::carry_line::Plan,arm:bool)->std::result::Result<Status,LaneReplaceFailure>{
+    fn carry(&mut self,plan:&crate::carry_line::Plan)->std::result::Result<Status,CarryFailure>{self.carry_with_arming(plan,true)}
+    fn carry_with_arming(&mut self,plan:&crate::carry_line::Plan,arm:bool)->std::result::Result<Status,CarryFailure>{
         let commands=if arm{plan.commands()}else{plan.restore_commands()}.map_err(|e|LaneReplaceFailure::Refused(e.to_string()))?;
         for command in commands.iter().take(commands.len()-1){
             let reply=self.raw_command_for(command,Duration::from_secs(10));
-            match reply.map_err(|e|LaneReplaceFailure::Disconnected(format!("Native Carry the line connection failed before apply: {e:#}"))).and_then(lane_stage_reply){
-                Ok(())=>{},Err(LaneReplaceFailure::Refused(error))=>{self.command("carry-cancel").map_err(|e|LaneReplaceFailure::Disconnected(e.to_string()))?;return Err(LaneReplaceFailure::Refused(error));},Err(error)=>return Err(error)
+            match reply.map_err(|error| CarryFailure::command(error, |error| {
+                LaneReplaceFailure::Disconnected(format!("Native Carry the line connection failed before apply: {error:#}"))
+            })).and_then(|value| lane_stage_reply(value).map_err(CarryFailure::from)) {
+                Ok(()) => {},
+                Err(CarryFailure::Transaction(LaneReplaceFailure::Refused(error))) => {
+                    self.command("carry-cancel").map_err(|error| CarryFailure::command(error, |error| {
+                        LaneReplaceFailure::Disconnected(error.to_string())
+                    }))?;
+                    return Err(LaneReplaceFailure::Refused(error).into());
+                },
+                Err(error) => return Err(error),
             }
         }
-        if let Err(error)=self.write_command("carry-apply"){return Err(LaneReplaceFailure::Committed(format!("Could not confirm Carry the line apply: {error}. Reopen the project.")));}
-        let value=self.read(Duration::from_secs(55)).map_err(|e|LaneReplaceFailure::Committed(format!("Could not confirm Carry the line apply: {e:#}. Reopen the project.")))?;
+        if let Err(error)=self.write_command("carry-apply"){return Err(LaneReplaceFailure::Committed(format!("Could not confirm Carry the line apply: {error}. Reopen the project.")).into());}
+        let value = self.read(Duration::from_secs(55)).map_err(|error| CarryFailure::command(error, |error| {
+            LaneReplaceFailure::Committed(format!("Could not confirm Carry the line apply: {error:#}. Reopen the project."))
+        }))?;
         let status=carry_reply(value,plan)?;
         admit_lane_revision(&mut self.lane_revision,&status).map_err(|e|LaneReplaceFailure::Committed(e.to_string()))?;
         admit_carry_revision(&mut self.carry_revision,&status).map_err(|e|LaneReplaceFailure::Committed(e.to_string()))?;Ok(status)
@@ -3189,12 +3252,16 @@ fn connection_read_allowed(epoch:u64,latest:&AtomicU64,alive:&AtomicBool,handoff
         return current==epoch||(epoch.checked_add(1)==Some(current)&&armed==current);
     }
 }
+#[cfg(test)]
 fn read_connection_reply<R>(replies:&Receiver<Result<R>>,epoch:u64,latest:&AtomicU64,alive:&AtomicBool,handoff:&AtomicU64,timeout:Duration)->Result<R>{
+    read_reply_while(replies, timeout, || connection_read_allowed(epoch, latest, alive, handoff))
+}
+fn read_reply_while<R>(replies: &Receiver<Result<R>>, timeout: Duration, current: impl Fn() -> bool) -> Result<R> {
     let deadline=Instant::now()+timeout;
     loop{
-        if !connection_read_allowed(epoch,latest,alive,handoff) {return Err(ReadCancelled.into());}
+        if !current() {return Err(ReadCancelled.into());}
         match replies.recv_timeout(Duration::from_millis(20)){
-            Ok(reply)=>{if !connection_read_allowed(epoch,latest,alive,handoff) {return Err(ReadCancelled.into());}return reply;},
+            Ok(reply)=>{if !current() {return Err(ReadCancelled.into());}return reply;},
             Err(mpsc::RecvTimeoutError::Disconnected)=>return Err(HelperEof.into()),Err(_)=>{},
         }
         if Instant::now()>=deadline {return Err(NativeCommandTimeout.into());}
@@ -3209,14 +3276,22 @@ fn read_provider_inventory_reply(replies:&Receiver<Result<Value>>,epoch:u64,late
         |reply,kind,current|{crate::audio_devices::verify_provider_receipt(reply,provider)?;remember(reply,kind,current)})
 }
 fn read_inventory_reply_checked(replies:&Receiver<Result<Value>>,epoch:u64,latest:&AtomicU64,alive:&AtomicBool,handoff:&AtomicU64,timeout:Duration,pending:&mut Option<PendingInventory>,validate:impl FnOnce(&Value)->Result<()>,remember:impl FnOnce(&Value,crate::audio_devices::SnapshotKind,&dyn Fn()->bool)->Result<()>)->Result<Value>{
-    read_inventory_reply_checked_fenced(replies,epoch,latest,alive,handoff,timeout,pending,None,validate,remember)
+    read_inventory_reply_checked_fenced(replies,epoch,latest,alive,handoff,timeout,pending,ReadFence::Project(None),validate,remember)
 }
-fn read_inventory_reply_checked_fenced<R:std::borrow::Borrow<Value>>(replies:&Receiver<Result<R>>,epoch:u64,latest:&AtomicU64,alive:&AtomicBool,handoff:&AtomicU64,timeout:Duration,pending:&mut Option<PendingInventory>,load_id:Option<u64>,validate:impl FnOnce(&Value)->Result<()>,remember:impl FnOnce(&Value,crate::audio_devices::SnapshotKind,&dyn Fn()->bool)->Result<()>)->Result<R>{
+fn read_inventory_reply_checked_fenced<R:std::borrow::Borrow<Value>>(replies:&Receiver<Result<R>>,epoch:u64,latest:&AtomicU64,alive:&AtomicBool,handoff:&AtomicU64,timeout:Duration,pending:&mut Option<PendingInventory>,fence:ReadFence,validate:impl FnOnce(&Value)->Result<()>,remember:impl FnOnce(&Value,crate::audio_devices::SnapshotKind,&dyn Fn()->bool)->Result<()>)->Result<R>{
+    let (load_id, project_fenced) = match fence {
+        ReadFence::Project(load) => (load, true),
+        ReadFence::Startup => (Some(0), false),
+    };
     let deadline=Instant::now()+timeout;
     let reply=loop {
         let remaining=deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {return Err(NativeCommandTimeout.into());}
-        let reply=read_connection_reply(replies,epoch,latest,alive,handoff,remaining)?;
+        let reply=read_reply_while(replies, remaining, || if project_fenced {
+            connection_read_allowed(epoch, latest, alive, handoff)
+        } else {
+            alive.load(Ordering::Acquire)
+        })?;
         let value=reply.borrow();
         if let Some(expected)=load_id {
             let received=value["loadId"].as_u64().context("Missing native project load identity")?;

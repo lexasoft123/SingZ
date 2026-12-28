@@ -49,7 +49,7 @@ fn stale_load_status_is_discarded_before_telemetry_and_inventory() {
     }
     sender.send(Ok(stale)).unwrap();sender.send(Ok(current.clone())).unwrap();
     let value=read_inventory_reply_checked_fenced(&replies,8,&latest,&alive,&handoff,
-        Duration::from_millis(100),&mut pending,Some(8),|value| {
+        Duration::from_millis(100),&mut pending,ReadFence::Project(Some(8)),|value| {
             assert_eq!(value["loadId"],8,"stale status reached receipt validation");Ok(())
         },|_,_,_|panic!("stale inventory was admitted")).unwrap();
     assert_eq!(value,current);assert!(pending.is_none());
@@ -64,6 +64,6 @@ fn missing_load_identity_and_session_generation_fail_closed() {
         let (sender,replies)=mpsc::channel();sender.send(Ok(packet)).unwrap();
         assert!(read_inventory_reply_checked_fenced(&replies,8,&AtomicU64::new(8),
             &AtomicBool::new(true),&AtomicU64::new(0),Duration::from_millis(100),
-            &mut None,Some(8),|_|Ok(()),|_,_,_|Ok(())).is_err());
+            &mut None,ReadFence::Project(Some(8)),|_|Ok(()),|_,_,_|Ok(())).is_err());
     }
 }

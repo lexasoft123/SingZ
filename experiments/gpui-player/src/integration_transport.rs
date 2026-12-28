@@ -131,7 +131,7 @@ pub(super) fn run(
                 // recovery. Attempt the no-song owner once for this loss.
                 voice_session.idle_epoch = None;
                 let result = Connection::open(
-                    None, current_epoch, latest.clone(), alive.clone(), copy_handoff.clone(),
+                    None, StartupEpoch::Shared(current_epoch), latest.clone(), alive.clone(), copy_handoff.clone(),
                     &output_uid, crate::audio_devices::Provider::from_code(provider_selected.load(Ordering::Acquire)),
                     provider_retired.clone(), None,
                 );
@@ -140,7 +140,7 @@ pub(super) fn run(
                     Err(error) => { let _ = events.send(Event::Voice(crate::voice::Notice::Rearmed(Err(error.to_string())))); }
                 }
             }
-            if let Some(child) = connection.as_mut().filter(|child| child.epoch == current_epoch) {
+            if let Some(child) = connection.as_mut().filter(|child| child.epoch == latest.load(Ordering::Acquire)) {
                 voice_session.restore(child, &events);
             }
         }
@@ -250,12 +250,15 @@ pub(super) fn run(
                     ensure_project_load_current(epoch, &latest)?;
                     ensure!(!provider_inflight, "Native audio is busy");
                     if connection.is_none() {
+                        #[cfg(test)]
+                        jobs.hooks.enter("voice-start", &alive);
                         let (child, _) = Connection::open(
-                            None, epoch, latest.clone(), alive.clone(), copy_handoff.clone(),
+                            None, StartupEpoch::Shared(epoch), latest.clone(), alive.clone(), copy_handoff.clone(),
                             &output_uid, crate::audio_devices::Provider::from_code(provider_selected.load(Ordering::Acquire)),
                             provider_retired.clone(), None,
                         )?;
                         connection = Some(child);
+                        ensure_project_load_current(epoch, &latest)?;
                     }
                     let child = connection.as_mut().filter(|child| child.epoch == epoch).context("Voice song changed")?;
                     voice_session.request(child, &events, request)
@@ -287,12 +290,13 @@ pub(super) fn run(
                     if begin && connection.is_none() {
                         anyhow::ensure!(pending_recovery.is_none(), "Audio recovery is in progress");
                         let (child, _) = Connection::open(
-                            None, epoch, latest.clone(), alive.clone(), copy_handoff.clone(),
+                            None, StartupEpoch::Shared(epoch), latest.clone(), alive.clone(), copy_handoff.clone(),
                             &output_uid,
                             crate::audio_devices::Provider::from_code(provider_selected.load(Ordering::Acquire)),
                             provider_retired.clone(), None,
                         )?;
                         connection = Some(child);
+                        ensure_project_load_current(epoch, &latest)?;
                     }
                     anyhow::ensure!(!begin || capture_cleanup.is_none(), "Previous microphone release is pending");
                     connection.as_mut().ok_or(capture::OwnerGone)?.capture_request(command)
@@ -314,7 +318,7 @@ pub(super) fn run(
                         let _ = reply.send(Err(capture::OwnerGone.into()));
                         continue;
                     }
-                    if capture_cleanup.is_none() && connection.is_some() {
+                    if capture_cleanup.is_none() && connection.is_some() && !error.is::<ReadCancelled>() {
                         capture_cleanup = cleanup;
                     }
                 }
@@ -322,6 +326,15 @@ pub(super) fn run(
             }
             Ok(Request::OpenPreparationFailed(epoch, error)) => {
                 if pending_adoption == Some(PendingAdoption::Open(epoch)) {
+                    if adopt_current(epoch, None, &latest, &alive)
+                        && let Some(child) = connection.as_mut().filter(|child| child.project_dir.is_none())
+                    {
+                        if let Some((_, generation)) = active_training.filter(|(cue_epoch, _)| *cue_epoch == child.epoch) {
+                            active_training = Some((epoch, generation));
+                        }
+                        // Keep the native load ID. Only the Rust owner moves to the current epoch.
+                        child.epoch = epoch;
+                    }
                     reject_deferred_with_error(
                         &mut deferred,
                         retire_adoption(&mut pending_adoption, &mut pending_lane_met),
@@ -409,7 +422,7 @@ pub(super) fn run(
                     if connection.is_none() {
                         let (child, _) = Connection::open(
                             None,
-                            epoch,
+                            StartupEpoch::Shared(epoch),
                             latest.clone(),
                             alive.clone(),
                             copy_handoff.clone(),
@@ -421,6 +434,10 @@ pub(super) fn run(
                             None,
                         )?;
                         connection = Some(child);
+                        ensure_project_load_current(epoch, &latest)?;
+                        if training_intent.load(Ordering::Acquire) != generation {
+                            return Ok(None);
+                        }
                     }
                     let child = connection
                         .as_mut()
@@ -611,13 +628,13 @@ pub(super) fn run(
                     Err(LaneReplaceFailure::Refused(
                         "Stop training before changing Carry the line"
                             .into(),
-                    ))
+                    ).into())
                 } else {
                     match connection.as_mut().filter(|c| c.epoch == epoch) {
                         Some(child) => child.carry(&plan),
                         None => Err(LaneReplaceFailure::Refused(
                             "Native project is unavailable".into(),
-                        )),
+                        ).into()),
                     }
                 };
                 #[cfg(feature = "ui-tests")]
@@ -648,16 +665,20 @@ pub(super) fn run(
                         let _ =
                             events.send(Event::Carry(epoch, serial, Ok((plan.desired, status))));
                     }
-                    Err(LaneReplaceFailure::Refused(error)) => {
+                    Err(CarryFailure::Transaction(LaneReplaceFailure::Refused(error))) => {
                         let _ = events.send(Event::Carry(epoch, serial, Err(error)));
                     }
-                    Err(LaneReplaceFailure::Disconnected(error)) => {
+                    Err(CarryFailure::Cancelled) => {
+                        retire_failed_connection(&mut connection, &ReadCancelled.into());
+                        let _ = events.send(Event::Carry(epoch, serial, Err(ReadCancelled.to_string())));
+                    }
+                    Err(CarryFailure::Transaction(LaneReplaceFailure::Disconnected(error))) => {
                         discard_connection(&mut connection,ConnectionEnd::CommandFailure);
                         let _ = jobs.send(jobs::Job::Stop(epoch));
                         *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         publish_connection_failure(&mut connection,&events,Event::CarryTransportFailed(epoch, serial, error));
                     }
-                    Err(LaneReplaceFailure::Committed(error)) => {
+                    Err(CarryFailure::Transaction(LaneReplaceFailure::Committed(error))) => {
                         discard_connection(&mut connection,ConnectionEnd::CommandFailure);
                         let _ = jobs.send(jobs::Job::Stop(epoch));
                         *telemetry.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -903,21 +924,25 @@ pub(super) fn run(
                     let _ = events.send(Event::OpenName(epoch, project.name.clone()));
                     opening_audio = true;
                     if connection.is_none() {
-                        let (mut child,_)=Connection::open(
-                            None,epoch,latest.clone(),alive.clone(),copy_handoff.clone(),
+                        let (child,_)=Connection::open(
+                            None,StartupEpoch::Shared(epoch),latest.clone(),alive.clone(),copy_handoff.clone(),
                             &output_uid,crate::audio_devices::Provider::from_code(provider_selected.load(Ordering::Acquire)),
                             provider_retired.clone(),None)?;
-                        voice_session.restore_buffers(&mut child, &events)?;
                         connection=Some(child);
+                    }
+                    ensure_project_load_current(epoch, &latest)?;
+                    let child = connection.as_mut().unwrap();
+                    if child.project_dir.is_none() {
+                        voice_session.restore_buffers(child, &events)?;
+                        ensure_project_load_current(epoch, &latest)?;
                     }
                     if !project.original && project.has_audio() {
                         let _ = events.send(Event::Opening(epoch, OpenStage::ReadingStems));
                     }
                     crate::diagnostics::open_step(epoch, "audio helper available", adoption_started);
-                    let value=connection.as_mut().unwrap().load_project(&project,epoch,manifest)?;
+                    let value=child.load_project(&project,epoch,manifest)?;
                     let value=checked_delete_recovery(&path,confirmed.as_ref(),value)?;
                     let mix_started = Instant::now();
-                    let child=connection.as_mut().unwrap();
                     child.command(&format!("master {}", project.master))?;
                     // Prepare even gridless intent: previews and the global
                     // count-in preference must survive songs without settings.
@@ -967,16 +992,7 @@ pub(super) fn run(
                     let mut configured = if let Some(carry) =
                         open_carry_plan(&mut project, status.duration as f64)?
                     {
-                        child.carry_with_arming(&carry, false).map_err(|failure| {
-                            anyhow::anyhow!(
-                                "{}",
-                                match failure {
-                                    LaneReplaceFailure::Refused(e)
-                                    | LaneReplaceFailure::Disconnected(e)
-                                    | LaneReplaceFailure::Committed(e) => e,
-                                }
-                            )
-                        })?
+                        child.carry_with_arming(&carry, false)?
                     } else {
                         // A genuine empty document has no training-duck graph.
                         // Retain disabled preferences, and confirm its actual
@@ -1534,7 +1550,7 @@ pub(super) fn run(
                         let restore_saved_output=request.restore_saved_output && existing.is_none();
                         if existing.is_none() && voice_session.has_buffers() {
                             let (mut child, _) = Connection::open(
-                                None, epoch, latest.clone(), alive.clone(), copy_handoff.clone(), &uid,
+                                None, StartupEpoch::Project(epoch), latest.clone(), alive.clone(), copy_handoff.clone(), &uid,
                                 crate::audio_devices::Provider::from_code(provider_selected.load(Ordering::Acquire)),
                                 provider_retired.clone(), None,
                             )?;
