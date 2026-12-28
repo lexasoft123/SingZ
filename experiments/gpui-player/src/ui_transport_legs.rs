@@ -4,7 +4,7 @@
 //! Every press is a real click or key through the window; helper status is the
 //! authority for loop and feeder counters.
 use super::*;
-use crate::ui_training_run::draw;
+use crate::ui_training_run::{click, draw};
 use crate::ui_transport_timing::{key, press, shot};
 use std::{path::PathBuf, time::Duration};
 
@@ -125,8 +125,8 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
 
             // 1. Early Play. A fresh app is on the Library screen with no project, where the
             // Player's input route does not exist, so a first song is loaded and Space is
-            // proven to drive it. While the next song then opens, the Player screen, its
-            // transport and its Space route are live, and the loading refusal is reachable.
+            // proven to drive it. The next Open replaces the player with the opening
+            // view, where Space and a click at the previous Play location are inert.
             let warmup = project_identity(PathBuf::from(std::env::var_os("SINGZ_GPUI_LEGS_WARMUP_PROJECT").unwrap()))?;
             handle.update(cx, |_, _, cx| view.update(cx, |p, cx| p.open_project(warmup.clone(), cx)))?;
             wait!(p, cx => !p.loading && p.project.as_ref().is_some_and(|p| p.dir == warmup));
@@ -154,34 +154,39 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
             space!();
             paused!();
             // Now the next song opens; a real click and a real Space land while it loads.
-            let refusals_before = handle.update(cx, |_, _, cx| view.read(cx).loading_play_refusals)?;
+            let (refusals_before, old_play) = handle.update(cx, |_, w, cx| -> anyhow::Result<_> {
+                draw(w, cx);
+                let player = view.read(cx);
+                let play = player.transport.read(cx).bounds("transport-play")
+                    .ok_or_else(|| anyhow::anyhow!("Play was not laid out before Open"))?;
+                Ok((player.loading_play_refusals, play.center()))
+            })??;
             handle.update(cx, |_, w, cx| -> anyhow::Result<()> {
                 view.update(cx, |p, cx| p.open_project(project.clone(), cx));
                 let p = view.read(cx);
-                anyhow::ensure!(p.loading && p.screen == Screen::Player && p.backend.is_some() && p.notice.is_none() && p.project.is_some(),
-                    "The Player input route was not live during the open: loading={} screen={:?} notice={:?}", p.loading, p.screen == Screen::Player, p.notice);
+                anyhow::ensure!(p.opening_content().is_some() && p.screen == Screen::Player
+                    && p.backend.is_some() && p.notice.is_none() && p.project.is_some(),
+                    "Open did not mount the opening view with a retained project");
                 let focus = view.read(cx).focus_handle.clone();
                 focus.focus(w, cx);
                 draw(w, cx);
                 anyhow::ensure!(focus.is_focused(w), "Space has no actual app-local player focus during the open");
                 key(w, cx, "space");
-                // A key is handled synchronously: its refusal must already be counted.
+                click(w, cx, old_play);
+                anyhow::ensure!(view.read(cx).loading_play_refusals == refusals_before,
+                    "Space or the old Play hit area reached the transport during Open");
+                // A stale event already in flight must still be refused by the host.
+                view.update(cx, |p, cx| p.native_transport(transport::TransportEvent::Play, cx));
                 anyhow::ensure!(view.read(cx).loading_play_refusals == refusals_before + 1,
-                    "Space during the open did not reach the loading refusal: {} -> {}", refusals_before, view.read(cx).loading_play_refusals);
-                // A click's Play event is delivered once this update ends.
-                press(&view, w, cx, "transport-play")?;
+                    "The loading guard did not refuse a queued Play event");
                 Ok(())
             })??;
-            // The click's Play event, if the control let it through, is delivered by now.
             let refusals = handle.update(cx, |_, _, cx| -> anyhow::Result<u64> {
                 let p = view.read(cx);
                 anyhow::ensure!(!p.playing && p.transport_flight.native_play.is_none(), "A Play issued while loading was not refused: playing={}", p.playing);
                 Ok(p.loading_play_refusals - refusals_before)
             })??;
-            // Space reached native_transport's loading guard (counted synchronously above). The
-            // click either reached it too or was refused earlier by the disabled control.
-            anyhow::ensure!(refusals == 1 || refusals == 2, "Unexpected number of loading refusals: {refusals}");
-            let click_reached_guard = refusals == 2;
+            anyhow::ensure!(refusals == 1, "A real click reached the transport during Open: {refusals} refusals");
             wait!(p, cx => !p.loading && p.project.as_ref().is_some_and(|p| p.dir == project));
             cx.background_executor().timer(Duration::from_millis(400)).await;
             handle.update(cx, |_, _, cx| -> anyhow::Result<()> {
@@ -319,7 +324,7 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
             wait!(p, cx => !p.region_busy() && p.last_playback_status.as_ref().is_some_and(|s| s.loop_range.is_none()));
 
             std::fs::write(out.join("result.json"), serde_json::to_vec_pretty(&serde_json::json!({
-                "hidden": true, "muted": true, "pressedWhileLoadingRefusedCoherently": true, "spaceReachedLoadingRefusal": true, "clickReachedLoadingRefusal": click_reached_guard, "spaceRouteLiveBeforeOpen": true,
+                "hidden": true, "muted": true, "pressedWhileLoadingRefusedCoherently": true, "openingInputsBlockedBeforeTransport": true, "stalePlayRefusedByLoadingGuard": true, "spaceRouteLiveBeforeOpen": true,
                 "earlyPlayRealControl": true, "doublePlayStateCoherent": true, "loopAheadReachedStart": true,
                 "quarterSecondLoopWrapped": true, "playAfterEnd": true, "scrubFromTail": true,
                 "streamedLaneCounters": true, "steadyStarvedBlocksZero": true, "liveFps": "unmeasured"}))?)?;

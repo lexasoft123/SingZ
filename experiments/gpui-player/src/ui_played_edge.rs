@@ -122,11 +122,26 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
             // The lanes fade in after an open; frames taken mid-fade differ between renders.
             cx.background_executor().timer(Duration::from_millis(3000)).await;
             handle.update(cx, |_, w, cx| { draw(w, cx); })?;
-            handle.update(cx, |_, _, cx| set_view(&view, cx, start, start + span))?;
-            cx.background_executor().timer(Duration::from_millis(1500)).await;
+            handle.update(cx, |_, w, cx| {
+                set_view(&view, cx, start, start + span);
+                draw(w, cx);
+            })?;
+            let raster_deadline = Instant::now() + Duration::from_millis(1500);
+            loop {
+                let ready = handle.update(cx, |_, w, cx| {
+                    draw(w, cx);
+                    let p = view.read(cx);
+                    waveform::test_view_rasters_ready((p.view_start, p.view_end))
+                })?;
+                if ready { break; }
+                anyhow::ensure!(Instant::now() < raster_deadline, "Zoomed waveform rasters did not settle");
+                cx.background_executor().timer(Duration::from_millis(20)).await;
+            }
             let (base, full) = handle.update(cx, |_, w, cx| -> anyhow::Result<(Frame, Frame)> {
                 let base = paint_at(&view, w, cx, start)?;
                 let full = paint_at(&view, w, cx, start + span)?;
+                image::save_buffer(out.join("reference-unplayed.png"), &base.raw, base.width, base.height, image::ColorType::Rgba8)?;
+                image::save_buffer(out.join("reference-played.png"), &full.raw, full.width, full.height, image::ColorType::Rgba8)?;
                 let p = view.read(cx);
                 anyhow::ensure!((p.view_start * p.duration - start).abs() < 1e-6 && (p.view_end * p.duration - (start + span)).abs() < 1e-6, "The view moved while taking the reference frames");
                 Ok((base, full))
@@ -166,6 +181,9 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
                     view.update(cx, |p, cx| p.poll_backend(cx));
                     draw(w, cx);
                     let frame = grab(w)?;
+                    if index == 0 {
+                        image::save_buffer(out.join("playing-first.png"), &frame.raw, frame.width, frame.height, image::ColorType::Rgba8)?;
+                    }
                     let (head, y0, y1, _scale) = geometry(&view, w, cx)?;
                     // While playing the painters take the position from the playback clock, so no
                     // reference can be rendered now; the paused references of this same view are

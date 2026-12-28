@@ -131,6 +131,7 @@ impl Player {
             return;
         }
         self.desktop_shutdown_done = true;
+        waveform::shutdown_measurements();
         self.downloads.update(cx, |downloads, _| downloads.shutdown());
         if let Some(store) = &mut self.desktop_window_state {
             store.flush();

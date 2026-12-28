@@ -1682,15 +1682,18 @@ index b42d762..d5dbbc5 100644
          self.dilation.hash(state);
      }
 diff --git a/src/window/a11y/debug.rs b/src/window/a11y/debug.rs
-index e184c3f..c7888f0 100644
+index e184c3f..3a8b867 100644
 --- a/src/window/a11y/debug.rs
 +++ b/src/window/a11y/debug.rs
-@@ -273,6 +273,9 @@ fn node_to_json(
+@@ -273,6 +273,12 @@ fn node_to_json(
      if let Some(v) = node.orientation() {
          aria.insert("orientation".into(), json!(format!("{v:?}")));
      }
 +    if let Some(v) = node.live() {
 +        aria.insert("live".into(), json!(format!("{v:?}")));
++    }
++    if let Some(v) = node.author_id() {
++        aria.insert("author_id".into(), json!(v));
 +    }
  
      // Numeric properties.

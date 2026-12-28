@@ -106,8 +106,8 @@ async fn exercise(
     })
     .await?;
     if stage == "graph" {
-        return wait(handle, view, cx, "graph omission", |s| {
-            s["omission"] == "graph-incompatible"
+        return wait(handle, view, cx, "graph omission and outstanding waveform scan", |s| {
+            s["omission"] == "graph-incompatible" && out.join("waveform-pid.txt").is_file()
         })
         .await;
     }

@@ -473,10 +473,12 @@ impl LibraryScreen {
     #[cfg(feature = "ui-tests")]
     pub fn review_guide_page_top(&self) {
         self.page_scroll.set_offset(point(px(0.), px(0.)));
+        self.scroll.set_offset(point(px(0.), px(0.)));
     }
     #[cfg(feature = "ui-tests")]
-    pub fn review_guide_page_bottom(&self) {
-        self.page_scroll.set_offset(point(px(0.), -self.page_scroll.max_offset().y));
+    pub fn review_guide_grid_bottom(&self, cx: &mut Context<Self>) {
+        self.scroll.set_offset(point(px(0.), -self.scroll.max_offset().y));
+        self.catalog_grid.update(cx, |_, cx| cx.notify());
     }
     pub fn drive_bounds(&self, id: &str) -> Option<Bounds<Pixels>> {
         self.drive_bounds.borrow().get(id).copied()

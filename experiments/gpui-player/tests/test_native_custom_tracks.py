@@ -40,8 +40,7 @@ class Session:
             environment['SINGZ_MUTE'] = '1'
         else:
             environment.pop('SINGZ_MUTE', None)
-        self.child = subprocess.Popen([str(helper), '--test-fake-host',
-            *[part for lane in lanes for part in [lane[0], str(lane[1])]]],
+        self.child = subprocess.Popen([str(helper), '--test-fake-host'],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, env=environment)
         self.lines = queue.Queue()
@@ -53,8 +52,14 @@ class Session:
 
         self.thread = threading.Thread(target=reader, daemon=True)
         self.thread.start()
-        self.initial = self.read()
+        startup = self.read()
+        assert startup['ok'] and startup['trainingOnly'] and startup['loadId'] == 0, startup
+        self.command(f'project-begin 1 1 0 {len(lanes)}')
+        for identifier, path in lanes:
+            self.command(f'project-lane {identifier.encode().hex()} {str(path).encode().hex()}')
+        self.initial = self.command('project-apply')
         assert self.initial['ok'], self.initial
+        assert self.initial['loadId'] == 1 and self.initial['laneIds'] == [identifier for identifier, _ in lanes], self.initial
 
     def read(self):
         try:
@@ -243,10 +248,12 @@ with tempfile.TemporaryDirectory(prefix='singz-native-custom-lanes-') as tempora
         assert_waveforms(capacity, [base] * 16)
     finally:
         session.close()
-    # The argv open path must match the native graph's sixteen-lane bound.
+    # Opening a project must match the in-place replacement's sixteen-lane bound.
     capacity = Session([(f'initial-{index}', base) for index in range(16)])
     try:
         assert len(capacity.initial['lanes']) == 16 and len(capacity.initial['peaks']) == 16
+        rejected = capacity.command('project-begin 2 1 0 17', ok=False)
+        assert rejected['loadId'] == 1 and rejected['laneIds'] == capacity.initial['laneIds'], rejected
     finally:
         capacity.close()
     # Exercise real nonzero master preservation only on the EXPLICIT fake

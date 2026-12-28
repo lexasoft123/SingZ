@@ -17,7 +17,7 @@ assert result['hidden'] and result['muted'] and not result['backendStarted'] and
 assert all(result[k] for k in ('backToSync', 'removedRowExcluded', 'modeResetExcluded', 'cachedAnchorRetained'))
 assert result['configuredTargets'] == ['browse', 'saved', 'training', 'sync', 'settings']
 assert result['unconfiguredTargets'] == ['browse', 'saved', 'training', 'settings']
-assert result['autoScrollMovement']
+assert result['gridScrollKeepsDriveVisible']
 assert result['sizes'] == 2 and len(result['cases']) == 18 and len(result['reveals']) == 2
 source = result['source']
 for name, relative in [('mainSha256', 'src/main.rs'), ('librarySha256', 'src/library.rs'),
@@ -47,10 +47,17 @@ for width, height in ((1280, 800), (1060, 640)):
             assert ty >= viewport['top'] + 7.9 and ty + th <= viewport['bottom'] - 7.9
 for reveal in result['reveals']:
     before, after = reveal['before'], reveal['after']
-    assert before['page']['maxOffsetY'] > 0 and before['page']['offsetY'] < 0
-    assert before['targetBottom'] < before['page']['viewport']['top']
-    assert after['offsetY'] > before['page']['offsetY'] + .5
+    assert before['grid']['maxScroll'] > 0 and before['grid']['scrollTop'] == before['grid']['maxScroll']
+    assert before['targetTop'] >= before['page']['viewport']['top'] + 7.9
+    assert before['targetBottom'] <= before['page']['viewport']['bottom'] - 7.9
+    assert after['offsetY'] == before['page']['offsetY'] and reveal['afterGrid'] == before['grid']
+    assert reveal['targetTop'] == before['targetTop'] and reveal['targetBottom'] == before['targetBottom']
+# In the smallest window the row starts below the edge, and Next scrolls the page to it.
+before, after = result['compactReveal']['before'], result['compactReveal']['after']
+assert before['offsetY'] == 0 and before['targetBottom'] > before['viewport']['bottom']
+assert after['offsetY'] < -.5 and after['targetTop'] >= after['viewport']['top'] + 7.9
+assert after['targetBottom'] <= after['viewport']['bottom'] - 7.9
 assert 'QUICK_START_NATIVE_DRIVE passed' in (a.out / 'app.log').read_text()
 (a.out / 'validation.json').write_text(json.dumps({'passed': True, 'cases': 18, 'source': source,
     'appSha256': observation['appSha256'], 'accountQualified': False, 'liveFps': None}, indent=2) + '\n')
-print('PASS: configured/unconfigured/removed native Drive tour, exact order, Back and reveal at both sizes')
+print('PASS: configured/unconfigured/removed native Drive tour, exact order, Back and anchored row with the grid scrolled at both sizes, and Next revealing a cut-off row in the smallest window')

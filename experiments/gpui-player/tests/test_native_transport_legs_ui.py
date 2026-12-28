@@ -97,8 +97,8 @@ with tempfile.TemporaryDirectory(prefix='singz-legs-ui-') as directory:
     assert child.returncode == 0 and (folder / 'result.json').exists(), (folder / 'legs.log').read_text()
     assert not (folder / 'failure.txt').exists(), (folder / 'failure.txt').read_text()
     result = json.loads((folder / 'result.json').read_text())
-    assert result['spaceReachedLoadingRefusal'] is True and result['spaceRouteLiveBeforeOpen'] is True, result
-    assert isinstance(result['clickReachedLoadingRefusal'], bool), result
+    assert result['openingInputsBlockedBeforeTransport'] is True and result['spaceRouteLiveBeforeOpen'] is True, result
+    assert result['stalePlayRefusedByLoadingGuard'] is True, result
     for case in ('pressedWhileLoadingRefusedCoherently', 'earlyPlayRealControl', 'doublePlayStateCoherent', 'loopAheadReachedStart',
                  'quarterSecondLoopWrapped', 'playAfterEnd', 'scrubFromTail', 'streamedLaneCounters', 'steadyStarvedBlocksZero'):
         assert result[case] is True, (case, result)

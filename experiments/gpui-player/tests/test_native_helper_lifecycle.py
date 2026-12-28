@@ -42,8 +42,8 @@ def main():
         assert value > 0, '600-second total deadline exceeded'
         return value
 
-    try:
-        with tempfile.TemporaryDirectory(prefix='singz-c18-lifecycle-') as temporary:
+    with tempfile.TemporaryDirectory(prefix='singz-c18-lifecycle-') as temporary:
+        try:
             root = Path(temporary)
             project = root / 'library' / 'Lifecycle'
             (project / 'stems').mkdir(parents=True)
@@ -54,7 +54,15 @@ def main():
             launches = out / 'helpers.jsonl'
             launches.write_text('')
             wrapper = root / 'audio-helper'
-            wrapper.write_text(f'#!{sys.executable}\nimport os,sys,json\nwith open({str(launches)!r},"a") as log: log.write(json.dumps({{"pid":os.getpid(),"probe":any(arg in ("--devices","--providers","--measure-input","--measure-waveform") for arg in sys.argv[1:])}})+"\\n")\nos.execv({str(helper)!r},[{str(helper)!r},*sys.argv[1:]])\n')
+            wrapper.write_text(f'''#!{sys.executable}
+import json, os, sys
+
+flags = [arg for arg in sys.argv[1:] if arg.startswith("--")]
+probes = ("--devices", "--providers", "--measure-input", "--measure-waveform")
+with open({str(launches)!r}, "a") as log:
+    log.write(json.dumps({{"pid": os.getpid(), "probe": any(flag in probes for flag in flags), "flags": flags}}) + "\\n")
+os.execv({str(helper)!r}, [{str(helper)!r}, *sys.argv[1:]])
+''')
             wrapper.chmod(0o700)
             for cycle in range(50):
                 folder = out / f'{cycle:02}'
@@ -89,6 +97,9 @@ def main():
                     action('open')
                     if cycle == 0:
                         first = {row['pid'] for row in map(json.loads, launches.read_text().splitlines()) if not row['probe']}
+                        if len(first) != 1 and (config / 'logs').is_dir():
+                            (folder / 'startup.log').write_text('\n'.join(path.read_text(errors='replace')
+                                for path in (config / 'logs').glob('*.log')))
                         assert len(first) == 1, f'Open spawned multiple audio owners: {first}'
                         for switch in range(19):
                             action('open')
@@ -101,7 +112,8 @@ def main():
                     rows = [json.loads(line) for line in launches.read_text().splitlines()]
                     pids = {row['pid'] for row in rows}
                     new = {row['pid'] for row in rows if not row['probe']} - owned
-                    assert new and all(alive(pid) for pid in new), 'Open did not leave an owned live helper'
+                    assert len(new) == 1 and all(alive(pid) for pid in new), (
+                        f'cycle {cycle}: Open did not leave one owned live helper: {new}')
                     owned.update(pids)
                     started = time.monotonic()
                     action('quit', .750)
@@ -112,7 +124,9 @@ def main():
                 assert not any(alive(pid) for pid in owned), f'cycle {cycle}: orphan helper'
                 active_group = None
                 records = '\n'.join(path.read_text(errors='replace') for path in config.rglob('*') if path.is_file())
-                measured = re.findall(r'Helper retirement: Ok\(Clean\), elapsed_ms=([0-9.]+)', records)
+                # The app writes this line only for a clean stop. Every other outcome names the cleanup.
+                measured = re.findall(r'audio process stopped · ([0-9.]+) ms', records)
+                assert 'audio process shutdown cleanup' not in records, f'cycle {cycle}: helper cleanup was not clean'
                 assert len(measured) == 1, f'cycle {cycle}: missing clean retirement receipt'
                 helper_ms.append(float(measured[0]))
                 assert helper_ms[-1] <= 750 and quit_ms[-1] <= 750
@@ -130,16 +144,16 @@ def main():
                 'windows': 'Human field-laptop run required'}
             (out / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
             print(json.dumps(result, indent=2))
-    finally:
-        try:
-            if app_child is not None and app_child.poll() is None:
-                app_child.kill()
-                app_child.wait(timeout=5)
         finally:
-            if active_group is not None:
-                # Retain only the current failed cycle's private session; settled
-                # group IDs are discarded immediately to avoid later PID reuse.
-                kill_tree(active_group)
+            try:
+                if app_child is not None and app_child.poll() is None:
+                    app_child.kill()
+                    app_child.wait(timeout=5)
+            finally:
+                if active_group is not None:
+                    # Retain only the current failed cycle's private session; settled
+                    # group IDs are discarded immediately to avoid later PID reuse.
+                    kill_tree(active_group)
 
 
 if __name__ == '__main__':

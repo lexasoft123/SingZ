@@ -71,6 +71,9 @@ with tempfile.TemporaryDirectory(prefix='singz-stream-rss-') as temporary:
     local_helper = bin_dir / helper.name
     shutil.copy2(app, local_app)
     shutil.copy2(helper, local_helper)
+    codecs = helper.parent / 'ffmpeg'
+    if codecs.is_dir():
+        shutil.copytree(codecs, bin_dir / codecs.name)
     children = []
     folder = out / args.label
     folder.mkdir(parents=True, exist_ok=True)

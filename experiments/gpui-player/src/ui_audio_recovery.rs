@@ -1010,8 +1010,7 @@ fn failure_tree(window: &mut Window, cx: &mut App, out: &Path, state: &str) -> a
 
 #[cfg(target_os = "macos")]
 fn failure_ax_node<'a>(tree: &'a Value, id: &str) -> anyhow::Result<&'a Value> {
-    let element = format!("Name({id:?})");
-    tree["nodes"].as_object().and_then(|nodes| nodes.values().find(|node| node["element_id"] == element))
+    tree["nodes"].as_object().and_then(|nodes| nodes.values().find(|node| node["aria"]["author_id"] == id))
         .with_context(|| format!("Missing accessibility node {id}"))
 }
 
@@ -1586,6 +1585,7 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
                 "working" | "working-live" => {
                     let raw = env_path("SINGZ_GPUI_AUDIO_RECOVERY_RAW")?;
                     let library = integration::library_root().canonicalize()?;
+                    super::ui_training_run::settle_whats_new(handle, &view, cx).await?;
                     wait!(15, player, window, app => player.settings.read(app).native_snapshot().0.as_ref().is_some_and(|inventory| {
                         let uid = player.settings.read(app).output_uid();
                         inventory.output(&uid).is_ok()
@@ -1736,8 +1736,12 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
                         wait!(30,p,w,app=>p.source_publication.is_none()&&!p.source_working&&!p.tracks_audio_failed&&p.saved_seq==p.edit_seq
                             &&native_paused(p,&target_uid,failed.position,0.9,-2,true)&&p.notice.is_none());
                         let recovered=probe!();unleased_probe(&recovered,epoch,&target_uid)?;
-                        anyhow::ensure!(!recovered.status.playing&&recovered.helper_pid!=initial.helper_pid&&(recovered.status.position-failed.position).abs()<0.03,"Retry did not replace the old helper with paused retained transport");
-                        probes.push(probe_value(&recovered,"repaired-replacement-paused",0));
+                        anyhow::ensure!(!recovered.status.playing&&recovered.helper_pid==initial.helper_pid
+                            &&recovered.status.graph_generation>initial.status.graph_generation
+                            &&recovered.status.lane_revision>initial.status.lane_revision
+                            &&(recovered.status.position-failed.position).abs()<0.03,
+                            "Retry did not load a new paused graph at the retained position in the owned helper");
+                        probes.push(probe_value(&recovered,"repaired-graph-paused",0));
                         let adopted=handle.update(cx,|_,_,app|retained(&view,app))?;
                         // An absent selection means the whole song while Loop is enabled.
                         // Preserve that optional selection and the effective native bounds.

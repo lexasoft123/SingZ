@@ -104,7 +104,10 @@ import json, os, sys, time
 from pathlib import Path
 helper = {str(helper)!r}
 args = sys.argv[1:]
-if args and args[0] == '--conform':
+if args and args[0] == '--measure-waveform' and os.environ.get('SINGZ_GPUI_VOICE_TAKES_STAGE') == 'graph':
+    Path(os.environ['SINGZ_GPUI_UI_VOICE_TAKES'], 'waveform-pid.txt').write_text(str(os.getpid()))
+    time.sleep(120)
+elif args and args[0] == '--conform':
     request_path = Path(args[3])
     request = json.loads(request_path.read_text())
     original = json.loads(json.dumps(request))
@@ -164,8 +167,11 @@ def launch(app, stage, out, env, project):
     except ProcessLookupError:
         pass
     else:
-        os.killpg(child.pid, signal.SIGKILL)
-        raise AssertionError("Take journey left a helper running")
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        raise AssertionError(f"Take journey left a helper running in {stage}")
     result = json.loads((folder / "result.json").read_text())
     assert "Ok" in result, result
     return result["Ok"]

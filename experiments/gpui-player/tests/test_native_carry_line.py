@@ -44,8 +44,8 @@ class Session:
     def __init__(self, lanes):
         environment = dict(os.environ)
         environment.pop('SINGZ_MUTE', None)
-        self.child = subprocess.Popen([str(helper), '--test-fake-host',
-            *[part for identifier, path in lanes for part in (identifier, str(path))]],
+        # This test specifically proves that Park retains and adopts decoded PCM.
+        self.child = subprocess.Popen([str(helper), '--test-fake-host', '--no-stream-lanes'],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, env=environment)
         self.lines = queue.Queue()
@@ -57,8 +57,15 @@ class Session:
             self.lines.put(None)
 
         threading.Thread(target=reader, daemon=True).start()
-        initial = self.read()
+        startup = self.read()
+        assert startup['ok'] and startup['trainingOnly'] and startup['loadId'] == 0, startup
+        self.command(f'project-begin 1 1 0 {len(lanes)}')
+        for identifier, path in lanes:
+            self.command(f'project-lane {identifier.encode().hex()} {str(path).encode().hex()}')
+        initial = self.command('project-apply')
         assert initial['ok'] and not initial['carryEnabled'] and initial['carryRevision'] == 1, initial
+        assert initial['loadId'] == 1 and initial['laneIds'] == [identifier for identifier, _ in lanes], initial
+        assert all(not lane['streamed'] for lane in initial['lanes']), initial
 
     def read(self):
         try:

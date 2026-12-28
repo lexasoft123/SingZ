@@ -1,8 +1,8 @@
 """Canonical click gain checks on the fake host only; never opens hardware.
 
-The native output meter holds peaks with a 20 dB/s release. Compare fresh click
-peaks after the previous held peak has settled, and use its decay (not an
-immediate zero) to verify a live mute after a nonzero click.
+Measure click ratios on the fake host's final PCM. The service output meter
+holds peaks with a 20 dB/s release, which also verifies a live mute after a
+nonzero click.
 """
 import argparse
 import hashlib
@@ -35,7 +35,7 @@ with tempfile.TemporaryDirectory(prefix='singz-met-gain-fake-') as folder:
     environment = {k: v for k, v in os.environ.items() if k != 'SINGZ_MUTE'}
     with (out / 'helper.stderr.log').open('w') as stderr:
         child = subprocess.Popen(
-            [str(helper), '--test-fake-host', 'vocals', str(source)],
+            [str(helper), '--test-fake-host'],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
             env=environment, stderr=stderr,
         )
@@ -47,7 +47,7 @@ with tempfile.TemporaryDirectory(prefix='singz-met-gain-fake-') as folder:
             line = child.stdout.readline()
             assert line, 'Native gain helper exited'
             value = json.loads(line)
-            receipts.append(value)
+            receipts.append({key: field for key, field in value.items() if key != 'testOutputSamples'})
             assert value['protocol'] == 1 and value['cueGain'] == 0, value
             assert value['outputUid'].startswith('singz:fake-'), value
             return value
@@ -70,58 +70,86 @@ with tempfile.TemporaryDirectory(prefix='singz-met-gain-fake-') as folder:
                 time.sleep(.002)
             raise AssertionError(value)
 
+        def effective_reference_gain(value):
+            assert value['serviceOwnsMasterGain'], value
+            return value['referenceGain'] * value['masterGain']
+
         def gains(value, song, reference):
             assert abs(value['masterGain'] - song) < 1e-6, value
-            assert abs(value['referenceGain'] - reference) < 1e-6, value
+            assert abs(effective_reference_gain(value) - reference) < 1e-6, value
+            has_reference = any(node['label'] == 'reference gain' for node in value['graphSnapshot']['nodes'])
+            assert abs(value['referenceGain'] - (value['metronomeVolume'] if has_reference else 0)) < 1e-6, value
 
         def configure(volume=.4, click=False):
             values = [i * .25 for i in range(80)]
             command(f'met-begin {int(click)} 0 {volume} 0 4 0 {len(values)} 0')
             command(f'met-beats 0 {len(values)} ' + ' '.join(str(v) for v in values))
-            return command('met-apply')
+            configured = command('met-apply')
+            assert abs(configured['metronomeVolume'] - volume) < 1e-6, configured
+            return configured
+
+        def pcm_peak(value, start_frame):
+            samples = value['testOutputSamples']
+            offset = max(0, start_frame - (value['testRenderedFrames'] - len(samples)))
+            return max(map(abs, samples[offset:]), default=0)
 
         def preview(name, ceiling=None):
             if ceiling is not None:
                 eventually(lambda s: s['outputPeak'] <= ceiling, timeout=4)
-            before = command('status')
+            before = command('test-status')
+            start_frame = before['testRenderedFrames']
             first = command('met-preview 0')
             assert not first['playing'], first
             target = first['previewClicksEnqueued']
-            maximum = max(before['outputPeak'], first['outputPeak'])
+            meter_peak = max(before['outputPeak'], first['outputPeak'])
+            maximum = 0
             deadline = time.monotonic() + 3
             completed_at = None
             while time.monotonic() < deadline:
-                value = command('status')
-                maximum = max(maximum, value['outputPeak'])
+                value = command('test-status')
+                meter_peak = max(meter_peak, value['outputPeak'])
+                maximum = max(maximum, pcm_peak(value, start_frame))
                 if value['previewClicksCompleted'] >= target and completed_at is None:
                     completed_at = time.monotonic()
                 # Source completion precedes graph/PDC delivery when the
                 # reference bus compensates a time/pitch branch. Keep observing
-                # the real output meter beyond source completion, not just PCM
-                # consumption. This does not assert physical audibility.
+                # the real output meter and final PCM beyond source completion.
                 if completed_at is not None and time.monotonic() - completed_at >= .5:
-                    measurements[name] = {'outputPeak': maximum,
+                    if value['masterGain'] == 0:
+                        assert meter_peak == 0
+                    measurements[name] = {'outputPeak': meter_peak, 'pcmPeak': maximum,
                                           'masterGain': value['masterGain'],
-                                          'referenceGain': value['referenceGain']}
+                                          'referenceGain': value['referenceGain'],
+                                          'effectiveReferenceGain': effective_reference_gain(value)}
                     return maximum
                 time.sleep(.001)
             raise AssertionError('Preview did not complete')
 
-        def sample_peak(seconds):
+        def sample_peak(seconds, command_name='status'):
             deadline = time.monotonic() + seconds
             values = []
             while time.monotonic() < deadline:
-                values.append(command('status'))
+                values.append(command(command_name))
                 time.sleep(.003)
             return values
 
+        def scheduled_peak(name):
+            start_frame = command('test-status')['testRenderedFrames']
+            values = sample_peak(.7, 'test-status')
+            peak = max(pcm_peak(value, start_frame) for value in values)
+            measurements[name] = {'outputPeak': max(v['outputPeak'] for v in values), 'pcmPeak': peak}
+            return peak
+
         def ratio(actual, expected, name):
-            # Canonical PCM uses the same fake rate and block boundaries. This
-            # allows only 3% for polling the held meter's short initial peak.
             assert expected > 0 and abs(actual / expected - 1) <= .03, (name, actual, expected)
 
         try:
-            assert read()['ok']
+            startup = read()
+            assert startup['ok'] and startup['trainingOnly'] and startup['loadId'] == 0, startup
+            command('project-begin 1 1 0 1')
+            command(f'project-lane {"vocals".encode().hex()} {str(source).encode().hex()}')
+            opened = command('project-apply')
+            assert opened['loadId'] == 1 and opened['laneIds'] == ['vocals'] and not opened['playing'], opened
             gains(command('master 0'), 0, 0)
             value = configure()
             gains(value, 0, 0)
@@ -162,13 +190,11 @@ with tempfile.TemporaryDirectory(prefix='singz-met-gain-fake-') as folder:
             gains(configure(volume=.4, click=True), .5, .2)
             command('play')
             eventually(lambda s: s['playing'] and s['position'] > .05)
-            peak = max(v['outputPeak'] for v in sample_peak(.7))
-            measurements['ongoing-half-master'] = {'outputPeak': peak}
+            peak = scheduled_peak('ongoing-half-master')
             ratio(peak, baseline * .5, 'scheduled half-master clicks')
             gains(command('master .25'), .25, .1)
             eventually(lambda s: s['outputPeak'] <= baseline * .255, timeout=3)
-            peak = max(v['outputPeak'] for v in sample_peak(.7))
-            measurements['ongoing-quarter-master'] = {'outputPeak': peak}
+            peak = scheduled_peak('ongoing-quarter-master')
             ratio(peak, baseline * .25, 'scheduled quarter-master clicks')
 
             gains(command('master 0'), 0, 0)
@@ -176,7 +202,7 @@ with tempfile.TemporaryDirectory(prefix='singz-met-gain-fake-') as folder:
             first = command('status')
             quiet = sample_peak(.7)
             assert quiet[-1]['outputPeak'] < first['outputPeak'] * .3, (first, quiet[-1])
-            assert all(v['masterGain'] == v['referenceGain'] == 0 for v in quiet)
+            assert all(v['masterGain'] == effective_reference_gain(v) == 0 for v in quiet)
             measurements['live-zero-meter-decay'] = {
                 'initialHeldPeak': first['outputPeak'],
                 'finalHeldPeak': quiet[-1]['outputPeak'],

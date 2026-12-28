@@ -8,9 +8,9 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Seek, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -30,6 +30,15 @@ const MAX_PAYLOAD: usize = METADATA + 4 * (MAX_PEAKS + ENVELOPE);
 const MAX_FILE: usize = 12 + MAX_HEADER + MAX_PAYLOAD;
 const MAX_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_CACHE_ENTRIES: usize = 512;
+static ACTIVE_SCAN: Mutex<Option<Child>> = Mutex::new(None);
+
+pub(super) fn retire_scan() {
+    let mut active = ACTIVE_SCAN.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(mut child) = active.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Source {
@@ -379,21 +388,30 @@ fn scan(path: &Path, expected_stamp: &str, cancelled: &AtomicBool) -> Result<Vec
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000); // CREATE_NO_WINDOW, as for playback.
     }
-    let mut child = command.spawn()?;
+    {
+        let mut active = ACTIVE_SCAN.lock().unwrap_or_else(|error| error.into_inner());
+        ensure!(!cancelled.load(Ordering::Acquire), "Waveform measure superseded");
+        *active = Some(command.spawn()?);
+    }
     // Keep an outer bound even if a decoder stops checking its own deadline.
     let deadline = Instant::now() + Duration::from_secs(46);
     loop {
+        let mut active = ACTIVE_SCAN.lock().unwrap_or_else(|error| error.into_inner());
+        let child = active.as_mut().context("Native waveform measure retired")?;
         match child.try_wait() {
             Ok(Some(status)) => {
+                *active = None;
                 ensure!(status.success(), "Native waveform measure failed");
                 break;
             }
             Ok(None) if !cancelled.load(Ordering::Acquire) && Instant::now() < deadline => {
+                drop(active);
                 thread::sleep(Duration::from_millis(8));
             }
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
+                *active = None;
                 anyhow::bail!("Native waveform measure cancelled or timed out");
             }
         }

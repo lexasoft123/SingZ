@@ -127,6 +127,13 @@ pub fn set_project_peaks(peaks: [Vec<f32>; crate::tracks::LANE_SLOTS], token: Pr
     invalidate_project_peak_layers();
 }
 
+pub(super) fn shutdown_measurements() {
+    if let Some(cancelled) = MEASUREMENT.with_borrow_mut(Option::take) {
+        cancelled.store(true, Ordering::Release);
+    }
+    measure::retire_scan();
+}
+
 /// Electron's normalizePeaks drawing scale. Takes use it on their drawing
 /// copy so the silence test continues to see the measured signal.
 pub(crate) fn peak_scale(peaks: &[f32]) -> f64 {
@@ -380,6 +387,22 @@ fn needs_raster(existing: Option<(WaveformKey, Raster)>, key: WaveformKey, view:
     let left_ok = view.0 >= raster.start + raster.margin_left * 0.25 - 1e-9;
     let right_ok = view.1 <= raster.end - raster.margin_right * 0.25 + 1e-9;
     !(left_ok && right_ok)
+}
+
+/// A pixel comparison needs the actual zoomed raster, after any stretched preview.
+#[cfg(feature = "ui-tests")]
+pub(crate) fn test_view_rasters_ready(view: (f64, f64)) -> bool {
+    LATEST.with_borrow(|latest| {
+        LAYERS.with_borrow(|layers| {
+            latest.iter().any(Option::is_some)
+                && latest.iter().zip(layers).all(|(want, cached)| {
+                    want.is_none_or(|(key, shown_view)| {
+                        shown_view == view
+                            && !needs_raster(cached.as_ref().map(|l| (l.key, l.raster)), key, view)
+                    })
+                })
+        })
+    })
 }
 
 /// Whether a finished background raster may be published for the latest

@@ -1,6 +1,7 @@
 //! Hidden guided-tour interaction and geometry checks at both desktop sizes.
 use super::ui_training_run::{click, draw};
 use super::*;
+use anyhow::Context as _;
 use sha2::Digest;
 use std::{path::PathBuf, time::Duration};
 fn hash(bytes: &[u8]) -> String {
@@ -251,10 +252,15 @@ fn run_record(
                             anyhow::ensure!(g.snapshot()["index"] == training - 1, "Did not reach Record");
                             anyhow::ensure!(g.copy_fits_for_test(), "Record balloon clips at {width} in {locale:?}");
                             let target = g.anchors.get("record").unwrap();
-                            let stack = view.read(cx).stem_scroll_handle.bounds();
-                            anyhow::ensure!(target.top() >= stack.top() && target.bottom() <= stack.bottom()
-                                && target.left() >= stack.left() && target.right() <= stack.right(),
-                                "Record control is outside the visible stack: {target:?} in {stack:?}");
+                            let player = view.read(cx);
+                            let footer = player.transport.read(cx);
+                            let record = footer.bounds("transport-record").context("Record footer control was not laid out")?;
+                            let play = footer.bounds("transport-play").context("Play footer control was not laid out")?;
+                            let stack = player.stem_scroll_handle.bounds();
+                            anyhow::ensure!(target == record && target.top() >= stack.bottom()
+                                && target.left() >= play.right() && target.center().y == play.center().y
+                                && target.bottom() <= viewport.height && target.right() <= viewport.width,
+                                "Record tour does not point to the visible footer button: {target:?}, Record {record:?}, Play {play:?}");
                             cases.push(serde_json::json!({"capture":name,"locale":locale.as_str(),
                                 "viewport":[width,height],"fits":true,"recordLabel":i18n::t("player.voice.record"),
                                 "voiceLabel":i18n::t("player.voice.takesLane")}));
@@ -306,6 +312,7 @@ fn run_native_drive(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf,
             let mut reveals = Vec::new();
             for (width, height) in [(1280., 800.), (1060., 640.)] {
                 let mut before_reveal = serde_json::Value::Null;
+                let mut before_scroll = None;
                 handle.update(cx, |_, w, cx| {
                     w.resize(size(px(width), px(height)));
                     view.update(cx, |p, cx| {
@@ -352,12 +359,18 @@ fn run_native_drive(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf,
                                 "Sync target was not fully revealed: {target:?} {page}");
                             let before_offset = before_reveal["page"]["offsetY"].as_f64().unwrap();
                             let after_offset = page["offsetY"].as_f64().unwrap();
-                            anyhow::ensure!(after_offset > before_offset + 0.5 && after_offset <= 0.,
-                                "Sync guide did not move the real page toward its target: {before_reveal} {page}");
-                            reveals.push(serde_json::json!({"width":width,"before":before_reveal,"after":page,"targetTop":f32::from(target.top()),"targetBottom":f32::from(target.bottom())}));
+                            let grid = library.long_state()["grid"].clone();
+                            anyhow::ensure!(after_offset == before_offset && grid == before_reveal["grid"]
+                                && Some(target) == before_scroll,
+                                "The Sync guide moved the catalog or its anchored Drive row");
+                            reveals.push(serde_json::json!({"width":width,"before":before_reveal,"after":page,"afterGrid":grid,"targetTop":f32::from(target.top()),"targetBottom":f32::from(target.bottom())}));
                         }
                         capture(&view, w, cx, &out, &format!("configured-{index}-{width}"))?;
-                        if index == 2 { view.read(cx).library.read(cx).review_guide_page_bottom(); }
+                        if index == 2 {
+                            let library = view.read(cx).library.clone();
+                            before_scroll = library.read(cx).guides.get("sync");
+                            library.update(cx, |library, cx| library.review_guide_grid_bottom(cx));
+                        }
                         Ok(())
                     })??;
                     if index == 2 {
@@ -366,13 +379,16 @@ fn run_native_drive(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf,
                             let library = view.read(cx).library.read(cx);
                             let target = library.guides.get("sync").ok_or_else(|| anyhow::anyhow!("Drive row missing before reveal"))?;
                             let page = library.review_guide_page();
-                            let offset = page["offsetY"].as_f64().unwrap();
-                            let max = page["maxOffsetY"].as_f64().unwrap();
-                            anyhow::ensure!(max > 0.5 && offset < -0.5 && (offset + max).abs() < 0.1,
-                                "Catalog did not supply a valid overflowing bottom position: {page}");
-                            anyhow::ensure!(f32::from(target.bottom()) < page["viewport"]["top"].as_f64().unwrap() as f32 - 0.5,
-                                "Actual sync row was not offscreen above the page before Next: {target:?} {page}");
-                            Ok(serde_json::json!({"page":page,"targetTop":f32::from(target.top()),"targetBottom":f32::from(target.bottom())}))
+                            let grid = library.long_state()["grid"].clone();
+                            let offset = grid["scrollTop"].as_f64().unwrap();
+                            let max = grid["maxScroll"].as_f64().unwrap();
+                            anyhow::ensure!(max > 0.5 && offset > 0.5 && (offset - max).abs() < 0.1,
+                                "Catalog grid did not scroll to its overflowing bottom: {grid}");
+                            anyhow::ensure!(Some(target) == before_scroll
+                                && f32::from(target.top()) >= page["viewport"]["top"].as_f64().unwrap() as f32 + 7.9
+                                && f32::from(target.bottom()) <= page["viewport"]["bottom"].as_f64().unwrap() as f32 - 7.9,
+                                "Scrolling cards moved or clipped the Drive row before Next: {target:?} {page}");
+                            Ok(serde_json::json!({"page":page,"grid":grid,"targetTop":f32::from(target.top()),"targetBottom":f32::from(target.bottom())}))
                         })??;
                     }
                     handle.update(cx, |_, w, cx| press(&view, w, cx, "guide-next"))??;
@@ -417,6 +433,48 @@ fn run_native_drive(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf,
                 })??;
                 settle!();
             }
+            // The smallest allowed window cuts the Drive row off, so Next has to scroll the page to it.
+            handle.update(cx, |_, w, cx| {
+                w.resize(size(px(940.), px(600.)));
+                view.update(cx, |p, cx| {
+                    p.library.update(cx, |s, cx| s.review_guide_drive(true, true, cx));
+                    cx.notify();
+                });
+            })?;
+            let deadline = Instant::now() + Duration::from_secs(12);
+            loop {
+                settle!();
+                if handle.update(cx, |_, w, _| w.viewport_size() == size(px(940.), px(600.)))? { break; }
+                anyhow::ensure!(Instant::now() < deadline, "Smallest guide viewport did not settle");
+            }
+            handle.update(cx, |_, _, cx| view.update(cx, |p, cx| p.open_quick_start(false, cx)))?;
+            settle!();
+            for _ in 0..2 {
+                handle.update(cx, |_, w, cx| press(&view, w, cx, "guide-next"))??;
+                settle!();
+            }
+            handle.update(cx, |_, _, cx| view.read(cx).library.read(cx).review_guide_page_top())?;
+            settle!();
+            let measure = |cx: &App| -> anyhow::Result<serde_json::Value> {
+                let p = view.read(cx);
+                let library = p.library.read(cx);
+                let target = library.guides.get("sync").ok_or_else(|| anyhow::anyhow!("Drive row is unmeasured in the smallest window"))?;
+                let page = library.review_guide_page();
+                Ok(serde_json::json!({"index":p.quick_start.read(cx).snapshot()["index"],"offsetY":page["offsetY"],"maxOffsetY":page["maxOffsetY"],
+                    "viewport":page["viewport"],"targetTop":f32::from(target.top()),"targetBottom":f32::from(target.bottom())}))
+            };
+            let hidden = handle.update(cx, |_, _, cx| measure(cx))??;
+            anyhow::ensure!(hidden["index"] == 2 && hidden["offsetY"].as_f64() == Some(0.)
+                && hidden["targetBottom"].as_f64().unwrap() > hidden["viewport"]["bottom"].as_f64().unwrap(),
+                "The Drive row was not cut off before Next: {hidden}");
+            handle.update(cx, |_, w, cx| press(&view, w, cx, "guide-next"))??;
+            settle!();
+            let revealed = handle.update(cx, |_, _, cx| measure(cx))??;
+            anyhow::ensure!(revealed["index"] == 3 && revealed["offsetY"].as_f64().unwrap() < -0.5
+                && revealed["targetTop"].as_f64().unwrap() >= revealed["viewport"]["top"].as_f64().unwrap() + 7.9
+                && revealed["targetBottom"].as_f64().unwrap() <= revealed["viewport"]["bottom"].as_f64().unwrap() - 7.9,
+                "Next did not scroll the cut-off Drive row into view: {hidden} {revealed}");
+            let compact_reveal = serde_json::json!({"before":hidden,"after":revealed});
             let mut cases = std::fs::read_dir(&out)?.map(|entry| entry.map(|e|e.path())).collect::<std::io::Result<Vec<_>>>()?;
             cases.sort();
             let cases = cases.into_iter().filter(|path|path.to_string_lossy().ends_with(".state.json"))
@@ -425,9 +483,9 @@ fn run_native_drive(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf,
             anyhow::ensure!(cases.len() == 18 && reveals.len() == 2, "Native Drive guide matrix is incomplete");
             std::fs::write(out.join("result.json"), serde_json::to_vec_pretty(&serde_json::json!({
                 "passed":true,"nativeDriveStage":true,"nativeDriveGuide":true,"configuredTargets":configured,"unconfiguredTargets":ordinary,
-                "sizes":2,"backToSync":true,"removedRowExcluded":true,"modeResetExcluded":true,"autoScrollMovement":true,
+                "sizes":2,"backToSync":true,"removedRowExcluded":true,"modeResetExcluded":true,"gridScrollKeepsDriveVisible":true,
                 "cachedAnchorRetained":true,"hidden":true,"muted":true,"backendStarted":false,
-                "accountQualified":false,"reveals":reveals,"source":source_identity(),"cases":cases
+                "accountQualified":false,"reveals":reveals,"compactReveal":compact_reveal,"source":source_identity(),"cases":cases
             }))?)?;
             Ok(())
         }.await;

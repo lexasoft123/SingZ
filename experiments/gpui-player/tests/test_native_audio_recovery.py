@@ -117,7 +117,9 @@ def run_process(phase, env, foreground_before):
 
             def sample():
                 previous = None
-                while not stop.wait(0.4):
+                # Read the baseline at launch so short, successful restarts
+                # still give the next sample a CPU interval to compare.
+                while not stop.is_set():
                     if platform.system() != "Darwin":
                         if not samples:
                             samples.append(
@@ -143,6 +145,8 @@ def run_process(phase, env, foreground_before):
                             )
                         previous = cpu, now
                     except (OSError, RuntimeError):
+                        return
+                    if stop.wait(0.4):
                         return
 
             sampling = threading.Thread(target=sample, daemon=True)
@@ -460,7 +464,7 @@ def main():
             assert working["monitorTrainingHandoffQualified"] is False
             published = Path(working["publishedDir"])
             assert published.parent == library and published != Path(working["workingDir"])
-            assert working["originalHelperPid"] != working["recoveredHelperPid"]
+            assert working["originalHelperPid"] == working["recoveredHelperPid"]
             assert working["lyricArcBefore"] == working["lyricArcAfter"]
             probes = json.loads((out/"working-live/live-native-probes.json").read_text())
             assert len(probes) == 13, probes
@@ -475,13 +479,18 @@ def main():
                 assert probe["method"] == "fresh backend-owned helper status command before host admission"
             playing = [p for p in probes if p["stage"] == "before-save-playing"]
             paused = [p for p in probes if p["stage"] == "failed-publication-paused"]
+            repaired = [p for p in probes if p["stage"] == "repaired-graph-paused"]
             resumed = [p for p in probes if p["stage"] == "repaired-playing"]
-            assert len(playing) == 2 and len(paused) == 7 and len(resumed) == 2
+            assert len(playing) == 2 and len(paused) == 7 and len(repaired) == 1 and len(resumed) == 2
             assert all(p["playing"] and p["audibleCurrent"] and p["helperPid"] == working["originalHelperPid"] for p in playing)
             assert playing[1]["position"] > playing[0]["position"] + .04
             assert all(not p["playing"] and p["helperPid"] == working["originalHelperPid"] for p in paused)
             assert max(p["position"] for p in paused) - min(p["position"] for p in paused) < .0001
             assert working["pausedObservationSeconds"] >= .7
+            assert not repaired[0]["playing"] and repaired[0]["helperPid"] == working["recoveredHelperPid"]
+            assert repaired[0]["graphGeneration"] > max(p["graphGeneration"] for p in paused)
+            assert repaired[0]["laneRevision"] > max(p["laneRevision"] for p in paused)
+            assert abs(repaired[0]["position"] - working["localStoppedPosition"]) < .03
             assert all(p["playing"] and p["audibleCurrent"] and p["helperPid"] == working["recoveredHelperPid"] for p in resumed)
             assert resumed[1]["position"] > resumed[0]["position"] + .04
             assert_native_advance(working)
@@ -491,9 +500,9 @@ def main():
             assert sha(published/project["songFile"]) == raw_hash == working["rawSourceSha256"]
             assert project["settings"]["tempo"] == .9 and project["settings"]["transpose"] == -2
             assert project["settings"]["masterVolume"] == .62 and project["settings"]["loop"] is True
-            assert working["selectionBefore"] is None and working["selectionAfter"] == [0., 12.]
+            assert working["selectionBefore"] is None and working["selectionAfter"] is None
             assert working["nativeLoopBefore"] == working["nativeLoopAfter"] == [0., 12.]
-            assert project["settings"]["selection"] == {"s":0., "e":12.}
+            assert "selection" not in project["settings"]
             assert json.loads((published/"lyrics.json").read_text())["lines"][0]["text"] == WORKING_DRAFT
             assert not list(published.glob("*.ui-test-held"))
             failed = json.loads((out/"working-live/live-publication-failed-paused-owner-1060.state.json").read_text())
