@@ -2,7 +2,20 @@
 //! including surrogate pairs rather than UTF-8 bytes or Unicode scalar values.
 pub fn stable_song_id(path: &str, project_dir: Option<&str>) -> String {
     let project = project_dir.filter(|p| !p.is_empty());
-    let source = project.unwrap_or(path);
+    let flat = normalized_path(project.unwrap_or(path));
+    let key = format!(
+        "{}:{flat}",
+        if project.is_some() { "project" } else { "file" }
+    );
+    let (mut h1, mut h2) = (0x811c9dc5u32, 0x01000193u32);
+    for c in key.encode_utf16() {
+        h1 = (h1 ^ u32::from(c)).wrapping_mul(0x01000193);
+        h2 = (h2 ^ u32::from(c)).wrapping_mul(0x85ebca6b);
+    }
+    format!("song-{h1:08x}{h2:08x}")
+}
+
+pub(super) fn normalized_path(source: &str) -> String {
     let bytes = source.as_bytes();
     let slash = |b| b == b'/' || b == b'\\';
     let windows =
@@ -18,19 +31,7 @@ pub fn stable_song_id(path: &str, project_dir: Option<&str>) -> String {
     if flat.len() > 1 && flat.ends_with('/') {
         flat.pop();
     }
-    if windows {
-        flat = flat.to_lowercase();
-    }
-    let key = format!(
-        "{}:{flat}",
-        if project.is_some() { "project" } else { "file" }
-    );
-    let (mut h1, mut h2) = (0x811c9dc5u32, 0x01000193u32);
-    for c in key.encode_utf16() {
-        h1 = (h1 ^ u32::from(c)).wrapping_mul(0x01000193);
-        h2 = (h2 ^ u32::from(c)).wrapping_mul(0x85ebca6b);
-    }
-    format!("song-{h1:08x}{h2:08x}")
+    if windows { flat.to_lowercase() } else { flat }
 }
 #[cfg(test)]
 mod tests {

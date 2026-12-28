@@ -587,7 +587,7 @@ fn run(requests: Receiver<Job>, dispatcher: Sender, context: Context) {
                     ));
                 }
             }
-            Request::Open(epoch, path, fallback, confirmed, overlay) => {
+            Request::Open(epoch, path, fallback, confirmed, overlay, voice_target) => {
                 if epoch != latest.load(Ordering::Acquire) {
                     continue;
                 }
@@ -596,6 +596,7 @@ fn run(requests: Receiver<Job>, dispatcher: Sender, context: Context) {
                 let result = (|| -> Result<Open> {
                     let mut project =
                         read_open_project_overlay(&path, confirmed.as_ref(), overlay.as_ref())?;
+                    project.voice_song_id = OpenVoice::resolve(voice_target, &project.dir);
                     crate::diagnostics::open_step(epoch, "read project document and checked lane sources", preparation_started);
                     let timeline_started = Instant::now();
                     if !project.raw["settings"]["training"].is_object() {

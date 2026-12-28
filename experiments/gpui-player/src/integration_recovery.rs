@@ -146,11 +146,10 @@ pub(super) fn prepare(
         if child.project_dir.as_ref()!=Some(&project.dir) {
             child.replace_lanes(&project).map_err(|error|anyhow::anyhow!("{}",match error {
                 LaneReplaceFailure::Refused(e)|LaneReplaceFailure::Disconnected(e)|LaneReplaceFailure::Committed(e)=>e}))?;
-            // Same open song and take owner. A new load clears this in-memory alias.
-            if child.voice_song_dir.is_none() { child.voice_song_dir = child.project_dir.clone(); }
             child.project_dir=Some(project.dir.clone());child.loaded_stamps=project.lane_stamps.clone();
             child.loaded_lanes=project.lanes.iter().filter_map(|(slot,_)|project.lane_specs.iter().find(|lane|lane.slot==*slot).cloned()).collect();
         }
+        child.voice_song_id.clone_from(&project.voice_song_id);
         child.raw_command_for("status",Duration::from_secs(10))?
     }else {child.load_project(&project,epoch,manifest)?};
     let initial = Status::parse_prepare(&receipt)?;

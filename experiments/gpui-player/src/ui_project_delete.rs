@@ -1,5 +1,6 @@
 //! Hidden actual library delete controls, worker inspection and durable outcomes.
 use super::*;
+use anyhow::Context as _;
 use crate::ui_training_run::{click, draw};
 use std::{
     path::{Path, PathBuf},
@@ -165,9 +166,21 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
    wait!(p,w,app=>p.delete_flight.delete.is_none()&&!p.project_delete.read(app).is_open()&&!other.exists()&&p.playing&&p.project.as_ref().is_some_and(|s|s.dir==current));
    // Confirmed loaded deletion releases audio first. A changed confirmation
    // snapshot must fail, preserve the new metadata, and recover only paused.
+   let voice_owner=handle.update(cx,|_,_,cx|view.read(cx).project.as_ref().unwrap().voice_song_id.clone())?
+       .context("Loaded song has no take owner")?;
    ask!(&current);gate(&prepare)?;press!("project-delete-confirm");wait!(p,w,app=>p.delete_flight.delete.is_some()&&prepare.with_extension("ready").exists());
+   let map=audio_devices::directory().join("voice-song-map.json");
+   let prior_map=std::fs::read(&map).ok();
+   let alternate_owner="song-0000000000000001";
+   anyhow::ensure!(voice_owner!=alternate_owner,"Fixture needs two distinct take IDs");
+   std::fs::write(&map,serde_json::to_vec(&serde_json::json!({
+       "version":1,"folders":{current.to_str().context("Unsupported fixture path")?:{"kind":"owner","id":alternate_owner}},"pending":[]
+   }))?)?;
    let meta_path=current.join("project.json");let mut changed:serde_json::Value=serde_json::from_slice(&std::fs::read(&meta_path)?)?;changed["externalDeleteFixture"]=serde_json::json!(format!("external-{}",width as u32));std::fs::write(&meta_path,serde_json::to_vec_pretty(&changed)?)?;std::fs::remove_file(&prepare)?;
    wait!(p,w,app=>p.delete_flight.delete.is_none()&&!p.project_delete.read(app).is_open()&&!p.loading&&p.project.as_ref().is_some_and(|s|s.dir==current)&&!p.playing&&p.library.read(app).delete_error().is_some());
+   anyhow::ensure!(handle.update(cx,|_,_,cx|view.read(cx).project.as_ref().unwrap().voice_song_id.as_deref()==Some(&voice_owner))?,
+       "Delete rollback resolved another take owner instead of restoring the pinned owner");
+   if let Some(prior)=prior_map { std::fs::write(&map,prior)?; } else { std::fs::remove_file(&map)?; }
    anyhow::ensure!(current.is_dir()&&serde_json::from_slice::<serde_json::Value>(&std::fs::read(&meta_path)?)?==changed,"Conflict lost external metadata or native project");
    std::fs::write(out.join(format!("conflict-preserved-{}.json",width as u32)),std::fs::read(&meta_path)?)?;
    handle.update(cx,|_,w,cx|->anyhow::Result<()>{anyhow::ensure!(view.read(cx).screen==Screen::Library,"Failed loaded deletion left the source catalog");ensure_library(&view,w,cx)?;Ok(())})??;wait!(p,w,app=>p.screen==Screen::Library);shot!(&format!("conflict-inline-{}",width as u32));

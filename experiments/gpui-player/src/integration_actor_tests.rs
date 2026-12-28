@@ -174,7 +174,7 @@ for line in sys.stdin:
         loaded_lanes: vec![],
         loaded_stamps: vec![],
         project_dir: None,
-        voice_song_dir: None,
+        voice_song_id: None,
         helper,
         ownership: serde_json::json!({"graphGeneration":1,"laneSetRevision":1,"carryRevision":1}),
         starvation: StarvationWatch::default(),
@@ -2227,7 +2227,7 @@ fn rename_a_playing_song_adopts_idle_revisions() {
     backend.requests.send(Request::InstallTestConnection(child, ack)).unwrap();
     installed.recv_timeout(Duration::from_secs(5)).unwrap();
 
-    let epoch = backend.rename(dir, hash, "Renamed".into()).unwrap();
+    let epoch = backend.rename(dir, hash, "Renamed".into(), None).unwrap();
     actor_event(&backend, |event| match event {
         Event::Renamed(e, dir, warning, _) if e == epoch => {
             assert!(warning.is_none(), "rename failed: {warning:?}");

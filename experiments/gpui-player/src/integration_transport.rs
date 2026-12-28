@@ -361,7 +361,7 @@ pub(super) fn run(
             Ok(Request::AdoptMetronomePreferences(epoch, met)) => {
                 jobs.record_metronome(epoch, 0, met);
             }
-            Ok(Request::Open(epoch, path, fallback, confirmed, overlay)) => {
+            Ok(Request::Open(epoch, path, fallback, confirmed, overlay, voice_target)) => {
                 if !adopt_current(epoch, None, &latest, &alive) {
                     continue;
                 }
@@ -384,7 +384,7 @@ pub(super) fn run(
                             .clone(),
                     )
                 });
-                let request = Request::Open(epoch, path, fallback, confirmed, overlay)
+                let request = Request::Open(epoch, path, fallback, confirmed, overlay, voice_target)
                     .admitted(admission.take());
                 let _ = jobs.send(jobs::Job::Forward(request, _provider_work.take()));
             }
@@ -1290,7 +1290,7 @@ pub(super) fn run(
                 };
                 let _ = events.send(Event::ImportedLibrary(epoch, outcome, status));
             }
-            Ok(Request::Rename(epoch, dir, expected, name)) => {
+            Ok(Request::Rename(epoch, dir, expected, name, voice_owner)) => {
                 if !adopt_current(epoch, None, &latest, &alive) {
                     continue;
                 }
@@ -1301,6 +1301,7 @@ pub(super) fn run(
                     dir,
                     expected,
                     name,
+                    voice_owner,
                     _provider_work.take(),
                 ));
             }

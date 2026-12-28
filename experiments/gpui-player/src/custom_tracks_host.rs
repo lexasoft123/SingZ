@@ -335,7 +335,9 @@ impl Player {
         cx: &mut Context<Self>,
     ) {
         // The UI remains on the accepted graph until the native replacement succeeds.
-        for &(slot, _) in &self.project.as_ref().unwrap().lanes {
+        let current = self.project.as_ref().unwrap();
+        candidate.voice_song_id.clone_from(&current.voice_song_id);
+        for &(slot, _) in &current.lanes {
             if candidate.lanes.iter().any(|(i, _)| *i == slot) {
                 candidate.gain[slot] = self.gain[slot] as f32 / 100.;
                 candidate.muted[slot] = self.muted[slot];

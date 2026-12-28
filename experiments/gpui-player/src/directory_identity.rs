@@ -19,6 +19,13 @@ pub struct DirectoryIdentity {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     generation: Option<u32>,
 }
+/// Evidence for a directory renamed within a profile. Its volume identifier
+/// can change when a disk is mounted again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RenameIdentity {
+    file: u64,
+    created: CreationTime,
+}
 #[derive(Debug)]
 pub struct PersistentIdentityUnavailable;
 impl std::fmt::Display for PersistentIdentityUnavailable {
@@ -82,6 +89,10 @@ fn observe(file: &File) -> Result<DirectoryIdentity> {
     Ok(identity)
 }
 impl DirectoryIdentity {
+    pub(crate) fn rename_identity(&self) -> Option<RenameIdentity> {
+        Some(RenameIdentity { file: self.file, created: self.created.clone()? })
+    }
+
     pub(crate) fn compare_live(&self, live: &Self) -> Comparison {
         if self.platform != live.platform
             || self.volume != live.volume
@@ -134,6 +145,20 @@ impl DirectoryIdentity {
         }
         Ok(())
     }
+}
+#[cfg(test)]
+#[test]
+fn voice_rename_identity_uses_file_and_birth_time_without_volume() {
+    let old = DirectoryIdentity {
+        platform: "fixture".into(), volume: 1, file: 2,
+        created: Some(CreationTime { before_epoch: false, seconds: 3, nanos: 0 }),
+        generation: None,
+    };
+    let mut remounted = old.clone();
+    remounted.volume = 4;
+    assert_eq!(remounted.rename_identity(), old.rename_identity());
+    remounted.file = 5;
+    assert_ne!(remounted.rename_identity(), old.rename_identity());
 }
 #[cfg(target_os = "linux")]
 fn inode_generation(file: &File) -> Option<u32> {

@@ -152,6 +152,7 @@ pub enum Job {
         raw: Value,
         custom: Vec<crate::tracks::Lane>,
         target: Option<Target>,
+        voice_owner: Option<String>,
     },
 }
 #[derive(Clone, Debug, Default)]
@@ -199,6 +200,7 @@ pub struct Service {
 impl Service {
     pub fn new() -> Self {
         let service = Self::new_with_start_hook(|| {
+            crate::voice::song_map::recover();
             let root = crate::integration::library_root();
             if let Err(error) = clean_abandoned_saves(&root) {
                 crate::diagnostics::failure("projects", crate::diagnostics::Level::Warn,
@@ -482,6 +484,7 @@ fn publish_discovery(
 #[cfg(test)]
 thread_local! {
     static TEST_CACHE_ROOT: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    static TEST_SAVE_ROOT: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     static TEST_ELECTRON_STEMS_ROOT: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     static TEST_SPLIT_ENGINE_LAUNCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TEST_OPEN_RENDER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -560,7 +563,7 @@ fn write_interrupted_snapshot(dir: &Path, raw: &Value, custom: &[crate::tracks::
     let mut raw = raw.clone();
     // Track files are already in the working copy. Keep their relative paths
     // and capture live labels without materializing another set of media.
-    if let Some(entries) = raw["settings"]["custom"].as_array_mut() {
+    if let Some(entries) = raw.get_mut("settings").and_then(|settings| settings.get_mut("custom")).and_then(Value::as_array_mut) {
         for entry in entries {
             if let Some(lane) = custom.iter().find(|lane| entry["id"].as_str() == Some(lane.id.as_str())) {
                 entry["label"] = json!(lane.label);
@@ -603,6 +606,7 @@ fn restore_interrupted_snapshot(dir: &Path) -> Result<()> {
     if current != snapshot.raw {
         crate::project_store::commit(dir, "project.json", &snapshot.expected, &snapshot.raw)?;
     }
+    clear_interrupted_save_member(dir, SAVE_SNAPSHOT);
     Ok(())
 }
 pub(crate) fn report_split_failure(tag: &str, error: &anyhow::Error) {
@@ -767,16 +771,22 @@ fn retain_interrupted_save(path: &Path, target: Option<&Target>) -> Result<()> {
 
 pub(crate) fn clear_interrupted_save(path: &Path) {
     for member in [SAVE_INTERRUPTED, SAVE_SNAPSHOT] {
-        if let Err(error) = fs::remove_file(path.join(member))
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            cache_skip("clear interrupted Save data for", path, error);
-        }
+        clear_interrupted_save_member(path, member);
+    }
+}
+
+fn clear_interrupted_save_member(path: &Path, member: &str) {
+    if let Err(error) = fs::remove_file(path.join(member))
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        cache_skip("clear interrupted Save data for", path, error);
     }
 }
 
 pub(crate) fn accept_interrupted_save(path: &Path) {
-    if path.join(SAVE_INTERRUPTED).is_file() { clear_interrupted_save(path); }
+    // The loaded copy consumes the startup marker. The restore worker owns the
+    // snapshot and leaves it behind if it could not commit the accepted edits.
+    clear_interrupted_save_member(path, SAVE_INTERRUPTED);
 }
 
 pub(crate) fn interrupted_save() -> Result<Option<Output>> {
@@ -881,7 +891,7 @@ pub(crate) fn legacy_owner_alive(pid: u32) -> bool {
     !queried || code == 259
 }
 #[cfg(unix)]
-fn legacy_owner_alive(pid: u32) -> bool {
+pub(crate) fn legacy_owner_alive(pid: u32) -> bool {
     let Ok(pid) = i32::try_from(pid) else { return true; };
     pid == 0 || unsafe { libc::kill(pid, 0) } == 0
         || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
@@ -2016,7 +2026,7 @@ fn execute_with_engine(
             }
             Job::Open(path)
         }
-        Job::Save { dir: source, mut raw, custom, target } => {
+        Job::Save { dir: source, mut raw, custom, target, voice_owner } => {
             if let Err(error) = write_interrupted_snapshot(&source, &raw, &custom) {
                 cache_skip("write interrupted Save snapshot for", &source, error);
             }
@@ -2030,12 +2040,16 @@ fn execute_with_engine(
                 save_published(&source);
                 return Ok(output);
             }
-            Job::Save { dir: source, raw, custom, target: None }
+            Job::Save { dir: source, raw, custom, target: None, voice_owner }
         }
         job => job,
     };
     let staging = if matches!(&job, Job::Save { target: None, .. }) {
+        #[cfg(not(test))]
         let root = crate::integration::library_root();
+        #[cfg(test)]
+        let root = TEST_SAVE_ROOT.with(|root| root.borrow().clone())
+            .unwrap_or_else(crate::integration::library_root);
         fs::create_dir_all(&root)?;
         crate::project_publish::writable_filesystem(&root)?;
         let root = root.canonicalize()?;
@@ -2266,6 +2280,7 @@ fn execute_with_engine(
             mut raw,
             custom,
             target: _,
+            voice_owner,
         } => {
             clone_project(&source, &dir, serial, id)?;
             #[cfg(feature = "ui-tests")]
@@ -2305,14 +2320,18 @@ fn execute_with_engine(
                 let candidate = folder_name(name, suffix);
                 validate_component(std::ffi::OsStr::new(&candidate))?;
                 let p = root.join(candidate);
+                let transfer = crate::voice::song_map::prepare_first_save(&source, &dir, &p, voice_owner.as_deref())?;
                 match crate::project_library::publish_directory(&dir, &p) {
-                    Ok(()) => break p,
+                    Ok(()) => {
+                        save_published(&source);
+                        crate::voice::song_map::Transfer::published(transfer);
+                        break p;
+                    }
                     Err(error) if error.downcast_ref::<std::io::Error>().is_some_and(|e|
                         matches!(e.kind(), std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::DirectoryNotEmpty)) => suffix += 1,
                     Err(error) => return Err(error).context(crate::project_publish::publish_error(&p)),
                 }
             };
-            save_published(&source);
             // Publication already succeeded. A directory flush failure must not
             // turn the real saved destination into an apparent failed Save.
             #[cfg(unix)]
@@ -2540,6 +2559,70 @@ mod tests {
         }
         fs::remove_dir_all(&root).unwrap();
     }
+    #[test]
+    fn first_save_writer_transfers_takes_and_still_saves_with_a_newer_map() {
+        for newer in [false, true] {
+            let f = Fixture::new();
+            let profile = f.0.join("profile");
+            let library = f.0.join("library");
+            let from = f.0.join("Working");
+            fs::create_dir(&from).unwrap();
+            let raw = json!({"version":1,"name":"Saved","songFile":"song.wav","settings":{}});
+            fs::write(from.join("project.json"), serde_json::to_vec(&raw).unwrap()).unwrap();
+            fs::write(from.join("song.wav"), b"fixture media").unwrap();
+            let voice_store = crate::voice::store::Store::new(&profile).unwrap();
+            let owner = crate::voice::song_id::stable_song_id(from.to_str().unwrap(), from.to_str());
+            let _reservation = voice_store.reserve(&owner, "take-fixture").unwrap();
+            let map = profile.join("voice-song-map.json");
+            let future = br#"{"version":99,"future":"keep"}"#;
+            if newer { fs::write(&map, future).unwrap(); }
+            struct RootReset;
+            impl Drop for RootReset {
+                fn drop(&mut self) { TEST_SAVE_ROOT.with(|root| root.replace(None)); }
+            }
+            TEST_SAVE_ROOT.with(|root| root.replace(Some(library)));
+            let _reset = RootReset;
+            crate::voice::song_map::Store::with_test_profile(profile, || {
+                let job = Job::Save { dir: from.clone(), raw, custom: vec![], target: None, voice_owner: Some(owner.clone()) };
+                let result = execute(&Config::source(), job, &AtomicU64::new(1), 1, &mut false, |_, _| {}).unwrap();
+                assert!(result.path.join("project.json").is_file());
+                if newer {
+                    assert_eq!(fs::read(&map).unwrap(), future);
+                } else {
+                    assert_eq!(crate::voice::song_map::resolve(&result.path).unwrap(), owner);
+                    let state: Value = serde_json::from_slice(&fs::read(&map).unwrap()).unwrap();
+                    assert!(state["folders"].get(from.to_str().unwrap()).is_none());
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn accepted_reopen_preserves_a_snapshot_that_failed_to_restore() {
+        let fixture = Fixture::new();
+        let dir = &fixture.0;
+        let metadata = dir.join("project.json");
+        let original = br#"{"name":"Working title","settings":{"masterVolume":1}}"#;
+        let intervening = br#"{"name":"Working title","settings":{"masterVolume":1},"external":true}"#;
+        let accepted = json!({"name":"Accepted title","settings":{"masterVolume":0.64}});
+        fs::write(&metadata, original).unwrap();
+        retain_interrupted_save(dir, None).unwrap();
+        write_interrupted_snapshot(dir, &accepted, &[]).unwrap();
+        let snapshot = fs::read(dir.join(SAVE_SNAPSHOT)).unwrap();
+
+        fs::write(&metadata, intervening).unwrap();
+        assert!(restore_interrupted_snapshot(dir).is_err());
+        accept_interrupted_save(dir);
+        assert!(!dir.join(SAVE_INTERRUPTED).exists());
+        assert_eq!(fs::read(dir.join(SAVE_SNAPSHOT)).unwrap(), snapshot);
+        assert_eq!(fs::read(&metadata).unwrap(), intervening);
+
+        fs::write(&metadata, original).unwrap();
+        restore_interrupted_snapshot(dir).unwrap();
+        assert_eq!(crate::project_store::read(dir, "project.json").unwrap().0, accepted);
+        assert!(!dir.join(SAVE_SNAPSHOT).exists());
+    }
+
     #[test]
     fn reuses_electron_sha1_split_cache_without_relaunching_splitter() {
         let fixture = Fixture::new();
@@ -2917,7 +3000,7 @@ mod tests {
             let clone = target.0.join(clone.file_name().unwrap());
             let cloned = clone_project(&source.0, &clone, &AtomicU64::new(1), 1);
             raw["privateDownloadSource"] = true.into();
-            let output = execute(&Config::source(), Job::Save { dir: source.0.clone(), raw, custom: vec![], target: Some(target.target()) }, &AtomicU64::new(1), 1, &mut false, |_, _| {});
+            let output = execute(&Config::source(), Job::Save { dir: source.0.clone(), raw, custom: vec![], target: Some(target.target()), voice_owner: None }, &AtomicU64::new(1), 1, &mut false, |_, _| {});
             assert!(cloned.is_ok() && output.is_ok(), "legacy clone: {cloned:?}; legacy Save: {output:?}");
             assert_eq!(fs::read(clone.join("notes.")).unwrap(), b"notes");
             assert_eq!(fs::read(clone.join("AUX.txt")).unwrap(), b"aux");

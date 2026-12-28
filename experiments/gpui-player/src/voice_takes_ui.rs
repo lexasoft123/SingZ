@@ -304,6 +304,20 @@ impl Player {
         self.voice_takes.capture_busy()
     }
 
+    pub(super) fn relabel_voice_for_import_copy(&mut self, epoch: u64) {
+        let takes = &mut self.voice_takes;
+        if takes.epoch == self.native_epoch {
+            // Copy relabels the existing connection; it is still recording
+            // and playing back the original song until the destination opens.
+            takes.epoch = epoch;
+            if let Some((old_epoch, revision)) = takes.native_lane
+                && old_epoch == self.native_epoch
+            {
+                takes.native_lane = Some((epoch, revision));
+            }
+        }
+    }
+
     pub(super) fn has_native_take_lane(&self) -> bool {
         self.voice_takes.native_lane == Some((self.native_epoch, self.native_lane_revision))
     }
@@ -943,13 +957,12 @@ impl Player {
         }
 
         if !self.loading && self.native_epoch == epoch && self.voice_takes.song.is_none() {
-            if let Some(directory) = self
+            if let Some(song) = self
                 .project
                 .as_ref()
-                .and_then(|project| project.dir.to_str())
+                .and_then(|project| project.voice_song_id.clone())
             {
-                self.voice_takes.song =
-                    Some(voice::song_id::stable_song_id(directory, Some(directory)));
+                self.voice_takes.song = Some(song);
                 self.voice_takes.strip.reset_for_song();
                 self.refresh_voice_inputs(false);
                 self.list_takes(None, cx);

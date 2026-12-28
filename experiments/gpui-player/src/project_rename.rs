@@ -70,11 +70,11 @@ pub(crate) fn exclusive_move(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
-pub fn rename(dir: &Path, expected: &str, name: &str) -> Result<Outcome> {
+pub fn rename(dir: &Path, expected: &str, name: &str, voice_owner: Option<&str>) -> Result<Outcome> {
     rename_with_sync(dir, expected, name,
-        crate::sync_dirty::Store::new(crate::audio_devices::directory()))
+        crate::sync_dirty::Store::new(crate::audio_devices::directory()), voice_owner)
 }
-fn rename_with_sync(dir: &Path, expected: &str, name: &str, store: crate::sync_dirty::Store) -> Result<Outcome> {
+fn rename_with_sync(dir: &Path, expected: &str, name: &str, store: crate::sync_dirty::Store, voice_owner: Option<&str>) -> Result<Outcome> {
     let old = dir.canonicalize()?;
     let next = old.parent().context("Cannot rename a filesystem root")?
         .join(crate::source_jobs::checked_name(name)?);
@@ -86,7 +86,7 @@ fn rename_with_sync(dir: &Path, expected: &str, name: &str, store: crate::sync_d
         }
     };
     mark("rename");
-    let result = rename_using_authorized(dir, expected, name, crate::project_store::commit_locked, Some(&store));
+    let result = rename_using_authorized(dir, expected, name, crate::project_store::commit_locked, Some(&store), voice_owner);
     mark("rename (finished)");
     if let Ok(renamed) = &result
         && renamed.dir != old
@@ -103,7 +103,7 @@ fn rename_using(
     name: &str,
     publish: impl FnOnce(&Path, &str, &str, &serde_json::Value) -> Result<String>,
 ) -> Result<Outcome> {
-    rename_using_authorized(dir, expected, name, publish, None)
+    rename_using_authorized(dir, expected, name, publish, None, None)
 }
 fn rename_using_authorized(
     dir: &Path,
@@ -111,6 +111,7 @@ fn rename_using_authorized(
     name: &str,
     publish: impl FnOnce(&Path, &str, &str, &serde_json::Value) -> Result<String>,
     ledger: Option<&crate::sync_dirty::Store>,
+    voice_owner: Option<&str>,
 ) -> Result<Outcome> {
     ensure!(
         !fs::symlink_metadata(dir)?.file_type().is_symlink(),
@@ -170,6 +171,14 @@ fn rename_using_authorized(
             Err(error) => Some(format!("Project moved, but its cloud retirement intent is pending recovery: {error:#}")),
         }
     });
+    // Keep the ownership intent through metadata publication and any rollback.
+    let takes = match crate::voice::song_map::prepare_transfer(&dir, &dir, &next, voice_owner) {
+        Ok(takes) => takes,
+        Err(error) => {
+            if let Some(operation) = &retirement { operation.abort()?; }
+            return Err(error);
+        }
+    };
     // An exclusive native move also closes the check-to-rename collision race.
     if let Err(error) = exclusive_move(&dir, &next) {
         if let Some(operation) = &retirement { operation.abort()?; }
@@ -191,6 +200,7 @@ fn rename_using_authorized(
             if let Some(operation) = &retirement { operation.abort()?; }
             return Err(error);
         }
+        crate::voice::song_map::Transfer::published(takes);
         let pending = commit_retirement();
         return Ok(Outcome {
             dir: next,
@@ -200,6 +210,7 @@ fn rename_using_authorized(
             )),
         });
     }
+    crate::voice::song_map::Transfer::published(takes);
     #[cfg(unix)]
     if let Err(error) = fs::File::open(parent).and_then(|f| f.sync_all()) {
         return Ok(Outcome {
@@ -222,8 +233,63 @@ mod tests {
     // Isolate the public worker wrapper's durable ledger in every fixture.
     fn rename(dir: &Path, expected: &str, name: &str) -> Result<Outcome> {
         rename_with_sync(dir, expected, name,
-            crate::sync_dirty::Store::new(dir.parent().unwrap().join("test-sync-prefs")))
+            crate::sync_dirty::Store::new(dir.parent().unwrap().join("test-sync-prefs")), None)
     }
+    #[test]
+    fn newer_voice_map_allows_rename_without_takes_and_protects_recording() {
+        for case in ["unrelated-file", "recording", "saved-take"] {
+            let (root, dir, hash) = fixture(case);
+            let dir = dir.canonicalize().unwrap();
+            let profile = root.join("voice-profile");
+            let store = crate::voice::store::Store::new(&profile).unwrap();
+            let map = profile.join("voice-song-map.json");
+            let future = br#"{"version":99,"future":"keep"}"#;
+            fs::write(&map, future).unwrap();
+            let owner = crate::voice::song_id::stable_song_id(dir.to_str().unwrap(), dir.to_str());
+            let _reservation = (case == "recording").then(|| store.reserve(&owner, "take-fixture").unwrap());
+            let takes = store.song_dir(&owner, true).unwrap();
+            if case == "saved-take" {
+                fs::write(takes.join("take-fixture.wav"), include_bytes!("../tests/fixtures/voice-takes/orphan.wav")).unwrap();
+            } else {
+                fs::write(takes.join(".unrelated"), b"fixture").unwrap();
+            }
+            crate::voice::song_map::Store::with_test_profile(profile, || {
+                let result = rename(&dir, &hash, "Voice rename");
+                if case != "unrelated-file" {
+                    assert!(result.is_err());
+                    assert!(dir.join("project.json").is_file());
+                    assert!(!root.join("Voice rename").exists());
+                } else {
+                    assert_eq!(result.unwrap().dir.file_name().unwrap(), "Voice rename");
+                    assert!(!dir.exists());
+                }
+                assert_eq!(fs::read(map).unwrap(), future);
+            });
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn rename_writer_rolls_back_a_case_change_without_moving_voice_ownership() {
+        let (root, dir, hash) = fixture("voice-case-rollback");
+        let dir = dir.canonicalize().unwrap();
+        let toggled = dir.file_name().unwrap().to_string_lossy().to_uppercase();
+        let destination = dir.with_file_name(&toggled);
+        assert_ne!(destination, dir);
+        let profile = root.join("voice-profile");
+        crate::voice::song_map::Store::with_test_profile(profile, || {
+            let owner = crate::voice::song_map::resolve(&dir).unwrap();
+            let result = rename_using(&dir, &hash, &toggled, |path, _, _, _| {
+                assert_eq!(crate::voice::song_map::resolve(path).unwrap(), owner);
+                anyhow::bail!("fixture metadata write failure")
+            });
+            assert!(result.is_err());
+            assert_eq!(dir.canonicalize().unwrap(), dir);
+            assert_eq!(crate::voice::song_map::resolve(&dir).unwrap(), owner);
+        });
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn rename_retains_both_missing_old_path_and_new_project_intents() {
         let (root, dir, hash) = fixture("sync-intent");
@@ -232,7 +298,7 @@ mod tests {
         let store = crate::sync_dirty::Store::new(root.join("sync-prefs"));
         store.mark_project(&dir, "earlier edit").unwrap();
         let captured = store.snapshot().unwrap().seq;
-        let result = rename_with_sync(&dir, &hash, "New", store.clone()).unwrap();
+        let result = rename_with_sync(&dir, &hash, "New", store.clone(), None).unwrap();
         let remaining = store.clear(captured).unwrap();
         assert!(remaining.dirs.contains_key(dir.to_str().unwrap()));
         assert!(remaining.dirs.contains_key(result.dir.to_str().unwrap()));
@@ -251,7 +317,7 @@ mod tests {
             serde_json::to_vec(&json!({"projectsRoot": root})).unwrap()).unwrap();
         let identity = crate::directory_identity::read(&dir).unwrap();
         let store = crate::sync_dirty::Store::new(prefs.clone());
-        let result = rename_with_sync(&dir, &hash, "New", store.clone()).unwrap();
+        let result = rename_with_sync(&dir, &hash, "New", store.clone(), None).unwrap();
         assert!(result.warning.is_none());
         let operations = crate::drive_local_ops::Store::new(prefs).snapshot(&root).unwrap();
         assert_eq!(operations.entries.len(), 1);
@@ -282,7 +348,7 @@ mod tests {
         fs::create_dir(root.join("New")).unwrap();
         fs::write(root.join("New/sentinel"), b"keep").unwrap();
         let store = crate::sync_dirty::Store::new(prefs.clone());
-        assert!(rename_with_sync(&dir, &hash, "New", store.clone()).is_err());
+        assert!(rename_with_sync(&dir, &hash, "New", store.clone(), None).is_err());
         let operations = crate::drive_local_ops::Store::new(prefs).snapshot(&root).unwrap();
         assert_eq!(operations.entries.len(), 1);
         assert_eq!(operations.entries[0].state, crate::drive_local_ops::State::Aborted);
@@ -302,7 +368,7 @@ mod tests {
         let store = crate::sync_dirty::Store::new(prefs.clone());
         for bytes in [b"{".as_slice(), b"[]".as_slice()] {
             fs::write(prefs.join("library.json"), bytes).unwrap();
-            assert!(rename_with_sync(&dir, &hash, "New", store.clone()).is_err());
+            assert!(rename_with_sync(&dir, &hash, "New", store.clone(), None).is_err());
             assert!(dir.is_dir());
             assert!(!root.join("New").exists());
             assert_eq!(crate::project_store::read(&dir, "project.json").unwrap().1, hash);
@@ -313,7 +379,7 @@ mod tests {
         // A preferences IO failure must preserve the same original path too.
         fs::remove_file(prefs.join("library.json")).unwrap();
         fs::create_dir(prefs.join("library.json")).unwrap();
-        assert!(rename_with_sync(&dir, &hash, "New", store).is_err());
+        assert!(rename_with_sync(&dir, &hash, "New", store, None).is_err());
         assert!(dir.is_dir() && !root.join("New").exists());
         assert_eq!(crate::project_store::read(&dir, "project.json").unwrap().1, hash);
         fs::remove_dir_all(root).unwrap();

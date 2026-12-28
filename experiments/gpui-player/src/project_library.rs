@@ -613,22 +613,24 @@ fn copy_project(
     destination: &Path,
     cancel: &impl Fn() -> bool,
 ) -> Result<CopiedSource> {
-    copy_project_existing_name(source, destination, cancel, &|_| Ok(()))
+    copy_project_existing_name(source, destination, cancel, &|_| Ok(()), |_| Ok(()))
 }
 pub(crate) fn copy_project_checked(
     source: &Path,
     destination: &Path,
     cancel: &impl Fn() -> bool,
     validate: &impl Fn(&Path) -> Result<()>,
+    before_publish: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<CopiedSource> {
     crate::source_jobs::validate_component(destination.file_name().context("Library destination has no name")?)?;
-    copy_project_existing_name(source, destination, cancel, validate)
+    copy_project_existing_name(source, destination, cancel, validate, before_publish)
 }
 // Root migration preserves names of existing projects. Import callers must use
 // the checked entry point above for their newly derived destination names.
 fn copy_project_existing_name(
     source: &Path, destination: &Path, cancel: &impl Fn() -> bool,
     validate: &impl Fn(&Path) -> Result<()>,
+    before_publish: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<CopiedSource> {
     let meta = fs::symlink_metadata(source)?;
     ensure!(
@@ -705,6 +707,7 @@ fn copy_project_existing_name(
     );
     check(cancel)?;
     validate(&source)?;
+    before_publish(&staging)?;
     publish_directory(&staging, destination)?;
     #[cfg(unix)]
     if let Err(error) = File::open(parent).and_then(|file| file.sync_all()) {
@@ -1087,7 +1090,7 @@ mod root_sync_tests {
         let base=std::env::temp_dir().join(format!("singz-c21-new-dest-{}",unique()));
         let source=base.join("source");fs::create_dir_all(&source).unwrap();fs::write(source.join("project.json"),b"{}").unwrap();
         let destination=base.join("CON");
-        assert!(copy_project_checked(&source,&destination,&||false,&|_|Ok(())).is_err(),"checked copy created a reserved new destination");
+        assert!(copy_project_checked(&source,&destination,&||false,&|_|Ok(()), |_| Ok(())).is_err(),"checked copy created a reserved new destination");
         assert!(!destination.exists());
         assert_eq!(fs::read_dir(&base).unwrap().count(),1);
         fs::remove_dir_all(base).unwrap();

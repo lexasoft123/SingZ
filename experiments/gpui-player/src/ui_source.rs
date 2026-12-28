@@ -127,6 +127,101 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
      std::fs::write(out.join("reopened"), b"seven retained lanes reopened")?;
      return Ok(());
  }
+ if let Some(path) = std::env::var_os("SINGZ_GPUI_SOURCE_IDENTITY_REOPEN").map(PathBuf::from) {
+     let song = std::env::var("SINGZ_GPUI_SOURCE_IDENTITY_SONG")?;
+     let count: u64 = std::env::var("SINGZ_GPUI_SOURCE_IDENTITY_COUNT")?.parse()?;
+     handle.update(cx, |_, _, cx| view.update(cx, |p, cx| p.open_project(path.clone(), cx)))?;
+     wait!(|p: &Player| !p.loading && p.project.as_ref().is_some_and(|p| p.dir == path)
+         && p.voice_take_status()["song"].is_string());
+     anyhow::ensure!(handle.update(cx, |_, _, cx| view.read(cx).voice_take_status()["song"] == song)?,
+         "Restart opened the saved folder under a different take ID");
+     wait!(|p: &Player| p.voice_take_status()["count"] == count
+         && (count == 0 || p.voice_take_status()["ready"] == true));
+     std::fs::write(out.join("voice-identity-restarted"), b"takes survived restart")?;
+     return Ok(());
+ }
+ if std::env::var("SINGZ_GPUI_SOURCE_SAVE_VOICE_TEST").as_deref() == Ok("copy-identity") {
+     let external = source.parent().context("Missing fixture root")?.join("external/Copy song").canonicalize()?;
+     let library = integration::library_root();
+     let destination = library.join("Copy song");
+     let renamed = library.join("Renamed copy");
+     let gate = PathBuf::from(std::env::var_os("SINGZ_GPUI_IMPORT_PREPARE_GATE").context("Missing Copy gate")?);
+     let original = voice::song_id::stable_song_id(external.to_str().unwrap(), external.to_str());
+     let plain_copy = voice::song_id::stable_song_id(destination.to_str().unwrap(), destination.to_str());
+     macro_rules! open {
+         ($path:expr, $id:expr, $count:expr) => {{
+             handle.update(cx, |_, _, cx| view.update(cx, |p, cx| p.open_project($path.clone(), cx)))?;
+             wait!(|p: &Player| !p.loading && p.project.as_ref().is_some_and(|p| p.dir == $path)
+                 && p.voice_take_status()["fake"] == true && p.voice_take_status()["song"] == $id
+                 && p.voice_take_status()["count"] == $count
+                 && ($count == 0 || p.voice_take_status()["ready"] == true));
+         }};
+     }
+     macro_rules! record {
+         () => {{
+             handle.update(cx, |_, _, cx| view.update(cx, |p, cx| {
+                 p.playhead.seek(0.);
+                 p.seek_native(cx);
+             }))?;
+             wait!(|p: &Player| p.playhead.pending_seek().is_none() && p.voice_take_status()["busy"] == false);
+             handle.update(cx, |_, _, cx| view.update(cx, |p, cx| p.toggle_voice_record(cx)))?;
+             wait!(|p: &Player| p.voice_take_status()["recording"] == true);
+         }};
+         ($count:expr) => {{
+             record!();
+             cx.background_executor().timer(Duration::from_millis(120)).await;
+             handle.update(cx, |_, _, cx| view.update(cx, |p, cx| p.toggle_voice_record(cx)))?;
+             wait!(|p: &Player| p.voice_take_status()["count"] == $count && p.voice_take_status()["ready"] == true);
+         }};
+     }
+     macro_rules! copy {
+         () => {{
+             super::ui_training_run::settle_whats_new(handle, &view, cx).await?;
+             wait!(|p: &Player| !p.save_in_flight() && !p.beat_auto_save && p.beat_job.is_none());
+             handle.update(cx, |_, _, cx| view.update(cx, |p, cx| p.open_library_import(cx)))?;
+             wait!(|p: &Player| p.library_import_open);
+             handle.update(cx, |_, _, cx| view.update(cx, |p, cx| p.start_library_import(project_import::Mode::Copy, cx)))?;
+             wait!(|p: &Player| p.import_pending.is_some() && gate.with_extension("ready").is_file());
+         }};
+     }
+     open!(external, original, 0);
+     anyhow::ensure!(!audio_devices::directory().join("voice-song-map.json").exists(), "Legacy lookup wrote a voice map");
+     record!(1);
+     record!(2);
+     std::fs::write(&gate, b"hold Copy")?;
+     copy!();
+     std::fs::remove_file(&gate)?;
+     wait!(|p: &Player| !p.loading && p.project.as_ref().is_some_and(|p| p.dir == destination)
+         && p.voice_take_status()["song"] == plain_copy && p.voice_take_status()["count"] == 0);
+     record!(1);
+     open!(external, original, 2);
+     record!(3);
+     open!(destination, plain_copy, 1);
+     handle.update(cx, |_, _, cx| view.update(cx, |p, cx| p.rename_title("Renamed copy".into(), cx)))?;
+     wait!(|p: &Player| !p.loading && p.rename_pending.is_none() && p.project.as_ref().is_some_and(|p| p.dir == renamed)
+         && p.voice_take_status()["song"] == plain_copy && p.voice_take_status()["count"] == 1);
+
+     open!(external, original, 3);
+     record!();
+     std::fs::remove_file(gate.with_extension("ready"))?;
+     std::fs::write(&gate, b"hold Copy while recording into original")?;
+     copy!();
+     cx.background_executor().timer(Duration::from_millis(150)).await;
+     anyhow::ensure!(handle.update(cx, |_, _, cx| {
+         let p = view.read(cx);
+         p.voice_take_status()["song"] == original && p.voice_take_status()["recording"] == true
+     })?, "Copy stopped the active take before publication");
+     std::fs::remove_file(&gate)?;
+     wait!(|p: &Player| !p.loading && p.project.as_ref().is_some_and(|p| p.dir == destination)
+         && p.voice_take_status()["song"].is_string() && p.voice_take_status()["count"] == 0);
+     let reused = handle.update(cx, |_, _, cx| view.read(cx).voice_take_status()["song"].clone())?;
+     anyhow::ensure!(reused != plain_copy && reused != original, "Copy inherited a previous take ID");
+     open!(external, original, 4);
+     std::fs::write(out.join("voice-copy.json"), serde_json::to_vec_pretty(&serde_json::json!({
+         "original": original, "copy": plain_copy, "reused": reused,
+     }))?)?;
+     return Ok(());
+ }
  handle.update(cx,|_,w,cx|{w.resize(size(px(1280.),px(800.)));draw(w,cx);let at=point(px(500.),px(400.));w.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Entered{position:at,paths:ExternalPaths(vec![source.clone()].into())}),cx);draw(w,cx);w.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Submit{position:at}),cx);})?;
  wait!(|p:&Player|p.source_job.is_none()&&!p.loading&&p.project.is_some());
  let original=handle.update(cx,|_,_,cx|->anyhow::Result<PathBuf>{let p=view.read(cx);anyhow::ensure!(p.source_working&&p.project.as_ref().unwrap().original&&p.edit_seq>p.saved_seq,"Dropped source was not an unsaved original mix");Ok(p.project.as_ref().unwrap().dir.clone())})??;
@@ -168,8 +263,9 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
      return Ok(());
  }
  if let Ok(case) = std::env::var("SINGZ_GPUI_SOURCE_SAVE_VOICE_TEST") {
+     let identity = case == "identity";
      wait!(|p: &Player| p.voice_take_status()["fake"] == true && p.voice_take_status()["song"].is_string());
-     if case == "stop" {
+     if case == "stop" || identity {
          press!("take-arm");
          wait!(|p: &Player| p.voice_take_status()["armed"] == true);
      }
@@ -255,10 +351,99 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
                      "The rebound song lost the completed take or its armed input: {take}");
                  capture_current(w, cx, &out.join("complete-take-after-rebind.png"))
              })??;
-             press!("transport-play");
-             wait!(|p: &Player| p.last_playback_status.as_ref().is_some_and(|s| s.playing && s.audible_current
-                 && s.lane_ids.iter().any(|id| id == voice::TAKE_LANE)));
+             if !identity {
+                 press!("transport-play");
+                 wait!(|p: &Player| p.last_playback_status.as_ref().is_some_and(|s| s.playing && s.audible_current
+                     && s.lane_ids.iter().any(|id| id == voice::TAKE_LANE)));
+             }
          }
+     }
+     if identity {
+         macro_rules! probe {
+             () => {{
+                 let reply = handle.update(cx, |_, _, cx| view.read(cx).backend.as_ref().unwrap()
+                     .probe_owned_audio(epoch))??;
+                 cx.background_executor().spawn(async move { reply.recv_timeout(Duration::from_secs(8)) }).await?
+             }};
+         }
+         let saved = handle.update(cx, |_, _, cx| view.read(cx).project.as_ref().unwrap().dir.clone())?;
+         let prior = probe!().map_err(anyhow::Error::msg)?;
+         handle.update(cx, |_, _, cx| view.read(cx).backend.as_ref().unwrap().fail_owned_audio(epoch))??;
+         wait!(|p: &Player| p.native_epoch == epoch && p.tracks_audio_failed);
+         handle.update(cx, |_, _, cx| view.update(cx, |p, cx| p.retry_output(cx)))?;
+         let deadline = Instant::now() + Duration::from_secs(10);
+         loop {
+             if probe!().is_ok_and(|new| new.helper_pid != prior.helper_pid) { break; }
+             anyhow::ensure!(Instant::now() < deadline, "The killed helper was not replaced in the same epoch");
+             cx.background_executor().timer(Duration::from_millis(30)).await;
+         }
+         wait!(|p: &Player| p.native_epoch == epoch && p.audio_recovery.is_none() && !p.tracks_audio_failed
+             && p.voice_take_status()["song"] == song && p.voice_take_status()["ready"] == true);
+         if handle.update(cx, |_, _, cx| view.read(cx).voice_take_status()["armed"] == true)? {
+             press!("take-arm");
+             wait!(|p: &Player| p.voice_take_status()["armed"] == false);
+         }
+         press!("transport-record");
+         wait!(|p: &Player| p.voice_take_status()["recording"] == true);
+         press!("transport-record");
+         wait!(|p: &Player| p.voice_take_status()["count"] == 2 && p.voice_take_status()["ready"] == true);
+
+         handle.update(cx, |_, _, cx| view.update(cx, |p, cx| p.open_project(saved.clone(), cx)))?;
+         wait!(|p: &Player| p.native_epoch != epoch && !p.loading && p.project.as_ref().is_some_and(|p| p.dir == saved)
+             && p.voice_take_status()["song"] == song && p.voice_take_status()["count"] == 2
+             && p.voice_take_status()["ready"] == true);
+         split!("split-combined");
+         wait!(|p: &Player| p.source_job.is_none() && !p.loading && p.source_working
+             && p.project.as_ref().is_some_and(|p| !p.original && p.lanes.len() == 7)
+             && p.voice_take_status()["song"] == song && p.voice_take_status()["count"] == 2
+             && p.voice_take_status()["ready"] == true && !p.source_blocks_except_rate()
+             && p.voice_take_status()["busy"] == false && p.voice_take_status()["error"].is_null());
+         handle.update(cx, |_, _, cx| view.update(cx, |p, cx| p.toggle_voice_record(cx)))?;
+         wait!(|p: &Player| p.voice_take_status()["recording"] == true);
+         handle.update(cx, |_, _, cx| view.update(cx, |p, cx| p.toggle_voice_record(cx)))?;
+         wait!(|p: &Player| p.voice_take_status()["count"] == 3 && p.voice_take_status()["ready"] == true);
+         wait!(|p: &Player| p.beat_job.is_none() && !p.beat_auto_save && !p.save_in_flight());
+         handle.update(cx, |_, _, cx| view.update(cx, |p, cx| p.save_project(cx)))?;
+         wait!(|p: &Player| !p.source_working && p.audio_recovery.is_none() && !p.tracks_audio_failed
+             && p.project.as_ref().is_some_and(|p| p.dir == saved) && p.voice_take_status()["song"] == song
+             && p.voice_take_status()["count"] == 3 && p.voice_take_status()["ready"] == true);
+
+         for name in ["Open rename one", "Open rename two"] {
+             handle.update(cx, |_, _, cx| view.update(cx, |p, cx| p.rename_title(name.into(), cx)))?;
+             wait!(|p: &Player| !p.loading && p.rename_pending.is_none() && p.song_title.as_str() == name
+                 && p.voice_take_status()["song"] == song && p.voice_take_status()["count"] == 3);
+         }
+         let before_closed = handle.update(cx, |_, _, cx| view.read(cx).project.as_ref().unwrap().dir.clone())?;
+         let root = before_closed.parent().context("Missing fixture library")?.to_owned();
+         // Reuse the pre-rename folder with a genuinely different project.
+         std::fs::create_dir(&saved)?;
+         std::fs::copy(&source, saved.join("song.wav"))?;
+         std::fs::write(saved.join("project.json"), br#"{"version":1,"name":"Reused path","songFile":"song.wav"}"#)?;
+         handle.update(cx, |_, _, cx| view.update(cx, |p, cx| p.open_project(saved.clone(), cx)))?;
+         wait!(|p: &Player| !p.loading && p.song_title.as_str() == "Reused path"
+             && p.voice_take_status()["song"].is_string() && p.voice_take_status()["song"] != song
+             && p.voice_take_status()["count"] == 0);
+         let closed = cx.background_executor().spawn(async move {
+             let (_, expected) = project_store::read(&before_closed, "project.json")?;
+             std::fs::create_dir(root.join("Occupied"))?;
+             anyhow::ensure!(project_rename::rename(&before_closed, &expected, "Occupied", None).is_err()
+                 && before_closed.join("project.json").is_file(), "Failed rename moved the project");
+             let mut path = before_closed;
+             for name in ["Closed rename one", "Closed rename two"] {
+                 let (_, expected) = project_store::read(&path, "project.json")?;
+                 path = project_rename::rename(&path, &expected, name, None)?.dir;
+             }
+             Ok::<_, anyhow::Error>(path)
+         }).await?;
+         handle.update(cx, |_, _, cx| view.update(cx, |p, cx| p.open_project(closed.clone(), cx)))?;
+         wait!(|p: &Player| !p.loading && p.project.as_ref().is_some_and(|p| p.dir == closed)
+             && p.voice_take_status()["song"] == song && p.voice_take_status()["count"] == 3
+             && p.voice_take_status()["ready"] == true);
+         std::fs::write(out.join("voice-identity.json"), serde_json::to_vec_pretty(&serde_json::json!({
+             "directory": closed.file_name().and_then(|name| name.to_str()),
+             "helperReplaced": true, "splitUsesOriginalTakeOwner": true,
+             "openRenames": 2, "closedRenames": 2, "reusedPathIsolated": true,
+         }))?)?;
      }
      std::fs::write(out.join("voice-save.json"), serde_json::to_vec_pretty(&serde_json::json!({"case": case, "song": song}))?)?;
      return Ok(());

@@ -1,6 +1,7 @@
 //! Hidden real LibraryImport controls and native filesystem handoff checks.
 use super::ui_training_run::{click, draw};
 use super::*;
+use anyhow::Context as _;
 use std::{
     path::{Path, PathBuf},
     time::Duration,
@@ -146,10 +147,14 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
    // Restore isolated selected root for independent subsequent cases.
    modify_json(&root.join("prefs/library.json"),"projectsRoot",serde_json::json!(root.join("library")))?;
    handle.update(cx,|_,w,_|w.resize(size(px(1060.),px(640.))))?;open_project!("Move project");
+   let move_owner=handle.update(cx,|_,_,cx|view.read(cx).project.as_ref().unwrap().voice_song_id.clone())?
+       .context("The original song has no take owner")?;
    handle.update(cx,|_,_,cx|view.update(cx,|p,cx|{p.gain[5]=37;p.sync_lane(5,cx);p.native_transport(transport::TransportEvent::Volume(0.65),cx);p.playhead.seek(1.25);p.seek_native(cx);}))?;
    wait!(p,w,app=>p.playhead.pending_seek().is_none()&&p.playhead.anchor().is_some_and(|(t,_)|(t-1.25).abs()<0.001));
    dialog!();hold!();press!("library-import-move");wait!(p,w,app=>p.import_pending.is_some()&&ready.is_file());shot!("busy-move-1060");release!();let moved=root.join("library/Move project");
    wait!(p,w,app=>p.import_pending.is_none()&&!p.loading&&!p.library_import_open&&p.project.as_ref().is_some_and(|p|p.dir==moved));
+   anyhow::ensure!(handle.update(cx,|_,_,cx|view.read(cx).project.as_ref().unwrap().voice_song_id.as_deref()==Some(move_owner.as_str()))?,
+       "Move assigned the project a different take ID");
    handle.update(cx,|_,_,cx|->anyhow::Result<()>{let p=view.read(cx);anyhow::ensure!(!p.playing&&(p.playhead.position()-1.25).abs()<0.01&&p.gain[5]==37&&p.master_volume==0.65,"Move reset paused transport/mix/position");Ok(())})??;shot!("moved-paused-1060");
    open_project!("Collision project");dialog!();press!("library-import-copy");wait!(p,w,app=>p.import_pending.is_none()&&p.notice.is_some());
    anyhow::ensure!(handle.update(cx,|_,_,cx|view.read(cx).project.as_ref().unwrap().dir==root.join("external/Collision project"))?,"Collision reanchored active project");shot!("collision-refused-1060");
@@ -165,6 +170,32 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
    wait!(p,w,app=>!p.loading&&p.project.as_ref().is_some_and(|p|p.dir==root.join("external/Other project")));
    for _ in 0..15{cx.background_executor().timer(Duration::from_millis(25)).await;handle.update(cx,|_,_,cx|->anyhow::Result<()>{let p=view.read(cx);anyhow::ensure!(p.project.as_ref().is_some_and(|p|p.dir==root.join("external/Other project")),"Stale import receipt replaced newer project");Ok(())})??;}
    shot!("stale-receipt-kept-other-1060");
+   if let Some(remove) = std::env::var_os("SINGZ_GPUI_IMPORT_REMOVE_GATE").map(PathBuf::from) {
+       open_project!("Retained move");
+       let from = root.join("external/Retained move");
+       let to = root.join("library/Retained move");
+       let owner = handle.update(cx, |_, _, cx| view.read(cx).project.as_ref().unwrap().voice_song_id.clone())?
+           .context("The Move source has no take owner")?;
+       dialog!();
+       std::fs::write(&remove, b"hold source cleanup")?;
+       press!("library-import-move");
+       wait!(p,w,app=>p.import_pending.is_some() && remove.with_extension("ready").is_file());
+       anyhow::ensure!(to.join("project.json").is_file(), "The removal gate opened before destination publication");
+       // A real source change after the copy makes the cleanup safety check refuse removal.
+       std::fs::write(from.join("notes.txt"), b"new external notes after publication\n")?;
+       std::fs::remove_file(&remove)?;
+       wait!(p,w,app=>p.import_pending.is_none() && !p.loading && p.notice.is_some()
+           && p.project.as_ref().is_some_and(|p| p.dir == to));
+       anyhow::ensure!(handle.update(cx, |_, _, cx| view.read(cx).project.as_ref().unwrap().voice_song_id.as_deref() == Some(&owner))?,
+           "A completed Move lost ownership when the source could not be removed");
+       open_project!("Retained move");
+       let remaining = handle.update(cx, |_, _, cx| view.read(cx).project.as_ref().unwrap().voice_song_id.clone())?
+           .context("The remaining source could not get a fresh take ID")?;
+       anyhow::ensure!(remaining != owner, "Both folders can write the same take ID after a Move");
+       std::fs::write(out.join("retained-move.json"), serde_json::to_vec_pretty(&serde_json::json!({
+           "destination": owner, "remaining": remaining,
+       }))?)?;
+   }
    std::fs::write(out.join("result.json"),serde_json::to_vec_pretty(&serde_json::json!({"twoSizes":true,"escapeClose":true,"focusTrap":true,"busyDismissalBlocked":true,"copy":true,"move":true,"playingMixPositionPreserved":true,"copyAudioAdvancedWhileHeld":true,"oldStatusRaceExercised":true,"successToastNonblocking":true,"successToastSixSecondExpiry":true,"pausedMixPositionPreserved":true,"capturedRootStable":true,"ownedSaveNewDirectory":true,"collisionRefused":true,"externalEditRefused":true,"staleNavigationIgnored":true,"hidden":true,"muted":true}))?)?;Ok(())
   }.await;
   match result{Ok(())=>eprintln!("NATIVE_LIBRARY_IMPORT passed"),Err(error)=>{eprintln!("NATIVE_LIBRARY_IMPORT failed: {error:#}");let _=std::fs::write(out.join("failure.txt"),format!("{error:#}"));let _=handle.update(cx,|_,w,cx|shot(&view,w,cx,&out,"failure"));}}

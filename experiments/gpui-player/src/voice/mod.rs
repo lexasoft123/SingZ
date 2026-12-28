@@ -5,6 +5,7 @@ pub mod placement;
 pub mod protocol;
 pub mod sidecar;
 pub mod song_id;
+pub(crate) mod song_map;
 pub mod store;
 
 use placement::{Latency, Presentation, StopNote, Transport, append_anchor, boundary};

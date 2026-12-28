@@ -23,10 +23,11 @@ import wave
 parser = argparse.ArgumentParser()
 parser.add_argument('app', type=Path)
 parser.add_argument('out', type=Path)
+parser.add_argument('--force-copy-move', action='store_true', help='Exercise the cross-filesystem Move fallback')
 args = parser.parse_args()
 app, out = args.app.resolve(), args.out.resolve()
 out.mkdir(parents=True, exist_ok=True)
-for filename in ['result.json', 'failure.txt']:
+for filename in ['result.json', 'failure.txt', 'retained-move.json']:
     (out / filename).unlink(missing_ok=True)
 
 def sha(path):
@@ -98,6 +99,8 @@ with tempfile.TemporaryDirectory(prefix='singz-library-import-') as temporary:
         audio.setparams((1, 2, 44100, 0, 'NONE', 'not compressed'))
         audio.writeframes(block * 30)
     names = ['Copy project', 'Move project', 'Collision project', 'Changed project', 'Stale project', 'Other project']
+    if args.force_copy_move:
+        names.append('Retained move')
     initial = {}
     for name in names:
         folder = root / 'external' / name
@@ -130,6 +133,9 @@ with tempfile.TemporaryDirectory(prefix='singz-library-import-') as temporary:
                SINGZ_GPUI_IMPORT_RECEIPT_GATE=str(root / 'receipt.gate'),
                SINGZ_GPUI_IMPORT_OLD_STATUS_GATE=str(root / 'old-status.gate'),
                SINGZ_PACK_DIR=str(root / 'missing-pack'), SINGZ_MODELS_DIR=str(root / 'missing-models'))
+    if args.force_copy_move:
+        env['SINGZ_GPUI_IMPORT_FORCE_COPY_MOVE'] = '1'
+        env['SINGZ_GPUI_IMPORT_REMOVE_GATE'] = str(root / 'remove.gate')
     resources, stop, started = [], threading.Event(), time.monotonic()
     with (out / 'library-import.log').open('w') as log:
         child = subprocess.Popen([str(app)], env=env, stdout=log, stderr=subprocess.STDOUT)
@@ -205,7 +211,22 @@ with tempfile.TemporaryDirectory(prefix='singz-library-import-') as temporary:
     if stale.exists():
         assert project_data(stale) == initial['Stale project'], 'Stale published copy changed source data'
     expected_library = {f'Collision project/{name}': digest for name, digest in collision_before.items()}
-    for name in ['Copy project', 'Move project'] + (['Stale project'] if stale.exists() else []):
+    imported_names = ['Copy project', 'Move project'] + (['Stale project'] if stale.exists() else [])
+    if args.force_copy_move:
+        remaining, destination = root / 'external' / 'Retained move', library / 'Retained move'
+        assert project_data(destination) == initial['Retained move']
+        assert project_data(remaining) == {**initial['Retained move'], 'notes.txt': hashlib.sha256(b'new external notes after publication\n').hexdigest()}
+        owner = json.loads((out / 'retained-move.json').read_text())
+        song_map = json.loads((prefs / 'voice-song-map.json').read_text())
+        assert song_map['pending'] == []
+        assert song_map['folders'][str(destination)]['id'] == owner['destination']
+        assert song_map['folders'][str(remaining)]['id'] == owner['remaining'] != owner['destination']
+        ownership_log = [line for log in (prefs / 'logs').glob('session-*.log')
+                         for line in log.read_text().splitlines() if 'Move left the original folder in place' in line]
+        assert len(ownership_log) == 1 and ownership_log[0].endswith('Retained move → Retained move'), ownership_log
+        (out / 'retained-move-ownership.log').write_text(ownership_log[0] + '\n')
+        imported_names.append('Retained move')
+    for name in imported_names:
         expected_library.update({f'{name}/{member}': digest for member, digest in project_data(library / name).items()})
     assert project_data(library, library_root=True) == expected_library, 'Unexpected library data or artifacts'
     leftovers = [p.relative_to(root).as_posix() for p in root.rglob('*')
@@ -221,6 +242,6 @@ with tempfile.TemporaryDirectory(prefix='singz-library-import-') as temporary:
         'logicalViewports': [[1280, 800], [1060, 640]], 'platform': platform.platform(), 'locale': 'en',
         'noNode': True, 'hidden': True, 'muted': True,
         'gates': 'ui-tests-only outstanding old-epoch status read, prepare CAS/publication, and postcommit receipt gates',
-        'sameFilesystemMove': True, 'crossDeviceMove': 'not exercised by this UI suite',
+        'sameFilesystemMove': not args.force_copy_move, 'crossDeviceFallbackForced': args.force_copy_move,
         'visualReference': 'candidate only; matched production references absent'}, indent=2))
 print('PASS: hidden native LibraryImport controls, Copy/Move, busy guards, transport/mix preservation, conflicts, captured root, stale receipt and imported Save')

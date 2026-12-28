@@ -460,6 +460,7 @@ impl Player {
         match result {
             Ok(mut published) => {
                 let previous = self.project.as_ref().unwrap();
+                published.voice_song_id.clone_from(&previous.voice_song_id);
                 let saved_custom = published.raw["settings"]["custom"].as_array();
                 let missing = previous.lane_specs.iter().filter(|lane| {
                     lane.custom && !saved_custom.is_some_and(|saved| {

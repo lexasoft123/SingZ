@@ -257,9 +257,7 @@ impl Connection {
     }
 
     pub(super) fn take_song_id(&self) -> Result<String> {
-        let directory = self.project_dir.as_ref().context("No song loaded")?;
-        let path = self.voice_song_dir.as_ref().unwrap_or(directory).to_str().context("No song loaded")?;
-        Ok(voice::song_id::stable_song_id(path, Some(path)))
+        self.voice_song_id.clone().context("No song loaded")
     }
 
     fn start_voice(&mut self, take: voice::Start) -> Result<()> {

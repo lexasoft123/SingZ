@@ -66,6 +66,7 @@ pub(super) enum Job {
         PathBuf,
         String,
         String,
+        Option<String>,
         Option<provider_control::PendingWork>,
     ),
     Delete(
@@ -344,12 +345,12 @@ pub(super) fn run(
                 let _ = transport.send(Request::ImportCompleted(epoch, outcome, copying, pending));
                 continue;
             }
-            Job::Rename(epoch, dir, expected, name, _pending) => {
+            Job::Rename(epoch, dir, expected, name, voice_owner, _pending) => {
                 stop_analysis(&mut analysis, &mut analysis_cancel);
                 if !alive.load(Ordering::Acquire) || latest.load(Ordering::Acquire) != epoch {
                     continue;
                 }
-                let (dir, warning) = match crate::project_rename::rename(&dir, &expected, &name) {
+                let (dir, warning) = match crate::project_rename::rename(&dir, &expected, &name, voice_owner.as_deref()) {
                     Ok(result) => (result.dir, result.warning),
                     Err(error) => {
                         let message = crate::i18n::error_copy(&error, "projects")

@@ -19,6 +19,7 @@ pub struct Input {
     pub expected_project: String,
     pub expected_lyrics: Option<String>,
     pub mode: Mode,
+    pub voice_owner: Option<String>,
 }
 #[derive(Clone, Debug)]
 pub struct Outcome {
@@ -209,6 +210,14 @@ fn execute_with_config(
         let operation = if outcome.moved { "moved" } else { "copied" };
         crate::diagnostics::info("app", format!("project {operation} into the library: {} → {}",
             crate::diagnostics::short_path(&input.source), crate::diagnostics::short_path(&outcome.dir)));
+        if input.mode == Mode::Move && !outcome.moved {
+            crate::diagnostics::event(
+                "voice-take",
+                format!("Move left the original folder in place; the destination owns the takes and the original path is reserved: {} → {}",
+                    crate::diagnostics::short_path(&input.source), crate::diagnostics::short_path(&outcome.dir)),
+                crate::diagnostics::Level::Warn,
+            );
+        }
     }
     outcome
 }
@@ -284,6 +293,7 @@ fn run(
         check(cancel)?;
         // An exclusive rename cannot replace even an empty destination created
         // by a scanner or another process after the collision check.
+        let takes = crate::voice::song_map::prepare_transfer(&source, &source, &destination, input.voice_owner.as_deref())?;
         match crate::project_library::publish_directory(&source, &destination) {
             Ok(()) => {
                 outcome.dir = destination;
@@ -293,6 +303,7 @@ fn run(
                 if let Some(parent) = source.parent() {
                     sync_directory(parent);
                 }
+                crate::voice::song_map::Transfer::published(takes);
                 return Ok(());
             }
             Err(error) if cross_device(&error) => {}
@@ -302,26 +313,37 @@ fn run(
     // Reacquire inside the shared bounded copier; its validation runs under
     // that lease both before reading and immediately before publication.
     drop(source_lease);
-    let copied =
-        crate::project_library::copy_project_checked(&source, &destination, cancel, &|source| {
-            validate(input, source).map(|_| ())
-        })?;
+    let mut takes = None;
+    let copied = crate::project_library::copy_project_checked(
+        &source,
+        &destination,
+        cancel,
+        &|source| validate(input, source).map(|_| ()),
+        |staging| {
+            takes = crate::voice::song_map::prepare_import_copy(
+                &source, staging, &destination, input.mode == Mode::Move, input.voice_owner.as_deref(),
+            )?;
+            Ok(())
+        },
+    )?;
     outcome.dir = destination;
     outcome.imported = true;
+    crate::voice::song_map::Transfer::published(takes);
     if input.mode == Mode::Move {
         test_gate("SINGZ_GPUI_IMPORT_REMOVE_GATE", cancel)?;
         check(cancel)?;
         copied.verify(cancel)?;
         validate(input, &source)?;
-        // The complete destination is already durable. A cleanup refusal never
-        // sends the host back to a partially removed source directory.
-        fs::remove_dir_all(&source).context(
+        // Retire the source path atomically before deleting its files.
+        let parent = source.parent().context("Cannot move a filesystem root")?;
+        let retired = parent.join(format!(".singz-native-import-removed-{}", crate::drive_http::random_id()?));
+        crate::project_rename::exclusive_move(&source, &retired).context(
             "Project was copied into the library, but the original could not be fully removed",
         )?;
         outcome.moved = true;
-        if let Some(parent) = source.parent() {
-            sync_directory(parent);
-        }
+        sync_directory(parent);
+        fs::remove_dir_all(&retired).context("Project was copied into the library, but the original could not be fully removed")?;
+        sync_directory(parent);
     }
     Ok(())
 }
@@ -416,7 +438,7 @@ mod sync_publication_tests {
                 let source = source.canonicalize().unwrap();
                 let input = Input { source:source.clone(), root:crate::project_library::resolved_root(&config).unwrap(),
                     expected_project:crate::project_store::fingerprint(&fs::read(source.join("project.json")).unwrap()),
-                    expected_lyrics:None, mode };
+                    expected_lyrics:None, mode, voice_owner:None };
                 let outcome = execute_with_config(&input, &config, &||false, false);
                 assert!(outcome.imported, "legacy import failed: {:?}", outcome.warning);
                 assert_eq!(fs::read(outcome.dir.join(member)).unwrap(), b"keep");
@@ -444,7 +466,7 @@ mod sync_publication_tests {
             let source=source.canonicalize().unwrap();
             let input=Input { source:source.clone(), root:crate::project_library::resolved_root(&config).unwrap(),
                 expected_project:crate::project_store::fingerprint(&fs::read(source.join("project.json")).unwrap()),
-                expected_lyrics:crate::lyrics_store::identity(&source).unwrap(), mode };
+                expected_lyrics:crate::lyrics_store::identity(&source).unwrap(), mode, voice_owner:None };
             let outcome=execute_with_config(&input,&config,&||false,true);
             assert!(outcome.imported, "{:?}", outcome.warning);
             assert_eq!(outcome.moved,mode==Mode::Move);

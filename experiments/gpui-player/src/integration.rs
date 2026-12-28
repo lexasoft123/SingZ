@@ -39,6 +39,7 @@ pub const STEMS: [&str; 7] = [
 #[derive(Clone, Debug)]
 pub struct Project {
     pub graph: Option<crate::native_graph::Prepared>,
+    pub voice_song_id: Option<String>,
     pub carry:crate::carry_line::Desired,
     pub metronome: crate::beat::Metronome,
     pub beat: Option<crate::beat::Beats>,
@@ -78,6 +79,37 @@ pub struct OpenCustomOverlay {
     pub source_dir:PathBuf,
     pub mix:crate::project_store::Mix,
     pub preserve_generated:bool,
+}
+pub enum OpenVoice {
+    Folder(PathBuf),
+    Pinned(String),
+}
+impl OpenVoice {
+    fn resolve(owner: Option<Self>, project: &Path) -> Option<String> {
+        match owner {
+            Some(Self::Pinned(id)) => Some(id),
+            Some(Self::Folder(path)) => crate::voice::song_map::resolve(&path),
+            None => crate::voice::song_map::resolve(project),
+        }
+    }
+}
+#[cfg(test)]
+#[test]
+fn delete_restore_keeps_the_pinned_voice_owner_when_lookup_has_changed() {
+    let profile = std::env::temp_dir().join(format!("singz-delete-voice-{}", crate::drive_http::random_id().unwrap()));
+    let project = profile.join("Project");
+    std::fs::create_dir_all(&project).unwrap();
+    let project = project.canonicalize().unwrap();
+    let mapped = "song-0000000000000001";
+    let pinned = "song-0000000000000002";
+    std::fs::write(profile.join("voice-song-map.json"), serde_json::to_vec(&serde_json::json!({
+        "version":1, "folders": {project.to_str().unwrap(): {"kind":"owner","id":mapped}}, "pending": []
+    })).unwrap()).unwrap();
+    crate::voice::song_map::Store::with_test_profile(profile.clone(), || {
+        assert_eq!(OpenVoice::resolve(None, &project).as_deref(), Some(mapped));
+        assert_eq!(OpenVoice::resolve(Some(OpenVoice::Pinned(pinned.into())), &project).as_deref(), Some(pinned));
+    });
+    std::fs::remove_dir_all(profile).unwrap();
 }
 impl Project {
     pub fn has_audio(&self)->bool{!self.empty_tracks&&!self.lanes.is_empty()}
@@ -238,6 +270,7 @@ fn read_project_mode_overlay(path:&Path,full:bool,overlay:Option<&OpenCustomOver
     let metronome = crate::beat::Metronome::sanitize(&settings["metronome"]);
     let mut project = Project {
         graph,
+        voice_song_id: None,
         carry:crate::carry_line::Desired::from_settings(&settings["training"]),
         metronome,
         beat: None,
@@ -1058,11 +1091,11 @@ enum Request {
     #[cfg(feature = "ui-tests")]
     ProbeOwnedAudio(u64, SyncSender<std::result::Result<OwnedAudioProbe, String>>),
     Catalog(u64,Arc<AtomicU64>),
-    Open(u64, PathBuf, Option<crate::beat::Metronome>, Option<crate::project_delete::Target>, Option<OpenCustomOverlay>),
+    Open(u64, PathBuf, Option<crate::beat::Metronome>, Option<crate::project_delete::Target>, Option<OpenCustomOverlay>, Option<OpenVoice>),
     Control(u64, String),
     RestoreSeek(u64,f64),
     Playback(u64,u64,String,Arc<AtomicBool>),
-    Rename(u64, PathBuf, String, String),
+    Rename(u64, PathBuf, String, String, Option<String>),
     ImportLibrary(u64, crate::project_import::Input),
     Delete(u64, u64, bool, crate::project_delete::Target, Arc<AtomicU8>),
     ReplaceLanes(u64,u64,Project,Vec<PathBuf>,Arc<AtomicU64>),
@@ -1302,23 +1335,23 @@ impl Backend {
         path: PathBuf,
         fallback: Option<crate::beat::Metronome>,
     ) -> Result<u64> {
-        self.open_request(path,fallback,None,None)
+        self.open_request(path,fallback,None,None,None)
     }
     /// Only original-folder identity is required: a failed deletion may have
     /// been refused precisely because its metadata was independently edited.
     pub fn open_after_delete(&self,path:PathBuf,fallback:Option<crate::beat::Metronome>,confirmed:crate::project_delete::Target)->Result<u64> {
-        self.open_request(path,fallback,Some(confirmed),None)
+        self.open_request(path,fallback,Some(confirmed),None,None)
     }
-    pub fn open_with_overlay(&self,path:PathBuf,fallback:Option<crate::beat::Metronome>,confirmed:Option<crate::project_delete::Target>,overlay:Option<OpenCustomOverlay>)->Result<u64> {
-        self.open_request(path,fallback,confirmed,overlay)
+    pub fn open_with_overlay(&self,path:PathBuf,fallback:Option<crate::beat::Metronome>,confirmed:Option<crate::project_delete::Target>,overlay:Option<OpenCustomOverlay>,voice_owner:Option<OpenVoice>)->Result<u64> {
+        self.open_request(path,fallback,confirmed,overlay,voice_owner)
     }
-    fn open_request(&self,path:PathBuf,fallback:Option<crate::beat::Metronome>,confirmed:Option<crate::project_delete::Target>,overlay:Option<OpenCustomOverlay>)->Result<u64> {
+    fn open_request(&self,path:PathBuf,fallback:Option<crate::beat::Metronome>,confirmed:Option<crate::project_delete::Target>,overlay:Option<OpenCustomOverlay>,voice_owner:Option<OpenVoice>)->Result<u64> {
         let _gate=self.provider_gate.lock().unwrap_or_else(|e|e.into_inner());
         provider_control::owner_admission(&self.provider_reserved)?;
         let previous = self.epoch.fetch_add(1, Ordering::AcqRel);
         let epoch = previous + 1;
         if self
-            .ownership_send(Request::Open(epoch, path, fallback, confirmed, overlay))
+            .ownership_send(Request::Open(epoch, path, fallback, confirmed, overlay, voice_owner))
             .is_err()
         {
             self.epoch.store(previous, Ordering::Release);
@@ -1339,14 +1372,14 @@ impl Backend {
             .try_send(Request::AdoptMetronomePreferences(epoch, met))
             .map_err(|_|anyhow::anyhow!("Native command queue is full"))
     }
-    pub fn rename(&self, dir: PathBuf, expected: String, name: String) -> Result<u64> {
+    pub fn rename(&self, dir: PathBuf, expected: String, name: String, voice_owner: Option<String>) -> Result<u64> {
         let _gate=self.provider_gate.lock().unwrap_or_else(|e|e.into_inner());
         provider_control::owner_admission(&self.provider_reserved)?;
         // Revoking the previous load epoch cancels analysis before joining it.
         let previous = self.epoch.fetch_add(1, Ordering::AcqRel);
         let epoch = previous + 1;
         if self
-            .ownership_send(Request::Rename(epoch, dir, expected, name))
+            .ownership_send(Request::Rename(epoch, dir, expected, name, voice_owner))
             .is_err()
         {
             self.epoch.store(previous, Ordering::Release);
@@ -1357,7 +1390,7 @@ impl Backend {
     pub fn import_library(&self,project:&Project,root:PathBuf,mode:crate::project_import::Mode)->Result<u64>{
         let _gate=self.provider_gate.lock().unwrap_or_else(|e|e.into_inner());
         provider_control::owner_admission(&self.provider_reserved)?;
-        let input=crate::project_import::Input{source:project.dir.clone(),root,expected_project:project.metadata_hash.clone(),expected_lyrics:project.lyrics_fingerprint.clone(),mode};
+        let input=crate::project_import::Input{source:project.dir.clone(),root,expected_project:project.metadata_hash.clone(),expected_lyrics:project.lyrics_fingerprint.clone(),mode,voice_owner:project.voice_song_id.clone()};
         // Revocation cancels every source-bound worker before a Move releases
         // its helper handles and changes the active directory.
         let previous=self.epoch.load(Ordering::Acquire);let epoch=previous+1;
@@ -2650,7 +2683,7 @@ struct Connection {
     loaded_lanes:Vec<crate::tracks::Lane>,
     loaded_stamps:Vec<(u64,std::time::SystemTime)>,
     project_dir: Option<PathBuf>,
-    voice_song_dir: Option<PathBuf>,
+    voice_song_id: Option<String>,
     helper: Helper,
     ownership: Value,
     starvation: StarvationWatch,
@@ -2760,7 +2793,7 @@ impl Connection {
             loaded_lanes: project.map(|p|p.lanes.iter().filter_map(|(slot,_)|p.lane_specs.iter().find(|lane|lane.slot==*slot).cloned()).collect()).unwrap_or_default(),
             loaded_stamps:project.map(|p|p.lane_stamps.clone()).unwrap_or_default(),
             project_dir: project.map(|p|p.dir.clone()),
-            voice_song_dir: None,
+            voice_song_id: project.and_then(|p| p.voice_song_id.clone()),
             helper,
             ownership:Value::Null,
             starvation: StarvationWatch::default(),
@@ -2838,6 +2871,7 @@ impl Connection {
             self.carry_revision = idle.carry_revision;
         }
         self.project_dir=None;self.loaded_lanes.clear();self.loaded_stamps.clear();
+        self.voice_song_id = None;
         self.take_lane = None;
         Ok(())
     }
@@ -2865,7 +2899,7 @@ impl Connection {
         // receipts cannot become either telemetry or inventory for this load.
         let requested_output = output_log_format(&self.ownership).unwrap_or_else(|| self.provider.as_str().into());
         self.epoch=epoch;self.load_id=epoch;self.pending_inventory=None;
-        self.voice_song_dir = None;
+        self.voice_song_id.clone_from(&project.voice_song_id);
         self.lane_revision=0;self.carry_revision=0;self.ownership=Value::Null;
         let staging_started = Instant::now();
         crate::diagnostics::info("dsp", format!("preparing graph · generation {epoch} · {} lanes · fresh start · {requested_output}", sources.len()));
@@ -4044,7 +4078,7 @@ mod tests {
         // starting queued playback or opening a new project during teardown.
         sender.send(Request::KaraokePref(2,true)).unwrap();
         sender.send(Request::Control(1,"play".into())).unwrap();
-        sender.send(Request::Open(3,root.join("must-not-open"),None,None,None)).unwrap();
+        sender.send(Request::Open(3,root.join("must-not-open"),None,None,None,None)).unwrap();
         sender.send(Request::KaraokePref(3,false)).unwrap();
         flush_metronome_adoptions(&requests,None,Some(true),&root).unwrap();
         let saved=read();
@@ -4077,7 +4111,7 @@ mod tests {
             .send(Request::AdoptMetronomePreferences(1, last.clone()))
             .unwrap();
         sender
-            .send(Request::Open(3, root.join("must-not-open"), None, None, None))
+            .send(Request::Open(3, root.join("must-not-open"), None, None, None, None))
             .unwrap();
         sender
             .send(Request::Metronome(3, 99, unapplied.clone(), None))

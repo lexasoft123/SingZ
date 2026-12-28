@@ -2486,7 +2486,8 @@ impl Player {
         let pending_path = output.path.clone();
         // A loose file opens from a private folder whose name means nothing to the singer.
         let title = self.source_open_title.take();
-        let attempt = self.open_project_with_overlay(output.path.clone(),None,overlay,cx);
+        let voice_target = output.target.as_ref().map(|target| integration::OpenVoice::Folder(target.dir.clone()));
+        let attempt = self.open_project_with_overlay(output.path.clone(),None,overlay,voice_target,cx);
         self.transport_flight.native_rate_navigation=rate_navigation;
         self.transport_flight.native_rate_save_requested=rate_save;
         if self.native_epoch != epoch {
@@ -2661,7 +2662,7 @@ impl Player {
             dirty: self.edit_seq != self.saved_seq,
             mix: self.current_mix(project),
         };
-        match backend.rename(dir, expected, name) {
+        match backend.rename(dir, expected, name, project.voice_song_id.clone()) {
             Ok(epoch) => {
                 self.native_epoch = epoch;
                 self.rename_pending = Some(RenamePending {
@@ -2707,7 +2708,9 @@ impl Player {
         let (Some(backend),Some(project),Some(root))=(&self.backend,&self.project,self.library_import_root.clone())else{return;};
         let resume=SourceResume{restart_cycle:self.restart_cycle.snapshot(self.region_target().selection,self.playing),play_serial:self.transport_flight.native_play.serial(),position:self.playhead.position(),playing:self.playing,mode:None,title:None,dirty:self.edit_seq!=self.saved_seq,mix:self.current_mix(project)};
         match backend.import_library(project,root,mode){
-            Ok(epoch)=>{self.native_epoch=epoch;self.import_pending=Some(ImportPending{epoch,resume,mode});
+            Ok(epoch)=>{
+                if mode == project_import::Mode::Copy { self.relabel_voice_for_import_copy(epoch); }
+                self.native_epoch=epoch;self.import_pending=Some(ImportPending{epoch,resume,mode});
                 self.beat_job=None;self.beat_result=None;
                 self.library_import.update(cx,|s,cx|s.set_busy(true,cx));
                 if mode==project_import::Mode::Move{self.playing=false;self.playhead.stop_projection();}
@@ -2912,7 +2915,7 @@ impl Player {
     }
     fn open_project_verified(&mut self, path: std::path::PathBuf, confirmed:Option<project_delete::Target>,cx:&mut Context<Self>) {
         self.source_open_input = None;
-        self.open_project_with_overlay(path,confirmed,None,cx);
+        self.open_project_with_overlay(path,confirmed,None,None,cx);
     }
     /// Opening a song from the training pages shows the song, as in Electron.
     /// Going back to them while it loads keeps them on screen, and so does a
@@ -2974,7 +2977,7 @@ impl Player {
         cx.notify();
     }
 
-    fn open_project_with_overlay(&mut self,path:std::path::PathBuf,confirmed:Option<project_delete::Target>,overlay:Option<integration::OpenCustomOverlay>,cx:&mut Context<Self>) -> source_jobs::OpenAttempt {
+    fn open_project_with_overlay(&mut self,path:std::path::PathBuf,confirmed:Option<project_delete::Target>,overlay:Option<integration::OpenCustomOverlay>,voice_target:Option<integration::OpenVoice>,cx:&mut Context<Self>) -> source_jobs::OpenAttempt {
         if self.project_delete.read(cx).is_open() || self.delete_flight.delete.is_some() { return source_jobs::OpenAttempt::Deferred; }
         self.retain_source_edits();
         self.cancel_delete_inspection();
@@ -2998,7 +3001,7 @@ impl Player {
         self.training.update(cx, |s, cx| s.clear_song(cx));
         if let Some(backend) = &self.backend {
             let fallback=self.met_prefs_ready.then(|| self.metronome.clone());
-            let request=backend.open_with_overlay(path.clone(),fallback,confirmed,overlay);
+            let request=backend.open_with_overlay(path.clone(),fallback,confirmed,overlay,voice_target);
             let attempt = match request {
                 Ok(epoch) => {
                     if let Some((_, _, _, _, pending_path)) = self.source_pending.take() {
@@ -4866,6 +4869,7 @@ impl Player {
                             custom: mix.custom.clone(),
                             raw,
                             target: self.source_target.clone(),
+                            voice_owner: project.voice_song_id.clone(),
                         },
                         cx,
                     ),

@@ -1,6 +1,75 @@
 use super::*;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+#[test]
+fn import_writer_records_distinct_copy_owners_and_transfers_move_owners() {
+    for (mode, fallback) in [(Mode::Copy, false), (Mode::Move, false), (Mode::Move, true)] {
+        let fixture = Fixture::new();
+        crate::voice::song_map::Store::with_test_profile(fixture.base.join("voice-profile"), || {
+            let owner = crate::voice::song_map::resolve(&fixture.source).unwrap();
+            let result = fixture.execute(&fixture.input(mode), fallback);
+            assert!(result.imported, "{:?}", result.warning);
+            let destination_owner = crate::voice::song_map::resolve(&result.dir).unwrap();
+            assert_eq!(destination_owner == owner, mode == Mode::Move);
+            if mode == Mode::Copy {
+                assert_eq!(crate::voice::song_map::resolve(&fixture.source).unwrap(), owner);
+            }
+        });
+    }
+}
+
+#[test]
+fn copy_into_a_deleted_rename_destination_preserves_the_original_reservation() {
+    let fixture = Fixture::new();
+    let library = crate::project_library::resolved_root(&fixture.config).unwrap();
+    let a = library.join("A");
+    let b = library.join("B");
+    fs::create_dir_all(&a).unwrap();
+    fs::write(a.join("song.wav"), b"original fixture song").unwrap();
+    fs::write(a.join("project.json"), br#"{"version":2,"name":"A","songFile":"song.wav","settings":{}}"#).unwrap();
+    let mut copied_metadata = crate::project_store::read(&fixture.source, "project.json").unwrap().0;
+    copied_metadata["name"] = "B".into();
+    fs::write(fixture.source.join("project.json"), serde_json::to_vec(&copied_metadata).unwrap()).unwrap();
+
+    let profile = fixture.base.join("voice-profile");
+    let takes = crate::voice::store::Store::new(&profile).unwrap();
+    let wav = include_bytes!("../tests/fixtures/voice-takes/orphan.wav");
+    let put_take = |song: &str, name: &str| {
+        fs::write(takes.song_dir(song, true).unwrap().join(format!("{name}.wav")), wav).unwrap();
+    };
+    crate::voice::song_map::Store::with_test_profile(profile, || {
+        let original = crate::voice::song_map::resolve(&a).unwrap();
+        put_take(&original, "original-take");
+        let hash = crate::project_store::read(&a, "project.json").unwrap().1;
+        assert_eq!(crate::project_rename::rename(&a, &hash, "B", None).unwrap().dir, b);
+        assert_eq!(crate::voice::song_map::resolve(&b).unwrap(), original);
+        fs::remove_dir_all(&b).unwrap();
+
+        let result = fixture.execute(&fixture.input(Mode::Copy), false);
+        assert!(result.imported, "{:?}", result.warning);
+        assert_eq!(result.dir, b);
+        let copied = crate::voice::song_map::resolve(&b).unwrap();
+        assert_eq!(copied, crate::voice::song_id::stable_song_id(b.to_str().unwrap(), b.to_str()));
+        assert!(takes.list(&copied).unwrap().is_empty());
+        put_take(&copied, "copy-take");
+
+        fs::create_dir(&a).unwrap();
+        fs::copy(b.join("project.json"), a.join("project.json")).unwrap();
+        fs::copy(b.join("song.wav"), a.join("song.wav")).unwrap();
+        let reused = crate::voice::song_map::resolve(&a).unwrap();
+        assert_ne!(reused, original);
+        assert_ne!(reused, copied);
+        assert!(takes.list(&reused).unwrap().is_empty());
+        put_take(&reused, "new-a-take");
+        for (song, take) in [(&original, "original-take"), (&copied, "copy-take"), (&reused, "new-a-take")] {
+            let dir = takes.song_dir(song, false).unwrap();
+            assert!(dir.join(format!("{take}.wav")).is_file());
+            assert_eq!(takes.list(song).unwrap().len(), 1);
+        }
+    });
+}
+
 struct Fixture {
     base: PathBuf,
     config: crate::project_library::Config,
@@ -48,6 +117,7 @@ impl Fixture {
             ),
             expected_lyrics: crate::lyrics_store::identity(&self.source).unwrap(),
             mode,
+            voice_owner: None,
         }
     }
     fn execute(&self, input: &Input, force_copy: bool) -> Outcome {

@@ -93,6 +93,29 @@ impl Store {
     pub fn root(&self) -> &Path {
         &self.root
     }
+    pub(super) fn has_take_or_capture(&self, song: &str) -> Result<bool> {
+        let shared = self.song_lock(song)?;
+        if !lock(&shared)?.active.is_empty() {
+            return Ok(true);
+        }
+        match self.song_dir(song, false) {
+            Ok(dir) => {
+                for entry in fs::read_dir(dir)? {
+                    let name = entry?.file_name();
+                    let name = Path::new(&name);
+                    if matches!(name.extension().and_then(|ext| ext.to_str()), Some("wav" | "json"))
+                        && name.file_stem().and_then(|stem| stem.to_str()).is_some_and(valid_id)
+                    {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            Err(error) if error.downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
     fn song_lock(&self, song: &str) -> Result<Arc<Mutex<Song>>> {
         if !valid_id(song) {
             return Err(invalid("Invalid song id"));

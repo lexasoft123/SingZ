@@ -10,7 +10,7 @@ p.add_argument('app',type=Path);p.add_argument('out',type=Path)
 p.add_argument('--real',action='store_true')
 p.add_argument('--save-exit',choices=('complete','hanging','hanging-quit','late-quit'),help='Exercise desktop exit and update refusal with a held first Save')
 p.add_argument('--rebind',action='store_true',help='Exercise Pause, Songs, and Space while first Save is rebinding')
-p.add_argument('--voice-save',choices=('stop','quit','open','input-loss'),help='Record with fake input while saving the working song')
+p.add_argument('--voice-save',choices=('stop','quit','open','input-loss','identity','copy-identity'),help='Exercise song ownership while recording with fake input')
 p.add_argument('--training-save',action='store_true',help='Complete a native training cue during first Save with the fake output provider')
 p.add_argument('--phase-parity',action='store_true',help='Run isolated split-stage, cancellation and native-load ownership faults')
 p.add_argument('--fresh-models',action='store_true',help='With --real, install the actual released host splitter pack into private empty caches before splitting')
@@ -23,6 +23,9 @@ if args.phase_parity and (args.real or args.fresh_models):p.error('--phase-parit
 if args.fresh_models and not args.real:p.error('--fresh-models requires --real; fixture installs cannot qualify released models')
 app=args.app.resolve();out=args.out.resolve();out.mkdir(parents=True,exist_ok=True);(out/'result.json').unlink(missing_ok=True)
 if args.fresh_models:(out/'migration-models.json').unlink(missing_ok=True)
+if args.voice_save:
+ for member in ('voice-save.json','voice-identity.json','voice-identity-restarted','voice-copy.json'):
+  (out/member).unlink(missing_ok=True)
 def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
 def foreground():
  if platform.system()!='Darwin':return {'available':False,'reason':'lsappinfo is macOS-only'}
@@ -57,6 +60,11 @@ with tempfile.TemporaryDirectory(prefix='singz-native-source-') as temp:
   env['SINGZ_GPUI_AUDIO_HELPER']=str(wrapper)
   if args.voice_save:env['SINGZ_GPUI_SOURCE_SAVE_VOICE_TEST']=args.voice_save
   else:env['SINGZ_GPUI_SOURCE_SAVE_TRAINING_TEST']='1'
+ if args.voice_save=='copy-identity':
+  copy_source=root/'external'/'Copy song';copy_source.mkdir(parents=True)
+  (copy_source/'song.wav').write_bytes(source.read_bytes())
+  (copy_source/'project.json').write_text(json.dumps({'version':2,'name':'Copy song','songFile':'song.wav','settings':{}}))
+  env['SINGZ_GPUI_IMPORT_PREPARE_GATE']=str(root/'copy-gate')
  if args.phase_parity:env.update(SINGZ_GPUI_SOURCE_PHASE_PARITY_TEST='1',SINGZ_GPUI_SPLIT_LOAD_GATE=str(root/'split-load-gate'))
  pack_fixture=None
  if args.fresh_models:
@@ -187,17 +195,64 @@ else:
   print('PASS: first Save lets the active native training cue finish before rebinding')
   sys.exit(0)
  if args.voice_save:
+  def restart_with_takes(path, song, count, label=''):
+   (out/'voice-identity-restarted').unlink(missing_ok=True)
+   restart_log=out/f'voice-identity-restart{label}.log'
+   with restart_log.open('w') as log:
+    restarted=subprocess.run([str(app)],env={**env,'SINGZ_GPUI_SOURCE_IDENTITY_REOPEN':str(path.resolve()),
+      'SINGZ_GPUI_SOURCE_IDENTITY_SONG':song,'SINGZ_GPUI_SOURCE_IDENTITY_COUNT':str(count)},stdout=log,stderr=subprocess.STDOUT,timeout=25)
+   assert restarted.returncode==0 and (out/'voice-identity-restarted').is_file(),restart_log.read_text()
+  if args.voice_save=='copy-identity':
+   evidence=out/'voice-copy.json'
+   assert result.returncode==0 and evidence.is_file(),(out/'source.log').read_text()
+   owners=json.loads(evidence.read_text())
+   assert len(set(owners.values()))==3,owners
+   copy_logs=[line for log in (root/'prefs'/'logs').glob('session-*.log')
+              for line in log.read_text().splitlines() if 'Project copy starts with its own takes:' in line]
+   assert len(copy_logs)==2 and all(line.endswith('Copy song → Copy song') for line in copy_logs),copy_logs
+   (out/'voice-copy-ownership.log').write_text('\n'.join(copy_logs)+'\n')
+   for label,path,count in [('original',copy_source,4),('copy',root/'library'/'Renamed copy',1),('reused',root/'library'/'Copy song',0)]:
+    song=owners[label];takes=root/'prefs'/'voice-takes'/song
+    metadata=list(takes.glob('*.json'));audio=list(takes.glob('*.wav'))
+    assert len(metadata)==len(audio)==count,(label,metadata,audio)
+    for path_to_take in metadata:
+     saved=json.loads(path_to_take.read_text())
+     assert saved['songId']==song and saved['status']=='complete' and saved['durationSec']>0,saved
+     with wave.open(str(path_to_take.with_suffix('.wav')),'rb') as wav:assert wav.getnframes()>0
+    restart_with_takes(path,song,count,f'-{label}')
+   assert sha(copy_source/'song.wav')==original
+   print('PASS: Copy and reused-path Copy keep independent takes through restart, including a live take on the original')
+   sys.exit(0)
   evidence=out/'voice-save.json'
   assert result.returncode==0 and evidence.is_file(),(out/'source.log').read_text()
   record=json.loads(evidence.read_text());assert record['case']==args.voice_save and sha(source)==original
   takes=root/'prefs'/'voice-takes'/record['song']
   metadata=list(takes.glob('*.json'));audio=list(takes.glob('*.wav'))
+  if args.voice_save=='identity':
+   assert len(metadata)==len(audio)==3,(metadata,audio)
+   assert set(metadata_path.stem for metadata_path in metadata)==set(audio_path.stem for audio_path in audio)
+   for path in metadata:
+    take=json.loads(path.read_text())
+    assert take['songId']==record['song'] and take['status']=='complete' and take['durationSec']>0,take
+    with wave.open(str(path.with_suffix('.wav')),'rb') as wav:assert wav.getnframes()>0
+   identity=json.loads((out/'voice-identity.json').read_text())
+   assert identity=={'directory':'Closed rename two','helperReplaced':True,'splitUsesOriginalTakeOwner':True,
+                    'openRenames':2,'closedRenames':2,'reusedPathIsolated':True},identity
+   path=(root/'library'/identity['directory']).resolve()
+   assert (path/'project.json').is_file(),path
+   restart_with_takes(path, record['song'], 3)
+   print('PASS: three takes survived first Save, helper replacement, split, rename, path reuse and restart')
+   sys.exit(0)
   assert len(metadata)==len(audio)==1,(metadata,audio)
   sidecar=json.loads(metadata[0].read_text())
   with wave.open(str(audio[0]),'rb') as wav:assert wav.getnframes()>0
   assert sidecar['songId']==record['song'] and sidecar['durationSec']>0,sidecar
   if args.voice_save=='stop':assert sidecar['status']=='complete',sidecar
   if args.voice_save=='input-loss':assert sidecar['status']=='partial-device-lost' and sidecar['durationSec']<12,sidecar
+  if args.voice_save in ('open','quit'):
+   projects=list((root/'library').glob('*/project.json'))
+   assert len(projects)==1,projects
+   restart_with_takes(projects[0].parent, record['song'], 1)
   evidence.write_text(json.dumps({**record,'durationSeconds':sidecar['durationSec'],'takeStatus':sidecar['status']},indent=2))
   print('PASS: first Save with active recording, '+args.voice_save)
   sys.exit(0)
