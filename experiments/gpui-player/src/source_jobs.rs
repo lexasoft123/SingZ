@@ -1764,6 +1764,7 @@ fn publish_target(
     id: u64,
 ) -> Result<Output> {
     cancelled(serial, id)?;
+    crate::project_publish::ensure_not_relinked(&target.dir)?;
     let _lease = crate::project_publish::lock(&target.dir)?;
     crate::project_publish::recover_locked(&target.dir)?;
     ensure!(

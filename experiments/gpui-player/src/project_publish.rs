@@ -301,7 +301,18 @@ pub fn recover_locked(dir: &Path) -> Result<()> {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+/// A song folder that was replaced by a link since it was opened would send the
+/// new files, and the removal of old ones, to another place. The caller passes the
+/// folder as it was resolved on opening; one resolved only now cannot be refused.
+pub fn ensure_not_relinked(dir: &Path) -> Result<()> {
+    ensure!(
+        fs::symlink_metadata(dir)?.file_type().is_dir() && dir.canonicalize()? == dir,
+        "Project folder changed since it was opened"
+    );
+    Ok(())
+}
 pub fn commit(dir: &Path, id: &str, files: Vec<(String, bool)>, expected: &str) -> Result<()> {
+    ensure_not_relinked(dir)?;
     writable_filesystem(dir)?;
     ensure!(
         !files.is_empty() && files.len() <= MAX_MEMBERS,
@@ -454,6 +465,24 @@ mod tests {
             ],
         }
     }
+    #[cfg(unix)]
+    #[test]
+    fn a_song_folder_replaced_by_a_link_is_not_written() {
+        let f = Fixture::new();
+        let expected = crate::project_store::read(&f.0, "project.json").unwrap().1;
+        let moved = f.0.with_extension("moved");
+        fs::rename(&f.0, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &f.0).unwrap();
+        let result = commit(&f.0, "relinked", vec![("stems/vocals.wav".into(), false)], &expected);
+        let kept = fs::read(moved.join("stems/vocals.wav"));
+        let left = fs::read_dir(&moved).unwrap().count();
+        fs::remove_file(&f.0).unwrap();
+        fs::rename(&moved, &f.0).unwrap();
+        assert!(result.unwrap_err().to_string().contains("folder changed"));
+        assert_eq!(kept.unwrap(), b"old-vocal");
+        assert_eq!(left, 2, "Nothing may be staged in the linked folder");
+    }
+
     #[test]
     fn lyric_edits_publish_with_generated_audio_and_metadata_as_one_recoverable_set() {
         let f = Fixture::new();

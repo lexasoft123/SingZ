@@ -26,7 +26,7 @@ impl Player {
             || self.saving
             || self.source_job.is_some()
             || self.audio_recovery.is_some()
-            || self.source_publication.is_some()
+            || self.source_publication_reading()
             || self.rename_pending.is_some()
             || self.import_pending.is_some()
             || self.project_library_moving
@@ -49,7 +49,7 @@ impl Player {
             dir,
             self.project.as_ref().map(|p| p.dir.as_path()),
             self.source_target.as_ref().map(|target| target.dir.as_path()),
-        )
+        ) || self.source_publication_path() == Some(dir)
     }
     pub(super) fn begin_project_delete(&mut self, dir: std::path::PathBuf, cx: &mut Context<Self>) {
         if self.screen != Screen::Library

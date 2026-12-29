@@ -47,7 +47,7 @@ impl Player {
         }
     }
     pub(super) fn flush_carry_navigation(&mut self, cx: &mut Context<Self>) {
-        if self.audio_recovery.is_some() || self.source_publication.is_some() { return; }
+        if self.audio_recovery.is_some() || self.source_publication_reading() { return; }
         if self.carry_flight.carry.is_some()
             || self.carry_flight.carry_save_requested
             || self.saving
@@ -121,7 +121,7 @@ impl Player {
         }
         if !self.audio_available()
             || self.loading
-            || self.source_blocks_player()
+            || (self.source_blocks_player() && !self.source_save_holds_carry())
             || self.screen != Screen::Player
             || self.stem_export_open && !self.export_controls_exposed(cx)
             || self.project_picker_open
@@ -139,8 +139,14 @@ impl Player {
         }
         cx.notify();
     }
+
+    fn source_save_holds_carry(&self) -> bool {
+        self.source_saving || self.source_publication_reading()
+    }
+
     pub(super) fn change_carry(&mut self, desired: carry_line::Desired, cx: &mut Context<Self>) {
         if self.loading
+            || self.tracks_audio_failed
             || self.project.is_none()
             || self.rename_pending.is_some()
             || self.import_pending.is_some()
@@ -148,7 +154,7 @@ impl Player {
             return;
         }
         let native_busy = self.source_blocks_player() || self.metronome_flight.metronome.is_some();
-        if self.edit_during_save() && (native_busy
+        if (self.edit_during_save() || self.source_save_holds_carry()) && (native_busy
             || (self.save_edits.epoch == self.native_epoch && self.save_edits.carry.is_some()))
         {
             self.save_edits_mut().carry = Some(desired);
@@ -394,12 +400,13 @@ impl Player {
                 lane.label = self.lane_label(lane.slot).to_string();
             }
             let trigger = self.transport.read(cx).guides.get("carry");
-            let busy = self.loading
-                || (!self.edit_during_save() && (self.source_blocks_player()
+            let accepts_queued_edit = self.edit_during_save() || self.source_save_holds_carry();
+            let busy = self.loading || self.tracks_audio_failed
+                || (!accepts_queued_edit && (self.source_blocks_player()
                     || self.metronome_flight.metronome.is_some()))
                 || self.rename_pending.is_some()
                 || self.import_pending.is_some();
-            let desired = if self.edit_during_save() {
+            let desired = if accepts_queued_edit {
                 (self.save_edits.epoch == self.native_epoch).then_some(self.save_edits.carry.as_ref()).flatten()
                     .or_else(|| self.carry_flight.carry.payload().map(|pending| &pending.plan.desired))
                     .unwrap_or(&self.carry)

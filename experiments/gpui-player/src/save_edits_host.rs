@@ -39,7 +39,11 @@ impl Player {
     }
 
     pub(super) fn flush_save_edits(&mut self, cx: &mut Context<Self>) {
-        if !self.has_save_edits() {
+        if !self.has_save_edits()
+            || self.source_saving
+            || self.source_publication_reading()
+            || self.audio_recovery.is_some()
+        {
             return;
         }
         if !self.saving && self.custom_tracks_blocked(cx) && !self.save_edits.tracks.is_empty() {
@@ -53,6 +57,32 @@ impl Player {
             cx.notify();
         }
         if !self.saving && (self.tracks_audio_failed || self.project.is_none()) {
+            if let Some((_, transpose)) = self.save_edits.rate {
+                let key = if transpose != self.transpose {
+                    "app.native.transposeNotApplied"
+                } else {
+                    "app.native.tempoNotApplied"
+                };
+                let message = i18n::tv(key, &[("error", i18n::t("player.failure.prepare"))]);
+                if let Some(notice) = &mut self.notice {
+                    notice.append_line(&message);
+                } else {
+                    self.notice = Some(Notice::error(message));
+                }
+                cx.notify();
+            }
+            if self.save_edits.carry.is_some() {
+                let message = i18n::tv(
+                    "app.native.trainingNotApplied",
+                    &[("error", i18n::t("player.failure.providerFailure"))],
+                );
+                if let Some(notice) = &mut self.notice {
+                    notice.append_line(&message);
+                } else {
+                    self.notice = Some(Notice::error(message));
+                }
+                cx.notify();
+            }
             self.save_edits = SaveEdits::default();
             return;
         }

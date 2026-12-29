@@ -36,7 +36,7 @@ impl Player {
             if matches!(exit, DesktopExit::Quit) { queued.requested = exit; }
             return;
         }
-        let waiting_for_export = self.export_save_waiting();
+        let waiting_for_export = self.stem_export_save_conflicts() && self.has_queued_project_save();
         if self.save_in_flight() || waiting_for_export {
             self.exit_after_save = Some(SaveExit {
                 requested: exit,
@@ -54,7 +54,20 @@ impl Player {
     }
 
     pub(super) fn can_dispatch_save_on_exit(&self) -> bool {
-        self.exit_after_save.is_none_or(|pending| pending.waiting_for_export)
+        self.exit_after_save.is_none_or(|pending| {
+            pending.waiting_for_export && Instant::now() < pending.deadline
+        })
+    }
+
+    pub(super) fn finishing_export_save_on_exit(&self) -> bool {
+        self.exit_after_save.is_some_and(|pending| pending.waiting_for_export)
+    }
+
+    pub(super) fn has_queued_project_save(&self) -> bool {
+        self.metronome_flight.metronome_save_requested
+            || self.transport_flight.native_rate_save_requested
+            || self.carry_flight.carry_save_requested
+            || self.region.save_requested
     }
 
     pub(super) fn poll_exit_after_save(&mut self, cx: &mut Context<Self>) {
@@ -66,7 +79,7 @@ impl Player {
                 pending.waiting_for_export = false;
                 pending.deadline = now + SAVE_EXIT_WAIT;
                 self.exit_after_save = Some(pending);
-            } else if self.metronome_flight.metronome_save_requested && now < pending.deadline {
+            } else if self.has_queued_project_save() && now < pending.deadline {
                 return;
             }
         }

@@ -201,8 +201,12 @@ impl Player {
         }
     }
     pub(super) fn flush_rate_intents(&mut self, cx: &mut Context<Self>) {
-        if self.audio_recovery.is_some() || self.source_publication.is_some() { return; }
-        if self.rate_busy() || self.region_busy() || self.loading || self.saving || self.notice.is_some() {
+        if self.audio_recovery.is_some() || self.source_publication_reading() { return; }
+        let finishing_save = self.finishing_export_save_on_exit()
+            && self.transport_flight.native_rate_save_requested;
+        if self.rate_busy() || self.region_busy() || self.loading || self.saving
+            || (self.notice.is_some() && !finishing_save)
+        {
             return;
         }
         self.flush_queued_loop(cx);

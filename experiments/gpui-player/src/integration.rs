@@ -1312,6 +1312,11 @@ impl Backend {
         self.ownership_send(Request::RecoverOutput(epoch,serial,request,uid))
     }
     pub fn read_publication(&self, epoch: u64, serial: u64, publication: Publication) -> Result<()> {
+        #[cfg(feature = "ui-tests")]
+        if std::env::var_os("SINGZ_GPUI_PUBLICATION_DISPATCH_FAIL").is_some() {
+            anyhow::ensure!(std::env::var("SINGZ_MUTE").as_deref() == Ok("1"), "Fault injection requires muted test audio");
+            bail!("Native publication dispatch refused by test");
+        }
         self.requests.try_send(Request::ReadPublication(epoch, serial, publication)).map_err(|_|anyhow::anyhow!("Native command queue is full"))
     }
     #[cfg(feature="ui-tests")]

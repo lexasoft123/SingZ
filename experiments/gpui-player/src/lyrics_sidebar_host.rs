@@ -48,7 +48,7 @@ impl Player {
         cx.notify();
     }
     pub(super) fn start_sidebar_lyrics(&mut self,intent:Intent,cx:&mut Context<Self>){
-        if self.backend.is_none()||self.project.is_none()||!self.audio_available()||self.loading||self.source_blocks_player()||self.lyrics_editor_open||self.lyrics_flight.lyrics_editor_pending.is_some()||self.import_pending.is_some(){
+        if self.exit_after_save.is_some()||self.backend.is_none()||self.project.is_none()||!self.audio_available()||self.loading||self.source_blocks_player()||self.lyrics_editor_open||self.lyrics_flight.lyrics_editor_pending.is_some()||self.import_pending.is_some(){
             if matches!(intent,Intent::Candidate(_)){self.lyrics_sidebar.update(cx,|s,cx|s.abandon_apply(cx));}
             return;
         }
@@ -111,7 +111,7 @@ impl Player {
         else{self.start_sidebar_lyrics(self.lyrics_sidebar_intent,cx);}
     }
     pub(super) fn flush_sidebar_after(&mut self,cx:&mut Context<Self>){
-        if self.lyrics_flight.lyrics_sidebar.is_some()||self.lyrics_sidebar_download_waiting||self.loading{return;}
+        if self.exit_after_save.is_some()||self.lyrics_flight.lyrics_sidebar.is_some()||self.lyrics_sidebar_download_waiting||self.loading{return;}
         if self.lyrics_sidebar_editor_after {
             self.lyrics_sidebar_editor_after=false;self.open_lyrics_editor_intent(cx);return;
         }

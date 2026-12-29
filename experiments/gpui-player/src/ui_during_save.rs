@@ -15,6 +15,7 @@ pub(super) fn run(handle: AnyWindowHandle, view: Entity<Player>, root: PathBuf, 
         let result: anyhow::Result<()> = async {
             let case = std::fs::read_to_string(root.join("case"))?;
             if case.starts_with("export")
+                || case.starts_with("first-save-")
                 || matches!(
                     case.as_str(),
                     "model-blocker"
@@ -314,7 +315,8 @@ pub(super) fn run(handle: AnyWindowHandle, view: Entity<Player>, root: PathBuf, 
         .await;
         match result {
             Ok(()) => {
-                if std::fs::read_to_string(root.join("case")).as_deref().ok() != Some("export-quit")
+                if !std::fs::read_to_string(root.join("case"))
+                    .is_ok_and(|case| case.starts_with("export-quit"))
                 {
                     let _ = cx.update(|cx| cx.quit());
                 }
@@ -365,7 +367,7 @@ async fn review_cases(
 ) -> anyhow::Result<()> {
     let project = root.join("library/Fixture");
     let other = root.join("library/Other");
-    let working = case.starts_with("export-working");
+    let working = case.starts_with("export-working") || case.starts_with("first-save-");
     let external = root.join("working");
     let opened = if working || case == "import-guard" {
         &external
@@ -410,6 +412,24 @@ async fn review_cases(
     .await?;
     if case.starts_with("export") {
         return export_case(handle, view, root, &project, &other, case, cx).await;
+    }
+
+    if case.starts_with("first-save-carry") {
+        return first_save_carry(
+            handle,
+            view,
+            root,
+            &project,
+            case.ends_with("-read-failed"),
+            cx,
+        )
+        .await;
+    }
+    if case.starts_with("first-save-rate") {
+        return first_save_rate_failed(
+            handle, view, root, &project, &other, case.ends_with("-dispatch-failed"), cx,
+        )
+        .await;
     }
 
     let lease = project_publish::lock(opened)?;
@@ -600,11 +620,48 @@ async fn export_case(
             );
             if case != "export-working-rename" {
                 p.request_tempo(1.25, cx);
-                p.request_transpose(4, cx);
+                if case != "export-quit-rate" {
+                    p.request_transpose(4, cx);
+                }
             }
             Ok::<_, anyhow::Error>(())
         })
     })??;
+    if case == "export-quit-rate" {
+        let gate = root.join("rate.gate");
+        until(
+            handle,
+            view,
+            cx,
+            "The native tempo receipt was not held",
+            |p| p.rate_busy() && gate.with_extension("ready").exists(),
+        )
+        .await?;
+        save_case_result(root, &initial)?;
+        handle.update(cx, |_, _, cx| {
+            view.update(cx, |p, cx| {
+                p.request_desktop_exit(desktop_actions::DesktopExit::Quit, cx);
+                // Step the Save dispatch at the handoff from the export's queue to
+                // the pending rate command, with the native receipt still held.
+                p.metronome_flight.metronome_save_requested = false;
+                p.save_project(cx);
+                ensure!(
+                    p.transport_flight.native_rate_save_requested,
+                    "The pending rate did not acquire the queued Save"
+                );
+                // A previous attempt at this handoff could also leave this notice.
+                p.notice = Some(Notice::error(
+                    "Queued Save failed: The Save could not be started.",
+                ));
+                Ok::<_, anyhow::Error>(())
+            })
+        })??;
+        cx.background_executor()
+            .timer(Duration::from_millis(100))
+            .await;
+        std::fs::remove_file(gate)?;
+        return Ok(());
+    }
     if case != "export-working-rename" {
         until(
             handle,
@@ -687,8 +744,20 @@ async fn export_case(
         initial == read_project(project)?,
         "The project changed before the export retired"
     );
-    if case == "export-quit" {
+    if case.starts_with("export-quit") {
         save_case_result(root, &initial)?;
+        if case == "export-quit-editor" {
+            handle.update(cx, |_, _, cx| {
+                view.update(cx, |p, cx| {
+                    p.open_lyrics_editor_intent(cx);
+                    ensure!(
+                        p.lyrics_editor_open && p.lyrics_flight.lyrics_editor_pending.is_none(),
+                        "The idle lyrics editor did not open before Quit"
+                    );
+                    Ok::<_, anyhow::Error>(())
+                })
+            })??;
+        }
         handle.update(cx, |_, _, cx| {
             view.update(cx, |p, cx| {
                 p.request_desktop_exit(desktop_actions::DesktopExit::Quit, cx)
@@ -758,4 +827,313 @@ async fn export_case(
         })??;
     }
     save_case_result(root, &raw)
+}
+
+async fn first_save_rate_failed(
+    handle: AnyWindowHandle,
+    view: &Entity<Player>,
+    root: &Path,
+    project: &Path,
+    other: &Path,
+    fail_dispatch: bool,
+    cx: &mut AsyncApp,
+) -> anyhow::Result<()> {
+    let writer = root.join("writer.gate");
+    let reader = root.join("reader.gate");
+    let rate = root.join("rate.gate");
+    let rate_ready = rate.with_extension("ready");
+    let save_key = if cfg!(target_os = "macos") { "cmd-s" } else { "ctrl-s" };
+    handle.update(cx, |_, _, cx| view.update(cx, |p, cx| p.save_project(cx)))?;
+    until(handle, view, cx, "First Save did not reach its writer gate", |p| {
+        p.source_saving && writer.with_extension("ready").exists()
+    }).await?;
+    handle.update(cx, |_, window, cx| {
+        view.update(cx, |p, cx| p.request_tempo(1.25, cx));
+        ui_training_run::draw(window, cx);
+        window.dispatch_keystroke(Keystroke::parse(save_key).unwrap(), cx);
+        ensure!(view.read(cx).transport_flight.native_rate_save_requested,
+            "The Save shortcut did not queue behind the rate receipt");
+        Ok::<_, anyhow::Error>(())
+    })??;
+    until(handle, view, cx, "Native tempo receipt was not held", |p| {
+        p.rate_busy() && rate_ready.exists()
+    }).await?;
+
+    if fail_dispatch {
+        std::fs::remove_file(&rate)?;
+        until(handle, view, cx, "The queued Save did not reach the metronome slot", |p| {
+            p.tempo == 1.25 && p.metronome_flight.metronome_save_requested
+        }).await?;
+        std::fs::remove_file(&writer)?;
+    } else {
+        handle.update(cx, |_, _, cx| view.update(cx, |p, _| {
+            p.source_publication_fault = Some(root.join("publication-fault.json"));
+        }))?;
+        std::fs::remove_file(&writer)?;
+        until(handle, view, cx, "Writer did not finish behind the held rate", |p| {
+            p.source_saving && p.rate_busy()
+                && p.source_service.as_ref().is_some_and(|service| !service.snapshot().busy)
+        }).await?;
+        std::fs::remove_file(&rate_ready)?;
+        std::fs::remove_file(&rate)?;
+        until(handle, view, cx, "Published read did not hold the queued Save", |p| {
+            reader.with_extension("ready").exists() && p.transport_flight.native_rate_save_requested
+                && !p.rate_busy() && p.tempo == 1.25
+        }).await?;
+        std::fs::write(&rate, b"hold transpose receipt")?;
+        handle.update(cx, |_, _, cx| view.update(cx, |p, cx| p.request_transpose(4, cx)))?;
+        until(handle, view, cx, "Native transpose receipt was not held", |p| {
+            p.rate_busy() && rate_ready.exists()
+        }).await?;
+        handle.update(cx, |_, _, cx| view.update(cx, |p, cx| {
+            p.open_project(other.to_path_buf(), cx);
+            ensure!(p.transport_flight.native_rate_navigation.is_some(),
+                "Open did not queue behind the rate receipt");
+            Ok::<_, anyhow::Error>(())
+        }))??;
+        std::fs::remove_file(&reader)?;
+    }
+
+    let primary_error = if fail_dispatch {
+        "Native publication dispatch refused by test"
+    } else {
+        "publication could not be adopted"
+    };
+    until(handle, view, cx, "Publication failure did not surface", |p| {
+        p.tracks_audio_failed && p.source_publication.is_some()
+            && p.notice.as_ref().is_some_and(|notice| notice.contains(primary_error))
+    }).await?;
+    let (retired, header_dirty, manual_refused) = handle.update(cx, |_, window, cx| {
+        ui_training_run::draw(window, cx);
+        let p = view.read(cx);
+        ensure!(fail_dispatch || (p.rate_busy() && rate.exists()),
+            "The read failed after the held rate receipt was released");
+        let line = i18n::t("carryLine.queuedSaveDidNotRun");
+        let retired = !p.has_queued_project_save() && !p.metronome_flight.metronome_save_waiting
+            && p.notice.as_ref().is_some_and(|notice| notice.to_string().matches(&line).count() == 1);
+        let header_dirty = p.edit_seq > p.saved_seq && p.header.read(cx).shows_unsaved_dot();
+        window.dispatch_keystroke(Keystroke::parse("escape").unwrap(), cx);
+        ensure!(view.read(cx).notice.is_none(), "Escape did not dismiss the publication failure");
+        let mut manual_refused = true;
+        if fail_dispatch {
+            ui_training_run::draw(window, cx);
+            window.dispatch_keystroke(Keystroke::parse(save_key).unwrap(), cx);
+            let p = view.read(cx);
+            manual_refused = p.source_job.is_none() && !p.has_queued_project_save()
+                && p.notice.as_ref().is_some_and(|notice| notice.contains("Retry the output route in Settings"));
+            ui_training_run::draw(window, cx);
+            window.dispatch_keystroke(Keystroke::parse("escape").unwrap(), cx);
+            view.update(cx, |p, cx| p.open_project(other.to_path_buf(), cx));
+        }
+        Ok::<_, anyhow::Error>((retired, header_dirty, manual_refused))
+    })??;
+    if !fail_dispatch {
+        std::fs::remove_file(&rate)?;
+    }
+    until(handle, view, cx, "Queued Save or rate navigation blocked opening another song", |p| {
+        !p.loading && p.project.as_ref().is_some_and(|s| s.dir == other)
+            && p.source_publication.is_none() && !p.has_queued_project_save()
+    }).await?;
+    ensure!(retired, "Queued Save was not retired with one notice line");
+    ensure!(header_dirty, "The failed queued Save did not leave the header showing unsaved edits");
+    ensure!(manual_refused, "A new Save after failed dispatch did not explain how to retry");
+    let metadata = project.join(if fail_dispatch { "project.json" } else { "project.json.ui-test-held" });
+    let first: Value = serde_json::from_slice(&std::fs::read(metadata)?)?;
+    let settings = &first["settings"];
+    ensure!(settings["tempo"].as_f64() == Some(1.0) && settings["transpose"].as_i64() == Some(0),
+        "The first writer stored tempo {} and transpose {} instead of the original values",
+        settings["tempo"], settings["transpose"]);
+    save_case_result(root, &first)
+}
+
+async fn first_save_carry(
+    handle: AnyWindowHandle,
+    view: &Entity<Player>,
+    root: &Path,
+    project: &Path,
+    fail_read: bool,
+    cx: &mut AsyncApp,
+) -> anyhow::Result<()> {
+    let writer = root.join("writer.gate");
+    let reader = root.join("reader.gate");
+    handle.update(cx, |_, _, cx| view.update(cx, |p, cx| p.save_project(cx)))?;
+    until(
+        handle,
+        view,
+        cx,
+        "First Save did not reach its writer gate",
+        |p| p.source_saving && writer.with_extension("ready").exists(),
+    )
+    .await?;
+    let popover_opened = handle.update(cx, |_, _, cx| {
+        view.update(cx, |p, cx| {
+            p.toggle_carry_popover(cx);
+            let mut desired = p.carry.clone();
+            desired.enabled = true;
+            desired.config.period_sec = 15;
+            p.change_carry(desired, cx);
+            if fail_read {
+                p.source_publication_fault = Some(root.join("publication-fault.json"));
+            }
+            p.carry_open
+        })
+    })?;
+    std::fs::remove_file(&writer)?;
+    until(
+        handle,
+        view,
+        cx,
+        "First Save did not reach its publication reader gate",
+        |p| p.source_publication.is_some() && reader.with_extension("ready").exists(),
+    )
+    .await?;
+    if fail_read {
+        return first_save_carry_failed_read(handle, view, root, project, &reader, cx).await;
+    }
+    handle.update(cx, |_, _, cx| {
+        view.update(cx, |p, cx| {
+            let mut desired = p.carry.clone();
+            desired.enabled = true;
+            desired.config.period_sec = 20;
+            p.change_carry(desired, cx);
+        })
+    })?;
+    let first = read_project(project)?;
+    ensure!(
+        first["settings"]["training"]["on"].is_null()
+            && first["settings"]["training"]["periodSec"] == 10,
+        "Carry entered the already-running first Save"
+    );
+    std::fs::remove_file(&reader)?;
+    until(
+        handle,
+        view,
+        cx,
+        "Carry was not applied as an unsaved edit after publication",
+        |p| {
+            !p.source_working
+                && p.source_publication.is_none()
+                && p.audio_recovery.is_none()
+                && p.carry.enabled
+                && p.carry.config.period_sec == 20
+                && p.carry_flight.carry.is_none()
+                && p.edit_seq > p.saved_seq
+        },
+    )
+    .await?;
+    ensure!(
+        popover_opened,
+        "Carry popover did not open during the first Save"
+    );
+    ensure!(
+        read_project(project)? == first,
+        "Applying Carry rewrote the first Save"
+    );
+    handle.update(cx, |_, window, cx| {
+        ui_training_run::draw(window, cx);
+        ensure!(
+            view.read(cx).header.read(cx).shows_unsaved_dot(),
+            "The accepted Carry edit did not show the unsaved dot"
+        );
+        Ok::<_, anyhow::Error>(())
+    })??;
+    handle.update(cx, |_, _, cx| view.update(cx, |p, cx| p.save_project(cx)))?;
+    until(handle, view, cx, "The next Save did not settle", |p| {
+        !p.saving && p.edit_seq == p.saved_seq
+    })
+    .await?;
+    let second = read_project(project)?;
+    ensure!(
+        second["settings"]["training"]["on"] == true
+            && second["settings"]["training"]["periodSec"] == 20,
+        "The next Save did not persist Carry"
+    );
+    save_case_result(root, &second)
+}
+
+async fn first_save_carry_failed_read(
+    handle: AnyWindowHandle,
+    view: &Entity<Player>,
+    root: &Path,
+    project: &Path,
+    reader: &Path,
+    cx: &mut AsyncApp,
+) -> anyhow::Result<()> {
+    ensure!(
+        root.join("publication-fault.json").is_file(),
+        "Publication metadata was not quarantined"
+    );
+    let held = project.join("project.json.ui-test-held");
+    let first: Value = serde_json::from_slice(&std::fs::read(held)?)?;
+    ensure!(
+        first["settings"]["training"]["on"].is_null(),
+        "The in-flight writer persisted the held Carry edit"
+    );
+    std::fs::remove_file(reader)?;
+    until(
+        handle,
+        view,
+        cx,
+        "The publication reader did not report the fault",
+        |p| {
+            p.source_publication.is_some()
+                && p.tracks_audio_failed
+                && p.notice
+                    .as_ref()
+                    .is_some_and(|notice| notice.contains("publication could not be adopted"))
+        },
+    )
+    .await?;
+    let refusal = i18n::tv(
+        "app.native.trainingNotApplied",
+        &[("error", i18n::t("player.failure.providerFailure"))],
+    );
+    let other = root.join("library/Other");
+    handle.update(cx, |_, window, cx| {
+        let p = view.read(cx);
+        ensure!(
+            !p.has_save_edits()
+                && !p.carry.enabled
+                && p.notice
+                    .as_ref()
+                    .is_some_and(|notice| notice.contains(&refusal)),
+            "Failed publication left the held Carry edit queued without a retirement notice"
+        );
+        view.update(cx, |p, cx| {
+            let mut desired = p.carry.clone();
+            desired.enabled = true;
+            desired.config.period_sec = 20;
+            p.change_carry(desired, cx);
+            ensure!(
+                !p.has_save_edits() && p.carry_flight.carry.is_none(),
+                "The failed publication accepted another Carry edit"
+            );
+            Ok::<_, anyhow::Error>(())
+        })?;
+        ui_training_run::draw(window, cx);
+        window.dispatch_keystroke(Keystroke::parse("escape").unwrap(), cx);
+        view.update(cx, |p, cx| {
+            ensure!(
+                p.notice.is_none(),
+                "Escape did not dismiss the publication failure notice"
+            );
+            p.open_project(other.clone(), cx);
+            Ok::<_, anyhow::Error>(())
+        })
+    })??;
+    until(
+        handle,
+        view,
+        cx,
+        "The publication fault blocked navigation",
+        |p| {
+            !p.loading
+                && !p.has_save_edits()
+                && !p.carry.enabled
+                && p.source_publication.is_none()
+                && p.project.as_ref().is_some_and(|song| song.dir == other)
+        },
+    )
+    .await?;
+    save_case_result(root, &read_project(&other)?)
 }

@@ -22,6 +22,7 @@ pub(super) struct PendingPublication {
     route: Option<String>,
     reading: bool,
     completed: Option<Box<integration::Project>>,
+    failure: Option<String>,
 }
 
 impl Player {
@@ -46,12 +47,27 @@ impl Player {
             || self.source_publication.as_ref().is_some_and(|pending| pending.reading && pending.completed.is_none())
     }
 
+    pub(super) fn source_publication_reading(&self) -> bool {
+        // A successful read awaiting adoption still owns its pending receipt.
+        self.source_publication.as_ref().is_some_and(|pending| pending.reading)
+    }
+
+    pub(super) fn source_publication_failure(&self) -> Option<&str> {
+        self.source_publication.as_ref()?.failure.as_deref()
+    }
+
+    pub(super) fn source_publication_path(&self) -> Option<&std::path::Path> {
+        Some(&self.source_publication.as_ref()?.publication.path)
+    }
+
     pub(super) fn deferred_publication_save_seq(&self) -> Option<u64> {
         self.source_publication.as_ref().filter(|pending| pending.completed.is_some()).map(|pending| pending.save_seq)
     }
 
     fn publication_audio_pending(&self) -> bool {
         self.rate_busy() || self.region_busy() || self.metronome_flight.metronome.is_some()
+            || self.carry_flight.carry.is_some() || self.tracks_flight.tracks_pending.is_some()
+            || self.audio_recovery.is_some()
             || self.transport_flight.native_play.is_some() || self.transport_flight.counting_in
             || self.playhead.pending_seek().is_some() || self.voice_capture_in_progress()
             || self.training_owns_audio()
@@ -191,6 +207,13 @@ impl Player {
                     cx,
                 )
             });
+            return;
+        }
+        self.submit_audio_recovery(uid, restore_saved_output, cx);
+    }
+
+    fn submit_audio_recovery(&mut self, uid: String, restore_saved_output: bool, cx: &mut Context<Self>) {
+        if self.audio_recovery.is_some() {
             return;
         }
         let (Some(project), Some(backend)) = (&self.project, &self.backend) else {
@@ -386,6 +409,7 @@ impl Player {
             route: None,
             reading: false,
             completed: None,
+            failure: None,
         });
         #[cfg(feature = "ui-tests")]
         if let Some(receipt) = self.source_publication_fault.take() {
@@ -412,17 +436,19 @@ impl Player {
         }
         self.audio_recovery_serial += 1;
         pending.serial = self.audio_recovery_serial;
-        if let Some(backend) = &self.backend {
-            match backend.read_publication(
-                pending.epoch,
-                pending.serial,
-                pending.publication.clone(),
-            ) {
-                Ok(()) => pending.reading = true,
-                Err(error) => self
-                    .settings
-                    .update(cx, |s, cx| s.route_failed(error.to_string(), cx)),
+        let epoch = pending.epoch;
+        let serial = pending.serial;
+        let result = match &self.backend {
+            Some(backend) => backend.read_publication(epoch, serial, pending.publication.clone())
+                .map_err(|error| error.to_string()),
+            None => Err(i18n::t("player.failure.providerFailure")),
+        };
+        match result {
+            Ok(()) => {
+                pending.reading = true;
+                pending.failure = None;
             }
+            Err(error) => self.source_publication_read(epoch, serial, Err(error), cx),
         }
     }
     pub(super) fn source_publication_read(
@@ -526,11 +552,13 @@ impl Player {
                 self.playing = false;
                 self.playhead.stop_projection();
                 self.tracks_audio_failed = true;
+                // This rebind owns the same epoch. Deferred Carry needs the
+                // published lanes and must wait for this receipt.
                 if let Some(uid) = pending.route {
-                    self.begin_audio_recovery(uid, false, cx);
+                    self.submit_audio_recovery(uid, false, cx);
                 } else if pending.recover {
                     let uid = self.settings.read(cx).output_uid();
-                    self.begin_audio_recovery(uid, true, cx);
+                    self.submit_audio_recovery(uid, true, cx);
                 }
                 if let Some(recovery) = &mut self.audio_recovery {
                     recovery.publication_playback = Some(playback);
@@ -549,8 +577,30 @@ impl Player {
                 self.settings
                     .update(cx, |s, cx| s.route_failed(message.clone(), cx));
                 pending.route = None;
+                pending.failure = Some(message.clone());
                 self.source_publication = Some(pending);
-                self.notice = Some(Notice::error(message));
+                let mut notice = Notice::error(message);
+                let queued_save = self.has_queued_project_save() || self.beat_auto_save;
+                self.metronome_flight.metronome_save_requested = false;
+                self.metronome_flight.metronome_save_waiting = false;
+                self.transport_flight.native_rate_save_requested = false;
+                self.carry_flight.carry_save_requested = false;
+                self.region.save_requested = false;
+                self.beat_auto_save = false;
+                self.beat_auto_serials.clear();
+                if queued_save {
+                    if self.edit_seq == self.saved_seq {
+                        self.edit_seq += 1;
+                    }
+                    notice.append_line(&i18n::t("carryLine.queuedSaveDidNotRun"));
+                }
+                if self.transport_flight.queued_loop.take().is_some() {
+                    notice.append_line(&i18n::tv("app.native.loopNotApplied", &[("error", i18n::t("player.failure.prepare"))]));
+                }
+                if std::mem::take(&mut self.region.play_requested) {
+                    notice.append_line(&i18n::t("player.failure.prepare"));
+                }
+                self.notice = Some(notice);
             }
         }
         cx.notify();

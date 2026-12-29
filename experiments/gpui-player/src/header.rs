@@ -609,7 +609,7 @@ impl Header {
         })
     }
 
-    fn shows_unsaved_dot(&self) -> bool {
+    pub(super) fn shows_unsaved_dot(&self) -> bool {
         self.saved_project && self.dirty && self.save_status == 0
     }
 

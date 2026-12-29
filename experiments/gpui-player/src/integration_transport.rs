@@ -579,7 +579,8 @@ pub(super) fn run(
                     }
                 };
                 #[cfg(feature = "ui-tests")]
-                if result.is_ok() && std::env::var_os("SINGZ_GPUI_TRANSPORT_TIMING_TEST").is_some()
+                if result.is_ok() && (std::env::var_os("SINGZ_GPUI_TRANSPORT_TIMING_TEST").is_some()
+                    || std::env::var_os("SINGZ_GPUI_DURING_SAVE_TEST").is_some())
                 {
                     if let Some(gate) = std::env::var_os("SINGZ_GPUI_RATE_RECEIPT_GATE")
                         .map(PathBuf::from)

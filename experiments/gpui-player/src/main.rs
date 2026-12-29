@@ -4045,13 +4045,14 @@ impl Player {
     }
     fn retry_helper_recovery(&mut self,cx:&mut Context<Self>) {
         let Some(epoch)=self.helper_recovery else{return;};
-        if epoch!=self.native_epoch || self.project.is_none() || self.audio_recovery.is_some() {
+        if epoch!=self.native_epoch || self.project.is_none() || self.audio_recovery.is_some()
+            || self.source_publication_failure().is_some() {
             self.helper_recovery=None;return;
         }
         // A save/publication already in flight must first publish its current
         // metadata hash. One deferred EOF intent then captures that same owned
         // document, rather than losing recovery to a transient busy refusal.
-        if self.has_save_edits() || self.saving || self.source_job.is_some() || self.source_publication.is_some()
+        if self.has_save_edits() || self.saving || self.source_job.is_some() || self.source_publication_reading()
             || self.tracks_flight.tracks_pending.is_some() || self.carry_flight.carry.is_some()
             || self.metronome_flight.metronome.is_some() || self.rate_busy() || self.loading {return;}
         if !self.helper_recovery_budget.permits(epoch) {
@@ -4836,7 +4837,7 @@ impl Player {
         cx.notify();
     }
     fn flush_metronome_intents(&mut self, cx: &mut Context<Self>) {
-        if self.audio_recovery.is_some() || self.source_publication.is_some() { return; }
+        if self.audio_recovery.is_some() || self.source_publication_reading() { return; }
         if self.drive_capture_busy(){return;}
         if (self.tracks_flight.tracks_pending.is_some()||self.carry_flight.carry.is_some()||self.rate_busy()){return;}
         if self.metronome_flight.metronome.is_some() {
@@ -4846,12 +4847,16 @@ impl Player {
             if self.stem_export_save_conflicts() {
                 return;
             }
-            if self.lyrics_flight.lyrics_sidebar.is_some()||self.lyrics_sidebar_download_waiting||self.lyrics_sidebar_editor_after{return;}
+            let finishing_save = self.finishing_export_save_on_exit();
+            if self.lyrics_flight.lyrics_sidebar.is_some()
+                || (!finishing_save && (self.lyrics_sidebar_download_waiting || self.lyrics_sidebar_editor_after))
+            {
+                return;
+            }
             if self.loading
                 || self.saving
-                || self.library_import_open
+                || (!finishing_save && (self.library_import_open || self.lyrics_editor_open))
                 || self.import_pending.is_some()
-                || self.lyrics_editor_open
                 || self.lyrics_flight.lyrics_editor_pending.is_some()
                 || self.source_job.is_some()
                 || self.rename_pending.is_some()
@@ -4868,7 +4873,7 @@ impl Player {
             }
             self.metronome_flight.metronome_save_requested = false;
             self.save_project(cx);
-            if self.metronome_flight.metronome_save_requested { return; }
+            if self.has_queued_project_save() { return; }
             if self.saving || self.source_job.is_some() {
                 // Wait for completion as well as dispatch. This protects the
                 // asynchronous working-copy Save from Open's cancellation path.
@@ -4908,19 +4913,24 @@ impl Player {
         }
     }
     fn save_project(&mut self, cx: &mut Context<Self>) {
-        if self.audio_recovery.is_some() || self.source_publication.is_some() || !self.can_dispatch_save_on_exit() { return; }
+        if let Some(failure) = self.source_publication_failure() {
+            self.notice = Some(Notice::error(failure.to_owned()));
+            cx.notify();
+            return;
+        }
+        if self.audio_recovery.is_some() || self.source_publication_reading() || !self.can_dispatch_save_on_exit() { return; }
+        let finishing_save = self.finishing_export_save_on_exit();
         if self.drive_capture_busy() {self.metronome_flight.metronome_save_requested=true;cx.notify();return;}
         if self.rate_busy(){self.transport_flight.native_rate_save_requested=true;cx.notify();return;}
         if self.carry_flight.carry.is_some(){self.carry_flight.carry_save_requested=true;cx.notify();return;}
         if self.tracks_flight.tracks_pending.is_some(){self.notice=Some(Notice::information("Wait for the track changes before saving."));cx.notify();return;}
-        if self.project_delete.read(cx).is_open() || self.delete_flight.delete.is_some() { return; }
+        if (!finishing_save && self.project_delete.read(cx).is_open()) || self.delete_flight.delete.is_some() { return; }
         // Only an otherwise valid Save can become a deferred intent. A click
         // during an existing load/Save/source operation must not save a later song.
         if self.loading
             || self.saving
-            || self.library_import_open
+            || (!finishing_save && (self.library_import_open || self.lyrics_editor_open))
             || self.import_pending.is_some()
-            || self.lyrics_editor_open
             || self.lyrics_flight.lyrics_editor_pending.is_some()
             || self.source_job.is_some()
             || self.rename_pending.is_some()
@@ -4930,7 +4940,9 @@ impl Player {
             return;
         }
         if self.defer_region_save() {cx.notify();return;}
-        if self.source_working&&(self.lyrics_flight.lyrics_sidebar.is_some()||self.lyrics_sidebar_download_waiting){
+        if self.source_working && (self.lyrics_flight.lyrics_sidebar.is_some()
+            || (!finishing_save && self.lyrics_sidebar_download_waiting))
+        {
             self.metronome_flight.metronome_save_requested=true;cx.notify();return;
         }
         if self.metronome_flight.metronome.is_some() {
@@ -6285,7 +6297,8 @@ impl Render for Player {
             );
             header.set_save_enabled(save_enabled,cx);
             header.set_project_status(
-                self.project.is_some() && (!self.source_working || self.source_target.is_some() || published_seq.is_some()),
+                self.project.is_some() && (!self.source_working || self.source_target.is_some()
+                    || published_seq.is_some() || self.source_publication_failure().is_some()),
                 self.edit_seq != displayed_save_seq,
                 self.native_epoch,
                 cx,
@@ -6785,7 +6798,9 @@ impl Render for Player {
                 if event.keystroke.key=="escape" && this.dismiss_screen_on_escape(cx) {
                     cx.stop_propagation();return;
                 }
-                if this.live_song_blocked() {
+                let publication_file_command = command && this.source_publication_failure().is_some()
+                    && matches!(event.keystroke.key.as_str(), "s" | "o" | "f");
+                if this.live_song_blocked() && !publication_file_command {
                     if event.keystroke.key == "escape" {
                         this.cancel_source_from_escape(cx);
                     }

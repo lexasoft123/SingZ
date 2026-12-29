@@ -13,7 +13,9 @@ import wave
 CASES = ("tempo", "transpose", "carry", "add", "rename", "remove", "automatic",
          "switch", "superseded", "failure", "export", "export-switch", "export-working",
          "export-working-rename", "export-quit", "model-blocker", "model-after",
-         "helper-failure", "rename-guard", "import-guard")
+         "helper-failure", "rename-guard", "import-guard", "export-quit-rate",
+         "export-quit-editor", "first-save-carry", "first-save-carry-read-failed",
+         "first-save-rate-dispatch-failed", "first-save-rate-read-failed")
 
 
 def tone(path, hz):
@@ -47,7 +49,7 @@ def run(app, out, case):
         root = Path(directory).resolve()
         fixture(root, "Fixture", automatic=case == "automatic")
         fixture(root, "Other")
-        if case.startswith("export-working") or case == "import-guard":
+        if case.startswith(("export-working", "first-save-")) or case == "import-guard":
             shutil.copytree(root / "library/Fixture", root / "working")
         (root / "home").mkdir()
         (root / "export").mkdir()
@@ -64,6 +66,18 @@ def run(app, out, case):
             SINGZ_GPUI_STEM_EXPORT_GATE=str(root / "encode.gate"),
             SINGZ_GPUI_CUSTOM_TRACK_FILES=json.dumps([str(picked)]),
         )
+        if case == "export-quit-rate" or case.startswith("first-save-rate"):
+            gate = root / "rate.gate"
+            gate.touch()
+            env["SINGZ_GPUI_RATE_RECEIPT_GATE"] = str(gate)
+        if case.startswith("first-save-"):
+            for name, key in [("writer", "SINGZ_GPUI_SOURCE_SAVE_PREPARE_GATE"),
+                              ("reader", "SINGZ_GPUI_PUBLICATION_READ_GATE")]:
+                gate = root / f"{name}.gate"
+                gate.touch()
+                env[key] = str(gate)
+        if case == "first-save-rate-dispatch-failed":
+            env["SINGZ_GPUI_PUBLICATION_DISPATCH_FAIL"] = "1"
         log = out / f"{case}.log"
         result = out / f"{case}.json"
         result.unlink(missing_ok=True)
@@ -71,11 +85,15 @@ def run(app, out, case):
             code = subprocess.run([str(app)], env=env, stdout=stream, stderr=subprocess.STDOUT,
                                   timeout=60).returncode
         assert code == 0 and (root / "result.json").is_file(), log.read_text()
-        if case == "export-quit":
+        if case.startswith("export-quit"):
             raw = json.loads((root / "library/Fixture/project.json").read_text())
             settings = raw["settings"]
-            assert settings["tempo"] == 1.25 and settings["transpose"] == 4, "Quit lost the export-blocked Save"
-            assert settings["training"]["periodSec"] == 20 and settings["tracks"]["vocals"]["volume"] == 0.42
+            if case == "export-quit-rate":
+                assert settings["tempo"] == 1.25, "Quit lost the export-blocked Save during the rate handoff"
+                assert settings["tracks"]["vocals"]["volume"] == 0.71
+            else:
+                assert settings["tempo"] == 1.25 and settings["transpose"] == 4, "Quit lost the export-blocked Save"
+                assert settings["training"]["periodSec"] == 20 and settings["tracks"]["vocals"]["volume"] == 0.42
             assert not list((root / "export").iterdir()), "Quit published a canceled export"
             result.write_text(json.dumps(raw))
         else:

@@ -11,7 +11,7 @@ pub(super) struct State {
     requested: Option<Target>,
     pending: Option<(u64, u64, Target)>,
     serial: u64,
-    save_requested: bool,
+    pub(super) save_requested: bool,
     pub play_requested: bool,
 }
 impl Player {
