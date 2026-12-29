@@ -47,6 +47,11 @@ def fixture(root, name, automatic=False):
 def run(app, out, case):
     with tempfile.TemporaryDirectory(prefix="singz-during-save-") as directory:
         root = Path(directory).resolve()
+        # Rust compares the canonical project directories returned by Windows.
+        native_root = str(root)
+        if os.name == "nt" and not native_root.startswith("\\\\?\\"):
+            native_root = ("\\\\?\\UNC\\" + native_root[2:] if native_root.startswith("\\\\")
+                           else "\\\\?\\" + native_root)
         fixture(root, "Fixture", automatic=case == "automatic")
         fixture(root, "Other")
         if case.startswith(("export-working", "first-save-")) or case == "import-guard":
@@ -62,7 +67,7 @@ def run(app, out, case):
             HOME=str(root / "home"), USERPROFILE=str(root / "home"),
             SINGZ_MUTE="1", SINGZ_NO_SYNC="1", SINGZ_NO_SYSTEM_ENGINES="1",
             SINGZ_GPUI_BACKGROUND="1", SINGZ_GPUI_CONFIG_DIR=str(root / "prefs"),
-            SINGZ_GPUI_PROJECTS_ROOT=str(root / "library"), SINGZ_GPUI_DURING_SAVE_TEST=str(root),
+            SINGZ_GPUI_PROJECTS_ROOT=str(root / "library"), SINGZ_GPUI_DURING_SAVE_TEST=native_root,
             SINGZ_GPUI_STEM_EXPORT_GATE=str(root / "encode.gate"),
             SINGZ_GPUI_CUSTOM_TRACK_FILES=json.dumps([str(picked)]),
         )

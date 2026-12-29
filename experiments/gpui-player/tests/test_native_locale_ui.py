@@ -196,12 +196,17 @@ with tempfile.TemporaryDirectory(prefix='singz-locale-ui-') as temporary:
     preferences.mkdir()
     (root/'home').mkdir()
     (preferences/'language.json').write_text(json.dumps({'version': 1, 'language': 'en', 'foreign': {'preserve': 23}}))
+    # Rust compares the canonical project directories returned by Windows.
+    native_project = str(project)
+    if os.name == 'nt' and not native_project.startswith('\\\\?\\'):
+        native_project = ('\\\\?\\UNC\\' + native_project[2:] if native_project.startswith('\\\\')
+                          else '\\\\?\\' + native_project)
     environment = {key: value for key, value in os.environ.items()
         if not key.startswith('SINGZ_GPUI_') and key not in ('SINGZ_LANG', 'SINGZ_PACK_DIR', 'SINGZ_MODELS_DIR', 'SINGZ_DEMUCS')}
     environment.update(HOME=str(root/'home'), SINGZ_MUTE='1', SINGZ_NO_SYNC='1', SINGZ_NO_SYSTEM_ENGINES='1',
         SINGZ_GPUI_BACKGROUND='1', SINGZ_GPUI_TEST_NO_CAPTURE='1',
         SINGZ_GPUI_CONFIG_DIR=str(preferences), SINGZ_GPUI_PROJECTS_ROOT=str(root/'library'),
-        SINGZ_GPUI_TEST_PROJECT=str(project), SINGZ_PACK_DIR=str(root/'missing-pack'), SINGZ_MODELS_DIR=str(root/'missing-models'),
+        SINGZ_GPUI_TEST_PROJECT=native_project, SINGZ_PACK_DIR=str(root/'missing-pack'), SINGZ_MODELS_DIR=str(root/'missing-models'),
         # The release route needs an announced release; a hyphenated test build is never announced.
         SINGZ_GPUI_RELEASE_ANNOUNCED_VERSION=json.loads((repository/'src/shared/release-content.json').read_text(encoding='utf-8'))['version'])
     helper = app.with_name('singz-gpui-audio.exe' if os.name == 'nt' else 'singz-gpui-audio')
