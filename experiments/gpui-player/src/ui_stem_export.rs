@@ -169,7 +169,7 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
                 handle.update(cx,|_,w,cx|{let dialog=view.read(cx).stem_export_dialog.clone();dialog.update(cx,|d,cx|d.set_animation_time(Some(0.25),cx));draw(w,cx);let state=dialog.read(cx).state(w,cx);anyhow::ensure!(state["mode"]=="stems"&&state["format"]=="mp3"&&state["selected"].as_array().unwrap().len()==16,"Export defaults changed");snapshot(&view,w,cx,&out,&format!("default-{}",width as u32))})??;
                 // Traverse actual native handles through clipped export rows,
                 // all exposed controls, and back. Covered controls are skipped.
-                handle.update(cx, |_, w, cx| -> anyhow::Result<()> {
+                let paused_at = handle.update(cx, |_, w, cx| -> anyhow::Result<f64> {
                     let p = view.read(cx);
                     let dialog = p.stem_export_dialog.clone();
                     let card_stops = dialog.read(cx).focus_controls();
@@ -224,10 +224,11 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
                     key(w, cx, "enter");
                     anyhow::ensure!(dialog.read(cx).state(w, cx)["selected"].as_array().unwrap().len() == 16,
                         "Enter on a stem checkbox did not restore it");
+                    let position = view.read(cx).playhead.position();
                     footer_key(&view, w, cx, "transport-play", "space");
-                    Ok(())
+                    Ok(position)
                 })??;
-                wait!(p,cx=>p.stem_export_open && p.playing && p.playhead.position() > 0.05);
+                wait!(p,cx=>p.stem_export_open && p.playing && p.playhead.position() > paused_at + 0.05);
                 if i == 0 {
                     let settle = Instant::now();
                     while settle.elapsed() < Duration::from_millis(300) {

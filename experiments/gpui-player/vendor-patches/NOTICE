@@ -90,7 +90,8 @@ resized in code, correct the client area and resize borders of windows with a
 transparent title bar, give shortcuts the US key where the keyboard layout has
 no ASCII character for it, and select DirectWrite fallback fonts at the weight
 encoded by the SingZ font alias while preserving the original primary face.
-Busy controls can select the system progress and wait cursors.
+Busy controls can select the system progress and wait cursors, and a changed
+cursor shows while the mouse rests.
 
   Added: BACKGROUND_RESIZE.md.
   Modified: src/direct_write.rs, src/events.rs, src/keyboard.rs, src/util.rs,

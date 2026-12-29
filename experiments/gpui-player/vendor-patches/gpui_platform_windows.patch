@@ -318,7 +318,7 @@ index 9c55262..84eb3ac 100644
      fn tab_intervals_are_cached_by_font_and_size() -> Result<()> {
          let fonts = DirectWriteTextSystem::new()?;
 diff --git a/src/events.rs b/src/events.rs
-index b28715e..f9b0ba1 100644
+index b28715e..5fb15fb 100644
 --- a/src/events.rs
 +++ b/src/events.rs
 @@ -788,14 +788,10 @@ impl WindowsWindowInner {
@@ -463,7 +463,31 @@ index b28715e..f9b0ba1 100644
      }
  
      fn handle_nc_mouse_move_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
-@@ -1230,7 +1227,10 @@ impl WindowsWindowInner {
+@@ -1180,7 +1177,7 @@ impl WindowsWindowInner {
+     }
+ 
+     fn handle_cursor_changed(&self, lparam: LPARAM) -> Option<isize> {
+-        let had_cursor = self.state.current_cursor.get().is_some();
++        let previous = self.state.current_cursor.get();
+ 
+         self.state.current_cursor.set(if lparam.0 == 0 {
+             None
+@@ -1188,7 +1185,13 @@ impl WindowsWindowInner {
+             Some(HCURSOR(lparam.0 as _))
+         });
+ 
+-        if had_cursor != self.state.current_cursor.get().is_some() {
++        // Windows asks for the cursor again only when the mouse moves, so a style that changes
++        // under a resting pointer has to be applied here. Any other cursor on screen (a resize
++        // border, a hidden cursor, another window's) is left alone.
++        let shows_previous = self.state.hovered.get()
++            && self.state.cursor_visible.load(Ordering::Relaxed)
++            && unsafe { GetCursor() }.0 == previous.map_or(std::ptr::null_mut(), |c| c.0);
++        if shows_previous || previous.is_some() != self.state.current_cursor.get().is_some() {
+             unsafe { SetCursor(self.state.current_cursor.get()) };
+         }
+ 
+@@ -1230,7 +1233,10 @@ impl WindowsWindowInner {
      ) -> Option<isize> {
          if wparam.0 != 0 {
              self.state.click_state.system_update(wparam.0);
@@ -475,7 +499,7 @@ index b28715e..f9b0ba1 100644
              // system settings may emit a window message which wants to take the refcell self.state, so drop it
  
              self.system_settings().update(wparam.0);
-@@ -1833,6 +1833,55 @@ fn get_frame_thicknessy(dpi: u32) -> i32 {
+@@ -1833,6 +1839,55 @@ fn get_frame_thicknessy(dpi: u32) -> i32 {
      resize_frame_thickness + padding_thickness
  }
  
@@ -531,7 +555,7 @@ index b28715e..f9b0ba1 100644
  fn notify_frame_changed(handle: HWND) {
      unsafe {
          SetWindowPos(
-@@ -1855,3 +1904,80 @@ fn notify_frame_changed(handle: HWND) {
+@@ -1855,3 +1910,80 @@ fn notify_frame_changed(handle: HWND) {
          .log_err();
      }
  }
