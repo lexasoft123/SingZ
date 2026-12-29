@@ -122,7 +122,10 @@ for line in sys.stdin:
     # This proves that publication does not wait on the pipe.
     deadline=time.monotonic()+2
     while time.monotonic()<deadline:
-     if json.loads(wav.with_suffix('.json').read_text())['status']=='partial-error':
+     # Windows can refuse a read while the app replaces the file.
+     try:published=json.loads(wav.with_suffix('.json').read_text())['status']=='partial-error'
+     except PermissionError:published=False
+     if published:
       pathlib.Path(sys.argv[2]).with_suffix('.published').touch()
       break
      time.sleep(.005)

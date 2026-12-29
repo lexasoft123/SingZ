@@ -74,7 +74,7 @@ def audio(path, frequency):
 
 
 def inventory(path):
-    return {str(item.relative_to(path)): {'bytes': item.stat().st_size, 'sha256': sha(item)}
+    return {item.relative_to(path).as_posix(): {'bytes': item.stat().st_size, 'sha256': sha(item)}
             for item in path.rglob('*') if item.is_file()}
 
 

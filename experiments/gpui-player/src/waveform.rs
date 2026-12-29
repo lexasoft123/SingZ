@@ -405,6 +405,14 @@ pub(crate) fn test_view_rasters_ready(view: (f64, f64)) -> bool {
     })
 }
 
+/// Whether measurements or raster work can still repaint the current view.
+#[cfg(feature = "ui-tests")]
+pub(crate) fn test_work_outstanding(view: (f64, f64)) -> bool {
+    MEASUREMENT.with_borrow(|work| work.as_ref().is_some_and(|done| !done.load(Ordering::Acquire)))
+        || PENDING.with_borrow(|lanes| lanes.iter().any(Option::is_some))
+        || !test_view_rasters_ready(view)
+}
+
 /// Whether a finished background raster may be published for the latest
 /// request. A result for an older view or size is dropped, never shown, so it
 /// cannot replace a raster that is correct for what the user sees now.

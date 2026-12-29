@@ -357,7 +357,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn actual_helper_answer_and_replacement_override_neighbor_stamp() {
-        use std::os::unix::fs::PermissionsExt;
         let root = std::env::temp_dir().join(format!(
             "singz-provenance-probe-{}-{}",
             std::process::id(),
@@ -365,13 +364,18 @@ mod tests {
         ));
         fs::create_dir(&root).unwrap();
         let path = root.join("analyzer");
+        // Written by another process: a program that a parallel test starts while this
+        // process has the script open for writing inherits the open file, and Linux
+        // then refuses to run the script ("text file busy").
         let write = |hash: &str| {
-            fs::write(
-                &path,
-                format!("#!/bin/sh\nprintf '%s\\n' '{{\"version\":1,\"sourceHash\":{hash}}}'\n"),
-            )
-            .unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            let script = format!("#!/bin/sh\nprintf '%s\\n' '{{\"version\":1,\"sourceHash\":{hash}}}'\n");
+            let written = Command::new("/bin/sh")
+                .args(["-c", "printf '%s' \"$2\" > \"$1\" && chmod 700 \"$1\"", "sh"])
+                .arg(&path)
+                .arg(script)
+                .status()
+                .unwrap();
+            assert!(written.success());
         };
         let mut memo = VecDeque::new();
         write(&format!("\"{CURRENT}\""));

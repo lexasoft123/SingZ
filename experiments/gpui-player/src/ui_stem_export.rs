@@ -164,12 +164,17 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
                 })?;
                 let deadline=Instant::now()+Duration::from_secs(5);loop{if handle.update(cx,|_,w,_|w.viewport_size()==size(px(width),px(height)))?{break;}cx.background_executor().timer(Duration::from_millis(25)).await;anyhow::ensure!(Instant::now()<deadline,"Resize did not settle");}
                 wait!(p,cx=>!p.loading&&p.project.as_ref().is_some_and(|p|p.lane_specs.len()==16));
+                if i != 0 {
+                    // Start each viewport's playback checks at the same position in the short fixture.
+                    handle.update(cx, |_, w, cx| footer_key(&view, w, cx, "transport-restart", "enter"))?;
+                    wait!(p,cx=>!p.playing && p.playhead.pending_seek().is_none() && p.playhead.position() <= 0.05);
+                }
                 handle.update(cx,|_,w,cx|crate::ui_custom_tracks::press(&view,w,cx,"export"))??;
                 wait!(p,cx=>p.stem_export_open);
                 handle.update(cx,|_,w,cx|{let dialog=view.read(cx).stem_export_dialog.clone();dialog.update(cx,|d,cx|d.set_animation_time(Some(0.25),cx));draw(w,cx);let state=dialog.read(cx).state(w,cx);anyhow::ensure!(state["mode"]=="stems"&&state["format"]=="mp3"&&state["selected"].as_array().unwrap().len()==16,"Export defaults changed");snapshot(&view,w,cx,&out,&format!("default-{}",width as u32))})??;
                 // Traverse actual native handles through clipped export rows,
                 // all exposed controls, and back. Covered controls are skipped.
-                let paused_at = handle.update(cx, |_, w, cx| -> anyhow::Result<f64> {
+                let (paused_at, zoomed_view) = handle.update(cx, |_, w, cx| -> anyhow::Result<_> {
                     let p = view.read(cx);
                     let dialog = p.stem_export_dialog.clone();
                     let card_stops = dialog.read(cx).focus_controls();
@@ -224,17 +229,30 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
                     key(w, cx, "enter");
                     anyhow::ensure!(dialog.read(cx).state(w, cx)["selected"].as_array().unwrap().len() == 16,
                         "Enter on a stem checkbox did not restore it");
-                    let position = view.read(cx).playhead.position();
+                    let p = view.read(cx);
+                    let zoomed_view = (p.view_start, p.view_end);
+                    let position = p.playhead.position();
                     footer_key(&view, w, cx, "transport-play", "space");
-                    Ok(position)
+                    Ok((position, zoomed_view))
                 })??;
                 wait!(p,cx=>p.stem_export_open && p.playing && p.playhead.position() > paused_at + 0.05);
                 if i == 0 {
                     let settle = Instant::now();
-                    while settle.elapsed() < Duration::from_millis(300) {
-                        handle.update(cx, |_, w, cx| crate::ui_remote::frame(w, cx))??;
+                    let deadline = settle + Duration::from_secs(45);
+                    loop {
+                        let ready = handle.update(cx, |_, w, cx| -> anyhow::Result<bool> {
+                            crate::ui_remote::frame(w, cx)?;
+                            let p = view.read(cx);
+                            anyhow::ensure!(p.stem_export_open && (p.view_start, p.view_end) == zoomed_view,
+                                "Export or its zoomed view changed before the waveforms settled");
+                            Ok(!waveform::test_work_outstanding(zoomed_view))
+                        })??;
+                        if ready && settle.elapsed() >= Duration::from_millis(300) { break; }
+                        anyhow::ensure!(Instant::now() < deadline,
+                            "Export timeout: waveform measurements and zoomed rasters did not settle");
                         cx.background_executor().timer(Duration::from_millis(16)).await;
                     }
+                    let settle_seconds = settle.elapsed().as_secs_f64();
                     let before = handle.update(cx, |_, _, cx| {
                         let p = view.read(cx);
                         (p.playhead.position(), p.display_position())
@@ -254,6 +272,7 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
                     std::fs::write(out.join("export-idle.json"), serde_json::to_vec_pretty(&serde_json::json!({
                         "redraws": redraws, "seconds": started.elapsed().as_secs_f64(),
                         "nativePosition": [before.0, actual], "displayedPosition": shown,
+                        "waveformSettleSeconds": settle_seconds, "zoomedWaveformView": zoomed_view,
                     }))?)?;
                     anyhow::ensure!(redraws == 0, "Playback triggered {redraws} export backdrop redraws");
                 }
