@@ -514,9 +514,9 @@ impl Header {
             };
             // The engine chip adds its 7 px dot and gap; every pill has a 1 px border on each side.
             let (text, around) = if *id == "header-engine" {
-                (f32::from(label_text_width(window, label, singz_uikit::tokens::DISPLAY_500, 11.5, 0.02)), 38.)
+                (f32::from(label_text_width(window, label, ENGINE_LABEL.0, ENGINE_LABEL.1, ENGINE_LABEL.2)), 38.)
             } else {
-                (f32::from(label_text_width(window, label, singz_uikit::tokens::DISPLAY_600, 12., 0.01)),
+                (f32::from(label_text_width(window, label, BUTTON_LABEL.0, BUTTON_LABEL.1, BUTTON_LABEL.2)),
                     2. * (Self::right_pill_padding(id, tight) + 1.))
             };
             let bounds = self.guides.get(pill);
@@ -550,7 +550,8 @@ impl Header {
         let shortened: Vec<_> = labels.iter().filter(|pill| pill["ellipsis"] == true).collect();
         for pill in &labels {
             let room = pill["room"].as_f64().ok_or_else(|| anyhow::anyhow!("Label cannot give way: {pill}"))?;
-            let ellipsis = label_text_width(window, &"…".into(), singz_uikit::tokens::DISPLAY_600, 12., 0.01);
+            let kind = if pill["id"] == "header-engine" { ENGINE_LABEL } else { BUTTON_LABEL };
+            let ellipsis = label_text_width(window, &"…".into(), kind.0, kind.1, kind.2);
             anyhow::ensure!(room >= pill["text"].as_f64().unwrap() || room >= f64::from(f32::from(ellipsis)),
                 "No room for even the ellipsis: {pill}");
         }
@@ -607,6 +608,10 @@ impl Header {
         })
     }
 
+    fn shows_unsaved_dot(&self) -> bool {
+        self.saved_project && self.dirty && self.save_status == 0
+    }
+
     fn right_pill_padding(id: &str, tight: bool) -> f32 {
         match (tight, id) {
             (true, "header-help") => 9.,
@@ -615,13 +620,21 @@ impl Header {
         }
     }
 
-    /// A label that gives way with an ellipsis. Its box is a whole number of device pixels: rounded
-    /// down even slightly, it would shorten a label that fits.
-    fn yielding_label(&self, id: &'static str, label: SharedString, font: &'static str, size: f32, tracking: f32, window: &Window) -> Div {
+    /// The widths a label can have: whole, and no more than its ellipsis. Both are whole numbers of
+    /// device pixels: rounded down even slightly, a box would shorten a label that fits.
+    fn label_box_widths(window: &Window, label: &SharedString, (font, size, tracking): LabelType) -> (Pixels, Pixels) {
         let scale = window.scale_factor();
         let spare = if scale.fract() == 0. { 0. } else { 1. };
-        let width = ((f32::from(label_text_width(window, &label, font, size, tracking)) * scale).ceil() + spare) / scale;
-        let label = div().w(px(width)).min_w_0().truncate().child(singz_uikit::tracked_label(label, tracking));
+        let width = |label: &SharedString|
+            px(((f32::from(label_text_width(window, label, font, size, tracking)) * scale).ceil() + spare) / scale);
+        let whole = width(label);
+        (whole, whole.min(width(&"…".into())))
+    }
+
+    /// A label that gives way with an ellipsis, down to `least`.
+    fn yielding_label(&self, id: &'static str, label: SharedString, kind: LabelType, least: Pixels, window: &Window) -> Div {
+        let (whole, _) = Self::label_box_widths(window, &label, kind);
+        let label = div().w(whole).min_w(least).truncate().child(singz_uikit::tracked_label(label, kind.2));
         #[cfg(feature = "ui-tests")]
         {
             self.label_boxes.borrow_mut().insert(id);
@@ -653,8 +666,13 @@ impl Header {
         // Electron's `.header-right > .pill` below 1100 px; the help button keeps its size.
         let yields = compact && matches!(id, "header-save" | "header-import" | "header-projects" | "header-log");
         let pill = if yields {
-            self.button(id, "", action, cx).aria_label(label.clone()).min_w_0().flex_shrink_1()
-                .child(self.yielding_label(id, label, singz_uikit::tokens::DISPLAY_600, 12., 0.01, window))
+            // All labels lose the same share of their width. The shortest ones still keep their ellipsis.
+            let (_, least) = Self::label_box_widths(window, &label, BUTTON_LABEL);
+            // The dot is 6 px wide, after the button's gap and its own margin of 7 px each.
+            let dot = if id == "header-save" && self.shows_unsaved_dot() { 20. } else { 0. };
+            self.button(id, "", action, cx).aria_label(label.clone()).flex_shrink_1()
+                .min_w(least + px(2. * (Self::right_pill_padding(id, tight) + 1.) + dot))
+                .child(self.yielding_label(id, label, BUTTON_LABEL, least, window))
         } else {
             self.button(id, label, action, cx)
         };
@@ -734,6 +752,11 @@ mod save_label_tests {
         assert_eq!(save_label_key(1, false, feedback, 4, now), "app.save.saving");
     }
 }
+
+/// Font, size and tracking of a title bar label.
+type LabelType = (&'static str, f32, f32);
+const BUTTON_LABEL: LabelType = (singz_uikit::tokens::DISPLAY_600, 12., 0.01);
+const ENGINE_LABEL: LabelType = (singz_uikit::tokens::DISPLAY_500, 11.5, 0.02);
 
 /// The painted width of a tracked label: its shaped line plus the tracking after every cluster.
 /// Several characters can form one cluster, for example a Devanagari letter and its matra.
@@ -1081,7 +1104,7 @@ impl Render for Header {
                                 window,
                                 cx,
                             ), t(if self.saved_project { "app.save.tooltipProject" } else { "app.save.tooltipLibrary" }))
-                            .when(self.saved_project && self.dirty && self.save_status == 0, |button| {
+                            .when(self.shows_unsaved_dot(), |button| {
                                 let label = t("app.save.unsavedTitle");
                                 button.child(with_tooltip(
                                     crate::a11y::text_region("header-save-dirty", label.clone())
@@ -1150,7 +1173,11 @@ impl Render for Header {
                                 // row it alone cannot, so all of them give way alike, as in Electron.
                                 let alike = !self.editing && (self.review_fixture || self.import_available);
                                 chip.style().flex_shrink = Some(if alike { 1. } else { 1e6 });
-                                chip.min_w(px(if compact { 31. } else { 38. }))
+                                // On its own it can go down to the dot; next to Add it keeps its ellipsis.
+                                let least = if alike {
+                                    px(7.) + Self::label_box_widths(window, &engine_label.clone().into(), ENGINE_LABEL).1
+                                } else { px(0.) };
+                                chip.min_w(if compact { px(31.) + least } else { px(38.) })
                             })
                             .when_some(self.engine_command.as_ref().filter(|_| self.engine_ready), |chip, (command, key)| {
                                 let command = key.map_or_else(|| command.clone(), crate::i18n::t);
@@ -1171,7 +1198,7 @@ impl Render for Header {
                                 #[cfg(feature = "ui-tests")]
                                 self.pill_labels.borrow_mut().push(("header-engine", engine_label.clone().into()));
                                 d.child(if compact {
-                                    div().min_w_0().flex().overflow_hidden().child(div().w(px(7.)).flex_none()).child(self.yielding_label("header-engine", engine_label.into(), singz_uikit::tokens::DISPLAY_500, 11.5, 0.02, window))
+                                    div().min_w_0().flex().overflow_hidden().child(div().w(px(7.)).flex_none()).child(self.yielding_label("header-engine", engine_label.into(), ENGINE_LABEL, px(0.), window))
                                 } else {
                                     div().min_w_0().whitespace_nowrap().overflow_hidden().child(singz_uikit::tracked_label(engine_label, 0.02))
                                 })
