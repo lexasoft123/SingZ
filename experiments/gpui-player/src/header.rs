@@ -543,7 +543,9 @@ impl Header {
             anyhow::ensure!(previous.1 <= b.left() + px(0.5), "Header {id} overlaps {}", previous.0);
             previous = (id, b.right());
         }
-        anyhow::ensure!(previous.1 <= window.viewport_size().width, "Settings leaves the window");
+        // Windows and Linux paint three 46 px window buttons over the right end of the title bar.
+        let buttons = if cfg!(target_os = "macos") { px(0.) } else { px(138.) };
+        anyhow::ensure!(previous.1 <= window.viewport_size().width - buttons, "Settings leaves the title bar");
         let labels: Vec<_> = pills.iter().filter(|pill| pill["id"] != "header-help").collect();
         let shortened: Vec<_> = labels.iter().filter(|pill| pill["ellipsis"] == true).collect();
         for pill in &labels {
@@ -553,7 +555,11 @@ impl Header {
                 "No room for even the ellipsis: {pill}");
         }
         if !shortened.is_empty() {
-            anyhow::ensure!(if shown("import") { shortened.len() == labels.len() } else { shortened.len() == 1 && shortened[0]["id"] == "header-engine" },
+            // Boxes are whole device pixels, so when the row lacks less than one pixel per label,
+            // a label whose box was rounded up further still fits beside the shortened ones.
+            let together = shortened.len() == labels.len() || shortened.iter()
+                .all(|pill| pill["text"].as_f64().unwrap() - pill["room"].as_f64().unwrap() < 1.);
+            anyhow::ensure!(if shown("import") { together } else { shortened.len() == 1 && shortened[0]["id"] == "header-engine" },
                 "The wrong labels gave way: {pills:?}");
             anyhow::ensure!(bounds("title")?.size.width <= px(26.5), "Labels gave way while the song name still had room: {pills:?}");
         }
