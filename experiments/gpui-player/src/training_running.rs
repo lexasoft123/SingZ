@@ -5,6 +5,7 @@ use crate::{
     training_run::{Phase, Snapshot},
     training_session::Answer,
 };
+use std::time::{Duration, Instant};
 #[path = "training_running_melody.rs"]
 mod melody;
 
@@ -32,6 +33,81 @@ fn answer_label(label: String) -> Div {
 }
 
 const DOCK_TRANSITION: std::time::Duration = std::time::Duration::from_millis(150);
+
+const LISTENING_PERIOD: Duration = Duration::from_millis(1800);
+
+pub(super) fn shows_listening_dock(run: &Snapshot) -> bool {
+    matches!(run.phase, Phase::Respond | Phase::Completing) && run.prompt.task != Task::Identify
+}
+
+#[derive(Default)]
+pub(super) struct ListeningRing {
+    started_at: Option<Instant>,
+}
+
+impl ListeningRing {
+    pub(super) fn reset(&mut self) {
+        self.started_at = None;
+    }
+}
+
+impl Render for ListeningRing {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let ring = div().absolute().rounded_full().border_1()
+            .border_color(rgb(ACCENT).alpha(0.42));
+        if cx.reduce_motion() {
+            self.reset();
+            return ring.top(px(-4.)).bottom(px(-4.)).left(px(-4.)).right(px(-4.));
+        }
+        let now = cx.background_executor().now();
+        let elapsed = now - *self.started_at.get_or_insert(now);
+        let phase = (elapsed.as_secs_f32() / LISTENING_PERIOD.as_secs_f32()).fract();
+        let progress = cubic_bezier(1. - (2. * phase - 1.).abs(), 0.42, 0., 0.58, 1.);
+        // Use the ordinary GPUI border layout to preserve its subpixel radius
+        // and clipping. The ring's own view can apply the pose without an animator.
+        let diameter = if window.viewport_size().height <= px(680.) { 42. } else { 46. };
+        let edge = (diameter + 8.) * (0.96 + 0.08 * progress);
+        let offset = px((diameter - edge) / 2.);
+        window.request_animation_frame();
+        ring.size(px(edge)).left(offset).top(offset).opacity(0.45 + 0.45 * progress)
+    }
+}
+
+// Pitch, prompt, and stage changes notify TrainingScreen. A frame requested
+// by the decorative ring dirties the ancestors without notifying that entity.
+// The stage can replay its layout and paint on those frames.
+pub(super) struct ListeningStage {
+    training: WeakEntity<TrainingScreen>,
+    _subscription: Subscription,
+    #[cfg(test)]
+    renders: usize,
+}
+
+impl ListeningStage {
+    pub(super) fn new(training: &Entity<TrainingScreen>, cx: &mut Context<Self>) -> Self {
+        Self {
+            training: training.downgrade(),
+            _subscription: cx.observe(training, |_, _, cx| cx.notify()),
+            #[cfg(test)]
+            renders: 0,
+        }
+    }
+}
+
+impl Render for ListeningStage {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        { self.renders += 1; }
+        self.training
+            .update(cx, |training, cx| {
+                training.run.as_ref()
+                    .filter(|run| shows_listening_dock(run))
+                    .map(|run| training.running_stage(run, window, cx).size_full().mx_0().into_any_element())
+                    .unwrap_or_else(|| div().into_any_element())
+            })
+            .unwrap_or_else(|_| div().into_any_element())
+    }
+}
 
 #[derive(Default)]
 pub(super) struct DockMotion {
@@ -248,12 +324,9 @@ impl TrainingScreen {
         )
     }
 
-    fn listening_orb(&self, compact: bool, cx: &App) -> Div {
+    fn listening_orb(&self, compact: bool) -> Div {
         let diameter = if compact { 42. } else { 46. };
-        let ring = div()
-            .absolute().rounded_full().border_1()
-            .border_color(rgb(ACCENT).alpha(0.42));
-        let orb = div()
+        div()
             .relative().size(px(diameter)).rounded_full().bg(rgb(ACCENT))
             .shadow(vec![BoxShadow {
                 color: rgb(ACCENT_DEEP).alpha(0.28).into(),
@@ -261,20 +334,8 @@ impl TrainingScreen {
                 spread_radius: px(0.), inset: false,
             }])
             .flex().items_center().justify_center()
-            .child(colored_icon(TransportIcon::Mic, PANEL_DEEP).with_size(23));
-        if cx.reduce_motion() {
-            return orb.child(ring.top(px(-4.)).bottom(px(-4.)).left(px(-4.)).right(px(-4.)));
-        }
-        orb.child(ring.with_animation(
-            "training-listening-breathe",
-            Animation::new(std::time::Duration::from_millis(1800)).repeat(),
-            move |ring, phase| {
-                let progress = cubic_bezier(1. - (2. * phase - 1.).abs(), 0.42, 0., 0.58, 1.);
-                let size = (diameter + 8.) * (0.96 + 0.08 * progress);
-                let offset = px((diameter - size) / 2.);
-                ring.size(px(size)).left(offset).top(offset).opacity(0.45 + 0.45 * progress)
-            },
-        ))
+            .child(colored_icon(TransportIcon::Mic, PANEL_DEEP).with_size(23))
+            .child(self.listening_ring.clone())
     }
 
     fn dock_action(
@@ -367,7 +428,7 @@ impl TrainingScreen {
                     .id("training-run-listening")
                     .role(gpui_kit::accesskit::Role::Status)
                     .aria_label(t("training.transport.aria.listeningStatus"))
-                    .child(self.listening_orb(compact, cx))
+                    .child(self.listening_orb(compact))
                     .child(training_session_transport_label(t("training.transport.listening"), ACCENT)))
                 .child(self.dock_action("training-run-skip", TransportIcon::TrainingSkip,
                     "training.transport.label.skip", "training.transport.aria.skip",
@@ -409,16 +470,6 @@ impl TrainingScreen {
         } else {
             format!("{current} / {total}")
         };
-        let reveal = run.prompt.task != Task::Identify || run.phase == Phase::Feedback;
-        let target = &run.prompt.targets[run.target.min(run.prompt.targets.len() - 1)];
-        let is_melody = run.melody_grid.is_some();
-        let size = if is_melody {
-            30.
-        } else if compact {
-            (height * 0.12).clamp(68., 86.)
-        } else {
-            (height * 0.13).clamp(80., 144.)
-        };
         let heading = training_session_responsive_head(window.viewport_size())
             .child(
                 self.probe(
@@ -439,6 +490,52 @@ impl TrainingScreen {
                 .aria_label(tv("training.session.aria.exerciseProgress", &[
                     ("current", current.to_string()), ("total", total.to_string()),
                 ])));
+        let listens = shows_listening_dock(run);
+        let stage = if listens && !window.is_a11y_active() {
+            let mut style = StyleRefinement::default();
+            style.size.width = Some(relative(1.).into());
+            style.size.height = Some(relative(1.).into());
+            div().flex_1().min_h_0().w_full().max_w(px(1040.)).mx_auto()
+                .child(self.listening_stage.clone().cached(style))
+                .into_any_element()
+        } else {
+            self.running_stage(run, window, cx).into_any_element()
+        };
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(session_gap))
+            .py(px(session_gap))
+            .when(self.recording_visible(), |d| {
+                d.child(
+                    self.probe(
+                        "training-recording-bar",
+                        self.recording_controls(window, cx)
+                            .id("training-recording-bar"),
+                    ),
+                )
+            })
+            .child(heading)
+            .child(stage)
+            .when(listens, |d| d.child(self.running_dock(compact, window, cx)))
+            .into_any_element()
+    }
+    fn running_stage(&self, run: &Snapshot, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
+        let height = f32::from(window.viewport_size().height);
+        let compact = height <= 680.;
+        let reveal = run.prompt.task != Task::Identify || run.phase == Phase::Feedback;
+        let target = &run.prompt.targets[run.target.min(run.prompt.targets.len() - 1)];
+        let is_melody = run.melody_grid.is_some();
+        let size = if is_melody {
+            30.
+        } else if compact {
+            (height * 0.12).clamp(68., 86.)
+        } else {
+            (height * 0.13).clamp(80., 144.)
+        };
         let sequence = (!is_melody).then(|| div()
             .id("training-run-sequence")
             .when(run.prompt.targets.len() > 1, |sequence| sequence
@@ -537,7 +634,7 @@ impl TrainingScreen {
                         .line_height(size * 0.86),
                     )),
                 ));
-        let mut stage = self.probe("training-run-stage",div().id("training-run-stage"))
+        let stage = self.probe("training-run-stage",div().id("training-run-stage"))
             .flex_1()
             .min_h_0()
             .when(is_melody, |stage| stage.overflow_y_scroll().restrict_scroll_to_axis())
@@ -556,7 +653,7 @@ impl TrainingScreen {
             .flex_col()
             .child(target_stage)
             .children(self.result_acknowledgement(run,compact));
-        stage = match run.phase {
+        match run.phase {
             Phase::Preparing | Phase::Paused => stage.child(
                 div()
                     .flex_1()
@@ -781,33 +878,9 @@ impl TrainingScreen {
             }
             Phase::Feedback => stage,
             Phase::Summary => unreachable!(),
-        };
-        div()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(session_gap))
-            .py(px(session_gap))
-            .when(self.recording_visible(), |d| {
-                d.child(
-                    self.probe(
-                        "training-recording-bar",
-                        self.recording_controls(window, cx)
-                            .id("training-recording-bar"),
-                    ),
-                )
-            })
-            .child(heading)
-            .child(stage)
-            .when(
-                matches!(run.phase, Phase::Respond | Phase::Completing)
-                    && run.prompt.task != Task::Identify,
-                |d| d.child(self.running_dock(compact, window, cx)),
-            )
-            .into_any_element()
+        }
     }
+
     fn answers(&self, run: &Snapshot, available_width: f32, cx: &mut Context<Self>) -> Div {
         let mut answers: Vec<(String, String, Answer)> = vec![];
         match run.prompt.kind {
@@ -1102,5 +1175,140 @@ fn quality(quality: Quality) -> String {
         Quality::Minor => t("training.word.minor"),
         Quality::Diminished => t("training.word.diminished"),
         Quality::Augmented => t("training.word.augmented"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ACCENT, Duration, Kind, ListeningRing, Phase, TrainingScreen, cubic_bezier};
+    use gpui_kit::{
+        Animation, AnimationExt, AppContext, Context, Entity, IntoElement, ParentElement, Render,
+        Styled, TestAppContext, Window, div, px, rgb, size,
+    };
+
+    struct RingComparison {
+        ring: Entity<ListeningRing>,
+        diameter: f32,
+    }
+
+    impl Render for RingComparison {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let diameter = self.diameter;
+            let reference = div().absolute().rounded_full().border_1()
+                .border_color(rgb(ACCENT).alpha(0.42));
+            let reference = if cx.reduce_motion() {
+                reference.top(px(-4.)).bottom(px(-4.)).left(px(-4.)).right(px(-4.)).into_any_element()
+            } else {
+                reference.with_animation(
+                    "listening-reference",
+                    Animation::new(Duration::from_millis(1800)).repeat(),
+                    move |ring, phase| {
+                        let progress = cubic_bezier(1. - (2. * phase - 1.).abs(), 0.42, 0., 0.58, 1.);
+                        let edge = (diameter + 8.) * (0.96 + 0.08 * progress);
+                        let offset = px((diameter - edge) / 2.);
+                        ring.size(px(edge)).left(offset).top(offset).opacity(0.45 + 0.45 * progress)
+                    },
+                ).into_any_element()
+            };
+            div().size_full().child(
+                div().relative().left(px(19.25)).top(px(7.25)).size(px(diameter))
+                    .child(reference).child(self.ring.clone()),
+            )
+        }
+    }
+
+    #[test]
+    fn listening_ring_preserves_the_layout_animation_paint() {
+        for (diameter, scale) in [(42., 1.), (46., 2.)] {
+            let mut cx = TestAppContext::single();
+            let clock = cx.executor();
+            let (_, cx) = cx.add_window_view(|_, cx| RingComparison {
+                ring: cx.new(|_| ListeningRing::default()),
+                diameter,
+            });
+            let height = if diameter == 42. { 640. } else { 800. };
+            cx.simulate_resize(size(px(1060.), px(height)));
+            cx.update(|window, _| window.set_scale_factor(scale));
+            for step in [0, 450, 450, 450, 450] {
+                clock.advance_clock(Duration::from_millis(step));
+                cx.update(|window, app| {
+                    window.simulate_next_frame(app);
+                    window.draw(app).clear(app);
+                    assert_matching_ring_quads(window);
+                });
+            }
+            cx.update(|window, app| {
+                app.set_reduce_motion(true);
+                window.simulate_next_frame(app);
+                window.draw(app).clear(app);
+                assert_matching_ring_quads(window);
+                assert_eq!(window.simulate_next_frame(app), 0);
+            });
+        }
+    }
+
+    #[test]
+    fn listening_ticks_reuse_the_stage_and_pitch_changes_redraw_it() {
+        let mut cx = TestAppContext::single();
+        let clock = cx.executor();
+        let mut run = crate::training_run::Run::new(
+            crate::training_domain::Config { kind: Kind::Melody, ..Default::default() },
+            0, 0., 10.,
+        ).unwrap();
+        run.phase = Phase::Respond;
+        let snapshot = run.snapshot();
+        let (training, cx) = cx.add_window_view(|window, cx| {
+            let mut training = TrainingScreen::new(window, cx);
+            training.set_history(std::sync::Arc::new(crate::training_store::Snapshot {
+                loaded: true,
+                ..Default::default()
+            }), cx);
+            training.set_run(Some(snapshot.clone()), cx);
+            training
+        });
+        let first = cx.update(|window, app| {
+            window.draw(app).clear(app);
+            training.read(app).listening_stage.read(app).renders
+        });
+        assert!(first > 0);
+
+        clock.advance_clock(Duration::from_millis(450));
+        cx.update(|window, app| {
+            assert!(window.simulate_next_frame(app) > 0);
+            window.draw(app).clear(app);
+            assert_eq!(training.read(app).listening_stage.read(app).renders, first);
+        });
+
+        cx.update(|window, app| {
+            window.refresh();
+            window.draw(app).clear(app);
+            assert_eq!(training.read(app).listening_stage.read(app).renders, first + 1);
+        });
+
+        cx.update(|_, app| {
+            let mut snapshot = snapshot;
+            snapshot.display_midi = Some(61.);
+            training.update(app, |training, cx| training.set_run(Some(snapshot), cx));
+        });
+        cx.update(|window, app| {
+            window.draw(app).clear(app);
+            assert_eq!(training.read(app).listening_stage.read(app).renders, first + 2);
+            assert!(training.read(app).listening_ring.read(app).started_at.is_some());
+            training.update(app, |training, cx| training.end_run(cx));
+            assert!(training.read(app).listening_ring.read(app).started_at.is_none());
+        });
+    }
+
+    fn assert_matching_ring_quads(window: &Window) {
+        let quads = window.painted_quads();
+        assert_eq!(quads.len(), 8);
+        let (reference, ring) = quads.split_at(4);
+        for (reference, ring) in reference.iter().zip(ring) {
+            assert_eq!(reference.bounds, ring.bounds);
+            assert_eq!(reference.content_mask, ring.content_mask);
+            assert_eq!(reference.corner_radii, ring.corner_radii);
+            assert_eq!(reference.border_widths, ring.border_widths);
+            assert_eq!(reference.border_color, ring.border_color);
+        }
     }
 }

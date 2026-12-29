@@ -170,6 +170,8 @@ pub struct TrainingScreen {
     keyboard_focus_pending: bool,
     first_answer_focus_pending: bool,
     dock_motion: [running::DockMotion; 2],
+    listening_ring: Entity<running::ListeningRing>,
+    listening_stage: Entity<running::ListeningStage>,
     review: bool,
     history: std::sync::Arc<crate::training_store::Snapshot>,
     controls_fallback: Option<crate::training_store::Controls>,
@@ -254,6 +256,8 @@ impl TrainingScreen {
             KeyBinding::new("tab",NextSelectorFocus,Some("SingZTrainingSelector")),
             KeyBinding::new("shift-tab",PreviousSelectorFocus,Some("SingZTrainingSelector")),
         ]);
+        let training = cx.entity();
+        let listening_stage = cx.new(|cx| running::ListeningStage::new(&training, cx));
         Self {
             run: None,
             recording: RecordingView::default(),
@@ -283,6 +287,8 @@ impl TrainingScreen {
             keyboard_scope:cx.focus_handle(),keyboard_focus:Default::default(),keyboard_order:Default::default(),keyboard_bounds:Default::default(),selector_options:Default::default(),menu_index:None,menu_scroll:ScrollHandle::new(),typeahead:String::new(),typeahead_at:None,keyboard_focus_pending:false,
             first_answer_focus_pending: false,
             dock_motion: Default::default(),
+            listening_ring: cx.new(|_| running::ListeningRing::default()),
+            listening_stage,
             review: false,
             history: Default::default(),
             controls_fallback: None,
@@ -549,6 +555,7 @@ impl TrainingScreen {
                 self.preparation_notice = None;
                 self.mixed_kinds = None;
                 self.run = None;
+                self.reset_listening_ring(cx);
                 self.route = Route::Home;
             }
             self.song = song;
@@ -606,8 +613,17 @@ impl TrainingScreen {
     pub fn practice_settings(&self) -> (usize, f32, f64) {
         (self.sound, self.volume, [5., 10., 15., 20.][self.tolerance])
     }
+    fn reset_listening_ring(&self, cx: &mut App) {
+        self.listening_ring.update(cx, |ring, _| ring.reset());
+    }
+
     pub fn set_run(&mut self, view: Option<crate::training_run::Snapshot>, cx: &mut Context<Self>) {
         if self.run != view {
+            if self.run.as_ref().is_some_and(running::shows_listening_dock)
+                && !view.as_ref().is_some_and(running::shows_listening_dock)
+            {
+                self.reset_listening_ring(cx);
+            }
             if self.run.as_ref().map(|run|run.phase) != view.as_ref().map(|run|run.phase) {
                 self.dock_motion = Default::default();
                 self.first_answer_focus_pending = view.as_ref().is_some_and(|run| {
@@ -672,6 +688,7 @@ impl TrainingScreen {
     }
     pub fn end_run(&mut self, cx: &mut Context<Self>) {
         self.run = None;
+        self.reset_listening_ring(cx);
         self.route = Route::Home;
         self.open = None;
         self.scroll.set_offset(point(px(0.), px(0.)));

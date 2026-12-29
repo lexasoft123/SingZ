@@ -6284,92 +6284,6 @@ impl Render for Player {
             window.request_animation_frame();
         }
 
-        let timeline_width =
-            (f32::from(window.viewport_size().width) - if self.karaoke { 360. } else { 0. } - 260.)
-                .max(1.);
-        let span = (self.view_end - self.view_start) * self.duration;
-        let step = [
-            0.1, 0.2, 0.5, 1., 2., 5., 10., 15., 30., 60., 120., 300., 600.,
-        ]
-        .into_iter()
-        .find(|step| span>0.&&timeline_width as f64 * step / span >= 74.)
-        .unwrap_or(600.);
-        let ticks = timeline_host::ruler_ticks(timeline_viewport::View {
-            start: self.view_start * self.duration,
-            end: self.view_end * self.duration,
-        }, step);
-        let scrub_bounds = self.region.bounds.clone();
-        let scrub_hit = scrub_bounds.clone();
-        let head =
-            if self.duration>0.&&self.view_end>self.view_start{(self.display_position()/self.duration-self.view_start)/(self.view_end-self.view_start)}else{-1.};
-        let region_owner=cx.entity().downgrade();
-        let selection=self.region_target().selection.and_then(|(s,e)| {
-            let span=(self.view_end-self.view_start)*self.duration;
-            if span<=0. {return None;}
-            let left=(s-self.view_start*self.duration)/span;
-            let right=(e-self.view_start*self.duration)/span;
-            (right>0. && left<1.).then_some((left.max(0.),right.min(1.)))
-        });
-        let playhead = div()
-            .absolute()
-            .left(px(238.))
-            .right(px(22.))
-            .top(px(4.))
-            .bottom(px(10.))
-            .on_scroll(cx.listener(|this,event:&ScrollEvent,window,cx| {
-                if !this.scroll_voice_rows(event,window,cx) {
-                    if let Some(bounds)=this.region.bounds.get(){this.timeline_scroll(event,bounds,window,cx);}
-                }
-            }))
-            .on_pinch(cx.listener(|this,event:&PinchEvent,_,cx| {if let Some(bounds)=this.region.bounds.get(){this.timeline_pinch(event,bounds,cx);}}))
-            .child(
-                canvas(
-                    move |bounds, _, _| {
-                        scrub_bounds.set(Some(bounds));
-                        bounds
-                    },
-                    move |_, _, window, _| {
-                        if !modal_open {
-                            let owner = region_owner.clone();
-                            window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
-                                if phase == DispatchPhase::Capture {
-                                    let _ = owner.update(cx, |this, cx| this.voice_outside_press(event.position, cx));
-                                }
-                            });
-                        }
-                        let moving=region_owner.clone();
-                        window.on_mouse_event(move |event:&MouseMoveEvent,phase,_,cx| {
-                            if phase!=DispatchPhase::Capture {return;}
-                            let _=moving.update(cx,|this,cx| {
-                                this.track_voice_drag(event,cx);
-                                if this.region.gesture.is_some() {
-                                    if event.pressed_button==Some(MouseButton::Left) {
-                                        this.move_region(f32::from(event.position.x),cx);
-                                    } else {this.region.gesture=None;}
-                                } else {this.hover_region(event.position,cx);}
-                            });
-                        });
-                        let ending=region_owner.clone();
-                        window.on_mouse_event(move |event:&MouseUpEvent,phase,_,cx| {
-                            if phase!=DispatchPhase::Capture || event.button!=MouseButton::Left {return;}
-                            let _=ending.update(cx,|this,cx|{this.finish_take_drag(event.position.x,cx);this.end_region(cx);});
-                        });
-                    },
-                )
-                .absolute()
-                .inset_0(),
-            )
-            .when_some(selection,|overlay,(left,right)|overlay.child(div().absolute().top_0().bottom_0()
-                .left(relative(left as f32)).w(relative((right-left).max(0.) as f32))
-                .bg(rgba(0xffa02817)).border_l_1().border_r_1().border_color(rgba(0xffa02899))))
-            .when((0. ..=1.).contains(&head), |overlay| {
-                overlay.child(canvas(
-                    |b, _, _| b,
-                    move |_, b, w, _| alloc_probe::scope(|| {
-                        playhead_overlay::paint(w, b, head);
-                    }),
-                ).absolute().inset_0())
-            });
         if self.screen != Screen::Player || modal_open {
             self.metronome_open = false;
         }
@@ -6395,7 +6309,6 @@ impl Render for Player {
         if !backdrop_open { self.refresh_transport_timing(cx); }
         self.transport.update(cx,|t,cx|t.reconcile_focus(window,cx));
         let ruler_grid = self.paint_beats.clone().filter(|_| self.metronome.grid);
-        let ruler_grid_cache = self.beat_cache.clone();
         let ruler_view = (
             self.view_start * self.duration,
             self.view_end * self.duration,
@@ -6403,19 +6316,6 @@ impl Render for Player {
         self.beat_handles.update(cx, |handles, cx| handles.set_context(
             ruler_grid.clone().filter(|_| !modal_open && self.metronome_flight.metronome.is_none() && !self.source_blocks_player()),
             ruler_view.0, ruler_view.1, self.duration, cx));
-        // The source zoom cluster is z=6, above the z=5 scrub/playhead layer.
-        // Keep the ruler-relative geometry (4px stack inset + 3px top) while
-        // painting this opaque control group after that layer.
-        let ruler_frame=Rc::new(ruler_clearance::Frame::default());
-        #[cfg(feature="ui-tests")]
-        { self.ruler_frame=ruler_frame.clone(); }
-        let ruler_column_right=window.viewport_size().width-if self.karaoke {px(360.)}else{px(0.)};
-        let zoom_controls=ruler_frame.zoom(div().absolute().right(px(22.)).top(px(7.)).pl(px(10.)).bg(rgb(BG)).occlude()
-            .child(singz_uikit::zoom_segment(vec![
-                self.track_probe("zoom-out".into(),a11y::button(singz_uikit::zoom_button("zoom-out","−",false),i18n::t("player.stack.zoomOutTitle"))).on_click(cx.listener(|this,_,_,cx|this.zoom_by(1.4,cx))),
-                self.track_probe("zoom-in".into(),a11y::button(singz_uikit::zoom_button("zoom-in","+",false),i18n::t("player.stack.zoomInTitle"))).on_click(cx.listener(|this,_,_,cx|this.zoom_by(0.65,cx))),
-                self.track_probe("zoom-fit".into(),a11y::button(singz_uikit::zoom_button("zoom-fit",i18n::t("player.stack.full"),self.view_start==0.&&self.view_end==1.),i18n::t("player.stack.showWholeSongTitle"))).on_click(cx.listener(|this,_,_,cx|this.timeline_input(timeline_viewport::Input::Fit,cx))),
-            ])));
         self.backdrop_clock.painted(self.native_epoch, self.playhead.position());
         let playback_failure = self.render_playback_failure(window,cx);
         let content = if opening {
@@ -6426,7 +6326,108 @@ impl Render for Player {
             Screen::Library => div().flex().flex_col().flex_1().min_h_0()
                 .child(self.library.clone()).children(playback_failure).into_any_element(),
             Screen::Settings | Screen::Log | Screen::Models => unreachable!(),
-            Screen::Player => div().flex().flex_col().flex_1().min_h_0()
+            Screen::Player => {
+                let timeline_width =
+                    (f32::from(window.viewport_size().width) - if self.karaoke { 360. } else { 0. } - 260.)
+                        .max(1.);
+                let span = (self.view_end - self.view_start) * self.duration;
+                let step = [
+                    0.1, 0.2, 0.5, 1., 2., 5., 10., 15., 30., 60., 120., 300., 600.,
+                ]
+                .into_iter()
+                .find(|step| span>0.&&timeline_width as f64 * step / span >= 74.)
+                .unwrap_or(600.);
+                let ticks = timeline_host::ruler_ticks(timeline_viewport::View {
+                    start: self.view_start * self.duration,
+                    end: self.view_end * self.duration,
+                }, step);
+                let scrub_bounds = self.region.bounds.clone();
+                let scrub_hit = scrub_bounds.clone();
+                let head =
+                    if self.duration>0.&&self.view_end>self.view_start{(self.display_position()/self.duration-self.view_start)/(self.view_end-self.view_start)}else{-1.};
+                let region_owner=cx.entity().downgrade();
+                let selection=self.region_target().selection.and_then(|(s,e)| {
+                    let span=(self.view_end-self.view_start)*self.duration;
+                    if span<=0. {return None;}
+                    let left=(s-self.view_start*self.duration)/span;
+                    let right=(e-self.view_start*self.duration)/span;
+                    (right>0. && left<1.).then_some((left.max(0.),right.min(1.)))
+                });
+                let playhead = div()
+                    .absolute()
+                    .left(px(238.))
+                    .right(px(22.))
+                    .top(px(4.))
+                    .bottom(px(10.))
+                    .on_scroll(cx.listener(|this,event:&ScrollEvent,window,cx| {
+                        if !this.scroll_voice_rows(event,window,cx) {
+                            if let Some(bounds)=this.region.bounds.get(){this.timeline_scroll(event,bounds,window,cx);}
+                        }
+                    }))
+                    .on_pinch(cx.listener(|this,event:&PinchEvent,_,cx| {if let Some(bounds)=this.region.bounds.get(){this.timeline_pinch(event,bounds,cx);}}))
+                    .child(
+                        canvas(
+                            move |bounds, _, _| {
+                                scrub_bounds.set(Some(bounds));
+                                bounds
+                            },
+                            move |_, _, window, _| {
+                                if !modal_open {
+                                    let owner = region_owner.clone();
+                                    window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
+                                        if phase == DispatchPhase::Capture {
+                                            let _ = owner.update(cx, |this, cx| this.voice_outside_press(event.position, cx));
+                                        }
+                                    });
+                                }
+                                let moving=region_owner.clone();
+                                window.on_mouse_event(move |event:&MouseMoveEvent,phase,_,cx| {
+                                    if phase!=DispatchPhase::Capture {return;}
+                                    let _=moving.update(cx,|this,cx| {
+                                        this.track_voice_drag(event,cx);
+                                        if this.region.gesture.is_some() {
+                                            if event.pressed_button==Some(MouseButton::Left) {
+                                                this.move_region(f32::from(event.position.x),cx);
+                                            } else {this.region.gesture=None;}
+                                        } else {this.hover_region(event.position,cx);}
+                                    });
+                                });
+                                let ending=region_owner.clone();
+                                window.on_mouse_event(move |event:&MouseUpEvent,phase,_,cx| {
+                                    if phase!=DispatchPhase::Capture || event.button!=MouseButton::Left {return;}
+                                    let _=ending.update(cx,|this,cx|{this.finish_take_drag(event.position.x,cx);this.end_region(cx);});
+                                });
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                    .when_some(selection,|overlay,(left,right)|overlay.child(div().absolute().top_0().bottom_0()
+                        .left(relative(left as f32)).w(relative((right-left).max(0.) as f32))
+                        .bg(rgba(0xffa02817)).border_l_1().border_r_1().border_color(rgba(0xffa02899))))
+                    .when((0. ..=1.).contains(&head), |overlay| {
+                        overlay.child(canvas(
+                            |b, _, _| b,
+                            move |_, b, w, _| alloc_probe::scope(|| {
+                                playhead_overlay::paint(w, b, head);
+                            }),
+                        ).absolute().inset_0())
+                    });
+                let ruler_grid_cache = self.beat_cache.clone();
+                // The source zoom cluster is z=6, above the z=5 scrub/playhead layer.
+                // Keep the ruler-relative geometry (4px stack inset + 3px top) while
+                // painting this opaque control group after that layer.
+                let ruler_frame=Rc::new(ruler_clearance::Frame::default());
+                #[cfg(feature="ui-tests")]
+                { self.ruler_frame=ruler_frame.clone(); }
+                let ruler_column_right=window.viewport_size().width-if self.karaoke {px(360.)}else{px(0.)};
+                let zoom_controls=ruler_frame.zoom(div().absolute().right(px(22.)).top(px(7.)).pl(px(10.)).bg(rgb(BG)).occlude()
+                    .child(singz_uikit::zoom_segment(vec![
+                        self.track_probe("zoom-out".into(),a11y::button(singz_uikit::zoom_button("zoom-out","−",false),i18n::t("player.stack.zoomOutTitle"))).on_click(cx.listener(|this,_,_,cx|this.zoom_by(1.4,cx))),
+                        self.track_probe("zoom-in".into(),a11y::button(singz_uikit::zoom_button("zoom-in","+",false),i18n::t("player.stack.zoomInTitle"))).on_click(cx.listener(|this,_,_,cx|this.zoom_by(0.65,cx))),
+                        self.track_probe("zoom-fit".into(),a11y::button(singz_uikit::zoom_button("zoom-fit",i18n::t("player.stack.full"),self.view_start==0.&&self.view_end==1.),i18n::t("player.stack.showWholeSongTitle"))).on_click(cx.listener(|this,_,_,cx|this.timeline_input(timeline_viewport::Input::Fit,cx))),
+                    ])));
+                div().flex().flex_col().flex_1().min_h_0()
                 .child(div().flex().flex_1().min_h_0()
                     .child(div().flex_1().min_w_0().min_h_0().flex().flex_col()
                         .child(div().relative().flex_1().min_h_0().overflow_hidden().pl(px(10.)).pr(px(22.)).pt(px(4.)).pb(px(10.)).flex().flex_col()
@@ -6510,7 +6511,8 @@ impl Render for Player {
                         .text_size(px(12.)).text_color(rgb(DIM)).child(settings::SettingsScreen::output_fallback_message()))
                 })
                 .when(playback_failure.is_none(), |player| player.child(self.transport.clone()))
-                .children(playback_failure).into_any_element(),
+                .children(playback_failure).into_any_element()
+            }
         }};
         let tab_held = self.overlay_owns_input_without_menu(cx) && self.focus_handle.is_focused(window);
         let root = div()
