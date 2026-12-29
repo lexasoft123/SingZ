@@ -222,6 +222,12 @@ impl World {
     fn idle_lease(&self) -> lock::Lock {
         lock::acquire_wait(&instance_lock(&self.dir), Duration::from_secs(10)).expect("no app is running")
     }
+    /// The same bounded wait for the applier's lock. A start that finds it held
+    /// leaves the journal to the applier, so a lock that is only still open in
+    /// another test's forked child would leave the interrupted update unsettled.
+    fn applier_gone(&self) {
+        drop(lock::acquire_wait(&apply_lock(&self.dir), Duration::from_secs(10)).expect("no applier is running"));
+    }
     fn join_apps(&self) {
         let handles: Vec<_> = self.apps.lock().unwrap().drain(..).collect();
         for handle in handles {
@@ -270,6 +276,7 @@ impl World {
             }
             let version = self.version();
             let lease = self.idle_lease();
+            self.applier_gone();
             self.launched.lock().unwrap().push(version.clone());
             match start(&self.dir, &self.install, &version, &self.recovery) {
                 Boot::Normal => return,
@@ -449,21 +456,31 @@ fn killing_the_applier_at_any_point_ends_with_one_whole_app_and_a_settled_journa
     }
 }
 
+/// A concurrent spawn: the child holds a duplicate of `held` until it execs.
+/// A handshake instead of timing: the forked child creates the returned marker,
+/// then keeps the inherited descriptor (does not exec) until the test removes it.
 #[cfg(unix)]
-#[test]
-fn an_instance_lease_still_open_in_a_forked_child_is_waited_for_not_mistaken_for_an_app() {
-    use std::os::unix::process::CommandExt;
-    let w = world("fork-lease", Opts::new(Layout::TwoRename, NewApp::Healthy));
-    let held = lock::try_acquire(&instance_lock(&w.dir)).unwrap().unwrap();
-    // A concurrent spawn: the child holds a duplicate of the descriptor until it execs.
-    // A handshake instead of timing: the forked child creates `marker`, then
-    // keeps the inherited descriptor (does not exec) until the test removes it.
-    let marker = w.dir.join("forked-child-holds-lease");
+fn leave_open_in_a_forked_child(held: lock::Lock, lock_path: &Path) -> (PathBuf, JoinHandle<()>) {
+    use std::os::unix::{fs::MetadataExt, process::CommandExt};
+    let marker = lock_path.with_file_name("forked-child-holds-lock");
     let c_marker = std::ffi::CString::new(marker.as_os_str().to_str().unwrap()).unwrap();
+    let lock_file = fs::metadata(lock_path).unwrap();
+    let (dev, ino) = (lock_file.dev(), lock_file.ino());
     let mut cmd = std::process::Command::new("/usr/bin/true");
-    // SAFETY: only open, close, access and usleep, all async-signal-safe.
+    // SAFETY: only fstat, open, close, access and usleep, all async-signal-safe.
     unsafe {
         cmd.pre_exec(move || {
+            // Tests run in parallel: do not keep their locks open as well. Only
+            // regular files, so the pipe `spawn` waits on stays open.
+            for fd in 3..1024 {
+                let mut stat: libc::stat = std::mem::zeroed();
+                if libc::fstat(fd, &mut stat) == 0
+                    && (stat.st_mode & libc::S_IFMT) == libc::S_IFREG
+                    && (stat.st_dev as u64, stat.st_ino as u64) != (dev, ino)
+                {
+                    libc::close(fd);
+                }
+            }
             let fd = libc::open(c_marker.as_ptr(), libc::O_CREAT | libc::O_WRONLY, 0o600);
             if fd >= 0 {
                 libc::close(fd);
@@ -477,16 +494,50 @@ fn an_instance_lease_still_open_in_a_forked_child_is_waited_for_not_mistaken_for
         })
     };
     // `spawn` returns only once the child has exec'd, so run it on its own thread.
-    let spawner = std::thread::spawn(move || cmd.spawn().unwrap().wait().unwrap());
+    let spawner = std::thread::spawn(move || { cmd.spawn().unwrap().wait().unwrap(); });
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     while !marker.exists() {
         assert!(std::time::Instant::now() < deadline, "the child never forked");
         std::thread::sleep(Duration::from_millis(5));
     }
     drop(held);
-    assert!(lock::try_acquire(&instance_lock(&w.dir)).unwrap().is_none(), "the forked child should still hold the lease");
+    assert!(lock::try_acquire(lock_path).unwrap().is_none(), "the forked child should still hold the lock");
+    (marker, spawner)
+}
+
+#[cfg(unix)]
+#[test]
+fn an_instance_lease_still_open_in_a_forked_child_is_waited_for_not_mistaken_for_an_app() {
+    let w = world("fork-lease", Opts::new(Layout::TwoRename, NewApp::Healthy));
+    let path = instance_lock(&w.dir);
+    let (marker, spawner) = leave_open_in_a_forked_child(lock::try_acquire(&path).unwrap().unwrap(), &path);
     fs::remove_file(&marker).unwrap();
     drop(w.idle_lease());
+    spawner.join().unwrap();
+    w.done();
+}
+
+#[cfg(unix)]
+#[test]
+fn an_applier_lock_still_open_in_a_forked_child_does_not_leave_the_update_unsettled() {
+    let w = world("fork-applier", Opts::new(Layout::TwoRename, NewApp::Healthy));
+    let (recorded, faults) = with_faults(Faults::default(), || w.apply());
+    recorded.unwrap().unwrap();
+    w.done();
+    let n = faults.hits.iter().position(|point| *point == "stage-published").unwrap();
+    let w = world("fork-applier", Opts::new(Layout::TwoRename, NewApp::Healthy));
+    let (killed, _) = with_faults(Faults { kill_at: Some(n), ..Faults::default() }, || w.apply());
+    assert!(killed.is_err());
+    assert_eq!(w.journal().phase, Phase::Planned);
+    let path = apply_lock(&w.dir);
+    let (marker, spawner) = leave_open_in_a_forked_child(lock::acquire_wait(&path, Duration::from_secs(10)).unwrap(), &path);
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        fs::remove_file(&marker).unwrap();
+    });
+    w.next_starts();
+    w.assert_settled("applier lock open in a forked child");
+    release.join().unwrap();
     spawner.join().unwrap();
     w.done();
 }
