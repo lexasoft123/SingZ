@@ -340,7 +340,7 @@ else:
   assert result['inlineSplitPlayback'] and result['splitHandoffRestored'] and result['workingSplitRename'] and result['settingsRetainedOnSplit']
   mixer=json.loads((out/'first-save-mixer.json').read_text())
   assert mixer['failedSaveRetainedMixerAndFiles'] and mixer['editsReachedHelperDuringWriter'] and mixer['editsReachedHelperDuringAdoption'],mixer
-  assert mixer['publicationStructuralEditsRefused']==4 and mixer['writerMaster']!=mixer['readerMaster'] and math.isclose(mixer['secondSaveMaster'],mixer['readerMaster'],abs_tol=.0001),mixer
+  assert mixer['publicationStructuralEditsRefused']==1 and mixer['publicationTrackEditsQueued']==3 and mixer['writerMaster']!=mixer['readerMaster'] and math.isclose(mixer['secondSaveMaster'],mixer['readerMaster'],abs_tol=.0001),mixer
   assert mixer['typedLaneNameSaved'] and mixer['beatAndLiveMixerWaitedForSecondSave'] and mixer['playedThroughWriterAndReader'] and mixer['rebindToAudibleReceiptMs']>0,mixer
  saved=Path(result['savedProject']);raw=json.loads((saved/'project.json').read_text());assert raw['settings']['tracks']['custom-backing-vocals']['muted'] is True;assert raw['settings']['tracks']['custom-backing-vocals']['volume']==.42
  assert raw['settings']['custom'][0]['file']=='stems/custom-backing-vocals.wav' and raw['settings']['leadVocalSeparated'] is True

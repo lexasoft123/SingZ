@@ -316,7 +316,7 @@ pub(super) fn run(handle: AnyWindowHandle, view: Entity<Player>, root: PathBuf, 
         match result {
             Ok(()) => {
                 if !std::fs::read_to_string(root.join("case"))
-                    .is_ok_and(|case| case.starts_with("export-quit"))
+                    .is_ok_and(|case| case.starts_with("export-quit") || case == "first-save-tracks-quit")
                 {
                     let _ = cx.update(|cx| cx.quit());
                 }
@@ -382,18 +382,22 @@ async fn review_cases(
         );
         view.update(cx, |p, cx| {
             if working {
-                let (_, fingerprint) = project_store::read(&project, "project.json")?;
-                let target = source_jobs::Target {
-                    dir: project.clone(),
-                    fingerprint,
-                    lyrics_fingerprint: lyrics_store::identity(&project)?,
+                let target = if case.starts_with("first-save-tracks-") {
+                    None
+                } else {
+                    let (_, fingerprint) = project_store::read(&project, "project.json")?;
+                    Some(source_jobs::Target {
+                        dir: project.clone(),
+                        fingerprint,
+                        lyrics_fingerprint: lyrics_store::identity(&project)?,
+                    })
                 };
                 p.open_source_output(
                     source_jobs::Output {
                         publication_hash: None,
                         path: external.clone(),
                         working: true,
-                        target: Some(target),
+                        target,
                     },
                     None,
                     cx,
@@ -430,6 +434,9 @@ async fn review_cases(
             handle, view, root, &project, &other, case.ends_with("-dispatch-failed"), cx,
         )
         .await;
+    }
+    if case.starts_with("first-save-tracks-") {
+        return first_save_tracks(handle, view, root, case, cx).await;
     }
 
     let lease = project_publish::lock(opened)?;
@@ -1136,4 +1143,394 @@ async fn first_save_carry_failed_read(
     )
     .await?;
     save_case_result(root, &read_project(&other)?)
+}
+
+async fn queue_first_save_tracks(
+    handle: AnyWindowHandle,
+    view: &Entity<Player>,
+    cx: &mut AsyncApp,
+    case: &str,
+) -> anyhow::Result<()> {
+    let lanes = handle.update(cx, |_, _, cx| {
+        view.read(cx).project.as_ref().unwrap().custom_tracks()
+    })?;
+    let keep = lanes
+        .iter()
+        .find(|lane| lane.id == "custom-harmony")
+        .unwrap()
+        .slot;
+    let remove = lanes
+        .iter()
+        .find(|lane| lane.id == "custom-spare")
+        .unwrap()
+        .slot;
+    for label in ["Intermediate harmony", "Final harmony"] {
+        handle.update(cx, |_, window, cx| {
+            ui_custom_tracks::press(view, window, cx, &format!("edit-{keep}"))?;
+            ensure!(
+                view.read(cx).track_rename.is_some(),
+                "{case}: rename control did not open during first Save"
+            );
+            ui_training_run::draw(window, cx);
+            let input = view.read(cx).track_name_input.clone();
+            input.update(cx, |input, cx| input.replace_all(label, window, cx));
+            window.dispatch_keystroke(Keystroke::parse("enter").unwrap(), cx);
+            Ok::<_, anyhow::Error>(())
+        })??;
+        until(
+            handle,
+            view,
+            cx,
+            &format!("{case}: queued rename was not visible after Enter"),
+            |p| p.track_rename.is_none() && p.lane_label(keep).as_str() == label,
+        )
+        .await?;
+    }
+    handle.update(cx, |_, window, cx| {
+        ui_custom_tracks::press(view, window, cx, &format!("remove-{remove}"))?;
+        ui_custom_tracks::press(view, window, cx, "add")?;
+        let p = view.read(cx);
+        ensure!(
+            p.save_edits.tracks.len() == 4 && p.tracks_flight.tracks_pending.is_none(),
+            "{case}: track edits did not queue behind first Save"
+        );
+        ensure!(
+            p.project.as_ref().unwrap().custom_tracks() == lanes,
+            "{case}: queued edits mutated the working project before adoption"
+        );
+        Ok(())
+    })?
+}
+
+async fn first_save_tracks(
+    handle: AnyWindowHandle,
+    view: &Entity<Player>,
+    root: &Path,
+    case: &str,
+    cx: &mut AsyncApp,
+) -> anyhow::Result<()> {
+    let working = root.join("working");
+    let library = root.join("library");
+    let project = library.join("New song");
+    let other = library.join("Other");
+    let writer = root.join("writer.gate");
+    let reader = root.join("reader.gate");
+    let initial = read_project(&working)?;
+    let fail_write = case.ends_with("-write-failed");
+    let fail_read = case.ends_with("-read-failed");
+    let cancelled = case.ends_with("-cancelled");
+    let quit = case.ends_with("-quit");
+    let during_read = case.ends_with("-read") || fail_read || quit;
+
+    handle.update(cx, |_, _, cx| view.update(cx, |p, cx| p.save_project(cx)))?;
+    until(
+        handle,
+        view,
+        cx,
+        "First Save did not reach its writer gate",
+        |p| p.source_saving && writer.with_extension("ready").exists(),
+    )
+    .await?;
+    if !during_read {
+        queue_first_save_tracks(handle, view, cx, case).await?;
+    }
+    if fail_read {
+        handle.update(cx, |_, _, cx| {
+            view.update(cx, |p, _| {
+                p.source_publication_fault = Some(root.join("publication-fault.json"));
+            })
+        })?;
+    }
+    let retired_library = root.join("library-held");
+    if fail_write {
+        std::fs::rename(&library, &retired_library)?;
+        std::fs::write(&library, b"First Save cannot make a directory here")?;
+    }
+    if cancelled {
+        handle.update(cx, |_, _, cx| view.update(cx, |p, cx| p.cancel_source(cx)))?;
+    }
+    std::fs::remove_file(&writer)?;
+
+    if fail_write || cancelled {
+        until(
+            handle,
+            view,
+            cx,
+            "Track edits did not drain into the retained working copy",
+            |p| {
+                !p.source_saving
+                    && p.source_publication.is_none()
+                    && p.source_working
+                    && !p.source_writer_busy()
+                    && !p.has_save_edits()
+                    && p.tracks_flight.tracks_pending.is_none()
+                    && p.edit_seq > p.saved_seq
+            },
+        )
+        .await?;
+        ensure!(
+            read_project(&working)? == initial,
+            "Queued edits wrote to the working copy"
+        );
+        if fail_write {
+            std::fs::remove_file(&library)?;
+            std::fs::rename(&retired_library, &library)?;
+        }
+        ensure!(
+            !project.exists(),
+            "Failed or cancelled Save published a project"
+        );
+        handle.update(cx, |_, _, cx| {
+            view.update(cx, |p, cx| {
+                if fail_write {
+                    ensure!(
+                        p.notice
+                            .as_ref()
+                            .is_some_and(|notice| notice.contains("save")),
+                        "Writer failure was not reported"
+                    );
+                }
+                check_first_save_track_labels(p)?;
+                p.notice = None;
+                p.save_project(cx);
+                Ok::<_, anyhow::Error>(())
+            })
+        })??;
+    }
+
+    until(
+        handle,
+        view,
+        cx,
+        "First Save did not reach its publication reader gate",
+        |p| p.source_publication_reading() && reader.with_extension("ready").exists(),
+    )
+    .await?;
+    let metadata = project.join(if fail_read {
+        "project.json.ui-test-held"
+    } else {
+        "project.json"
+    });
+    let first: Value = serde_json::from_slice(&std::fs::read(&metadata)?)?;
+    if !fail_write && !cancelled {
+        let custom = first["settings"]["custom"].as_array().unwrap();
+        ensure!(
+            custom.len() == 2
+                && custom.iter().any(|lane| lane["label"] == "Harmony")
+                && custom.iter().any(|lane| lane["label"] == "Spare"),
+            "Late edits entered the first Save"
+        );
+        ensure!(
+            custom
+                .iter()
+                .all(|lane| project.join(lane["file"].as_str().unwrap()).is_file()),
+            "The first Save lost a pre-existing custom audio file"
+        );
+    }
+    if during_read {
+        queue_first_save_tracks(handle, view, cx, case).await?;
+    }
+    if quit {
+        save_case_result(root, &first)?;
+        handle.update(cx, |_, _, cx| {
+            view.update(cx, |p, cx| {
+                p.request_desktop_exit(desktop_actions::DesktopExit::Quit, cx);
+                ensure!(
+                    p.exit_after_save.is_some(),
+                    "Quit did not wait for the publication read"
+                );
+                Ok::<_, anyhow::Error>(())
+            })
+        })??;
+        std::fs::remove_file(&reader)?;
+        return Ok(());
+    }
+    if fail_read {
+        handle.update(cx, |_, _, cx| {
+            view.update(cx, |p, cx| {
+                p.open_project(other.clone(), cx);
+                ensure!(
+                    p.metronome_flight.metronome_navigation.is_some(),
+                    "Open did not defer behind the queued track edits"
+                );
+                Ok::<_, anyhow::Error>(())
+            })
+        })??;
+        std::fs::remove_file(&reader)?;
+        let refusal = i18n::t("app.tracks.queuedNotApplied");
+        until(
+            handle,
+            view,
+            cx,
+            "Failed read did not retire tracks with a notice",
+            |p| {
+                p.source_publication_failure().is_some()
+                    && !p.has_save_edits()
+                    && p.notice
+                        .as_ref()
+                        .is_some_and(|notice| notice.to_string().matches(&refusal).count() == 1)
+            },
+        )
+        .await?;
+        handle.update(cx, |_, window, cx| {
+            ui_training_run::draw(window, cx);
+            window.dispatch_keystroke(Keystroke::parse("escape").unwrap(), cx);
+        })?;
+        until(
+            handle,
+            view,
+            cx,
+            "Failed publication blocked deferred Open",
+            |p| {
+                !p.loading
+                    && p.source_publication.is_none()
+                    && !p.has_save_edits()
+                    && p.project.as_ref().is_some_and(|song| song.dir == other)
+            },
+        )
+        .await?;
+        std::fs::rename(metadata, project.join("project.json"))?;
+    } else {
+        if !fail_write && !cancelled {
+            let relative = "picked/Working harmony.wav";
+            ensure!(
+                project.join(relative).is_file() && read_project(&working)? == initial,
+                "First Save did not copy the queued Add source or changed the working metadata"
+            );
+            // Simulate retirement before replay. Only a remapped Add can succeed.
+            std::fs::remove_file(working.join(relative))?;
+        }
+        std::fs::remove_file(&reader)?;
+        until(
+            handle,
+            view,
+            cx,
+            "Publication or track edits did not settle",
+            |p| {
+                !p.source_working
+                    && p.source_publication.is_none()
+                    && p.audio_recovery.is_none()
+                    && !p.has_save_edits()
+                    && p.tracks_flight.tracks_pending.is_none()
+            },
+        )
+        .await?;
+        handle.update(cx, |_, window, cx| {
+            ui_training_run::draw(window, cx);
+            view.update(cx, |p, cx| {
+                check_first_save_track_labels(p)?;
+                if !fail_write && !cancelled {
+                    ensure!(
+                        p.edit_seq > p.saved_seq && p.header.read(cx).shows_unsaved_dot(),
+                        "Replayed edits did not show the unsaved dot"
+                    );
+                    let refusal = format!(
+                        "Missing harmony.wav: {}",
+                        i18n::t("main.error.couldNotReadFile")
+                    );
+                    ensure!(
+                        p.notice
+                            .as_ref()
+                            .is_some_and(|notice| notice.contains(&refusal)),
+                        "Missing remapped audio was not refused with the existing notice"
+                    );
+                    ensure!(
+                        read_project(&project)? == first,
+                        "Replaying track edits rewrote the first Save"
+                    );
+                    p.notice = None;
+                    p.save_project(cx);
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+        })??;
+        until(
+            handle,
+            view,
+            cx,
+            "Save containing the track edits did not finish",
+            |p| !p.saving && p.edit_seq == p.saved_seq,
+        )
+        .await?;
+        handle.update(cx, |_, _, cx| {
+            view.update(cx, |p, cx| p.open_project(other.clone(), cx))
+        })?;
+        until(
+            handle,
+            view,
+            cx,
+            "Open after saving track edits did not finish",
+            |p| !p.loading && p.project.as_ref().is_some_and(|song| song.dir == other),
+        )
+        .await?;
+    }
+
+    let saved = read_project(&project)?;
+    let audio_files = saved["settings"]["custom"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|lane| {
+            let path = project.join(lane["file"].as_str().unwrap());
+            let bytes = std::fs::read(&path)?;
+            Ok((path, bytes))
+        })
+        .collect::<std::io::Result<Vec<_>>>()?;
+    handle.update(cx, |_, _, cx| {
+        view.update(cx, |p, cx| p.open_project(project.clone(), cx))
+    })?;
+    until(handle, view, cx, "Saved project did not reopen", |p| {
+        !p.loading && p.project.as_ref().is_some_and(|song| song.dir == project)
+    })
+    .await?;
+    handle.update(cx, |_, _, cx| {
+        let p = view.read(cx);
+        if fail_read {
+            let lanes = p.project.as_ref().unwrap().custom_tracks();
+            ensure!(
+                lanes.len() == 2
+                    && lanes
+                        .iter()
+                        .any(|lane| lane.label == "Harmony" && lane.file.is_file())
+                    && lanes
+                        .iter()
+                        .any(|lane| lane.label == "Spare" && lane.file.is_file()),
+                "Failed publication changed the reopened tracks"
+            );
+        } else {
+            check_first_save_track_labels(p)?;
+            ensure!(
+                p.project
+                    .as_ref()
+                    .unwrap()
+                    .custom_tracks()
+                    .iter()
+                    .all(|lane| lane.file.starts_with(&project) && lane.file.is_file()),
+                "Reopen did not load the saved audio files"
+            );
+        }
+        Ok::<_, anyhow::Error>(())
+    })??;
+    ensure!(
+        read_project(&project)? == saved,
+        "Reopening changed the saved metadata"
+    );
+    for (path, bytes) in audio_files {
+        ensure!(
+            std::fs::read(path)? == bytes,
+            "Reopening changed a saved custom audio file"
+        );
+    }
+    save_case_result(root, &saved)
+}
+
+fn check_first_save_track_labels(p: &Player) -> anyhow::Result<()> {
+    let custom = p.project.as_ref().unwrap().custom_tracks();
+    let mut labels: Vec<_> = custom.iter().map(|lane| lane.label.as_str()).collect();
+    labels.sort_unstable();
+    ensure!(
+        labels == ["Final harmony", "Second harmony", "Working harmony"],
+        "Queued rename, removal and Add did not apply in order: {labels:?}"
+    );
+    Ok(())
 }

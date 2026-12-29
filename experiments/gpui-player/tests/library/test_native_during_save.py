@@ -15,7 +15,9 @@ CASES = ("tempo", "transpose", "carry", "add", "rename", "remove", "automatic",
          "export-working-rename", "export-quit", "model-blocker", "model-after",
          "helper-failure", "rename-guard", "import-guard", "export-quit-rate",
          "export-quit-editor", "first-save-carry", "first-save-carry-read-failed",
-         "first-save-rate-dispatch-failed", "first-save-rate-read-failed")
+         "first-save-rate-dispatch-failed", "first-save-rate-read-failed",
+         "first-save-tracks-write", "first-save-tracks-read", "first-save-tracks-write-failed",
+         "first-save-tracks-cancelled", "first-save-tracks-read-failed", "first-save-tracks-quit")
 
 
 def tone(path, hz):
@@ -44,6 +46,52 @@ def fixture(root, name, automatic=False):
     (project / "project.json").write_text(json.dumps({"name": name, "version": 2, "settings": settings}))
 
 
+def first_save_tracks_fixture(root, picked, case):
+    working = root / "working"
+    metadata = working / "project.json"
+    raw = json.loads(metadata.read_text())
+    raw["name"] = "New song"
+    raw["settings"]["custom"].append({
+        "id": "custom-spare", "file": "stems/custom-spare.wav", "label": "Spare", "color": "#a98cff",
+    })
+    metadata.write_text(json.dumps(raw))
+    tone(working / "stems/custom-spare.wav", 550)
+    nested = working / "picked/Working harmony.wav"
+    tone(nested, 660)
+    paths = [picked, nested]
+    if case in ("first-save-tracks-write", "first-save-tracks-read"):
+        # The writer intentionally skips its private staging members.
+        missing = working / ".singz-native-unused/Missing harmony.wav"
+        tone(missing, 770)
+        paths.append(missing)
+    return paths
+
+
+def check_first_save_tracks(root, picked, case, result):
+    project = root / "library/New song"
+    raw = json.loads((project / "project.json").read_text())
+    custom = raw["settings"]["custom"]
+    if case in ("first-save-tracks-read-failed", "first-save-tracks-quit"):
+        expected = {"Harmony": 330, "Spare": 550}
+    else:
+        expected = {"Final harmony": 330, "Second harmony": 440, "Working harmony": 660}
+        assert not (project / "stems/custom-spare.wav").exists(), "Removed custom audio is still published"
+    assert len(custom) == len(expected), custom
+    assert {lane["label"] for lane in custom} == expected.keys(), custom
+    for lane in custom:
+        # Custom WAVs are copied as-is. Compare the full file to the input tone.
+        reference = root / "reference.wav"
+        tone(reference, expected[lane["label"]])
+        assert (project / lane["file"]).read_bytes() == reference.read_bytes(), lane
+    assert picked.is_file(), "The picked external source was consumed"
+    if case == "first-save-tracks-quit":
+        message = "The queued track changes were not applied."
+        assert any(message in log.read_text(encoding="utf-8") for log in (root / "prefs/logs").glob("session-*.log")), (
+            "Quit dropped the queue without the ordinary Save diagnostic"
+        )
+    assert json.loads(result.read_text()) == raw
+
+
 def run(app, out, case):
     with tempfile.TemporaryDirectory(prefix="singz-during-save-") as directory:
         root = Path(directory).resolve()
@@ -62,6 +110,8 @@ def run(app, out, case):
         (root / "case").write_text(case)
         picked = root / "picked/Second harmony.wav"
         tone(picked, 440)
+        picked_paths = (first_save_tracks_fixture(root, picked, case)
+                        if case.startswith("first-save-tracks-") else [picked])
         env = {key: value for key, value in os.environ.items() if not key.startswith("SINGZ_")}
         env.update(
             HOME=str(root / "home"), USERPROFILE=str(root / "home"),
@@ -69,7 +119,7 @@ def run(app, out, case):
             SINGZ_GPUI_BACKGROUND="1", SINGZ_GPUI_CONFIG_DIR=str(root / "prefs"),
             SINGZ_GPUI_PROJECTS_ROOT=str(root / "library"), SINGZ_GPUI_DURING_SAVE_TEST=native_root,
             SINGZ_GPUI_STEM_EXPORT_GATE=str(root / "encode.gate"),
-            SINGZ_GPUI_CUSTOM_TRACK_FILES=json.dumps([str(picked)]),
+            SINGZ_GPUI_CUSTOM_TRACK_FILES=json.dumps([str(path) for path in picked_paths]),
         )
         if case == "export-quit-rate" or case.startswith("first-save-rate"):
             gate = root / "rate.gate"
@@ -103,6 +153,8 @@ def run(app, out, case):
             result.write_text(json.dumps(raw))
         else:
             result.write_bytes((root / "result.json").read_bytes())
+        if case.startswith("first-save-tracks-"):
+            check_first_save_tracks(root, picked, case, result)
         print(f"PASS: {case}")
 
 

@@ -520,6 +520,9 @@ impl Player {
                         cx,
                     )
                 });
+                if self.source_working && self.has_queued_track_edits() {
+                    self.save_edits.reanchor_track_adds(&previous.dir, &published.dir);
+                }
                 self.song_title = published.name.clone().into();
                 self.project = Some(published);
                 self.refresh_stem_export_lanes(cx);
@@ -580,6 +583,9 @@ impl Player {
                 pending.failure = Some(message.clone());
                 self.source_publication = Some(pending);
                 let mut notice = Notice::error(message);
+                if let Some(refusal) = self.discard_queued_track_edits() {
+                    notice.append_line(&refusal);
+                }
                 let queued_save = self.has_queued_project_save() || self.beat_auto_save;
                 self.metronome_flight.metronome_save_requested = false;
                 self.metronome_flight.metronome_save_waiting = false;

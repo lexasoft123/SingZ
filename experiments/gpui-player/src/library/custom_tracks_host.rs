@@ -150,21 +150,41 @@ impl Player {
         if let Some(lane)=self.project.as_ref().and_then(|p|p.lane_specs.iter().find(|lane|lane.slot==slot)) {
             return match lane.id.as_str() {
                 "vocals"|"drums"|"bass"|"guitar"|"piano"|"other"=>crate::i18n::t(&format!("stem.{}",lane.id)).into(),
-                _=>lane.label.clone().into(), // A custom track name is user content.
+                _=>self.queued_track_name(&lane.id).unwrap_or(&lane.label).to_owned().into(),
             };
         }
         ["vocals","drums","bass","guitar","piano","other"].get(slot)
             .map(|id|crate::i18n::t(&format!("stem.{id}")))
             .unwrap_or_else(||crate::i18n::t(if slot==6{"app.split.backingVocalsLabel"}else{"player.track.untitled"})).into()
     }
+    fn first_save_holds_tracks(&self) -> bool {
+        self.source_saving || self.source_publication_reading()
+    }
+
+    fn queued_track_name(&self, id: &str) -> Option<&str> {
+        if !self.has_queued_track_edits() {
+            return None;
+        }
+        self.save_edits.tracks.iter().rev().find_map(|edit| match edit {
+            save_edits_host::TrackEdit::Rename { id: lane, name, preview: true } if lane == id => {
+                Some(name.as_str())
+            }
+            _ => None,
+        })
+    }
+
+    fn custom_track_source_blocked(&self) -> bool {
+        (self.source_job.is_some() && !self.source_saving)
+            || self.source_publication_failure().is_some()
+    }
+
     pub(super) fn custom_tracks_blocked(&self, cx: &App) -> bool {
         self.backend.is_none()
             || self.project.is_none()
             || self.tracks_audio_failed
             || self.loading
             || self.audio_recovery.is_some()
-            || self.source_job.is_some()
-            || self.source_publication.is_some()
+            || self.custom_track_source_blocked()
             || self.rename_pending.is_some()
             || self.import_pending.is_some()
             || self.project_library_moving
@@ -192,7 +212,7 @@ impl Player {
     fn can_edit_custom_tracks(&self, cx: &App) -> bool {
         !self.custom_tracks_blocked(cx) && !self.custom_track_other_operations_pending()
             && !self.export_save_waiting()
-            && (self.saving || (self.save_edits.epoch == self.native_epoch && !self.save_edits.tracks.is_empty())
+            && (self.saving || self.first_save_holds_tracks() || self.has_queued_track_edits()
                 || (!self.custom_track_commands_pending()
                     && !self.metronome_flight.metronome_save_requested
                     && !self.metronome_flight.metronome_save_waiting))
@@ -227,7 +247,8 @@ impl Player {
         else {
             return;
         };
-        let (id, label) = (lane.id.clone(), lane.label.clone());
+        let id = lane.id.clone();
+        let label = self.lane_label(slot).to_string();
         self.track_rename = Some((self.native_epoch, id));
         self.track_name_input.update(cx, |input, cx| {
             input.set_value(label, window, cx);
@@ -244,11 +265,17 @@ impl Player {
             return;
         }
         self.track_focus_after_name = true;
-        if self.source_publication.is_some() { cx.notify(); return; }
+        if self.custom_track_source_blocked() {
+            self.refuse_track_edit(cx);
+            return;
+        }
         let name = self.track_name_input.read(cx).value().trim().to_owned();
         if !name.is_empty() {
-            let edit = save_edits_host::TrackEdit::Rename { id, name };
-            if self.tracks_flight.tracks_pending.is_some() {
+            let preview = self.first_save_holds_tracks();
+            let edit = save_edits_host::TrackEdit::Rename { id, name, preview };
+            if preview || self.tracks_flight.tracks_pending.is_some()
+                || (!self.saving && self.has_queued_track_edits())
+            {
                 self.save_edits_mut().tracks.push_back(edit);
             } else {
                 self.apply_track_edit(edit, cx);
@@ -283,6 +310,7 @@ impl Player {
                 }
             }
         }
+        let working_dir = self.project.as_ref().filter(|_| self.source_working).map(|p| p.dir.clone());
         let prompt = crate::system_ui::prompt_for_paths(cx, PathPromptOptions {
             files: true,
             directories: false,
@@ -290,9 +318,15 @@ impl Player {
             prompt: Some(crate::i18n::t("main.dialog.addAudioTracks").into()),
         });
         cx.spawn(async move |this, cx| match prompt.await {
-            Ok(Ok(Some(paths))) => {
+            Ok(Ok(Some(mut paths))) => {
                 let _ = this.update(cx, |this, cx| {
                     if this.native_epoch == epoch {
+                        if let Some(from) = working_dir.as_ref()
+                            && let Some(project) = this.project.as_ref()
+                            && !this.source_working
+                        {
+                            save_edits_host::reanchor_track_paths(&mut paths, from, &project.dir);
+                        }
                         this.request_track_edit(save_edits_host::TrackEdit::Add(paths), cx);
                     }
                 });
@@ -329,7 +363,7 @@ impl Player {
         }
         if !self.can_edit_custom_tracks(cx) {
             self.refuse_track_edit(cx);
-        } else if self.saving || (self.save_edits.epoch == self.native_epoch && !self.save_edits.tracks.is_empty()) {
+        } else if self.saving || self.first_save_holds_tracks() || self.has_queued_track_edits() {
             self.save_edits_mut().tracks.push_back(edit);
             cx.notify();
         } else {
@@ -339,7 +373,7 @@ impl Player {
 
     pub(super) fn apply_track_edit(&mut self, edit: save_edits_host::TrackEdit, cx: &mut Context<Self>) {
         use save_edits_host::TrackEdit;
-        if let TrackEdit::Rename { id, name } = edit {
+        if let TrackEdit::Rename { id, name, .. } = edit {
             if let Some(lane) = self.project.as_mut().and_then(|project|
                 project.lane_specs.iter_mut().find(|lane| lane.id == id && lane.custom)
             ) && lane.label != name

@@ -816,6 +816,15 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
          && std::fs::read(working.join("project.json"))? == working_metadata, "Failed Save changed project files");
      std::fs::remove_file(&library)?;
      std::fs::rename(&parked, &library)?;
+     let spare_source = source.with_file_name("Publication spare.wav");
+     std::fs::copy(&source, &spare_source)?;
+     let renamed_id = "custom-backing-vocals";
+     let renamed_label = "Typed during publication";
+     let spare_id = tracks::new_custom(spare_source.clone(), &[])?.id;
+     let added_id = tracks::new_custom(source.clone(), &[])?.id;
+     handle.update(cx, |_, _, cx| view.update(cx, |p, cx| p.add_custom_tracks(vec![spare_source], cx)))?;
+     wait!(|p: &Player| p.tracks_flight.tracks_pending.is_none()
+         && p.project.as_ref().unwrap().lane_specs.iter().any(|lane| lane.id == spare_id));
      std::fs::remove_file(writer.with_extension("ready"))?;
      std::fs::write(&writer, b"hold first Save writer")?;
      std::fs::write(&reader, b"hold first Save adoption")?;
@@ -895,21 +904,40 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
      handle.update(cx, |_, w, cx| key(w, cx, "escape"))?;
      std::fs::remove_file(&writer)?;
      wait!(|p: &Player| p.source_publication.is_some() && reader.with_extension("ready").is_file());
-     let before_reader_mix = handle.update(cx, |_, w, cx| view.update(cx, |p, cx| -> anyhow::Result<u64> {
+     let published = handle.update(cx, |_, _, cx| view.read(cx).source_publication_path().map(|path| path.to_path_buf()))?
+         .context("Missing first Save publication path")?;
+     let published_metadata = std::fs::read(published.join("project.json"))?;
+     let backing_file = published.join("stems/custom-backing-vocals.wav");
+     let spare_file = published.join("stems").join(format!("{spare_id}.wav"));
+     let added_file = published.join("stems").join(format!("{added_id}.wav"));
+     let backing_audio = std::fs::read(&backing_file)?;
+     let spare_audio = std::fs::read(&spare_file)?;
+     let (before_reader_mix, before, queued) = handle.update(cx, |_, w, cx| view.update(cx, |p, cx| -> anyhow::Result<_> {
          let project = p.project.as_ref().unwrap();
          let before = project.lane_specs.clone();
          let name = p.song_title.clone();
-         let custom = project.lane_specs.iter().find(|lane| lane.custom).context("Missing backing lane")?.slot;
+         let custom = before.iter().find(|lane| lane.id == renamed_id).context("Missing backing lane")?.slot;
+         let spare = before.iter().find(|lane| lane.id == spare_id).context("Missing removable lane")?.slot;
          p.add_custom_tracks(vec![source.clone()], cx);
-         anyhow::ensure!(p.tracks_flight.tracks_pending.is_none(), "Add track was accepted during publication read");
-         p.remove_custom_track(custom, cx);
-         anyhow::ensure!(p.tracks_flight.tracks_pending.is_none(), "Remove track was accepted during publication read");
+         anyhow::ensure!(p.tracks_flight.tracks_pending.is_none(), "Add dispatched during publication read");
+         p.remove_custom_track(spare, cx);
+         anyhow::ensure!(p.tracks_flight.tracks_pending.is_none(), "Remove dispatched during publication read");
          p.begin_track_name(custom, w, cx);
-         anyhow::ensure!(p.track_rename.is_none(), "Lane rename opened during publication read");
+         anyhow::ensure!(p.track_rename.is_some(), "Lane rename did not open during publication read");
+         p.track_name_input.update(cx, |input, cx| input.set_value(renamed_label, w, cx));
+         p.commit_track_name(cx);
+         anyhow::ensure!(p.tracks_flight.tracks_pending.is_none() && p.lane_label(custom).as_str() == renamed_label,
+             "Lane rename dispatched during publication read or did not preview its label");
+         use save_edits_host::TrackEdit;
+         let edits: Vec<_> = p.save_edits.tracks.iter().collect();
+         anyhow::ensure!(matches!(edits.as_slice(), [TrackEdit::Add(paths), TrackEdit::Remove(removed), TrackEdit::Rename { id, name, .. }]
+             if paths.as_slice() == std::slice::from_ref(&source) && removed == &spare_id && id == renamed_id && name == renamed_label),
+             "Publication did not queue Add, Remove and Rename in order");
+         let queued = edits.len();
          p.rename_title("Blocked publication rename".into(), cx);
          anyhow::ensure!(p.rename_pending.is_none() && p.song_title == name && p.project.as_ref().unwrap().lane_specs == before,
              "Project rename or lane structure changed during publication read");
-         Ok(p.edit_seq)
+         Ok((p.edit_seq, before, queued))
      }))??;
      handle.update(cx, |_, w, cx| -> anyhow::Result<()> {
          click_mix(&view, w, cx, &["mute-0", "solo-0", "gain-0"])?;
@@ -943,13 +971,31 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
          handle.update(cx, |_, _, cx| view.update(cx, |p, cx| { p.native_command_with_origin("play-flat".into(), false, cx); }))?;
      }
      wait!(|p: &Player| p.source_publication.is_some() && p.last_playback_status.as_ref().is_some_and(|s| s.playing && s.audible_current));
+     handle.update(cx, |_, _, cx| -> anyhow::Result<()> {
+         let p = view.read(cx);
+         anyhow::ensure!(p.tracks_flight.tracks_pending.is_none() && p.save_edits.tracks.len() == queued
+             && p.project.as_ref().unwrap().lane_specs == before, "Queued edits crossed the read gate");
+         Ok(())
+     })??;
      std::fs::remove_file(&reader)?;
      wait!(|p: &Player| !p.source_working && p.source_publication.is_none() && p.audio_recovery.is_none()
          && !p.tracks_audio_failed && observed_mix(p, gain, original_mute, !original_solo)
          && observed_lane(p, "drums", drums_gain, !drums_mute, !drums_solo) && observed_master(p, master));
+     wait!(|p: &Player| !p.has_save_edits() && p.tracks_flight.tracks_pending.is_none());
      wait!(|p: &Player| p.last_playback_status.as_ref().is_some_and(|s| s.playing && s.audible_current));
      press!("transport-play");
      wait!(|p: &Player| !p.playing);
+     let reader_edit_seq = reader_edit_seq + queued as u64;
+     let added_slot = handle.update(cx, |_, w, cx| -> anyhow::Result<_> {
+         draw(w, cx);
+         let p = view.read(cx);
+         let lanes = p.project.as_ref().unwrap().custom_tracks();
+         anyhow::ensure!(p.edit_seq == reader_edit_seq && p.header.read(cx).shows_unsaved_dot(),
+             "Queued track edits did not each apply once and leave an unsaved change");
+         anyhow::ensure!(lanes.len() == 2 && lanes.iter().any(|lane| lane.id == renamed_id && lane.label == renamed_label)
+             && lanes.iter().all(|lane| lane.id != spare_id), "Publication replay lost the rename or removal");
+         Ok(lanes.iter().find(|lane| lane.id == added_id).context("Publication replay lost the Add")?.slot)
+     })??;
      let (saved, gap) = handle.update(cx, |_, _, cx| -> anyhow::Result<_> {
          let p = view.read(cx);
          anyhow::ensure!(p.saved_seq == save_snapshot_seq && p.edit_seq == reader_edit_seq && !p.beat_auto_save,
@@ -961,6 +1007,9 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
          Ok(serde_json::from_slice(&std::fs::read(saved.join("project.json"))?)?)
      };
      let snapshot = metadata()?;
+     anyhow::ensure!(saved == published && std::fs::read(saved.join("project.json"))? == published_metadata
+         && std::fs::read(&backing_file)? == backing_audio && std::fs::read(&spare_file)? == spare_audio
+         && !added_file.exists(), "Replaying the track edits changed the first publication on disk");
      anyhow::ensure!(snapshot["settings"]["beat"]["bpm"] != 137., "Detected beat grid rewrote the first Save snapshot");
      anyhow::ensure!(snapshot["settings"]["custom"].as_array().is_some_and(|lanes|
          lanes.iter().any(|lane| lane["label"] == "Typed before Save")), "First Save lost the pending lane name");
@@ -973,6 +1022,13 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
      handle.update(cx, |_, _, cx| view.update(cx, |p, cx| p.save_project(cx)))?;
      wait!(|p: &Player| !p.saving && p.saved_seq == p.edit_seq && observed_mix(p, gain, original_mute, !original_solo));
      let final_mix = metadata()?;
+     let saved_custom = final_mix["settings"]["custom"].as_array().context("Second Save has no custom tracks")?;
+     anyhow::ensure!(saved_custom.len() == 2
+         && saved_custom.iter().any(|lane| lane["id"] == renamed_id && lane["label"] == renamed_label)
+         && saved_custom.iter().any(|lane| lane["id"] == added_id)
+         && std::fs::read(&backing_file)? == backing_audio && !spare_file.exists()
+         && std::fs::read(&added_file)? == std::fs::read(&source)?,
+         "Second Save did not persist the queued track edits and only their intended audio changes");
      anyhow::ensure!(final_mix["settings"]["beat"]["bpm"] == 137., "Explicit second Save lost the accepted beat grid");
      let track = &final_mix["settings"]["tracks"]["vocals"];
      anyhow::ensure!(track["muted"] == original_mute && track["solo"] == !original_solo
@@ -990,12 +1046,17 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
      std::fs::write(out.join("first-save-mixer.json"), serde_json::to_vec_pretty(&serde_json::json!({
          "failedSaveRetainedMixerAndFiles": true, "editsReachedHelperDuringWriter": true,
          "editsReachedHelperDuringAdoption": true, "firstSaveSequence": save_snapshot_seq,
-         "finalEditSequence": reader_edit_seq, "publicationStructuralEditsRefused": 4,
+         "finalEditSequence": reader_edit_seq, "publicationStructuralEditsRefused": 1,
+         "publicationTrackEditsQueued": queued,
          "typedLaneNameSaved": true, "beatAndLiveMixerWaitedForSecondSave": true,
          "playedThroughWriterAndReader": true, "rebindToAudibleReceiptMs": gap.as_secs_f64() * 1000.,
          "writerMaster": writer_master, "readerMaster": master, "secondSaveMaster": final_mix["settings"]["masterVolume"], "publishedSnapshot": snapshot["settings"]["tracks"]["vocals"],
          "secondSave": track
      }))?)?;
+     // Return to the seven-lane fixture for the remaining source journey.
+     handle.update(cx, |_, _, cx| view.update(cx, |p, cx| p.remove_custom_track(added_slot, cx)))?;
+     wait!(|p: &Player| p.tracks_flight.tracks_pending.is_none()
+         && p.project.as_ref().unwrap().custom_tracks().len() == 1);
      handle.update(cx, |_, _, cx| view.update(cx, |p, cx| {
          let mut met = p.metronome.clone();
          met.count_in_bars = 0;

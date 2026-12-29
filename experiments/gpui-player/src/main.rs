@@ -6104,7 +6104,7 @@ impl Player {
         let ordinal=self.project.as_ref().and_then(|p|p.lanes.iter().position(|(slot,_)|*slot==i)).unwrap_or(i);
         let lane_count = self.project.as_ref().map_or(tracks::BUILTIN_SLOTS, |p| p.lanes.len());
         let dense = lane_count >= 6;
-        let track_editable = !self.source_saving && self.source_publication.is_none();
+        let track_editable = self.source_publication_failure().is_none();
         let elapsed=lane_spec.and_then(|lane|self.lane_entered.get(&lane.id)).unwrap_or(&self.started).elapsed().as_secs_f32();
         let entrance = |delay: f32| {
             let phase = ((elapsed - ordinal as f32 * 0.07 - delay) / 0.55).clamp(0., 1.);
@@ -6384,7 +6384,7 @@ impl Render for Player {
         let can_reveal_stems=self.backend.is_none() || self.project.as_ref().is_some_and(|p|
             p.lane_id(0)==Some("vocals") && p.lanes.iter().any(|(slot,_)|*slot==0));
         let split_disabled = self.save_in_flight() || self.source_publication.is_some();
-        let add_track_disabled = self.source_saving || self.source_publication.is_some();
+        let add_track_disabled = self.source_publication_failure().is_some();
         let export_inputs_busy = self.stem_export_inputs_busy();
         self.transport.update(cx,|t,cx|{t.set_audio_available(audio_available,cx);t.set_stem_reveal(can_reveal_stems,cx);t.set_split_disabled(split_disabled,cx);t.set_export_blocks_split(export_inputs_busy,cx);});
         if add_track_disabled && (self.track_header_focus[0].is_focused(window)
