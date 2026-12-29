@@ -83,14 +83,22 @@ with tempfile.TemporaryDirectory(prefix='singz-metronome-ui-') as temp:
     shutil.copyfile(project / 'song.wav', gridless / 'song.wav')
     shutil.copyfile(project / 'song.wav', legacy / 'song.wav')
     audio_hash = sha(project / 'song.wav')
+    # 384207da restores saved grids only when the project opens with stems.
+    (project / 'stems').mkdir()
+    split_audio = [project / 'stems' / f'{stem}.wav' for stem in ('vocals', 'drums', 'bass', 'other')]
+    for path in split_audio:
+        shutil.copyfile(project / 'song.wav', path)
     beat = {'beats': [round(i * .2, 6) for i in range(60)], 'bpm': 300, 'beatsPerBar': 4,
             'downbeat': 0, 'downbeats': [0, 4, 6, 10, 14, 18, 22, 26, 30, 34, 38, 42, 46, 50, 54, 58],
             'autoDownbeats': [0, 4, 6, 10, 14, 18, 22, 26, 30, 34, 38, 42, 46, 50, 54, 58],
             'userBars': [1.2], 'source': 'auto', 'detVersion': 23, 'futureBeat': {'preserve': 'beat metadata'}}
     met = {'click': True, 'countInBars': 1, 'volume': .3, 'accent': False, 'grid': False,
            'futureMet': {'preserve': 'metronome metadata'}}
+    # 7d6a5b9e auto-saves new analysis on open, so give the popover test current analysis.
     initial = {'version': 2, 'name': 'Metronome fixture', 'songFile': 'song.wav', 'foreign': {'preserve': True},
-               'settings': {'beat': beat, 'metronome': met, 'futureSetting': {'preserve': 17}}}
+               'settings': {'beat': beat, 'metronome': met, 'futureSetting': {'preserve': 17},
+                            'key': {'pc': 9, 'minor': True, 'detVersion': 2},
+                            'melody': {'detVersion': 4, 'hopSec': .01, 'f0': ' '.join(['2400'] * 1200)}}}
     (project / 'project.json').write_text(json.dumps(initial))
     (gridless / 'project.json').write_text(json.dumps({'version': 2, 'name': 'Gridless fixture', 'songFile': 'song.wav',
         'settings': {'metronome': {'click': True, 'countInBars': 1, 'volume': .7, 'accent': True, 'grid': False}}}))
@@ -146,6 +154,7 @@ with tempfile.TemporaryDirectory(prefix='singz-metronome-ui-') as temp:
         assert saved['settings']['metronome']['click'] is False and saved['settings']['metronome']['accent'] is False
         assert abs(saved['settings']['metronome']['volume']-.61) < 1e-9
         assert sha(project / 'song.wav') == audio_hash and sha(gridless / 'song.wav') == audio_hash
+        assert all(sha(path) == audio_hash for path in split_audio)
         # Preserve the first process's Save evidence, then deliberately make
         # this song's grid preference false. The second process must obtain
         # true from native global preferences, never from the project alone.

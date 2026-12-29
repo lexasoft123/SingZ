@@ -210,7 +210,14 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
                 macro_rules! paused_check {($stage:expr)=>{{handle.update(cx,|_,_,cx|paused_unchanged(&view,cx,paused_position,paused_seeks,$stage))??;}};}
                 macro_rules! paused_press {($id:expr)=>{{press!($id);paused_check!($id);}};}
                 handle.update(cx,|_,w,cx|toggle(&view,w,cx))??;settle!();paused_check!("open");
-                handle.update(cx,|_,_,cx|->anyhow::Result<()>{let p=view.read(cx);anyhow::ensure!(p.metronome_open,"Metronome trigger did not open popover");anyhow::ensure!(p.native_graph==closed_graph&&p.edit_seq==closed_edit_seq,"Opening the metronome rebuilt audio or marked the song dirty");Ok(())})??;
+                handle.update(cx,|_,_,cx|->anyhow::Result<()>{
+                    let p=view.read(cx);
+                    anyhow::ensure!(p.metronome_open,"Metronome trigger did not open popover");
+                    anyhow::ensure!(p.native_graph==closed_graph&&p.edit_seq==closed_edit_seq,
+                        "Opening the metronome rebuilt audio or marked the song dirty (graph {closed_graph} -> {}, edit sequence {closed_edit_seq} -> {}, saved sequence {})",
+                        p.native_graph,p.edit_seq,p.saved_seq);
+                    Ok(())
+                })??;
                 paused_press!("met-grid-0");shot!(format!("initial-{width}"));paused_check!("initial capture");
                 let off=handle.update(cx,|_,w,cx|->anyhow::Result<_>{draw(w,cx);Ok(w.render_to_image()?)})??;
                 paused_press!("met-grid-1");shot!(format!("grid-{width}"));paused_check!("grid capture");

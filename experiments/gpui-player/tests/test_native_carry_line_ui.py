@@ -43,10 +43,17 @@ with tempfile.TemporaryDirectory(prefix='singz-carry-ui-') as temporary:
   id=f'custom-harmony-{i}';file=f'stems/{id}.wav';tone(project/file,330+110*i)
   custom.append({'id':id,'label':f'Harmony {i+1} — голос 🎤','file':file,'color':'#a98cff'})
  beat={'beats':[i*.5 for i in range(60)],'bpm':120,'beatsPerBar':4,'downbeat':0,'downbeats':list(range(0,60,4)),'autoDownbeats':list(range(0,60,4)),'source':'auto','detVersion':23,'futureBeat':{'preserve':True}}
- original={'version':2,'name':'Carry fixture','foreign':{'keep':'all unrelated fields'},'settings':{'custom':custom,'tracks':{'bass':{'volume':.7,'muted':True}},'beat':beat,'melody':{'detVersion':4,'hopSec':.01,'f0':' '.join(['2400']*3000)},'training':{'mode':'time','periodSec':10,'hear':1,'sing':1,'stems':['vocals'],'futureCarry':{'keep':17}}}}
+ # 7d6a5b9e auto-saves new analysis on open, which can overlap this test's first Carry edit.
+ analysis={'beat':beat,'key':{'pc':9,'minor':False,'detVersion':2},'melody':{'detVersion':4,'hopSec':.01,'f0':' '.join(['2400']*3000)}}
+ original={'version':2,'name':'Carry fixture','foreign':{'keep':'all unrelated fields'},'settings':{**analysis,'custom':custom,'tracks':{'bass':{'volume':.7,'muted':True}},'training':{'mode':'time','periodSec':10,'hear':1,'sing':1,'stems':['vocals'],'futureCarry':{'keep':17}}}}
  (project/'project.json').write_text(json.dumps(original));(project/'foreign.txt').write_text('Keep this file byte-for-byte.')
  lyrics={'source':'edited','credit':'Carry independent timing fixture','lines':[{'text':f'Line {i+1} carry the song','start':i*5,'end':(i+1)*5,'words':[{'w':word,'s':i*5+j,'e':i*5+j+1} for j,word in enumerate(['Line',str(i+1),'carry','the','song'])]} for i in range(6)]}
- (project/'lyrics.json').write_text(json.dumps(lyrics));shutil.copyfile(project/'stems/vocals.wav',fresh/'song.wav');(fresh/'project.json').write_text(json.dumps({'version':2,'name':'Fresh fallback','songFile':'song.wav','foreign':{'fresh':True}}))
+ (project/'lyrics.json').write_text(json.dumps(lyrics));shutil.copyfile(project/'stems/vocals.wav',fresh/'song.wav')
+ # 384207da matches Electron's split-only Carry control (414d8e17).
+ (fresh/'stems').mkdir()
+ for stem in ('vocals','drums','bass','other'):
+  shutil.copyfile(fresh/'song.wav',fresh/'stems'/f'{stem}.wav')
+ (fresh/'project.json').write_text(json.dumps({'version':2,'name':'Fresh fallback','songFile':'song.wav','foreign':{'fresh':True},'settings':analysis}))
  crowded=root/'library/Crowded guides';shutil.copytree(project,crowded)
  crowded_raw=json.loads((crowded/'project.json').read_text());crowded_custom=[]
  for i in range(16):
