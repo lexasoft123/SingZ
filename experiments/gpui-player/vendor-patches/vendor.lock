@@ -28,7 +28,7 @@
       "version": "0.3.0",
       "archive_sha256": "4e18c61ed6fc8c58788a14d847138a601f80e35298c7a51c03e5063624ab1a60",
       "patch": "gpui_renderer_wgpu.patch",
-      "patch_sha256": "50b9cd1083a5fa4aadd12af670754fbc22606cc47839ada1a9d5735b8a84aa1c"
+      "patch_sha256": "c103f40f99aeb82ba14b09ec2d122581a5f75ffff431652ada00fc8fed58aad0"
     },
     {
       "name": "gpui_platform_windows",

@@ -1,8 +1,8 @@
 {
   "cargoLockSha256": "3daa31743a5845210e1ab7a908a14525f19ebf6a2465f15b35078878dc77a9d5",
-  "vendorLockSha256": "1f15b1a3a355b314ac54c5b5d2b8e86465240da9d7472ef908b38a91f128a1f5",
+  "vendorLockSha256": "4d024cf5796d58cf12d820faa6c552c9e6601b96168463c917edd6553954e378",
   "files": {
-    "NOTICE": "3b088cec1c01e11ebb3787eb09efb72f0cee063a23a54424ad6ac299ebfcad38",
+    "NOTICE": "9abd4cac6c210a901ab7b35229146a180a90aa056ffe6f115203fedcd8b4c636",
     "THIRD-PARTY-NOTICES.txt": "2ab56b0155a5c7a82e16a91a5fa0b8acfed0ac9ea47651826b9e8bfd5a5b401e"
   }
 }

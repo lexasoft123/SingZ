@@ -64,7 +64,9 @@ frames without a compositor.
 
 SingZ modifies gpui_renderer_wgpu 0.3.0. The changes in
 gpui_renderer_wgpu.patch add the offscreen capture and texture readback that the
-Linux tests use and the GPU-only backdrop blur used by dialogs and file drag.
+Linux tests use and the GPU-only backdrop blur used by dialogs and file drag, and
+on Linux choose an upright text face for letters and symbols that a SingZ font
+alias does not cover, preferring the weight the alias encodes.
 
   Added: OFFSCREEN_CAPTURE.md, src/backdrop.wgsl, src/wgpu_backdrop.rs.
   Modified: src/cosmic_text_system.rs, src/gpui_renderer_wgpu.rs,

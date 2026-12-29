@@ -92,10 +92,641 @@ index 0000000..1d400af
 +    return sample_source(in.uv);
 +}
 diff --git a/src/cosmic_text_system.rs b/src/cosmic_text_system.rs
-index cbd6475..9abb2c6 100644
+index cbd6475..f10e211 100644
 --- a/src/cosmic_text_system.rs
 +++ b/src/cosmic_text_system.rs
-@@ -1283,6 +1283,7 @@ mod tests {
+@@ -21,6 +21,9 @@ use swash::{
+ };
+ use unicode_segmentation::UnicodeSegmentation;
+ 
++#[cfg(target_os = "linux")]
++use swash::text::{Category, Codepoint, Script};
++
+ pub struct CosmicTextSystem(RwLock<CosmicTextSystemState>);
+ 
+ #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+@@ -59,6 +62,8 @@ struct CosmicTextSystemState {
+     font_ids_by_family_cache: FxHashMap<FontKey, SmallVec<[FontId; 4]>>,
+     system_font_fallback: String,
+     missing_glyph_sink: Option<Arc<dyn MissingGlyphSink>>,
++    #[cfg(target_os = "linux")]
++    alias_fallback: AliasFallbackCache,
+ }
+ 
+ struct LoadedFont {
+@@ -141,6 +146,8 @@ impl CosmicTextSystem {
+             font_ids_by_family_cache: FxHashMap::default(),
+             system_font_fallback: system_font_fallback.to_string(),
+             missing_glyph_sink: None,
++            #[cfg(target_os = "linux")]
++            alias_fallback: AliasFallbackCache::default(),
+         }))
+     }
+ 
+@@ -160,6 +167,8 @@ impl CosmicTextSystem {
+             font_ids_by_family_cache: FxHashMap::default(),
+             system_font_fallback: system_font_fallback.to_string(),
+             missing_glyph_sink: None,
++            #[cfg(target_os = "linux")]
++            alias_fallback: AliasFallbackCache::default(),
+         }))
+     }
+ }
+@@ -328,6 +337,10 @@ impl CosmicTextSystemState {
+     #[profiling::function]
+     fn add_fonts(&mut self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
+         self.font_ids_by_family_cache.clear();
++        #[cfg(target_os = "linux")]
++        {
++            self.alias_fallback = AliasFallbackCache::default();
++        }
+         let db = self.font_system.db_mut();
+         for bytes in fonts {
+             db.load_font_source(cosmic_text::fontdb::Source::Binary(Arc::new(bytes)));
+@@ -728,6 +741,18 @@ impl CosmicTextSystemState {
+                     None => &primary_attrs,
+                     Some(ix) => &fallback_attrs[ix],
+                 };
++                #[cfg(target_os = "linux")]
++                if span.slot.is_none()
++                    && let Some(request) = AliasFallbackRequest::new(
++                        &properties.primary_family_name, properties.style,
++                    )
++                    && !text[span.start..span.end].is_ascii()
++                {
++                    self.add_alias_fallback_spans(
++                        text, span.start..span.end, span.font_id, attrs, request, &mut attrs_list,
++                    );
++                    continue;
++                }
+                 attrs_list.add_span(span.start..span.end, attrs);
+             }
+             offs = run_end;
+@@ -1020,6 +1045,327 @@ fn find_best_match(
+     Ok(best_index)
+ }
+ 
++#[cfg(target_os = "linux")]
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
++struct AliasFallbackRequest {
++    weight: u16,
++    style: Style,
++    monospace: bool,
++}
++
++#[cfg(target_os = "linux")]
++impl AliasFallbackRequest {
++    fn new(family: &str, style: Style) -> Option<Self> {
++        let (name, weight) = family.strip_prefix("SingZ ")?.rsplit_once(' ')?;
++        let weight = weight.parse().ok()?;
++        (!name.is_empty() && (1..=999).contains(&weight)).then_some(Self {
++            weight,
++            style,
++            monospace: name == "Mono",
++        })
++    }
++}
++
++#[cfg(target_os = "linux")]
++#[derive(Default)]
++struct AliasFallbackCache {
++    candidates: FxHashMap<AliasFallbackRequest, Arc<[cosmic_text::fontdb::ID]>>,
++    selections: FxHashMap<AliasFallbackRequest, FxHashMap<Box<str>, Option<FontId>>>,
++    selection_count: usize,
++}
++
++#[cfg(target_os = "linux")]
++impl AliasFallbackCache {
++    const MAX_SELECTIONS: usize = 4096;
++    const MAX_GRAPHEME_BYTES: usize = 32;
++
++    fn remember(&mut self, request: AliasFallbackRequest, grapheme: &str, choice: Option<FontId>) {
++        if self.selection_count == Self::MAX_SELECTIONS {
++            self.selections.clear();
++            self.selection_count = 0;
++        }
++        let replaced = self.selections.entry(request).or_default().insert(grapheme.into(), choice);
++        self.selection_count += usize::from(replaced.is_none());
++    }
++}
++
++/// The CSS Fonts weight search order, including the 400–500 exception.
++#[cfg(target_os = "linux")]
++fn css_weight_order(requested: u16, face: u16) -> (u8, u16) {
++    let tier = match requested {
++        400..=500 if (requested..=500).contains(&face) => 0,
++        400..=500 if face < requested => 1,
++        400..=500 => 2,
++        ..=399 if face <= requested => 0,
++        ..=399 => 1,
++        _ if face >= requested => 0,
++        _ => 1,
++    };
++    (tier, requested.abs_diff(face))
++}
++
++#[cfg(target_os = "linux")]
++fn alias_fallback_candidates(
++    db: &cosmic_text::fontdb::Database,
++    request: AliasFallbackRequest,
++) -> Arc<[cosmic_text::fontdb::ID]> {
++    use cosmic_text::fontdb::Family;
++
++    let sans = [
++        db.family_name(&Family::SansSerif),
++        "Noto Sans", "DejaVu Sans", "Liberation Sans", "FreeSans",
++    ];
++    let mono = [
++        db.family_name(&Family::Monospace),
++        "Noto Sans Mono", "DejaVu Sans Mono", "Liberation Mono", "FreeMono",
++    ];
++    let mut ranked = Vec::new();
++    for face in db.faces() {
++        let Some((family, _)) = face.families.first() else {
++            continue;
++        };
++        let style_rank = match (request.style, face.style) {
++            (requested, actual) if requested == actual => 0,
++            (Style::Italic, Style::Oblique) | (Style::Oblique, Style::Italic) => 1,
++            (_, Style::Normal) => 2,
++            _ => continue,
++        };
++        if family.starts_with("SingZ ") || (face.monospaced && !request.monospace) {
++            continue;
++        }
++        let preferred = if face.monospaced { &mono } else { &sans };
++        let family_position = preferred.iter().position(|name| family == name);
++        let family_tier = match family_position {
++            Some(_) => 0,
++            None if face.monospaced || family.split_whitespace().any(|part| part.eq_ignore_ascii_case("sans")) => 1,
++            None => 2,
++        };
++        ranked.push((
++            request.monospace && !face.monospaced,
++            style_rank,
++            family_tier,
++            css_weight_order(request.weight, face.weight.0),
++            family_position,
++            face.stretch != Stretch::Normal,
++            family,
++            &face.post_script_name,
++            face.id,
++        ));
++    }
++    ranked.sort_unstable();
++    let mut families = gpui_util::collections::FxHashSet::default();
++    ranked.retain(|entry| families.insert(entry.6));
++
++    // Reserve room for proportional fallback when the mono candidates do
++    // not cover the text. Unused places stay available to the mono families.
++    let proportional = ranked.iter().filter(|entry| entry.0);
++    let reserved = proportional.clone().take(3).count();
++    ranked.iter()
++        .filter(|entry| !entry.0)
++        .take(MAX_ALIAS_FACE_PROBES - reserved)
++        .chain(proportional)
++        .take(MAX_ALIAS_FACE_PROBES)
++        .map(|entry| entry.8)
++        .collect()
++}
++
++// Inspect at most one face from each of these families on the layout thread.
++// Leave lower-ranked choices to cosmic-text's fallback.
++#[cfg(target_os = "linux")]
++const MAX_ALIAS_FACE_PROBES: usize = 12;
++
++#[cfg(target_os = "linux")]
++fn alias_common_symbol(ch: char) -> bool {
++    ch.script() == Script::Common
++        && matches!(
++            ch.category(),
++            Category::CurrencySymbol | Category::ModifierSymbol | Category::MathSymbol | Category::OtherSymbol
++        )
++        && !matches!(ch, '\u{2e80}'..='\u{33ff}' | '\u{fe30}'..='\u{fe4f}' | '\u{ff00}'..='\u{ffef}')
++}
++
++#[cfg(target_os = "linux")]
++fn alias_fallback_grapheme(grapheme: &str) -> bool {
++    grapheme.len() <= AliasFallbackCache::MAX_GRAPHEME_BYTES
++        && grapheme.chars().next().is_some_and(|ch| {
++            (matches!(
++                ch.script(),
++                Script::Latin | Script::Greek | Script::Cyrillic | Script::Armenian | Script::Georgian
++            ) || alias_common_symbol(ch))
++                && !grapheme.chars().any(|ch| {
++                    ch.is_emoji() || matches!(ch, '\u{200c}' | '\u{200d}' | '\u{fe0e}' | '\u{fe0f}')
++                })
++        })
++}
++
++#[cfg(target_os = "linux")]
++fn alias_grapheme_is_covered(grapheme: &str, covers: impl Fn(char) -> bool) -> bool {
++    if grapheme.chars().all(&covers) {
++        return true;
++    }
++    // Mirror the nominal-glyph decisions of HarfRust for simple-script
++    // clusters. Decompose and order marks, then prefer compositions the
++    // face covers. An uncomposed mark can block a later composition with
++    // the same combining class. Leave the input bytes for HarfRust to shape.
++    let mut parts: SmallVec<[char; 8]> = grapheme.chars().flat_map(char::decompose).collect();
++    let mut mark_start = 0;
++    for index in 0..parts.len() {
++        if parts[index].combining_class() == 0 {
++            parts[mark_start..index].sort_by_key(|ch| ch.combining_class());
++            mark_start = index + 1;
++        }
++    }
++    parts[mark_start..].sort_by_key(|ch| ch.combining_class());
++
++    let Some((&first, rest)) = parts.split_first() else {
++        return true;
++    };
++    let mut starter = first;
++    let mut blocking_class = None;
++    for &ch in rest {
++        let class = ch.combining_class();
++        let mark = matches!(ch.category(), Category::SpacingMark | Category::EnclosingMark | Category::NonspacingMark);
++        if mark
++            && blocking_class.is_none_or(|previous| previous < class)
++            && let Some(composed) = char::compose(starter, ch).filter(|&composed| covers(composed))
++        {
++            starter = composed;
++            continue;
++        }
++        if class == 0 {
++            if !covers(starter) {
++                return false;
++            }
++            starter = ch;
++            blocking_class = None;
++        } else {
++            if !covers(ch) {
++                return false;
++            }
++            blocking_class = Some(class);
++        }
++    }
++    covers(starter)
++}
++
++#[cfg(target_os = "linux")]
++fn first_loadable_alias_face<T, Id: Copy>(
++    candidates: &[Id],
++    mut probe: impl FnMut(Id) -> Option<T>,
++) -> Option<T> {
++    candidates.iter().copied().take(MAX_ALIAS_FACE_PROBES).find_map(&mut probe)
++}
++
++#[cfg(target_os = "linux")]
++impl CosmicTextSystemState {
++    fn alias_fallback_for(
++        &mut self,
++        request: AliasFallbackRequest,
++        grapheme: &str,
++    ) -> Option<FontId> {
++        if let Some(cached) = self.alias_fallback.selections.get(&request).and_then(|by_text| by_text.get(grapheme)) {
++            return *cached;
++        }
++        let candidates = Arc::clone(self.alias_fallback.candidates.entry(request)
++            .or_insert_with(|| alias_fallback_candidates(self.font_system.db(), request)));
++        let choice = first_loadable_alias_face(&candidates, |id| {
++            if self.alias_face_covers(id, grapheme) {
++                self.font_id_for_cosmic_id(id).ok()
++            } else {
++                None
++            }
++        });
++        self.alias_fallback.remember(request, grapheme, choice);
++        choice
++    }
++
++    fn alias_face_covers(&self, id: cosmic_text::fontdb::ID, grapheme: &str) -> bool {
++        use cosmic_text::fontdb::Family;
++
++        let db = self.font_system.db();
++        let Some(face) = db.face(id) else { return false; };
++        let preferred = [
++            db.family_name(&Family::SansSerif), db.family_name(&Family::Monospace),
++            "Noto Sans", "DejaVu Sans", "Liberation Sans", "FreeSans",
++            "Noto Sans Mono", "DejaVu Sans Mono", "Liberation Mono", "FreeMono",
++        ];
++        // For unrecognized families, OS/2 PANOSE type 2 identifies text
++        // faces. Keep handwritten, decorative and symbol fonts out.
++        db.with_face_data(id, |data, index| {
++            let std::result::Result::Ok(font) = ttf_parser::Face::parse(data, index) else { return false; };
++            let is_text = preferred.contains(&face.families[0].0.as_str()) ||
++                font.raw_face().table(ttf_parser::Tag::from_bytes(b"OS/2"))
++                    .and_then(|table| table.get(32)) == Some(&2);
++            is_text && alias_grapheme_is_covered(grapheme, |ch| {
++                font.glyph_index(ch).is_some_and(|glyph| glyph.0 != 0)
++            })
++        }).unwrap_or(false)
++    }
++
++    fn add_alias_fallback_spans(
++        &mut self,
++        text: &str,
++        range: Range<usize>,
++        primary: FontId,
++        primary_attrs: &Attrs<'_>,
++        request: AliasFallbackRequest,
++        attrs: &mut AttrsList,
++    ) {
++        let mut start = range.start;
++        let mut selected = None;
++        let mut preceding_fallback: Option<FontId> = None;
++        for (index, grapheme) in text[range.clone()].grapheme_indices(true) {
++            let replacement = if alias_fallback_grapheme(grapheme)
++                && !alias_grapheme_is_covered(grapheme, |ch| charmap_covers(&self.loaded_fonts, primary, ch))
++            {
++                let current = preceding_fallback.filter(|&id| {
++                    grapheme.chars().next().is_some_and(alias_common_symbol)
++                        && alias_grapheme_is_covered(grapheme, |ch| charmap_covers(&self.loaded_fonts, id, ch))
++                });
++                current.or_else(|| self.alias_fallback_for(request, grapheme))
++            } else {
++                None
++            };
++            // A covered space keeps its original advance. A following symbol
++            // can still share the preceding word's fallback face.
++            if replacement.is_some() || !grapheme.chars().all(char::is_whitespace) {
++                preceding_fallback = replacement;
++            }
++            let index = range.start + index;
++            if replacement != selected {
++                self.add_alias_span(attrs, primary_attrs, start..index, selected);
++                start = index;
++                selected = replacement;
++            }
++        }
++        self.add_alias_span(attrs, primary_attrs, start..range.end, selected);
++    }
++
++    fn add_alias_span(
++        &self,
++        attrs: &mut AttrsList,
++        primary: &Attrs<'_>,
++        range: Range<usize>,
++        replacement: Option<FontId>,
++    ) {
++        if range.is_empty() {
++            return;
++        }
++        if let Some(id) = replacement
++            && let Some(face) = self.font_system.db().face(self.loaded_font(id).font.id())
++        {
++            attrs.add_span(range, &primary.clone()
++                .metadata(id.0)
++                .family(Family::Name(&face.families[0].0))
++                .stretch(face.stretch)
++                .style(face.style)
++                .weight(face.weight));
++        } else {
++            attrs.add_span(range, primary);
++        }
++    }
++}
++
+ /// one contiguous slice of a `FontRun` that maps to a single slot. `slot` is
+ /// `None` for the primary font and `Some(ix)` for `fallback_chain[ix]`.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+@@ -1207,6 +1553,235 @@ mod tests {
+         time::{Duration, Instant},
+     };
+ 
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn alias_fallback_uses_css_weight_order_and_keeps_complex_scripts_with_cosmic() {
++        let rank = |requested, weights: &[u16]| {
++            weights.iter().copied().min_by_key(|face| css_weight_order(requested, *face))
++        };
++        assert_eq!(rank(350, &[300, 360]), Some(300));
++        assert_eq!(rank(425, &[400, 460, 550]), Some(460));
++        assert_eq!(rank(500, &[400, 550, 700]), Some(400));
++        assert_eq!(rank(650, &[600, 700]), Some(700));
++        assert_eq!(rank(780, &[700, 800]), Some(800));
++        assert!(AliasFallbackRequest::new("SingZ Mono 500", Style::Normal).unwrap().monospace);
++        assert!(alias_fallback_grapheme("й"));
++        for grapheme in ["👩‍👧", "☀️", "日", "ن", "ש", "ก", "कि"] {
++            assert!(!alias_fallback_grapheme(grapheme), "{grapheme}");
++        }
++    }
++
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn alias_fallback_preserves_composable_clusters() {
++        for (nfd, composed) in [("a\u{30a}", 'å'), ("c\u{327}", 'ç'), ("A\u{302}", 'Â'),
++            ("и\u{306}", 'й'), ("е\u{308}", 'ё')] {
++            assert!(alias_grapheme_is_covered(nfd, |ch| ch == composed), "{nfd}");
++        }
++        assert!(!alias_grapheme_is_covered("a\u{30a}\u{308}", |ch| ch == 'å'));
++    }
++
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn alias_fallback_includes_common_symbols_without_hijacking_presentation() {
++        for symbol in ["№", "→", "♭"] {
++            assert!(alias_fallback_grapheme(symbol), "{symbol}");
++        }
++        for other in ["。", "〄", "日", "→\u{fe0f}", "👩‍👧", "ن", "श"] {
++            assert!(!alias_fallback_grapheme(other), "{other}");
++        }
++    }
++
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn alias_fallback_bounds_cached_graphemes_and_face_probes() {
++        let request = AliasFallbackRequest::new("SingZ Display 500", Style::Normal).unwrap();
++        let other_request = AliasFallbackRequest::new("SingZ Mono 700", Style::Normal).unwrap();
++        let mut cache = AliasFallbackCache::default();
++        for index in 0..AliasFallbackCache::MAX_SELECTIONS {
++            cache.remember(request, &index.to_string(), None);
++        }
++        cache.remember(other_request, "№", Some(FontId(1)));
++        assert_eq!(cache.selection_count, 1);
++        assert!(cache.selections.get(&request).is_none());
++        assert_eq!(cache.selections[&other_request]["№"], Some(FontId(1)));
++        assert!(!alias_fallback_grapheme(&format!("a{}", "\u{301}".repeat(64))));
++
++        let mut probes = 0;
++        let candidates: Vec<_> = (0..100).collect();
++        let choice = first_loadable_alias_face::<(), _>(&candidates, |_| {
++            probes += 1;
++            None
++        });
++        assert!(choice.is_none());
++        assert_eq!(probes, MAX_ALIAS_FACE_PROBES);
++    }
++
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn alias_fallback_continues_after_a_covering_face_fails_to_load() {
++        let mut attempted = Vec::new();
++        let choice = first_loadable_alias_face(&[1, 2, 3], |id| {
++            attempted.push(id);
++            if id == 1 { None } else { Some(id) }
++        });
++        assert_eq!(attempted, [1, 2]);
++        assert_eq!(choice, Some(2));
++    }
++
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn alias_coverage_preserves_partially_composed_and_decomposed_letters() {
++        assert!(alias_grapheme_is_covered("ć", |ch| matches!(ch, 'c' | '\u{301}')));
++        assert!(!alias_grapheme_is_covered("ć", |ch| ch == 'c'));
++        for form in ["ấ", "a\u{302}\u{301}", "â\u{301}"] {
++            assert!(alias_grapheme_is_covered(form, |ch| matches!(ch, 'â' | '\u{301}')), "{form}");
++            assert!(!alias_grapheme_is_covered(form, |ch| ch == 'â'), "{form}");
++        }
++        // A retained mark of the same class must block later composition.
++        assert!(!alias_grapheme_is_covered("a\u{301}\u{302}", |ch| matches!(ch, 'â' | '\u{301}')));
++        // Order marks before checking whether the lower-class mark blocks.
++        assert!(alias_grapheme_is_covered("s\u{307}\u{323}", |ch| matches!(ch, 'ṣ' | '\u{307}')));
++    }
++
++    #[cfg(target_os = "linux")]
++    fn alias_fixture_face(
++        db: &mut cosmic_text::fontdb::Database,
++        data: &'static [u8],
++        family: &str,
++        weight: u16,
++        monospace: bool,
++    ) -> cosmic_text::fontdb::ID {
++        use cosmic_text::fontdb::{Language, Source};
++
++        let id = db.load_font_source(Source::Binary(Arc::new(data)))[0];
++        let mut face = db.face(id).unwrap().clone();
++        db.remove_face(id);
++        face.families = vec![(family.into(), Language::English_UnitedStates)];
++        face.post_script_name = format!("{family}-{weight}");
++        face.weight = Weight(weight);
++        face.style = Style::Normal;
++        face.monospaced = monospace;
++        db.push_face_info(face)
++    }
++
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn alias_fallback_probes_distinct_families_and_reserves_proportional_places() {
++        let mut db = cosmic_text::fontdb::Database::new();
++        for weight in 480..520 {
++            alias_fixture_face(&mut db, LILEX, "Noto Sans", weight, false);
++        }
++        let georgian = alias_fixture_face(&mut db, LILEX, "Noto Sans Georgian", 400, false);
++        let request = AliasFallbackRequest::new("SingZ Display 500", Style::Normal).unwrap();
++        let candidates = alias_fallback_candidates(&db, request);
++        assert_eq!(candidates.len(), 2);
++        assert_eq!(db.face(candidates[0]).unwrap().weight, Weight(500));
++        assert_eq!(first_loadable_alias_face(&candidates, |id| (id == georgian).then_some(id)), Some(georgian));
++
++        for index in 0..16 {
++            alias_fixture_face(&mut db, LILEX, &format!("Mono Test {index}"), 500, true);
++        }
++        alias_fixture_face(&mut db, LILEX, "FreeSans", 400, false);
++        let request = AliasFallbackRequest::new("SingZ Mono 500", Style::Normal).unwrap();
++        let candidates = alias_fallback_candidates(&db, request);
++        assert_eq!(candidates.len(), MAX_ALIAS_FACE_PROBES);
++        assert!(candidates[..9].iter().all(|&id| db.face(id).unwrap().monospaced));
++        assert_eq!(candidates[9..].iter().filter(|&&id| !db.face(id).unwrap().monospaced).count(), 3);
++        assert!(candidates.contains(&georgian));
++    }
++
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn alias_symbol_inherits_across_space_but_not_across_covered_or_cjk_text() -> Result<()> {
++        let system = CosmicTextSystem::new_without_system_fonts("SingZ Display 650");
++        {
++            let mut state = system.0.write();
++            let db = state.font_system.db_mut();
++            let primary = include_bytes!("../../gpui/test_fonts/GpuiTestColor.ttf");
++            alias_fixture_face(db, primary, "SingZ Display 650", 650, false);
++            alias_fixture_face(db, LILEX, "Noto Sans", 700, false);
++            alias_fixture_face(db, LILEX, "DejaVu Sans", 700, false);
++        }
++        let primary = system.font_id(&gpui::font("SingZ Display 650"))?;
++        let word_face = system.font_id(&gpui::font("Noto Sans"))?;
++        let symbol_face = system.font_id(&gpui::font("DejaVu Sans"))?;
++        let request = AliasFallbackRequest::new("SingZ Display 650", Style::Normal).unwrap();
++        {
++            let mut state = system.0.write();
++            state.alias_fallback.remember(request, "Я", Some(word_face));
++            state.alias_fallback.remember(request, "№", Some(symbol_face));
++        }
++        for (text, expected) in [("Я №", word_face), ("ЯA№", symbol_face), ("Я日№", symbol_face)] {
++            let index = text.find('№').unwrap();
++            let layout = system.layout_line(text, gpui::px(16.), &[FontRun { font_id: primary, len: text.len() }]);
++            let run = layout.runs.iter().find(|run| run.glyphs.iter().any(|glyph| glyph.index == index));
++            assert_eq!(run.map(|run| run.font_id), Some(expected), "{text}");
++        }
++        Ok(())
++    }
++
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn adding_fonts_invalidates_alias_candidates_and_cached_misses() -> Result<()> {
++        let system = CosmicTextSystem::new_without_system_fonts("Lilex");
++        let request = AliasFallbackRequest::new("SingZ Mono 500", Style::Normal).unwrap();
++        {
++            let mut state = system.0.write();
++            state.font_system.db_mut().set_monospace_family("Lilex");
++            assert!(state.alias_fallback_for(request, "Я").is_none());
++        }
++        system.add_fonts(vec![Cow::Borrowed(LILEX)])?;
++        let mut state = system.0.write();
++        assert!(state.alias_fallback.candidates.is_empty());
++        assert_eq!(state.alias_fallback.selection_count, 0);
++        assert!(state.alias_fallback_for(request, "Я").is_some());
++        Ok(())
++    }
++
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn alias_fallback_replaces_only_uncovered_glyphs_with_the_requested_sans_weight() -> Result<()> {
++        let system = CosmicTextSystem::new_without_system_fonts("SingZ Display 650");
++        {
++            let mut state = system.0.write();
++            let db = state.font_system.db_mut();
++            let primary = include_bytes!("../../gpui/test_fonts/GpuiTestColor.ttf");
++            alias_fixture_face(db, primary, "SingZ Display 650", 650, false);
++            alias_fixture_face(db, primary, "SingZ Mono 650", 650, true);
++            alias_fixture_face(db, LILEX, "Noto Sans", 400, false);
++            alias_fixture_face(db, LILEX, "DejaVu Sans", 700, false);
++            alias_fixture_face(db, LILEX, "Noto Sans Mono", 400, true);
++            alias_fixture_face(db, LILEX, "DejaVu Sans Mono", 700, true);
++            alias_fixture_face(db, LILEX, "Exact-weight Decoy", 650, false);
++        }
++
++        let primary = system.font_id(&gpui::font("SingZ Display 650"))?;
++        let size = gpui::px(16.);
++        let latin = system.layout_line("A", size, &[FontRun { font_id: primary, len: 1 }]);
++        let text = "AЯ№и\u{306}е\u{308}";
++        let mixed = system.layout_line(text, size, &[FontRun { font_id: primary, len: text.len() }]);
++        assert_eq!(mixed.runs[0].font_id, primary);
++        assert_eq!(mixed.runs[0].glyphs[0].id, latin.runs[0].glyphs[0].id);
++        assert_eq!(mixed.runs[0].glyphs[0].position, latin.runs[0].glyphs[0].position);
++        assert_eq!(mixed.runs.len(), 2);
++        let fallback = &mixed.runs[1];
++        assert_eq!(fallback.glyphs.len(), 4);
++        assert!(fallback.glyphs.iter().all(|glyph| glyph.id != GlyphId(0)));
++        assert_eq!(system.font_weight_and_style(fallback.font_id)?, (gpui::FontWeight(700.), gpui::FontStyle::Normal));
++        let mono = system.font_id(&gpui::font("SingZ Mono 650"))?;
++        let text = "Я№";
++        let mono_layout = system.layout_line(text, size, &[FontRun { font_id: mono, len: text.len() }]);
++        assert_eq!(mono_layout.runs.len(), 1);
++        let id = mono_layout.runs[0].font_id;
++        assert_eq!(system.font_weight_and_style(id)?, (gpui::FontWeight(700.), gpui::FontStyle::Normal));
++        let state = system.0.read();
++        let face = state.font_system.db().face(state.loaded_font(id).font.id()).unwrap();
++        assert_eq!(face.families[0].0, "DejaVu Sans Mono");
++        assert!(face.monospaced);
++        Ok(())
++    }
++
+     #[test]
+     fn all_font_names_tracks_available_families() -> Result<()> {
+         let text_system = gpui::TextSystem::new(Arc::new(
+@@ -1283,6 +1858,7 @@ mod tests {
                  is_emoji: true,
                  subpixel_rendering: false,
                  dilation: 0,
