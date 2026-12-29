@@ -58,7 +58,7 @@ parser.add_argument('--display', default=':97')
 parser.add_argument('--timeout', type=float, default=900)
 args = parser.parse_args()
 try:
-    driver = find_driver(Path(__file__).resolve().parent, DRIVERS[args.case])
+    driver_path = find_driver(Path(__file__).resolve().parent, DRIVERS[args.case])
 except ValueError as error:
     parser.error(str(error))
 app, out = args.app.resolve(), args.out.resolve()
@@ -233,7 +233,7 @@ with tempfile.TemporaryDirectory(prefix='singz-linux-ui-runtime-') as runtime:
         with (out / 'vulkan-summary.log').open('wb') as log:
             subprocess.run(['vulkaninfo', '--summary'], env=env, stdout=log,
                            stderr=subprocess.STDOUT, timeout=30)
-        command = [sys.executable, str(driver),
+        command = [sys.executable, str(driver_path),
                    str(app), str(out / 'workflow')]
         if args.case == 'publication':
             command.append('--publication-fault')
