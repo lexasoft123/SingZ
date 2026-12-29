@@ -3040,7 +3040,10 @@ fn voice_actor_real_helper_runtime() {
     assert!(rendered.header_complete);
     assert_eq!((rendered.frames, rendered.rate), (after.frames, after.rate));
 
-    backend.recover_output(eb, 1, recovery_request(read_project(&b).unwrap()), String::new()).unwrap();
+    // The app recovers the song it has open, which knows whose takes these are.
+    let mut open = read_project(&b).unwrap();
+    open.voice_song_id = Some(id(&b));
+    backend.recover_output(eb, 1, recovery_request(open), String::new()).unwrap();
     let next = event(&backend, |value| match value {
         Event::Voice(Notice::Rearmed(result)) => Some(result.unwrap()),
         Event::OutputRecovered(_, _, _, Err(error)) => panic!("{error}"),
