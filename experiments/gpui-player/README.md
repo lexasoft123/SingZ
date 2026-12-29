@@ -152,7 +152,7 @@ the left. Windows and Linux draw their own controls on the right (150 px) and ke
 
 ## Folder map
 
-The folders only group files and are not part of module names: `main.rs` names each file with `#[path]`, so
+The folders only group files and are not part of module names: each file is declared with `#[path]`, so
 `src/drive/drive_auth.rs` is `crate::drive_auth`. Only `voice` is a module of its own.
 
 | Folder | Contents |

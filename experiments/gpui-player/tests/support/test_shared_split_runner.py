@@ -1,9 +1,9 @@
 """Exercise the one shared Python runner without any JavaScript runtime."""
 import hashlib,json,os,subprocess,sys,tempfile
 from pathlib import Path
-repo=Path(__file__).resolve().parents[4];runner=repo/'scripts/onnx_split_runner.py'
-assert "../../scripts/onnx_split_runner.py?raw" in (repo/'src/main/onnx-runner.ts').read_text()
-assert 'include_str!("../../../../scripts/onnx_split_runner.py")' in (repo/'experiments/gpui-player/src/library/source_jobs.rs').read_text()
+repo=Path(__file__).resolve().parents[4];runner=repo/'scripts/onnx_runner.py'
+assert "../../scripts/onnx_runner.py?raw" in (repo/'src/main/onnx-runner.ts').read_text()
+assert 'include_str!("../../../../scripts/onnx_runner.py")' in (repo/'experiments/gpui-player/src/library/source_jobs.rs').read_text()
 compile(runner.read_text(),str(runner),'exec')
 with tempfile.TemporaryDirectory(prefix='singz-shared-runner-') as folder:
  root=Path(folder);module=root/'demucs_onnx';module.mkdir();(module/'__init__.py').write_text('');(module/'cli.py').write_text('import sys,json\ndef main():\n print(json.dumps(sys.argv[1:]))\n return 7\n')

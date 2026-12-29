@@ -1349,7 +1349,7 @@ fn stems(
     if onnx {
         fs::write(
             &runner,
-            include_str!("../../../../scripts/onnx_split_runner.py"),
+            include_str!("../../../../scripts/onnx_runner.py"),
         )?;
     }
     let mut last_error = None;

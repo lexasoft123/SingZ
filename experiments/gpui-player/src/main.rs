@@ -241,6 +241,7 @@ mod lyrics_envelope;
 mod lyrics_align;
 #[path = "lyrics/alignmentoutcome_domain.rs"]
 mod alignmentoutcome_domain;
+#[cfg(feature = "ui-tests")]
 #[path = "lyrics/lyric_glow.rs"]
 mod lyric_glow;
 
@@ -1855,6 +1856,16 @@ impl Player {
                 }).detach();
             }
         }
+        // Prepared glow for the words of the silent sample song. Only test builds can
+        // show that song; real songs bake their own glow.
+        #[cfg(feature = "ui-tests")]
+        let (glow_textures, glow_bands) = if integration::fixture_mode() {
+            (lyric_glow::load(), lyric_glow::load_bands())
+        } else {
+            Default::default()
+        };
+        #[cfg(not(feature = "ui-tests"))]
+        let (glow_textures, glow_bands) = Default::default();
         Self {
             transport_flight: Default::default(),
             metronome_flight: Default::default(),
@@ -2102,8 +2113,8 @@ impl Player {
             ],
             song_title: "Room to breathe".into(),
             song_artist: "Demo session".into(),
-            glow_textures: Rc::new(lyric_glow::load()),
-            glow_bands: Rc::new(lyric_glow::load_bands()),
+            glow_textures: Rc::new(glow_textures),
+            glow_bands: Rc::new(glow_bands),
             frame_stats: Rc::new(RefCell::new(FrameStats::default())),
             shape_cache: Rc::new(RefCell::new(lyrics_view::ShapeCache::default())),
             layout_cache: Rc::new(RefCell::new(None)),
