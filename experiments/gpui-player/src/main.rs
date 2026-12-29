@@ -7105,6 +7105,7 @@ fn main() {
                 Hsla::from(rgba(0)).into();
         }
         let background = std::env::var_os("SINGZ_GPUI_BACKGROUND").is_some();
+        desktop_lifecycle::install_cursor_policy(cx);
         desktop_lifecycle::install_actions(cx);
         // The updater and crash services belong to the application, not to the first
         // window: they follow whichever player is live, and Close then Reopen moves them.

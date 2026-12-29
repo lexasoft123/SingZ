@@ -283,6 +283,14 @@ fn desktop_key_bindings(target_os: &str) -> Vec<KeyBinding> {
     }
 }
 
+/// Whether key presses hide the mouse cursor until it moves. macOS apps do
+/// that; on Windows and Linux the cursor stays, as in Electron.
+pub(super) fn install_cursor_policy(cx: &mut App) {
+    if cfg!(not(target_os = "macos")) {
+        cx.set_cursor_hide_mode(CursorHideMode::Never);
+    }
+}
+
 pub(super) fn install_actions(cx: &mut App) {
     cx.set_global(CurrentView::<Player>::default());
     cx.set_global(WindowRequest::default());
@@ -615,6 +623,16 @@ mod tests {
 
     fn in_flight(cx: &gpui_kit::TestAppContext) -> bool {
         cx.update(|cx| cx.global::<WindowRequest>().pending.is_some())
+    }
+
+    #[test]
+    fn typing_hides_the_cursor_only_on_macos() {
+        let cx = context(7000);
+        let mode = cx.update(|cx| {
+            install_cursor_policy(cx);
+            cx.cursor_hide_mode()
+        });
+        assert_eq!(mode == CursorHideMode::Never, cfg!(not(target_os = "macos")));
     }
 
     #[test]
