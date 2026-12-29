@@ -495,6 +495,7 @@ impl Player {
                 });
                 self.song_title = published.name.clone().into();
                 self.project = Some(published);
+                self.refresh_stem_export_lanes(cx);
                 if voice_owner_changed {
                     self.refresh_voice_song_after_publication();
                 }

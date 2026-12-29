@@ -197,7 +197,7 @@ impl TrainingScreen {
             });
         });
         self.keyboard_probe(&id, control.when(id.starts_with("training-answer-"), |button| {
-            button.child(canvas(
+            button.when(!enabled, |button| button.cursor(CursorStyle::wait())).child(canvas(
                 |bounds, _, _| bounds,
                 move |bounds, _, window, _| {
                     if answer_focus.is_focused(window) && window.last_input_was_keyboard() {
@@ -417,7 +417,10 @@ impl TrainingScreen {
     fn running_dock(&self, compact: bool, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
         self.probe(
             "training-run-dock",
-            training_session_responsive_dock(compact)
+            crate::dialog_scrim::panel_glass(
+                training_session_responsive_dock(compact), 24., 1.18,
+                rgb(0x171411).into(), rgb(PANEL).alpha(0.76).into(),
+            )
                 .id("training-run-dock")
                 .role(gpui_kit::accesskit::Role::Group)
                 .aria_label(t("training.transport.ariaControls"))
@@ -470,7 +473,10 @@ impl TrainingScreen {
         } else {
             format!("{current} / {total}")
         };
-        let heading = training_session_responsive_head(window.viewport_size())
+        let heading = crate::dialog_scrim::panel_glass(
+            training_session_responsive_head(window.viewport_size()), 24., 1.18,
+            rgb(0x171411).into(), rgb(PANEL).alpha(0.72).into(),
+        )
             .child(
                 self.probe(
                     "training-run-exit",

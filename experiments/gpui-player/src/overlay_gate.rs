@@ -122,6 +122,25 @@ pub fn may_focus(layer: Layer) -> bool {
 pub fn owns_input() -> bool {
     topmost().is_some_and(|layer| layer > Layer::Page)
 }
+/// Export leaves the ruler and footer available while it owns the overlay stack.
+pub fn exposes_transport(topmost: Option<Layer>) -> bool {
+    topmost == Some(Layer::StemExport)
+}
+
+pub fn may_focus_transport() -> bool {
+    let owner = topmost();
+    owner.is_none() || exposes_transport(owner)
+}
+
+pub fn next_export_stop(current: Option<usize>, len: usize, backward: bool) -> usize {
+    match (current, backward) {
+        (Some(index), true) if index > 0 => index - 1,
+        (Some(index), false) if index + 1 < len => index + 1,
+        (_, true) => len.saturating_sub(1),
+        (_, false) => 0,
+    }
+}
+
 /// The player screen itself (the transport, its popovers) may take focus: nothing at all is painted above it.
 pub fn may_focus_player() -> bool {
     topmost().is_none()
@@ -181,6 +200,16 @@ mod tests {
             seen.push(layer);
         }
         assert_eq!(seen, PAINT_ORDER, "MARKERS must list the layers in PAINT_ORDER");
+    }
+
+    #[test]
+    fn only_topmost_export_leaves_transport_exposed() {
+        let export = Active::default().with(Layer::StemExport, true);
+        assert!(exposes_transport(topmost_of(export)));
+        for layer in PAINT_ORDER.into_iter().filter(|layer| *layer > Layer::StemExport) {
+            assert!(!exposes_transport(topmost_of(export.with(layer, true))));
+        }
+        assert!(!exposes_transport(None));
     }
 
     #[test]

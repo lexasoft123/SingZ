@@ -19,10 +19,10 @@ index 0000000..d6b155b
 +already supports the shader tests.
 diff --git a/src/backdrop.wgsl b/src/backdrop.wgsl
 new file mode 100644
-index 0000000..1d400af
+index 0000000..43ad736
 --- /dev/null
 +++ b/src/backdrop.wgsl
-@@ -0,0 +1,68 @@
+@@ -0,0 +1,88 @@
 +struct BackdropVertex {
 +    @builtin(position) position: vec4f,
 +    @location(0) uv: vec2f,
@@ -30,7 +30,12 @@ index 0000000..1d400af
 +
 +@group(0) @binding(0) var source: texture_2d<f32>;
 +@group(0) @binding(1) var linear_clamp: sampler;
-+@group(1) @binding(0) var<uniform> sigma: f32;
++struct FilterParams {
++    bounds: vec4f,
++    radii: vec4f,
++    settings: vec4f,
++}
++@group(1) @binding(0) var<uniform> params: FilterParams;
 +
 +@vertex
 +fn vs_backdrop(@builtin(vertex_index) id: u32) -> BackdropVertex {
@@ -55,6 +60,7 @@ index 0000000..1d400af
 +
 +fn gaussian(uv: vec2f, axis: vec2f) -> vec4f {
 +    let direction = axis / vec2f(textureDimensions(source));
++    let sigma = params.settings.x;
 +    let count = min(24, i32(ceil(sigma * 3.)));
 +    let decay = exp(-0.5 / (sigma * sigma));
 +    let increment = decay * decay;
@@ -89,7 +95,21 @@ index 0000000..1d400af
 +
 +@fragment
 +fn fs_upsample(in: BackdropVertex) -> @location(0) vec4f {
-+    return sample_source(in.uv);
++    let midpoint = (params.bounds.xy + params.bounds.zw) * 0.5;
++    let position = in.position.xy;
++    let radius = select(
++        select(params.radii.w, params.radii.z, position.x < midpoint.x),
++        select(params.radii.y, params.radii.x, position.x < midpoint.x),
++        position.y < midpoint.y,
++    );
++    let edge = min(position - params.bounds.xy, params.bounds.zw - position);
++    if length(max(vec2f(radius) - edge, vec2f(0.0))) > radius {
++        discard;
++    }
++    let color = sample_source(in.uv);
++    let luminance = dot(color.rgb, vec3f(0.213, 0.715, 0.072));
++    return vec4f(clamp(mix(vec3f(luminance), color.rgb, params.settings.y),
++        vec3f(0.0), vec3f(color.a)), color.a);
 +}
 diff --git a/src/cosmic_text_system.rs b/src/cosmic_text_system.rs
 index cbd6475..f10e211 100644
@@ -749,10 +769,10 @@ index 29a79af..0838cb4 100644
  pub use cosmic_text_system::*;
 diff --git a/src/wgpu_backdrop.rs b/src/wgpu_backdrop.rs
 new file mode 100644
-index 0000000..cd6266c
+index 0000000..e5fab55
 --- /dev/null
 +++ b/src/wgpu_backdrop.rs
-@@ -0,0 +1,364 @@
+@@ -0,0 +1,371 @@
 +use gpui::{BackdropBlur, BackdropTextureCache};
 +use std::sync::Arc;
 +use wgpu::{TextureFormat, TextureUsages, util::DeviceExt};
@@ -805,6 +825,7 @@ index 0000000..cd6266c
 +}
 +
 +struct Scratch {
++    size: [u32; 2],
 +    views: [wgpu::TextureView; 2],
 +    groups: [wgpu::BindGroup; 2],
 +}
@@ -855,7 +876,7 @@ index 0000000..cd6266c
 +                ty: wgpu::BindingType::Buffer {
 +                    ty: wgpu::BufferBindingType::Uniform,
 +                    has_dynamic_offset: false,
-+                    min_binding_size: wgpu::BufferSize::new(4),
++                    min_binding_size: wgpu::BufferSize::new(48),
 +                },
 +                count: None,
 +            }],
@@ -913,7 +934,7 @@ index 0000000..cd6266c
 +        let upsample = pipeline(
 +            "fs_upsample",
 +            target,
-+            &texture_only,
++            &with_params,
 +            Some(wgpu::DepthStencilState {
 +                format: depth,
 +                depth_write_enabled: Some(false),
@@ -984,7 +1005,7 @@ index 0000000..cd6266c
 +            let groups = views
 +                .each_ref()
 +                .map(|view| self.texture_group(device, view));
-+            Some(Arc::new(Scratch { views, groups }))
++            Some(Arc::new(Scratch { size: [width, height], views, groups }))
 +        })?;
 +        Some(BackdropFrame {
 +            scratch,
@@ -998,10 +1019,11 @@ index 0000000..cd6266c
 +        encoder: &mut wgpu::CommandEncoder,
 +        frame: &BackdropFrame,
 +        blur: &BackdropBlur,
-+    ) {
++        scissor: [u32; 4],
++    ) -> wgpu::BindGroup {
 +        let radius = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
 +            label: Some("backdrop sigma"),
-+            contents: bytemuck::bytes_of(&blur.scratch_sigma()),
++            contents: bytemuck::bytes_of(&blur.shader_params()),
 +            usage: wgpu::BufferUsages::UNIFORM,
 +        });
 +        let params = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1012,6 +1034,7 @@ index 0000000..cd6266c
 +                resource: radius.as_entire_binding(),
 +            }],
 +        });
++        let [x, y, width, height] = blur.scratch_scissor(scissor, frame.scratch.size);
 +        let [first, second] = &frame.scratch.views;
 +        let [first_group, second_group] = &frame.scratch.groups;
 +        for (pipeline, input, output, uniform) in [
@@ -1032,6 +1055,7 @@ index 0000000..cd6266c
 +                })],
 +                ..Default::default()
 +            });
++            pass.set_scissor_rect(x, y, width, height);
 +            pass.set_pipeline(pipeline);
 +            pass.set_bind_group(0, input, &[]);
 +            if let Some(uniform) = uniform {
@@ -1039,6 +1063,7 @@ index 0000000..cd6266c
 +            }
 +            pass.draw(0..3, 0..1);
 +        }
++        params
 +    }
 +
 +    pub(crate) fn composite(
@@ -1048,6 +1073,7 @@ index 0000000..cd6266c
 +        scissor: [u32; 4],
 +        target_size: [u32; 2],
 +        opacity: f32,
++        params: &wgpu::BindGroup,
 +    ) {
 +        let [x, y, width, height] = scissor;
 +        pass.set_scissor_rect(x, y, width, height);
@@ -1060,6 +1086,7 @@ index 0000000..cd6266c
 +            a: opacity,
 +        });
 +        pass.set_bind_group(0, &frame.scratch.groups[0], &[]);
++        pass.set_bind_group(1, params, &[]);
 +        pass.draw(0..3, 0..1);
 +        pass.set_scissor_rect(0, 0, target_size[0], target_size[1]);
 +    }
@@ -1139,7 +1166,7 @@ index a8642f8..1db4be2 100644
          let errors = Arc::new(Self::default());
          device.set_device_lost_callback({
 diff --git a/src/wgpu_renderer.rs b/src/wgpu_renderer.rs
-index b25f2f4..6a3077a 100644
+index b25f2f4..d74ac5b 100644
 --- a/src/wgpu_renderer.rs
 +++ b/src/wgpu_renderer.rs
 @@ -1,3 +1,5 @@
@@ -1323,12 +1350,12 @@ index b25f2f4..6a3077a 100644
                  queries.pass_began(&mut pass);
              }
 +            #[cfg(any(target_os = "linux", target_os = "macos"))]
-+            if let (Some(backdrop), Some(frame), Some(scissor)) =
-+                (&self.backdrop, &filtered, resume_scissor)
++            if let (Some(backdrop), Some(frame), Some((scissor, params))) =
++                (&self.backdrop, &filtered, resume_scissor.as_ref())
 +            {
 +                backdrop.composite(
-+                    &mut pass, frame, scissor, [size.width.0 as u32, size.height.0 as u32],
-+                    scene.backdrop_blurs[next_blur - 1].composite_opacity(),
++                    &mut pass, frame, *scissor, [size.width.0 as u32, size.height.0 as u32],
++                    scene.backdrop_blurs[next_blur - 1].composite_opacity(), params,
 +                );
 +            }
              pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
@@ -1397,10 +1424,10 @@ index b25f2f4..6a3077a 100644
 +                (&self.backdrop, &filtered, boundary)
 +            {
 +                let blur = &scene.backdrop_blurs[index];
-+                resume_scissor = blur.scissor(size.width.0 as u32, size.height.0 as u32);
-+                if resume_scissor.is_some() {
-+                    backdrop.encode(&self.resources().device, &mut encoder, frame, blur);
-+                }
++                resume_scissor = blur.scissor(size.width.0 as u32, size.height.0 as u32).map(|scissor| {
++                    let params = backdrop.encode(&self.resources().device, &mut encoder, frame, blur, scissor);
++                    (scissor, params)
++                });
 +                next_blur = index + 1;
 +                load_color = wgpu::LoadOp::Load;
 +                continue;
@@ -1873,7 +1900,7 @@ index b25f2f4..6a3077a 100644
      #[cfg(target_os = "linux")]
      #[test]
      fn headless_renderer_draws_quads_with_distinct_colors() -> anyhow::Result<()> {
-@@ -3118,6 +3359,51 @@ mod tests {
+@@ -3118,6 +3359,53 @@ mod tests {
          );
      }
  
@@ -1907,8 +1934,10 @@ index b25f2f4..6a3077a 100644
 +        scene.insert_primitive(quad(rectangle(0., 32.), 0xff0000ff));
 +        scene.insert_primitive(gpui::Primitive::BackdropBlur(gpui::BackdropBlur {
 +            order: 0, bounds, content_mask, radius: ScaledPixels(8.),
-+                opacity: 1.,
-+                tint: None,
++            corner_radii: Default::default(),
++            saturation: 1.,
++            opacity: 1.,
++            tint: None,
 +        }));
 +        scene.insert_primitive(quad(bounds, 0x00000040));
 +        scene.insert_primitive(quad(rectangle(30., 4.), 0xffffffff));

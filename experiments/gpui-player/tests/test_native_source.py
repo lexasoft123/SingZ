@@ -8,6 +8,7 @@ from pathlib import Path
 p=argparse.ArgumentParser()
 p.add_argument('app',type=Path);p.add_argument('out',type=Path)
 p.add_argument('--real',action='store_true')
+p.add_argument('--export-overlay',action='store_true',help='Exercise Split, Save and Record with the export card open and isolated fake inputs')
 p.add_argument('--save-exit',choices=('complete','hanging','hanging-quit','late-quit'),help='Exercise desktop exit and update refusal with a held first Save')
 p.add_argument('--rebind',action='store_true',help='Exercise Pause, Songs, and Space while first Save is rebinding')
 p.add_argument('--voice-save',choices=('stop','quit','open','input-loss','identity','copy-identity'),help='Exercise song ownership while recording with fake input')
@@ -15,6 +16,8 @@ p.add_argument('--training-save',action='store_true',help='Complete a native tra
 p.add_argument('--phase-parity',action='store_true',help='Run isolated split-stage, cancellation and native-load ownership faults')
 p.add_argument('--fresh-models',action='store_true',help='With --real, install the actual released host splitter pack into private empty caches before splitting')
 args=p.parse_args()
+if args.export_overlay and any((args.real,args.phase_parity,args.save_exit,args.rebind,args.voice_save,args.training_save,args.fresh_models)):
+ p.error('--export-overlay uses a dedicated isolated fixture')
 if args.save_exit and (args.real or args.phase_parity):p.error('--save-exit uses the local first Save fixture')
 if args.rebind and (args.real or args.phase_parity or args.save_exit):p.error('--rebind uses the isolated first Save fixture')
 if args.voice_save and (args.real or args.phase_parity or args.save_exit or args.rebind):p.error('--voice-save uses the isolated fake-input fixture')
@@ -23,6 +26,7 @@ if args.phase_parity and (args.real or args.fresh_models):p.error('--phase-parit
 if args.fresh_models and not args.real:p.error('--fresh-models requires --real; fixture installs cannot qualify released models')
 app=args.app.resolve();out=args.out.resolve();out.mkdir(parents=True,exist_ok=True);(out/'result.json').unlink(missing_ok=True)
 if args.fresh_models:(out/'migration-models.json').unlink(missing_ok=True)
+(out/'export-overlay.fixture').unlink(missing_ok=True)
 if args.voice_save:
  for member in ('voice-save.json','voice-identity.json','voice-identity-restarted','voice-copy.json'):
   (out/member).unlink(missing_ok=True)
@@ -36,7 +40,7 @@ def foreground():
  except (OSError,subprocess.TimeoutExpired) as error:return {'available':False,'reason':str(error)}
 with tempfile.TemporaryDirectory(prefix='singz-native-source-') as temp:
  root=Path(temp);source=root/'New native song.wav'
- seconds=12 if args.voice_save else 2
+ seconds=12 if args.voice_save or args.export_overlay else 2
  with wave.open(str(source),'wb') as audio:
   audio.setparams((1,2,48000,0,'NONE','not compressed'));audio.writeframes(b''.join(struct.pack('<h',int(7000*math.sin(i*math.tau*220/48000))) for i in range(48000*seconds)))
  original=sha(source);helper=app.with_name('singz-gpui-audio.exe' if os.name=='nt' else 'singz-gpui-audio')
@@ -53,13 +57,20 @@ with tempfile.TemporaryDirectory(prefix='singz-native-source-') as temp:
  if args.save_exit:env['SINGZ_GPUI_SOURCE_SAVE_EXIT_TEST']=args.save_exit
  if args.save_exit in ('hanging-quit','late-quit'):env['SINGZ_GPUI_SOURCE_SAVE_STAGING_GATE']=str(root/'first-save-staging')
  if args.rebind:env['SINGZ_GPUI_SOURCE_REBIND_GATE']=str(root/'first-save-rebind')
- if args.voice_save or args.training_save:
+ if args.voice_save or args.training_save or args.export_overlay:
   wrapper=root/'fake-voice-audio'
   wrapper.write_text(f'#!{sys.executable}\nimport os,sys\nhelper={str(helper)!r}\nargs=sys.argv[1:]\nif not args or args[0] in ("--output", "--provider", "--devices"): args=["--test-fake-host",*args]\nos.execv(helper,[helper,*args])\n')
   wrapper.chmod(0o700)
   env['SINGZ_GPUI_AUDIO_HELPER']=str(wrapper)
   if args.voice_save:env['SINGZ_GPUI_SOURCE_SAVE_VOICE_TEST']=args.voice_save
-  else:env['SINGZ_GPUI_SOURCE_SAVE_TRAINING_TEST']='1'
+  elif args.training_save:env['SINGZ_GPUI_SOURCE_SAVE_TRAINING_TEST']='1'
+ if args.export_overlay:
+  project=root/'library'/'Export actions';project.mkdir(parents=True)
+  (project/'song.wav').write_bytes(source.read_bytes())
+  (project/'project.json').write_text(json.dumps({'version':2,'name':'Export actions','songFile':'song.wav','settings':{}}))
+  (out/'export-overlay.fixture').write_text(str(project))
+  (out/'export-overlay.json').unlink(missing_ok=True)
+  env.update(SINGZ_NO_SYNC='1',SINGZ_NO_SYSTEM_ENGINES='1',SINGZ_GPUI_STEM_EXPORT_GATE=str(root/'export.gate'))
  if args.voice_save=='copy-identity':
   copy_source=root/'external'/'Copy song';copy_source.mkdir(parents=True)
   (copy_source/'song.wav').write_bytes(source.read_bytes())
@@ -182,6 +193,13 @@ else:
     (out/'foreground.json').write_text(json.dumps({'before':front_before,'after':front_after,'samples':front_samples,'allAvailable':front_available,'unchanged':front_unchanged,'verdict':front_verdict,'scope':'Read-only front application identity during the same hidden process; no activation/global input'},indent=2))
   result=child
  (out/'performance.json').write_text(json.dumps({'scope':'main GPUI process; excludes separate inference/helper CPU','wallSeconds':time.monotonic()-started,'wallScope':'workflow including screenshot settlement; not inference benchmark','samples':resources,'liveFps':{'available':False,'reason':'not measured in this hidden event-driven workflow; stepped captures do not establish live display cadence'},'inferenceCpu':{'available':False,'reason':'separate workers not sampled'}},indent=2))
+ if args.export_overlay:
+  (out/'export-overlay.fixture').unlink()
+  assert result.returncode==0 and (out/'export-overlay.json').is_file(),(out/'source.log').read_text()
+  assert json.loads((out/'export-overlay.json').read_text())=={'save':True,'record':True,'runningExportFencedSplit':True,'splitFinishedUnderExport':True}
+  assert sha(project/'song.wav')==original
+  print('PASS: export overlay Save and Record, protected export inputs and accepted split handoff')
+  sys.exit(0)
  if args.rebind:
   assert result.returncode==0 and (out/'rebind-test.json').is_file(),(out/'source.log').read_text()
   assert json.loads((out/'rebind-test.json').read_text())=={'pauseWins':True,'catalogPauseWins':True,'spacePlayWins':True}

@@ -284,6 +284,33 @@ fn custom_base(id: &str, index: usize) -> String {
         }
     )
 }
+fn custom_save_name(lane: &crate::tracks::Lane, index: usize) -> (String, String) {
+    let extension = lane.file.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    let suffix = if extension.is_empty() { String::new() } else { format!(".{extension}") };
+    (custom_base(&lane.id, index), suffix)
+}
+
+/// A normal Save may install or prune project-owned custom files. An active
+/// export of a file already at its unique Save location can proceed with Save.
+pub(crate) fn custom_save_conflicts(dir: &Path, lanes: &[crate::tracks::Lane], inputs: &[PathBuf]) -> bool {
+    let stems = dir.join("stems");
+    let inputs = inputs.iter().filter(|path| {
+        path.parent() == Some(&stems) && path.file_name().and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("custom-"))
+    }).collect::<Vec<_>>();
+    if inputs.is_empty() { return false; }
+
+    let mut names = BTreeSet::new();
+    let mut retained = BTreeSet::new();
+    for (index, lane) in lanes.iter().filter(|lane| lane.custom).enumerate() {
+        let (base, suffix) = custom_save_name(lane, index);
+        let destination = stems.join(format!("{base}{suffix}"));
+        // Collision suffixes depend on which source files exist when Save runs.
+        if !names.insert(destination.clone()) { return true; }
+        if lane.file == destination { retained.insert(destination); }
+    }
+    inputs.into_iter().any(|path| !retained.contains(path))
+}
 fn custom_cancel(cancel: &impl Fn() -> bool) -> Result<()> {
     ensure!(!cancel(), "Custom track save cancelled");
     Ok(())
@@ -479,18 +506,7 @@ pub fn materialize_custom(
             meta.is_file() && !meta.file_type().is_symlink(),
             "Custom source must be an ordinary file"
         );
-        let extension = lane
-            .file
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_lowercase();
-        let suffix = if extension.is_empty() {
-            String::new()
-        } else {
-            format!(".{extension}")
-        };
-        let base = custom_base(&lane.id, index);
+        let (base, suffix) = custom_save_name(lane, index);
         let mut name = format!("{base}{suffix}");
         let mut sequence = 2;
         while used.contains(&name) {
@@ -976,6 +992,22 @@ mod tests {
         let selected=update_mix(cleared,&m).unwrap();
         assert_eq!(selected["settings"]["selection"],json!({"s":0.5,"e":2.5}));
     }
+    #[test]
+    fn save_only_fences_export_inputs_owned_by_a_custom_file_rewrite() {
+        let project = std::env::temp_dir().join("export-save-fixture");
+        let safe = project.join("stems/custom-guide.wav");
+        let legacy = project.join("stems/custom-old.wav");
+        let builtin = project.join("stems/vocals.wav");
+        let mut lane = crate::tracks::Lane {
+            slot: crate::tracks::BUILTIN_SLOTS, id: "custom-guide".into(),
+            label: "Guide".into(), file: safe.clone(), color: "#123456".into(), custom: true,
+        };
+        assert!(!custom_save_conflicts(&project, &[lane.clone()], &[safe.clone(), builtin.clone()]));
+        lane.file = legacy.clone();
+        assert!(custom_save_conflicts(&project, &[lane.clone()], &[legacy]));
+        assert!(!custom_save_conflicts(&project, &[lane], &[builtin]));
+    }
+
     #[test]
     fn accepted_metronome_and_beat_edits_preserve_foreign_metadata() {
         let raw = json!({"version":2,"settings":{"metronome":{"future":{"token":7},"grid":false},"beat":{"futureBeat":"keep","downbeats":[0,4],"detVersion":999}}});

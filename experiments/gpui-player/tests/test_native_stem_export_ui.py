@@ -2,6 +2,7 @@
 import argparse, array, hashlib, importlib.util, json, math, os, platform, shutil, struct, subprocess, tempfile, threading, time, wave
 from pathlib import Path
 p=argparse.ArgumentParser();p.add_argument('app',type=Path);p.add_argument('out',type=Path);a=p.parse_args();app=a.app.resolve();out=a.out.resolve();out.mkdir(parents=True,exist_ok=True)
+SECONDS=5
 sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
 def front():
  if platform.system()!='Darwin':return None
@@ -9,7 +10,7 @@ def front():
 def tone(path,hz):
  path.parent.mkdir(parents=True,exist_ok=True)
  with wave.open(str(path),'wb') as f:
-  f.setparams((1,2,16000,0,'NONE','not compressed'));f.writeframes(b''.join(struct.pack('<h',round(1200*math.sin(i*math.tau*hz/16000))) for i in range(4800)))
+  f.setparams((1,2,16000,0,'NONE','not compressed'));f.writeframes(b''.join(struct.pack('<h',round(1200*math.sin(i*math.tau*hz/16000))) for i in range(16000*SECONDS)))
 def tree(path):return {str(p.relative_to(path)):{'bytes':p.stat().st_size,'sha256':sha(p)} for p in path.rglob('*') if p.is_file()}
 def integrity(before,after,label):
  # Only the exact zero-byte project writer coordination file is admissible.
@@ -34,8 +35,9 @@ with tempfile.TemporaryDirectory(prefix='singz-export-ui-') as tmp:
   custom.append({'id':id,'label':label,'color':'#a98cff','file':relative});sources.append({'id':id,'frequency':800+100*i,'path':str(project/relative)})
  raw={'version':2,'name':'Export originals','settings':{'custom':custom,'masterVolume':0,'transpose':7,'tempo':1.25,'tracks':{id:{'volume':0,'muted':True} for id,_ in builtin},
   # Current-stamp analysis so opening the project does not auto-analyse and auto-save over the source.
+  'key':{'pc':9,'minor':False,'detVersion':2},
   'beat':{'beats':[0,.5],'bpm':120,'beatsPerBar':4,'downbeat':0,'downbeats':[0],'autoDownbeats':[0],'source':'auto','detVersion':23},
-  'melody':{'detVersion':4,'hopSec':.01,'f0':' '.join(['2400']*30)}},'foreign':{'preserve':'metadata and source ownership'}}
+  'melody':{'detVersion':4,'hopSec':.01,'f0':' '.join(['2400']*(100*SECONDS))}},'foreign':{'preserve':'metadata and source ownership'}}
  (project/'project.json').write_text(json.dumps(raw));(project/'lyrics.json').write_text('{"source":"edited","lines":[],"credit":"Keep"}');(project/'foreign.txt').write_text('Never modify source project for export.')
  before=tree(project);helper=app.with_name('singz-gpui-audio.exe' if os.name=='nt' else 'singz-gpui-audio')
  env={k:v for k,v in os.environ.items() if not k.startswith('SINGZ_GPUI_') and k not in ['SINGZ_PACK_DIR','SINGZ_MODELS_DIR','SINGZ_DEMUCS']}
@@ -70,11 +72,12 @@ with tempfile.TemporaryDirectory(prefix='singz-export-ui-') as tmp:
  def decode(path):
   measured=json.loads(subprocess.run([str(helper),'--measure-input',str(path)],check=True,capture_output=True,text=True,timeout=15).stdout)
   assert measured['ok'] and measured['channels']==1,measured
-  seconds=measured['frames']/measured['sampleRate'];assert abs(seconds-.3)<.15,(path,measured)
+  seconds=measured['frames']/measured['sampleRate'];assert abs(seconds-SECONDS)<.15,(path,measured)
   pcm=root/f'pcm-{len(oracle)}.f32';subprocess.run([str(helper),'--render-lyrics-input',str(path),str(pcm)],check=True,capture_output=True,timeout=15)
   data=array.array('f');data.frombytes(pcm.read_bytes());
   if os.sys.byteorder!='little':data.byteswap()
-  # Independent single-frequency DFT over the original .3s payload. No native
+  data=data[:4800]
+  # Independent single-frequency DFT over the first .3s of the payload. No native
   # mix/encode implementation is reused as the expected signal.
   amplitudes={str(s['frequency']):2/len(data)*abs(sum(v*complex(math.cos(-math.tau*s['frequency']*i/16000),math.sin(-math.tau*s['frequency']*i/16000)) for i,v in enumerate(data))) for s in sources}
   oracle.append({'file':str(path.relative_to(dest)),'sha256':sha(path),'metadata':measured,'decodedSha256':sha(pcm),'amplitudes':amplitudes});return amplitudes

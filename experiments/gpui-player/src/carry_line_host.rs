@@ -123,7 +123,7 @@ impl Player {
             || self.loading
             || self.source_blocks_player()
             || self.screen != Screen::Player
-            || self.stem_export_open
+            || self.stem_export_open && !self.export_controls_exposed(cx)
             || self.project_picker_open
             || self.library_import_open
             || self.lyrics_editor_open

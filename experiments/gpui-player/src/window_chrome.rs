@@ -3,6 +3,8 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::{cell::Cell, rc::Rc};
 
+pub const HEADER_HEIGHT: f32 = 52.;
+
 pub fn options() -> WindowOptions {
     let mut options = WindowOptions::default();
     #[cfg(target_os = "macos")]
@@ -38,7 +40,7 @@ pub fn header(armed: Rc<Cell<bool>>, fullscreen: bool) -> Stateful<Div> {
     let outside = armed.clone();
     div()
         .id("window-header")
-        .h(px(52.))
+        .h(px(HEADER_HEIGHT))
         .flex_shrink_0()
         .px(px(16.))
         .when(

@@ -200,7 +200,7 @@ index 0000000..cd17d14
 +    Ok(())
 +}
 diff --git a/src/linux/platform.rs b/src/linux/platform.rs
-index f5d8bcc..297a157 100644
+index f5d8bcc..a5408ae 100644
 --- a/src/linux/platform.rs
 +++ b/src/linux/platform.rs
 @@ -41,6 +41,14 @@ use gpui::{
@@ -218,6 +218,15 @@ index f5d8bcc..297a157 100644
  #[cfg(any(feature = "wayland", feature = "x11"))]
  pub(crate) const SCROLL_LINES: f32 = 3.0;
  
+@@ -1374,6 +1382,8 @@ pub(super) fn cursor_style_to_icon_names(style: CursorStyle) -> &'static [&'stat
+     // https://github.com/chromium/chromium/blob/d3069cf9c973dc3627fa75f64085c6a86c8f41bf/ui/base/cursor/cursor_factory.cc#L113
+     match style {
+         CursorStyle::Arrow => &[DEFAULT_CURSOR_ICON_NAME],
++        CursorStyle::Progress => &["progress", "left_ptr_watch", "half-busy"],
++        CursorStyle::Wait => &["wait", "watch"],
+         CursorStyle::IBeam => &["text", "xterm"],
+         CursorStyle::Crosshair => &["crosshair", "cross"],
+         CursorStyle::ClosedHand => &["closedhand", "grabbing", "hand2"],
 diff --git a/src/linux/wayland/window.rs b/src/linux/wayland/window.rs
 index d3df641..ff2801d 100644
 --- a/src/linux/wayland/window.rs
@@ -238,6 +247,19 @@ index d3df641..ff2801d 100644
      fn draw(&self, scene: &Scene) {
          let mut state = self.borrow_mut();
          let state = &mut *state;
+diff --git a/src/linux/wayland.rs b/src/linux/wayland.rs
+index cbc962b..1f757ca 100644
+--- a/src/linux/wayland.rs
++++ b/src/linux/wayland.rs
+@@ -18,6 +18,8 @@ use gpui::CursorStyle;
+ pub(super) fn to_shape(style: CursorStyle) -> Shape {
+     match style {
+         CursorStyle::Arrow => Shape::Default,
++        CursorStyle::Progress => Shape::Progress,
++        CursorStyle::Wait => Shape::Wait,
+         CursorStyle::IBeam => Shape::Text,
+         CursorStyle::Crosshair => Shape::Crosshair,
+         CursorStyle::ClosedHand => Shape::Grabbing,
 diff --git a/src/linux/x11/window.rs b/src/linux/x11/window.rs
 index f86d609..7caf573 100644
 --- a/src/linux/x11/window.rs

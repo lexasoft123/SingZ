@@ -576,6 +576,8 @@ struct Player {
     stem_export_prompt: bool,
     stem_export_close_pending: bool,
     stem_export_job: Option<u64>,
+    stem_export_inputs: Vec<std::path::PathBuf>,
+    stem_export_working_root: Option<std::path::PathBuf>,
     #[cfg(feature="ui-tests")]
     stem_export_picker_paths: std::collections::VecDeque<Option<std::path::PathBuf>>,
     #[cfg(feature="ui-tests")]
@@ -816,6 +818,8 @@ struct Player {
     transpose: i32,
     header_drag: Rc<Cell<bool>>,
     focus_handle: FocusHandle,
+    export_zoom_scope: FocusHandle,
+    zoom_focus: [FocusHandle; 3],
     /// The notice's Close button: a notice is a modal alert, so focus lives in it.
     notice_focus: FocusHandle,
     previous_focus: Option<FocusHandle>,
@@ -1368,7 +1372,18 @@ impl Player {
         });
         let transport_subscription = cx.subscribe_in(&transport, window, |this, _, event, window, cx| {
             use transport::TransportEvent::*;
-            if matches!(*event,BpmClosed){if overlay_gate::may_focus_player(){this.focus_handle.focus(window,cx);this.focus_player=false;}else{this.focus_player=true;}cx.notify();return;}
+            if matches!(*event, BpmClosed) {
+                if this.export_controls_exposed(cx) {
+                    this.transport.read(cx).footer_focus("transport-output").focus(window, cx);
+                } else if overlay_gate::may_focus_player() {
+                    this.focus_handle.focus(window, cx);
+                    this.focus_player = false;
+                } else {
+                    this.focus_player = true;
+                }
+                cx.notify();
+                return;
+            }
             if matches!(*event,CarryLine){this.toggle_carry_popover(cx);return;}
             if matches!(*event, Metronome) {
                 if this.loaded_song && this.audio_available()
@@ -1562,7 +1577,7 @@ impl Player {
             stem_export_picker_paths:Default::default(),
             #[cfg(feature="ui-tests")]
             stem_export_finished_ids:vec![],
-            stem_export_dialog,stem_export_service,stem_export_open:false,stem_export_lanes:vec![],stem_export_session:0,stem_export_prompt:false,stem_export_close_pending:false,stem_export_job:None,
+            stem_export_dialog,stem_export_service,stem_export_open:false,stem_export_lanes:vec![],stem_export_session:0,stem_export_prompt:false,stem_export_close_pending:false,stem_export_job:None,stem_export_inputs:vec![],stem_export_working_root:None,
             native_carry_revision:0,carry:Default::default(),carry_open:false,carry_popover,carry_document:None,carry_mask:None,
             success_toast,rename_error:cx.new(|_| notice::ErrorToast::default()),library_import,library_import_open:false,library_import_root:None,library_import_epoch:0,import_pending:None,
             project_picker,project_picker_open:false,project_picker_session:0,project_picker_prompt_serial:0,project_picker_prompt:None,project_library_service,project_library_pending:None,project_library_moving:false,project_library_snapshot:None,catalog_root:integration::library_root(),
@@ -1854,6 +1869,8 @@ impl Player {
             transpose: 0,
             header_drag: Rc::new(Cell::new(false)),
             focus_handle,
+            export_zoom_scope: cx.focus_handle(),
+            zoom_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             notice_focus: cx.focus_handle(),
             previous_focus: None,
             modal_was_open: false,
@@ -2178,6 +2195,7 @@ impl Player {
         self.start_split_stage(mode, false, cx);
     }
     fn start_split_stage(&mut self, mode: source_jobs::Mode, continuation: bool, cx: &mut Context<Self>) {
+        if self.stem_export_inputs_busy() { return; }
         if (self.tracks_flight.tracks_pending.is_some()||self.carry_flight.carry.is_some()||self.rate_busy())||!self.audio_available(){return;}
         if self.lyrics_sidebar_editor_after||self.lyrics_sidebar_rename_after.is_some()||self.lyrics_sidebar_import_after.is_some(){return;}
         if self.metronome_flight.metronome.is_some()
@@ -2272,6 +2290,7 @@ impl Player {
             if let Some((_, _, _, _, path)) = &self.source_pending { keep.push(path.clone()); }
             if let Some(handoff) = &self.source_split_handoff { keep.push(handoff.rollback.0.path.clone()); }
             if let Some((output, _, _)) = &self.deferred_source_open { keep.push(output.path.clone()); }
+            if let Some(path) = &self.stem_export_working_root { keep.push(path.clone()); }
             source_jobs::release_unowned_working_copies(&keep);
         }
         if !self.source_writer_busy() && !self.loading && self.project.is_none() {
@@ -2336,7 +2355,7 @@ impl Player {
             && !snapshot.busy
             && (self.rate_busy() || self.metronome_flight.metronome.is_some()
                 || self.project_delete.read(cx).is_open() || self.delete_flight.delete.is_some()
-                || self.library_import_open || self.stem_export_open
+                || self.library_import_open
                 || self.import_pending.is_some()
                 || self.lyrics_editor_open
                 || self.lyrics_flight.lyrics_editor_pending.is_some()
@@ -2490,7 +2509,8 @@ impl Player {
         // A loose file opens from a private folder whose name means nothing to the singer.
         let title = self.source_open_title.take();
         let voice_target = output.target.as_ref().map(|target| integration::OpenVoice::Folder(target.dir.clone()));
-        let attempt = self.open_project_with_overlay(output.path.clone(),None,overlay,voice_target,cx);
+        let keep_export = handoff.is_some() && self.stem_export_open;
+        let attempt = self.open_project_request(output.path.clone(),None,overlay,voice_target,keep_export,cx);
         self.transport_flight.native_rate_navigation=rate_navigation;
         self.transport_flight.native_rate_save_requested=rate_save;
         if self.native_epoch != epoch {
@@ -2981,6 +3001,10 @@ impl Player {
     }
 
     fn open_project_with_overlay(&mut self,path:std::path::PathBuf,confirmed:Option<project_delete::Target>,overlay:Option<integration::OpenCustomOverlay>,voice_target:Option<integration::OpenVoice>,cx:&mut Context<Self>) -> source_jobs::OpenAttempt {
+        self.open_project_request(path, confirmed, overlay, voice_target, false, cx)
+    }
+
+    fn open_project_request(&mut self,path:std::path::PathBuf,confirmed:Option<project_delete::Target>,overlay:Option<integration::OpenCustomOverlay>,voice_target:Option<integration::OpenVoice>,keep_export:bool,cx:&mut Context<Self>) -> source_jobs::OpenAttempt {
         if self.project_delete.read(cx).is_open() || self.delete_flight.delete.is_some() { return source_jobs::OpenAttempt::Deferred; }
         self.retain_source_edits();
         self.cancel_delete_inspection();
@@ -2988,7 +3012,7 @@ impl Player {
         diagnostics::info("app", format!("opening saved project {}", diagnostics::short_path(&path)));
         self.reset_transport_timing(cx);
         self.reset_carry(cx);
-        self.detach_stem_export(cx);
+        if !keep_export { self.detach_stem_export(cx); }
         self.library_import_open=false;self.import_pending=None;
         self.cancel_sidebar_lyrics(cx);self.lyrics_flight.lyrics_sidebar.cancel();self.lyrics_sidebar_next=None;self.lyrics_sidebar_editor_after=false;self.lyrics_sidebar_import_after=None;self.lyrics_sidebar_rename_after=None;self.lyrics_flight.lyrics_search_pending.cancel();self.lyrics_sidebar_intent=lyrics_resolution::Intent::Auto;
         if let Some(backend)=&self.backend{backend.cancel_lyrics_search();}
@@ -3081,7 +3105,9 @@ impl Player {
             None => self.focus_handle.contains(&held, window),
             Some(Layer::WhatsNew) => self.whats_new.read(cx).focus_inside(window, cx),
             Some(Layer::EngineSetup) => self.engine_setup.read(cx).focus_inside(window, cx),
-            Some(Layer::StemExport) => self.stem_export_dialog.read(cx).focus_inside(window, cx),
+            Some(Layer::StemExport) => self.stem_export_dialog.read(cx).focus_inside(window, cx)
+                || self.export_zoom_scope.contains_focused(window, cx)
+                || self.transport.read(cx).contains_keyboard_focus(window, cx),
             Some(Layer::LibraryImport) => self.library_import.read(cx).focus_inside(window, cx),
             Some(Layer::ProjectPicker) => self.project_picker.read(cx).focus_inside(window, cx),
             Some(Layer::DriveProjects) => self.drive_projects.read(cx).focus_inside(window, cx),
@@ -3133,6 +3159,25 @@ impl Player {
     fn output_covered(&self, cx: &App) -> bool {
         !self.active_layers(cx).without(overlay_gate::Layer::LanguageMenu).is_empty() || self.quick_start.read(cx).is_open()
     }
+    fn export_controls_exposed(&self, cx: &App) -> bool {
+        overlay_gate::exposes_transport(overlay_gate::topmost_of(self.active_layers(cx)))
+    }
+    fn tab_export_controls(&mut self, backward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let dialog = self.stem_export_dialog.clone();
+        let mut stops = dialog.read(cx).focus_controls();
+        let export_count = stops.len();
+        stops.extend(window.tab_stops_in(&self.export_zoom_scope));
+        stops.extend(self.transport.read(cx).footer_tab_stops(window));
+        let current = stops.iter().position(|stop| stop.is_focused(window));
+        let index = overlay_gate::next_export_stop(current, stops.len(), backward);
+        if index < export_count {
+            dialog.update(cx, |dialog, cx| dialog.focus_at(index, window, cx));
+        } else if let Some(stop) = stops.get(index) {
+            stop.focus(window, cx);
+        }
+        window.prevent_default();
+        cx.stop_propagation();
+    }
     /// Output meter telemetry runs off the poll loop, not root render, so a
     /// paused player still lets the held level decay and clip counts land. It
     /// only notifies while the held level or clip flag actually changes, which
@@ -3153,8 +3198,8 @@ impl Player {
             self.duration.to_bits(),
             self.native_rate.to_bits(),
             self.native_graph as u64,
-            f64::from(self.playhead.position()).to_bits(),
-            self.playhead.pending_seek().is_some(),
+            if self.stem_export_open { 0 } else { self.playhead.position().to_bits() },
+            !self.stem_export_open && self.playhead.pending_seek().is_some(),
             self.settings.read(cx).output_uses_default_for_missing_device(),
         )
     }
@@ -3391,7 +3436,11 @@ impl Player {
                     self.edit_seq = 0;
                     self.saved_seq = 0;
                     if self.source_working {
-                        if let Some(previous) = self.project.as_ref().filter(|previous| previous.dir != project.dir) { source_jobs::discard_inactive_working_copy(&previous.dir, self.source_writer_busy()); }
+                        if let Some(previous) = self.project.as_ref().filter(|previous|
+                            previous.dir != project.dir && self.stem_export_working_root.as_ref() != Some(&previous.dir))
+                        {
+                            source_jobs::discard_inactive_working_copy(&previous.dir, self.source_writer_busy());
+                        }
                     }
                     if let Some((_, _, _, _, pending_path)) = self.source_pending.as_ref() {
                         source_jobs::discard_pending_working_copy(pending_path, Some(&project.dir), None);
@@ -3512,6 +3561,7 @@ impl Player {
                         self.success_toast.update(cx, |toast, cx| toast.show(project.track_warnings.join("\n"), cx));
                     }
                     self.project = Some(project);
+                    self.refresh_stem_export_lanes(cx);
                     self.opened_carry(&status,cx);
                     self.sidebar_context(cx);
                     if !self.lyric_document.lines.is_empty(){self.sidebar_ready(None,cx);}
@@ -3773,6 +3823,7 @@ impl Player {
                             }
                         }
                     }
+                    self.refresh_stem_export_lanes(cx);
                     if !warnings.is_empty() {
                         self.header.update(cx, |header, cx| header.save_completed(epoch, cx));
                         self.notice = Some(Notice::information(warnings.join("\n")));
@@ -3899,7 +3950,9 @@ impl Player {
                             if self.source_writer_busy() {
                                 // Keep a writer's source until that job retires.
                                 self.source_pending = Some((epoch, true, self.source_target.clone(), None, project.dir.clone()));
-                            } else { source_jobs::discard_working_copy(&project.dir); }
+                            } else if self.stem_export_working_root.as_ref() != Some(&project.dir) {
+                                source_jobs::discard_working_copy(&project.dir);
+                            }
                         }
                     }
                     self.project = None;
@@ -4773,7 +4826,7 @@ impl Player {
             if self.lyrics_flight.lyrics_sidebar.is_some()||self.lyrics_sidebar_download_waiting||self.lyrics_sidebar_editor_after{return;}
             if self.loading
                 || self.saving
-                || self.library_import_open || self.stem_export_open
+                || self.library_import_open || self.stem_export_save_conflicts()
                 || self.import_pending.is_some()
                 || self.lyrics_editor_open
                 || self.lyrics_flight.lyrics_editor_pending.is_some()
@@ -4832,7 +4885,7 @@ impl Player {
     }
     fn save_project(&mut self, cx: &mut Context<Self>) {
         if self.audio_recovery.is_some() || self.source_publication.is_some() || self.exit_after_save.is_some() { return; }
-        if self.drive_capture_busy(){self.metronome_flight.metronome_save_requested=true;cx.notify();return;}
+        if self.drive_capture_busy() || self.stem_export_save_conflicts() {self.metronome_flight.metronome_save_requested=true;cx.notify();return;}
         if self.rate_busy(){self.transport_flight.native_rate_save_requested=true;cx.notify();return;}
         if self.carry_flight.carry.is_some(){self.carry_flight.carry_save_requested=true;cx.notify();return;}
         if self.tracks_flight.tracks_pending.is_some(){self.notice=Some(Notice::information("Wait for the track changes before saving."));cx.notify();return;}
@@ -4841,7 +4894,7 @@ impl Player {
         // during an existing load/Save/source operation must not save a later song.
         if self.loading
             || self.saving
-            || self.library_import_open || self.stem_export_open
+            || self.library_import_open
             || self.import_pending.is_some()
             || self.lyrics_editor_open
             || self.lyrics_flight.lyrics_editor_pending.is_some()
@@ -4901,6 +4954,7 @@ impl Player {
                 Ok(()) => {
                     self.playhead.seek(target);
                     self.playhead.seek_queued(Instant::now());
+                    if self.stem_export_open { self.backdrop_clock.seek(self.native_epoch, target); }
                 }
                 Err(error) => {
                     self.playhead.seek_refused();
@@ -5983,7 +6037,8 @@ impl Render for Player {
         let can_reveal_stems=self.backend.is_none() || self.project.as_ref().is_some_and(|p|
             p.lane_id(0)==Some("vocals") && p.lanes.iter().any(|(slot,_)|*slot==0));
         let split_disabled = self.save_in_flight() || self.source_publication.is_some();
-        self.transport.update(cx,|t,cx|{t.set_audio_available(audio_available,cx);t.set_stem_reveal(can_reveal_stems,cx);t.set_split_disabled(split_disabled,cx);});
+        let export_inputs_busy = self.stem_export_inputs_busy();
+        self.transport.update(cx,|t,cx|{t.set_audio_available(audio_available,cx);t.set_stem_reveal(can_reveal_stems,cx);t.set_split_disabled(split_disabled,cx);t.set_export_blocks_split(export_inputs_busy,cx);});
         if split_disabled && (self.track_header_focus[0].is_focused(window)
             || self.track_action_focus.iter().flatten().any(|focus| focus.is_focused(window)))
         { self.focus_player = true; }
@@ -6037,6 +6092,8 @@ impl Render for Player {
         }
         let notice_open=self.notice.is_some();
         let modal_open = self.output_covered(cx);
+        let export_controls = overlay_gate::exposes_transport(topmost);
+        let player_covered = modal_open && !export_controls;
         let backdrop_open = self.blurred_modal_open(cx);
         if backdrop_open && !self.backdrop_clock.is_open() {
             // Underlay popovers are deferred by GPUI and paint after the root.
@@ -6075,6 +6132,11 @@ impl Render for Player {
                 }
             }
             self.modal_was_open = modal_open;
+        }
+        if player_covered {
+            // Footer popovers use deferred paint. Suppress them as soon as a
+            // higher owner covers the footer, including a notice over export.
+            self.transport.update(cx, |transport, cx| { transport.dismiss_popovers(cx); });
         }
         if notice_open!=self.notice_was_open {
             if notice_open { self.save_overlay_restore(window,cx); self.notice_focus.focus(window,cx); }
@@ -6123,6 +6185,10 @@ impl Render for Player {
             library.set_catalog_mounted(bar_scene == Some(library::BarScene::Catalog), cx);
             library.set_bar_scene(bar_scene, animate_bars, cx);
         });
+        if self.stem_export_open {
+            let sources_ready = self.stem_export_sources_ready();
+            self.stem_export_dialog.update(cx, |dialog, cx| dialog.set_sources_ready(sources_ready, cx));
+        }
         let transport_mounted=self.screen==Screen::Player || matches!(self.screen,Screen::Settings|Screen::Log|Screen::Models)&&self.previous_screen==Screen::Player;
         if !self.karaoke||!transport_mounted {self.lyric_countdown_clock.borrow_mut().clear();}
         self.restart_cycle.observe_component(transport_mounted);
@@ -6164,7 +6230,7 @@ impl Render for Player {
             let player_mounted = self.screen == Screen::Player
                 || (matches!(self.screen, Screen::Settings | Screen::Log | Screen::Models) && self.previous_screen == Screen::Player);
             (view.on && !(player_mounted && self.voice_lane_mounted()))
-                .then(|| (i18n::t("player.voice.monitorChip"), view.badge.map(|badge| badge.0)))
+                .then(|| (i18n::t("player.voice.monitorChip"), view.badge.map(|badge| badge.0), view.pending))
         };
         let published_seq = self.deferred_publication_save_seq();
         let displayed_save_seq = published_seq.unwrap_or(self.saved_seq);
@@ -6268,7 +6334,9 @@ impl Render for Player {
             demand.set(frame_demand::Source::Capture, true);
         }
         demand.set(frame_demand::Source::Voice, self.voice_animating(cx));
-        demand.set(frame_demand::Source::Timeline, self.advance_timeline(now,self.screen==Screen::Player&&!modal_open));
+        demand.set(frame_demand::Source::Timeline, self.advance_timeline(
+            now, self.screen == Screen::Player && !player_covered && !self.stem_export_open,
+        ));
         self.pitch_strip.update(cx, |strip, cx| {
             strip.set_position(self.display_position(), cx);
             strip.set_view(self.view_start, self.view_end, cx);
@@ -6278,17 +6346,17 @@ impl Render for Player {
         UI_FRAME_DEMAND_BITS.store(demand.bits(), std::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "ui-tests")]
         frame_log::note_frame(!demand.is_empty(), self.display_position());
-        if !demand.is_empty() && self.screen == Screen::Player && !modal_open {
+        if !demand.is_empty() && self.screen == Screen::Player && !player_covered && !self.stem_export_open {
             #[cfg(feature = "ui-tests")]
             UI_FRAME_REQUESTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             window.request_animation_frame();
         }
 
-        if self.screen != Screen::Player || modal_open {
+        if self.screen != Screen::Player || player_covered {
             self.metronome_open = false;
         }
         self.metronome_ui.update(cx, |s, cx| {
-            s.context(self.playhead.position(), self.duration);
+            s.context(self.display_position(), self.duration);
             s.set_can_detect(self.project.as_ref().is_some_and(|p|p.lanes.iter().any(|(i,_)|*i == 1)),cx);
         });
         self.lyrics_sidebar.update(cx, |sidebar, cx| sidebar.set_covered(self.lyrics_editor_open, cx));
@@ -6315,9 +6383,14 @@ impl Render for Player {
         );
         self.beat_handles.update(cx, |handles, cx| handles.set_context(
             ruler_grid.clone().filter(|_| !modal_open && self.metronome_flight.metronome.is_none() && !self.source_blocks_player()),
-            ruler_view.0, ruler_view.1, self.duration, cx));
+            if export_controls { 0. } else { ruler_view.0 },
+            if export_controls { self.duration } else { ruler_view.1 },
+            self.duration, cx));
+        // Built with the player screen; an open export dialog mounts them above its backdrop.
+        let mut zoom_controls = None;
         self.backdrop_clock.painted(self.native_epoch, self.playhead.position());
         let playback_failure = self.render_playback_failure(window,cx);
+        let footer_visible = playback_failure.is_none();
         let content = if opening {
             let (title, step, fraction) = self.opening_content().expect("opening content");
             self.library.read(cx).opening_view(title, &i18n::t(step), fraction, cx).into_any_element()
@@ -6421,13 +6494,39 @@ impl Render for Player {
                 #[cfg(feature="ui-tests")]
                 { self.ruler_frame=ruler_frame.clone(); }
                 let ruler_column_right=window.viewport_size().width-if self.karaoke {px(360.)}else{px(0.)};
-                let zoom_controls=ruler_frame.zoom(div().absolute().right(px(22.)).top(px(7.)).pl(px(10.)).bg(rgb(BG)).occlude()
-                    .child(singz_uikit::zoom_segment(vec![
-                        self.track_probe("zoom-out".into(),a11y::button(singz_uikit::zoom_button("zoom-out","−",false),i18n::t("player.stack.zoomOutTitle"))).on_click(cx.listener(|this,_,_,cx|this.zoom_by(1.4,cx))),
-                        self.track_probe("zoom-in".into(),a11y::button(singz_uikit::zoom_button("zoom-in","+",false),i18n::t("player.stack.zoomInTitle"))).on_click(cx.listener(|this,_,_,cx|this.zoom_by(0.65,cx))),
-                        self.track_probe("zoom-fit".into(),a11y::button(singz_uikit::zoom_button("zoom-fit",i18n::t("player.stack.full"),self.view_start==0.&&self.view_end==1.),i18n::t("player.stack.showWholeSongTitle"))).on_click(cx.listener(|this,_,_,cx|this.timeline_input(timeline_viewport::Input::Fit,cx))),
-                    ])));
-                div().flex().flex_col().flex_1().min_h_0()
+                let zoom_segment = singz_uikit::zoom_segment(
+                    [
+                        ("zoom-out", "−".into(), "player.stack.zoomOutTitle", Some(1.4)),
+                        ("zoom-in", "+".into(), "player.stack.zoomInTitle", Some(0.65)),
+                        ("zoom-fit", i18n::t("player.stack.full"), "player.stack.showWholeSongTitle", None),
+                    ].into_iter().enumerate().map(|(i, (id, label, title, factor))| {
+                        let enabled = factor.is_some() || self.view_start != 0. || self.view_end != 1.;
+                        let button = self.track_probe(id.into(), a11y::button(
+                            singz_uikit::zoom_button(id, label, !enabled), i18n::t(title)));
+                        let activate = move |this: &mut Player, cx: &mut Context<Player>| {
+                            if let Some(factor) = factor { this.zoom_by(factor, cx); }
+                            else { this.timeline_input(timeline_viewport::Input::Fit, cx); }
+                        };
+                        if export_controls {
+                            let owner = cx.weak_entity();
+                            singz_uikit::settings_control_with_focus(button, self.zoom_focus[i].clone(), enabled, move |window, cx| {
+                                let _ = owner.update(cx, |this, cx| {
+                                    activate(this, cx);
+                                    if factor.is_none() { this.zoom_focus[1].focus(window, cx); }
+                                });
+                            })
+                        } else {
+                            button.on_click(cx.listener(move |this, _, _, cx| activate(this, cx)))
+                        }
+                    })
+                );
+                zoom_controls = Some(ruler_frame.zoom(div().id("ruler-zoom-group")
+                    .absolute().right(px(22.) + if export_controls { window.viewport_size().width - ruler_column_right } else { px(0.) })
+                    .top(px(7.) + if export_controls { px(window_chrome::HEADER_HEIGHT) } else { px(0.) })
+                    .pl(px(10.)).bg(rgb(BG)).occlude()
+                    .when(export_controls, |zoom| zoom.track_focus(&self.export_zoom_scope))
+                    .child(zoom_segment)));
+                div().aria_hidden(self.stem_export_open).flex().flex_col().flex_1().min_h_0()
                 .child(div().flex().flex_1().min_h_0()
                     .child(div().flex_1().min_w_0().min_h_0().flex().flex_col()
                         .child(div().relative().flex_1().min_h_0().overflow_hidden().pl(px(10.)).pr(px(22.)).pt(px(4.)).pb(px(10.)).flex().flex_col()
@@ -6486,9 +6585,9 @@ impl Render for Player {
                                     }))
                                     .child(self.beat_handles.clone())
                                 ))
-                            .child(div().id("stem-lane-scroll").track_scroll(&self.stem_scroll_handle).flex().flex_col().flex_1().min_h_0().overflow_y_scroll().children(self.project.as_ref().map(|p|p.lanes.iter().map(|(slot,_)|*slot).collect::<Vec<_>>()).unwrap_or_else(||(0..6).collect()).into_iter().map(|i|self.lane(i,cx))).when(self.voice_lane_mounted(), |d| d.child(self.voice_take_strip(modal_open,timeline_width,cx)))).when(self.audio_available(),|d|d.child(playhead)).when(self.voice_lane_mounted(),|d|d.child(self.voice_gutter_stripe())).child(zoom_controls))
+                            .child(div().id("stem-lane-scroll").track_scroll(&self.stem_scroll_handle).flex().flex_col().flex_1().min_h_0().overflow_y_scroll().children(self.project.as_ref().map(|p|p.lanes.iter().map(|(slot,_)|*slot).collect::<Vec<_>>()).unwrap_or_else(||(0..6).collect()).into_iter().map(|i|self.lane(i,cx))).when(self.voice_lane_mounted(), |d| d.child(self.voice_take_strip(modal_open,timeline_width,cx)))).when(self.audio_available(),|d|d.child(playhead)).when(self.voice_lane_mounted(),|d|d.child(self.voice_gutter_stripe())).children((!export_controls).then(|| zoom_controls.take()).flatten()))
                         .when(self.karaoke, |column| column.child(self.pitch_strip.clone())))
-                    .when(self.karaoke,|row|row.child(div().w(px(lyrics_sidebar::WIDTH)).flex_shrink_0().border_l_1().border_color(rgba(0xfff0d614)).bg(rgba(0x1b181466)).flex().flex_col()
+                    .when(self.karaoke,|row|row.child(div().id("lyrics-sidebar").role(gpui_kit::accesskit::Role::Group).accessibility_id("lyrics-sidebar").aria_label(i18n::t("lyrics.panel.title")).w(px(lyrics_sidebar::WIDTH)).flex_shrink_0().border_l_1().border_color(rgba(0xfff0d614)).bg(rgba(0x1b181466)).flex().flex_col()
                         .child(div().h(px(53.)).flex_shrink_0().when(true,|d|self.quick_start.read(cx).anchors.track_box(d,"lyrics",[0.,0.,0.,1.])).px(px(18.)).pt(px(14.)).pb(px(12.)).flex().items_center().justify_between().border_b_1().border_color(rgba(0xfff0d614))
                             .child(singz_uikit::tracked_text(i18n::t("lyrics.panel.title"),"SingZ Display 800",15.,0.3,TEXT))
                             .child(a11y::hint(pill("guide",i18n::t("lyrics.panel.guide.label"),!self.muted[0]), i18n::t(if self.muted[0] {"lyrics.panel.guide.titleOff"} else {"lyrics.panel.guide.titleOn"})).h(px(26.)).rounded(px(7.)).px(px(10.)).text_size(px(11.)).shadow(vec![]).bg(if self.muted[0]{rgba(0)}else{rgba(0xffa02821)}).border_color(if self.muted[0]{rgba(0xfff0d614)}else{rgba(0xffa0288c)}).on_click(cx.listener(|this,_,_,cx| { if (this.tracks_flight.tracks_pending.is_some()||this.carry_flight.carry.is_some())||this.tracks_audio_failed{return;}this.muted[0]=!this.muted[0];this.sync_lane(0,cx);cx.notify(); }))))
@@ -6510,14 +6609,17 @@ impl Render for Player {
                     player.child(div().id("player-output-fallback").flex_shrink_0().px(px(18.)).py(px(6.))
                         .text_size(px(12.)).text_color(rgb(DIM)).child(settings::SettingsScreen::output_fallback_message()))
                 })
-                .when(playback_failure.is_none(), |player| player.child(self.transport.clone()))
+                .when(!export_controls && playback_failure.is_none(), |player| player.child(self.transport.clone()))
                 .children(playback_failure).into_any_element()
             }
         }};
-        let tab_held = self.overlay_owns_input_without_menu(cx) && self.focus_handle.is_focused(window);
+        let tab_held = !export_controls && self.overlay_owns_input_without_menu(cx) && self.focus_handle.is_focused(window);
         let root = div()
             .id("app")
             .when(tab_held, |root| root.key_context("SingZTabHeld").on_action(cx.listener(|_, _: &HoldTab, _, cx| cx.stop_propagation())))
+            .when(export_controls, |root| root.key_context("SingZExportControls")
+                .on_action(cx.listener(|this, _: &stem_export_dialog::NextFocus, w, cx| this.tab_export_controls(false, w, cx)))
+                .on_action(cx.listener(|this, _: &stem_export_dialog::PreviousFocus, w, cx| this.tab_export_controls(true, w, cx))))
             .role(gpui_kit::accesskit::Role::Group)
             .accessibility_id("app")
             .aria_label("SingZ")
@@ -6545,6 +6647,26 @@ impl Render for Player {
                 if this.notice.is_some() {
                     if event.keystroke.key=="escape" { this.notice=None;cx.notify(); }
                     cx.stop_propagation();return;
+                }
+                if this.export_controls_exposed(cx) {
+                    if event.keystroke.key == "escape" && !this.transport.read(cx).bpm_focused(window, cx) {
+                        if this.carry_open {
+                            this.carry_open = false;
+                            this.transport.read(cx).footer_focus("transport-carry").focus(window, cx);
+                        } else if this.metronome_open {
+                            this.metronome_ui.update(cx, |s, cx| s.cancel(window, cx));
+                            this.metronome_open = false;
+                            this.transport.read(cx).footer_focus("transport-met").focus(window, cx);
+                        } else {
+                            let closed = this.transport.update(cx, |t, cx| t.escape_popover(window, cx));
+                            if !closed { this.close_stem_export(cx); }
+                        }
+                        cx.notify();
+                    } else if this.transport.read(cx).bpm_focused(window, cx) {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    return;
                 }
                 if this.language_menu.read(cx).is_open(){return;}
                 if this.transport.read(cx).bpm_focused(window,cx)&&!(event.keystroke.key=="s"&&((cfg!(target_os="macos")&&event.keystroke.modifiers.platform)||(!cfg!(target_os="macos")&&event.keystroke.modifiers.control))){return;}
@@ -6720,26 +6842,34 @@ impl Render for Player {
             .font_family("SingZ Display 400")
             .font_weight(FontWeight::NORMAL)
             .text_color(rgb(TEXT))
-            .text_size(px(14.))
+            .text_size(px(14.));
+        let desktop = div().id("desktop-layout").relative().flex().flex_col().flex_1().min_h_0().w_full()
+            .when(export_controls, |desktop| {
+                desktop.a11y_dialog(i18n::t("player.stack.export")).accessibility_id("export-dialog")
+            })
+            .when(self.stem_export_open && !export_controls, |desktop| desktop.aria_hidden(true))
             .child(
                 window_chrome::header(self.header_drag.clone(), window.is_fullscreen())
-                    .child(self.header.clone()),
+                    .aria_hidden(self.stem_export_open).child(self.header.clone()),
             )
             .child(content)
-            .child(self.a11y_semantics(cx))
-            .when(self.carry_open,|root|root.child(self.carry_popover.clone()))
+            .when(self.carry_open && !player_covered, |root| {
+                let popover = self.carry_popover.clone();
+                root.child(if export_controls { deferred(popover).with_priority(120).into_any_element() }
+                    else { popover.into_any_element() })
+            })
             .when(self.metronome_open, |root| {
                 if let Some(anchor) = self.transport.read(cx).guides.get("metronome") {
                     self.metronome_ui
                         .update(cx, |s, _| s.trigger = Some(anchor));
-                    root.child(
-                        div()
+                    let popover = div()
                             .absolute()
                             .left(px((f32::from(anchor.left()) - 8.)
                                 .clamp(8., f32::from(window.viewport_size().width) - 332.)))
                             .bottom(window.viewport_size().height - anchor.top() + px(12.))
-                            .child(self.metronome_ui.clone()),
-                    )
+                            .child(self.metronome_ui.clone());
+                    root.child(if export_controls { deferred(popover).with_priority(120).into_any_element() }
+                        else { popover.into_any_element() })
                 } else {
                     root
                 }
@@ -6757,9 +6887,20 @@ impl Render for Player {
             .when(self.engine_setup.read(cx).is_open(),|root|{
                 root.child(self.engine_setup.clone())
             })
+            .when(self.stem_export_open, |root| root.child(dialog_scrim::modal()
+                .id("export-scrim")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.close_stem_export(cx);
+                    cx.stop_propagation();
+                }))))
+            .when(export_controls && base_screen == Screen::Player && !opening, |root| root
+                .children(zoom_controls)
+                .when(footer_visible, |root| root.child(div().flex_shrink_0().occlude().child(self.transport.clone()))))
             .when(self.stem_export_open, |root| {
                 root.child(self.stem_export_dialog.clone())
-            })
+            });
+        let root = root.child(desktop)
+            .when(!export_controls, |root| root.child(self.a11y_semantics(cx)))
             .when(self.library_import_open, |root| {
                 root.child(self.library_import.clone())
             })

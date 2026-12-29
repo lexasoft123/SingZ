@@ -27,7 +27,7 @@ fn receipt(dir: &Path, action: &str, result: anyhow::Result<serde_json::Value>) 
     Ok(())
 }
 
-fn frame(window: &mut Window, app: &mut App) -> anyhow::Result<bool> {
+pub(super) fn frame(window: &mut Window, app: &mut App) -> anyhow::Result<bool> {
     anyhow::ensure!(!window.is_visible() && !window.is_window_active(), "the remote-controlled window became visible");
     let pending = window.simulate_next_frame(app);
     if pending > 0 { window.refresh(); }
@@ -201,14 +201,22 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, dir: PathBuf, cx: &mut
                         "blur-idle" => {
                             let started = Instant::now();
                             let mut redraws = 0;
+                            let plain_panels = command["panels"].as_bool() == Some(false);
                             while started.elapsed() < Duration::from_secs(2) {
-                                redraws += usize::from(handle.update(cx, |_, window, app| frame(window, app))??);
+                                redraws += usize::from(handle.update(cx, |_, window, app| {
+                                    crate::dialog_scrim::BENCHMARK_PLAIN_PANELS.set(plain_panels);
+                                    let result = frame(window, app);
+                                    crate::dialog_scrim::BENCHMARK_PLAIN_PANELS.set(false);
+                                    result
+                                })??);
                                 cx.background_executor().timer(TICK).await;
                             }
                             Ok(serde_json::json!({"redraws": redraws, "seconds": started.elapsed().as_secs_f64()}))
                         }
                         #[cfg(target_os = "macos")]
                         "blur-animation" => {
+                            assert!(!crate::dialog_scrim::BENCHMARK_PLAIN_PANELS.get());
+                            let panels = command["panels"].as_bool();
                             let requested = number(&command, "fps")?;
                             anyhow::ensure!(requested == 60. || requested == 120., "expected 60 or 120 fps");
                             let interval = Duration::from_secs_f64(1. / f64::from(requested));
@@ -225,8 +233,16 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, dir: PathBuf, cx: &mut
                                 let submitted = handle.update(cx, |_, window, app| {
                                     let before = Instant::now();
                                     let library = view.read(app).library.clone();
-                                    library.update(app, |library, cx| library.set_animation_time(index as f32 / requested, cx));
-                                    frame(window, app)?;
+                                    if let Some(glass) = panels {
+                                        crate::dialog_scrim::BENCHMARK_PLAIN_PANELS.set(!glass);
+                                        window.refresh();
+                                        let result = frame(window, app);
+                                        crate::dialog_scrim::BENCHMARK_PLAIN_PANELS.set(false);
+                                        result?;
+                                    } else {
+                                        library.update(app, |library, cx| library.set_animation_time(index as f32 / requested, cx));
+                                        frame(window, app)?;
+                                    }
                                     window.submit_offscreen_for_test(gpu_times.clone());
                                     Ok::<_, anyhow::Error>(before.elapsed().as_secs_f64() * 1000.)
                                 })??;
@@ -378,6 +394,8 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, dir: PathBuf, cx: &mut
                                 "view": [player.view_start, player.view_end], "waveforms": waveform::peaks_report(),
                                 "waveformMetrics": waveform::metrics(),
                                 "notice": player.notice, "probes": probes,
+                                "exportScrollMax": player.stem_export_open.then(|| player.stem_export_dialog.read(app).state(window, app)["scrollMax"].clone()),
+                                "lyricsScrollMax": player.lyrics_editor_open.then(|| player.lyrics_editor.read(app).state(window, app)["scrollMax"].clone()),
                                 "voice": player.voice_take_status(),
                                 "framesRequested": UI_FRAME_REQUESTS.load(std::sync::atomic::Ordering::Relaxed),
                                 "frameDemand": UI_FRAME_DEMAND_BITS.load(std::sync::atomic::Ordering::Relaxed),

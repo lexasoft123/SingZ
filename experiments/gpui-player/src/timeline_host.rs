@@ -22,6 +22,7 @@ impl Player {
             || self.screen != Screen::Player
             || self.loading
             || self.modal_was_open
+                && !(self.export_controls_exposed(cx) && matches!(input, Input::Zoom { .. } | Input::Fit))
         {
             return;
         }
@@ -33,6 +34,9 @@ impl Player {
         {
             self.region.gesture = None;
             self.apply_timeline_view(next);
+            if self.stem_export_open {
+                self.pitch_strip.update(cx, |strip, cx| strip.set_view(self.view_start, self.view_end, cx));
+            }
             if self.backend.is_some() {
                 self.edit_seq += 1;
             }

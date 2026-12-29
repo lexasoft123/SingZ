@@ -30,6 +30,13 @@ impl Clock {
             self.last_painted = Some((epoch, actual));
         }
     }
+
+    /// An admitted explicit seek is visible even while the clock is frozen.
+    pub fn seek(&mut self, epoch: u64, target: f64) {
+        if let Some((_, position)) = self.frozen.as_mut().filter(|(owner, _)| *owner == epoch) {
+            *position = target;
+        }
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -43,6 +50,10 @@ mod tests {
         clock.observe(true, 4, 25.);
         clock.painted(4, 25.);
         assert_eq!(clock.position(4, 25.), 10.);
+        clock.seek(5, 3.);
+        assert_eq!(clock.position(4, 25.), 10.);
+        clock.seek(4, 12.);
+        assert_eq!(clock.position(4, 26.), 12.);
         clock.observe(false, 4, 25.);
         assert_eq!(clock.position(4, 25.), 25.);
     }

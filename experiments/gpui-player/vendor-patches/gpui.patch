@@ -215,8 +215,58 @@ index cdbc5ba..e75e80e 100644
      /// Clears all bounds from the tree.
      pub fn clear(&mut self) {
          for tier in &mut self.tiers {
+diff --git a/src/element.rs b/src/element.rs
+index e81be0c..ad204cd 100644
+--- a/src/element.rs
++++ b/src/element.rs
+@@ -115,6 +115,11 @@ pub trait Element: 'static + Sized {
+         None
+     }
+ 
++    /// Whether this element and its descendants are omitted from accessibility.
++    fn a11y_hidden(&self) -> bool {
++        false
++    }
++
+     /// Write accessibility properties to the given node.
+     /// Called only when `a11y_role()` returns `Some`.
+     ///
+@@ -439,6 +444,8 @@ impl<E: Element> Drawable<E> {
+                 }
+ 
+                 let bounds = window.layout_bounds(layout_id);
++                let was_hidden = window.a11y.hidden_subtree;
++                window.a11y.hidden_subtree |= self.element.a11y_hidden();
+                 let mut pushed_a11y_node = false;
+                 if window.a11y.is_active() {
+                     if let Some(global_id) = global_id.as_ref() {
+@@ -518,6 +525,7 @@ impl<E: Element> Drawable<E> {
+                     window.element_id_stack.pop();
+                 }
+ 
++                window.a11y.hidden_subtree = was_hidden;
+                 self.phase = ElementDrawPhase::Prepaint {
+                     node_id,
+                     global_id,
+@@ -552,6 +560,8 @@ impl<E: Element> Drawable<E> {
+                 }
+ 
+                 window.next_frame.dispatch_tree.set_active_node(node_id);
++                let was_hidden = window.a11y.hidden_subtree;
++                window.a11y.hidden_subtree |= self.element.a11y_hidden();
+                 self.element.paint(
+                     global_id.as_ref(),
+                     inspector_id.as_ref(),
+@@ -561,6 +571,7 @@ impl<E: Element> Drawable<E> {
+                     window,
+                     cx,
+                 );
++                window.a11y.hidden_subtree = was_hidden;
+ 
+                 if global_id.is_some() {
+                     window.element_id_stack.pop();
 diff --git a/src/elements/div.rs b/src/elements/div.rs
-index 7d67693..c1f30e4 100644
+index 7d67693..b70d6c2 100644
 --- a/src/elements/div.rs
 +++ b/src/elements/div.rs
 @@ -410,7 +410,12 @@ impl Interactivity {
@@ -233,7 +283,100 @@ index 7d67693..c1f30e4 100644
                      (listener)(event, window, cx);
                  }
              }));
-@@ -2484,16 +2489,14 @@ impl Interactivity {
+@@ -789,6 +794,12 @@ impl Interactivity {
+ /// A trait for elements that want to use the standard GPUI event handlers that don't
+ /// require any state.
+ pub trait InteractiveElement: Sized {
++    /// Omit this element and its descendants from accessibility while keeping their layout.
++    fn aria_hidden(mut self, hidden: bool) -> Self {
++        self.interactivity().a11y_hidden = hidden;
++        self
++    }
++
+     /// Retrieve the interactivity state associated with this element
+     fn interactivity(&mut self) -> &mut Interactivity;
+ 
+@@ -2011,6 +2022,10 @@ impl Element for Div {
+             .filter(|role| *role != accesskit::Role::GenericContainer)
+     }
+ 
++    fn a11y_hidden(&self) -> bool {
++        self.interactivity.a11y_hidden
++    }
++
+     fn write_a11y_info(&self, node: &mut accesskit::Node) {
+         self.interactivity.write_a11y_info(node);
+     }
+@@ -2088,29 +2103,40 @@ impl Element for Div {
+         if let Some(handle) = self.interactivity.scroll_anchor.as_ref() {
+             *handle.last_origin.borrow_mut() = bounds.origin - window.element_offset();
+         }
+-        let content_size = if request_layout.child_layout_ids.is_empty() {
+-            bounds.size
+-        } else if let Some(scroll_handle) = self.interactivity.tracked_scroll_handle.as_ref() {
+-            let mut state = scroll_handle.0.borrow_mut();
+-            state.child_bounds = Vec::with_capacity(request_layout.child_layout_ids.len());
+-            for child_layout_id in &request_layout.child_layout_ids {
+-                let child_bounds = window.layout_bounds(*child_layout_id);
+-                child_min = child_min.min(&child_bounds.origin);
+-                child_max = child_max.max(&child_bounds.bottom_right());
++        let scrollable = self.interactivity.scroll_offset.is_some();
++        let mut scroll_state = self.interactivity.tracked_scroll_handle.as_ref()
++            .map(|handle| handle.0.borrow_mut());
++        if let Some(state) = &mut scroll_state {
++            state.child_bounds.clear();
++            state.child_bounds.reserve(request_layout.child_layout_ids.len());
++        }
++        for &layout_id in &request_layout.child_layout_ids {
++            let child_bounds = window.layout_bounds(layout_id);
++            if let Some(state) = &mut scroll_state {
+                 state.child_bounds.push(child_bounds);
++            } else if has_prepaint_listener {
++                children_bounds.push(child_bounds);
+             }
+-            (child_max - child_min).into()
+-        } else {
+-            for child_layout_id in &request_layout.child_layout_ids {
+-                let child_bounds = window.layout_bounds(*child_layout_id);
+-                child_min = child_min.min(&child_bounds.origin);
+-                child_max = child_max.max(&child_bounds.bottom_right());
+-
+-                if has_prepaint_listener {
+-                    children_bounds.push(child_bounds);
+-                }
++            // Inset overlays such as scrollbars already span the viewport.
++            // Counting them as content would add the parent's padding again
++            // and report overflow even when all of the actual content fits.
++            if scrollable
++                && child_bounds.left() >= bounds.left()
++                && child_bounds.top() >= bounds.top()
++                && child_bounds.right() <= bounds.right()
++                && child_bounds.bottom() <= bounds.bottom()
++                && window.layout_is_absolute(layout_id)
++            {
++                continue;
+             }
+-            (child_max - child_min).into()
++            child_min = child_min.min(&child_bounds.origin);
++            child_max = child_max.max(&child_bounds.bottom_right());
++        }
++        drop(scroll_state);
++        let content_size = if !scrollable && request_layout.child_layout_ids.is_empty() {
++            bounds.size
++        } else {
++            (child_max - child_min).max(&Point::default()).into()
+         };
+ 
+         self.interactivity.prepaint(
+@@ -2285,6 +2311,7 @@ pub struct Interactivity {
+     pub(crate) a11y_synthetic_children: Option<Box<dyn FnOnce(&mut crate::A11ySubtreeBuilder)>>,
+     pub(crate) report_active_descendant_focus: bool,
+     pub(crate) override_role: Option<accesskit::Role>,
++    pub(crate) a11y_hidden: bool,
+     pub(crate) aria: AriaProperties,
+ 
+     #[cfg(any(feature = "inspector", debug_assertions))]
+@@ -2484,16 +2511,14 @@ impl Interactivity {
                              };
  
                              // Window prepaint checks whether the active tooltip is still hovered
@@ -253,7 +396,7 @@ index 7d67693..c1f30e4 100644
                              }
  
                              let scroll_offset =
-@@ -2569,14 +2572,13 @@ impl Interactivity {
+@@ -2569,14 +2594,13 @@ impl Interactivity {
                  .map(|handle| handle.0.borrow_mut());
  
              let rem_size = window.rem_size();
@@ -272,7 +415,7 @@ index 7d67693..c1f30e4 100644
              let padding_size = size(padding.left + padding.right, padding.top + padding.bottom);
              // The floating point values produced by Taffy and ours often vary
              // slightly after ~5 decimal places. This can lead to cases where after
-@@ -3323,17 +3325,15 @@ impl Interactivity {
+@@ -3323,17 +3347,15 @@ impl Interactivity {
                  let build_tooltip = Rc::new(move |window: &mut Window, cx: &mut App| {
                      Some(((tooltip_builder.build)(window, cx), tooltip_is_hoverable))
                  });
@@ -294,7 +437,7 @@ index 7d67693..c1f30e4 100644
                      }
                  });
                  let check_is_hovered = Rc::new({
-@@ -3747,9 +3747,9 @@ pub struct InteractiveElementState {
+@@ -3747,9 +3769,9 @@ pub struct InteractiveElementState {
      pub(crate) scroll_offset: Option<Rc<RefCell<Point<Pixels>>>>,
      ongoing_scroll: Option<Rc<RefCell<OngoingScroll>>>,
      pub(crate) active_tooltip: Option<Rc<RefCell<Option<ActiveTooltip>>>>,
@@ -307,7 +450,7 @@ index 7d67693..c1f30e4 100644
      long_press_tooltip_active: Option<Rc<Cell<bool>>>,
  }
  
-@@ -3939,13 +3939,8 @@ pub(crate) fn register_tooltip_mouse_handlers(
+@@ -3939,13 +3961,8 @@ pub(crate) fn register_tooltip_mouse_handlers(
  ///
  /// The mouse hovering logic also relies on being called from window prepaint in order to handle the
  /// case where the element the tooltip is on is not rendered - in that case its mouse listeners are
@@ -323,6 +466,17 @@ index 7d67693..c1f30e4 100644
  fn handle_tooltip_mouse_move(
      active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>,
      build_tooltip: &Rc<dyn Fn(&mut Window, &mut App) -> Option<(AnyView, bool)>>,
+@@ -4251,6 +4268,10 @@ where
+         self.element.a11y_role()
+     }
+ 
++    fn a11y_hidden(&self) -> bool {
++        self.element.a11y_hidden()
++    }
++
+     fn write_a11y_info(&self, node: &mut accesskit::Node) {
+         self.element.write_a11y_info(node);
+     }
 diff --git a/src/elements/text.rs b/src/elements/text.rs
 index 096e304..364532d 100644
 --- a/src/elements/text.rs
@@ -577,7 +731,7 @@ index 0000000..406f8e3
 +    }
 +}
 diff --git a/src/platform.rs b/src/platform.rs
-index 5607135..e7950bc 100644
+index 5607135..6c33e0b 100644
 --- a/src/platform.rs
 +++ b/src/platform.rs
 @@ -1696,6 +1696,18 @@ pub trait PlatformTextSystem: Send + Sync {
@@ -599,7 +753,46 @@ index 5607135..e7950bc 100644
      /// Returns the recommended text rendering mode for the given font and size.
      fn recommended_rendering_mode(&self, _font_id: FontId, _font_size: Pixels)
      -> TextRenderingMode;
-@@ -4077,6 +4089,7 @@ mod atlas_tests {
+@@ -3245,6 +3257,12 @@ pub enum CursorStyle {
+     /// The default cursor
+     #[default]
+     Arrow,
++    /// Busy with other actions still available.
++    #[cfg(any(target_os = "linux", target_os = "windows"))]
++    Progress,
++    /// Busy waiting for an operation to finish.
++    #[cfg(any(target_os = "linux", target_os = "windows"))]
++    Wait,
+ 
+     /// A text input cursor
+     /// corresponds to the CSS cursor value `text`
+@@ -3327,6 +3345,25 @@ pub enum CursorStyle {
+     ContextualMenu,
+ }
+ 
++impl CursorStyle {
++    /// Platform progress cursor, or the arrow where the platform has no public equivalent.
++    pub fn progress() -> Self {
++        #[cfg(any(target_os = "linux", target_os = "windows"))]
++        { Self::Progress }
++        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
++        { Self::Arrow }
++    }
++
++    /// Platform wait cursor, or the arrow where the platform has no public equivalent.
++    pub fn wait() -> Self {
++        #[cfg(any(target_os = "linux", target_os = "windows"))]
++        { Self::Wait }
++        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
++        { Self::Arrow }
++    }
++}
++
++
+ /// A clipboard item that should be copied to the clipboard
+ #[derive(Clone, Debug, Eq, PartialEq)]
+ pub struct ClipboardItem {
+@@ -4077,6 +4114,7 @@ mod atlas_tests {
              subpixel_variant: Point::default(),
              scale_factor: 2.0,
              is_emoji: false,
@@ -608,7 +801,7 @@ index 5607135..e7950bc 100644
              dilation: 0,
          });
 diff --git a/src/scene.rs b/src/scene.rs
-index b9f2d82..021cac7 100644
+index b9f2d82..8017731 100644
 --- a/src/scene.rs
 +++ b/src/scene.rs
 @@ -38,6 +38,7 @@ impl PaddedBool32 {
@@ -691,7 +884,7 @@ index b9f2d82..021cac7 100644
      fn insert_layer(&mut self, layer: Layer) {
          if layer.primitives.is_empty() {
              return;
-@@ -228,6 +251,37 @@ impl Scene {
+@@ -228,6 +251,38 @@ impl Scene {
              return false;
          }
  
@@ -717,6 +910,7 @@ index b9f2d82..021cac7 100644
 +                    bounds: blur.bounds,
 +                    content_mask: blur.content_mask,
 +                    background: tint.dim(false).into(),
++                    corner_radii: blur.corner_radii,
 +                    ..Default::default()
 +                }), order);
 +            }
@@ -729,7 +923,7 @@ index b9f2d82..021cac7 100644
          let kind = primitive.kind();
          if let Some(&layer) = self.layer_stack.last()
              && let Some(layer) = self.layers.get_mut(layer)
-@@ -253,7 +307,11 @@ impl Scene {
+@@ -253,7 +308,11 @@ impl Scene {
      }
  
      fn push_primitive(&mut self, primitive: Primitive, order: DrawOrder) {
@@ -741,7 +935,7 @@ index b9f2d82..021cac7 100644
              Primitive::Shadow(shadow) => self.shadows.push(Shadow { order, ..shadow }),
              Primitive::Quad(quad) => self.quads.push(Quad { order, ..quad }),
              Primitive::Path(mut path) => {
-@@ -362,6 +420,20 @@ impl Scene {
+@@ -362,6 +421,20 @@ impl Scene {
              .retain(|native_view| first_painted.contains(&(native_view.id, native_view.hitbox_id)));
      }
  
@@ -762,7 +956,7 @@ index b9f2d82..021cac7 100644
      #[cfg_attr(
          all(
              any(target_os = "linux", target_os = "freebsd"),
-@@ -387,6 +459,8 @@ impl Scene {
+@@ -387,6 +460,8 @@ impl Scene {
              polychrome_sprites_iter: self.polychrome_sprites.iter().peekable(),
              surfaces_start: 0,
              surfaces_iter: self.surfaces.iter().peekable(),
@@ -771,7 +965,7 @@ index b9f2d82..021cac7 100644
              native_views_start: 0,
              native_views_iter: self.native_views.iter().peekable(),
          }
-@@ -463,6 +537,8 @@ pub(crate) enum PrimitiveKind {
+@@ -463,6 +538,8 @@ pub(crate) enum PrimitiveKind {
      PolychromeSprite,
      Surface,
      NativeView,
@@ -780,7 +974,7 @@ index b9f2d82..021cac7 100644
  }
  
  impl PrimitiveKind {
-@@ -500,6 +576,8 @@ pub enum Primitive {
+@@ -500,6 +577,8 @@ pub enum Primitive {
      PolychromeSprite(PolychromeSprite),
      Surface(PaintSurface),
      NativeView(PaintNativeView),
@@ -789,7 +983,7 @@ index b9f2d82..021cac7 100644
  }
  
  #[expect(missing_docs)]
-@@ -515,6 +593,8 @@ impl Primitive {
+@@ -515,6 +594,8 @@ impl Primitive {
              Primitive::PolychromeSprite(_) => PrimitiveKind::PolychromeSprite,
              Primitive::Surface(_) => PrimitiveKind::Surface,
              Primitive::NativeView(_) => PrimitiveKind::NativeView,
@@ -798,7 +992,7 @@ index b9f2d82..021cac7 100644
          }
      }
  
-@@ -529,6 +609,8 @@ impl Primitive {
+@@ -529,6 +610,8 @@ impl Primitive {
              Primitive::PolychromeSprite(sprite) => &sprite.bounds,
              Primitive::Surface(surface) => &surface.bounds,
              Primitive::NativeView(native_view) => &native_view.bounds,
@@ -807,7 +1001,7 @@ index b9f2d82..021cac7 100644
          }
      }
  
-@@ -557,6 +639,8 @@ impl Primitive {
+@@ -557,6 +640,8 @@ impl Primitive {
              Primitive::PolychromeSprite(sprite) => &sprite.content_mask,
              Primitive::Surface(surface) => &surface.content_mask,
              Primitive::NativeView(native_view) => &native_view.content_mask,
@@ -816,7 +1010,7 @@ index b9f2d82..021cac7 100644
          }
      }
  }
-@@ -585,6 +669,8 @@ struct BatchIterator<'a> {
+@@ -585,6 +670,8 @@ struct BatchIterator<'a> {
      polychrome_sprites_iter: Peekable<slice::Iter<'a, PolychromeSprite>>,
      surfaces_start: usize,
      surfaces_iter: Peekable<slice::Iter<'a, PaintSurface>>,
@@ -825,7 +1019,7 @@ index b9f2d82..021cac7 100644
      native_views_start: usize,
      native_views_iter: Peekable<slice::Iter<'a, PaintNativeView>>,
  }
-@@ -629,6 +715,11 @@ impl<'a> Iterator for BatchIterator<'a> {
+@@ -629,6 +716,11 @@ impl<'a> Iterator for BatchIterator<'a> {
                      .map(|native_view| native_view.order),
                  PrimitiveKind::NativeView,
              ),
@@ -837,7 +1031,7 @@ index b9f2d82..021cac7 100644
          ];
          orders_and_kinds.sort_by_key(|(order, kind)| (order.unwrap_or(u32::MAX), *kind));
  
-@@ -641,6 +732,11 @@ impl<'a> Iterator for BatchIterator<'a> {
+@@ -641,6 +733,11 @@ impl<'a> Iterator for BatchIterator<'a> {
          };
  
          match batch_kind {
@@ -849,7 +1043,7 @@ index b9f2d82..021cac7 100644
              PrimitiveKind::Shadow => {
                  let shadows_start = self.shadows_start;
                  let mut shadows_end = shadows_start + 1;
-@@ -823,6 +919,8 @@ pub enum PrimitiveBatch {
+@@ -823,6 +920,8 @@ pub enum PrimitiveBatch {
      },
      Surfaces(Range<usize>),
      NativeViews(Range<usize>),
@@ -858,7 +1052,7 @@ index b9f2d82..021cac7 100644
  }
  
  impl PrimitiveBatch {
-@@ -856,10 +954,88 @@ impl PrimitiveBatch {
+@@ -856,10 +955,115 @@ impl PrimitiveBatch {
              }
              Self::Surfaces(range) => format!("surfaces ({})", range.len()),
              Self::NativeViews(range) => format!("native views ({})", range.len()),
@@ -880,6 +1074,10 @@ index b9f2d82..021cac7 100644
 +    pub content_mask: ContentMask<ScaledPixels>,
 +    /// Gaussian standard deviation in device pixels.
 +    pub radius: ScaledPixels,
++    /// Device-pixel corner radii for the output and tint.
++    pub corner_radii: Corners<ScaledPixels>,
++    /// Saturation of the sampled color.
++    pub saturation: f32,
 +    /// Fraction of the filtered backdrop composited over the original prefix.
 +    pub opacity: f32,
 +    /// An optional dim painted over the result, with a renderer-selected color.
@@ -935,6 +1133,29 @@ index b9f2d82..021cac7 100644
 +        }
 +    }
 +
++    /// Rectangle to filter at scratch scale, padded for Gaussian taps
++    /// and bilinear sampling at the edges of the output scissor.
++    pub fn scratch_scissor(&self, output: [u32; 4], scratch: [u32; 2]) -> [u32; 4] {
++        let scale = Self::DOWNSAMPLE;
++        let padding = (self.scratch_sigma() * 3.).ceil().min(24.) as u32 + 3;
++        let [x, y, width, height] = output;
++        let left = (x / scale).saturating_sub(padding);
++        let top = (y / scale).saturating_sub(padding);
++        let right = ((x + width).div_ceil(scale) + padding).min(scratch[0]);
++        let bottom = ((y + height).div_ceil(scale) + padding).min(scratch[1]);
++        [left, top, right - left, bottom - top]
++    }
++
++    /// Shader parameters shared by Metal and wgpu.
++    pub fn shader_params(&self) -> [f32; 12] {
++        [
++            self.bounds.left().0, self.bounds.top().0, self.bounds.right().0, self.bounds.bottom().0,
++            self.corner_radii.top_left.0, self.corner_radii.top_right.0,
++            self.corner_radii.bottom_left.0, self.corner_radii.bottom_right.0,
++            self.scratch_sigma(), self.saturation, 0., 0.,
++        ]
++    }
++
 +    /// Standard deviation in scratch pixels, compensating for the variance of
 +    /// the downsample box and the bilinear reconstruction filter.
 +    pub fn scratch_sigma(&self) -> f32 {
@@ -947,7 +1168,7 @@ index b9f2d82..021cac7 100644
  #[derive(Default, Debug, Copy, Clone)]
  #[repr(C)]
  #[expect(missing_docs)]
-@@ -1473,3 +1649,99 @@ mod tests {
+@@ -1473,3 +1677,103 @@ mod tests {
          assert_eq!(batch_labels(&mut scene), ["underlines (1)", "quads (1)"]);
      }
  }
@@ -974,6 +1195,8 @@ index b9f2d82..021cac7 100644
 +            bounds,
 +            content_mask: ContentMask { bounds },
 +            radius: ScaledPixels(16.),
++            corner_radii: Default::default(),
++            saturation: 1.,
 +            opacity: 1.,
 +            tint: Some(tint),
 +        }));
@@ -1007,6 +1230,8 @@ index b9f2d82..021cac7 100644
 +            bounds: bounds(12., 50.),
 +            content_mask: ContentMask { bounds: bounds(0., 80.) },
 +            radius: ScaledPixels(8.),
++                corner_radii: Default::default(),
++                saturation: 1.,
 +                opacity: 1.,
 +                tint: None,
 +        });
@@ -1542,16 +1767,19 @@ index 0000000..0905117
 +    let _ = size(px(0.), px(0.));
 +}
 diff --git a/src/style.rs b/src/style.rs
-index 7ec12d3..2c7dfca 100644
+index 7ec12d3..63ec49b 100644
 --- a/src/style.rs
 +++ b/src/style.rs
-@@ -278,6 +278,18 @@ pub struct Style {
+@@ -278,6 +278,21 @@ pub struct Style {
      /// The fill color of this element
      pub background: Option<Fill>,
  
 +    /// Gaussian standard deviation of the scene behind this rectangle.
 +    #[cfg(any(target_os = "macos", target_os = "linux"))]
 +    pub backdrop_blur: Option<Pixels>,
++    /// Saturation of the sampled backdrop. One preserves its colors.
++    #[cfg(any(target_os = "macos", target_os = "linux"))]
++    pub backdrop_blur_saturation: Option<f32>,
 +    /// Opacity of the filtered layer, independent of the element's dim.
 +    #[cfg(any(target_os = "macos", target_os = "linux"))]
 +    pub backdrop_blur_opacity: Option<f32>,
@@ -1564,7 +1792,7 @@ index 7ec12d3..2c7dfca 100644
      /// The border color of this element
      pub border_color: Option<Hsla>,
  
-@@ -711,7 +723,18 @@ impl Style {
+@@ -711,7 +726,22 @@ impl Style {
          window.paint_drop_shadows(bounds, corner_radii, &self.box_shadow);
  
          let background_color = self.background.as_ref().and_then(Fill::color);
@@ -1575,7 +1803,11 @@ index 7ec12d3..2c7dfca 100644
 +                let fallback = background_color.filter(|bg| bg.tag == BackgroundTag::Solid)?.solid;
 +                Some(crate::BackdropTint { fallback, blurred })
 +            });
-+            window.paint_backdrop_blur(bounds, radius, self.backdrop_blur_opacity.unwrap_or(1.), tint)
++            window.paint_filtered_backdrop(
++                bounds, corner_radii, radius,
++                self.backdrop_blur_saturation.unwrap_or(1.),
++                self.backdrop_blur_opacity.unwrap_or(1.), tint,
++            )
 +                && tint.is_some()
 +        });
 +        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -1584,12 +1816,14 @@ index 7ec12d3..2c7dfca 100644
              let mut border_color = match background_color {
                  Some(color) => match color.tag {
                      BackgroundTag::Solid
-@@ -802,6 +825,12 @@ impl Default for Style {
+@@ -802,6 +832,14 @@ impl Default for Style {
              flex_shrink: 1.0,
              flex_basis: Length::Auto,
              background: None,
 +            #[cfg(any(target_os = "macos", target_os = "linux"))]
 +            backdrop_blur: None,
++            #[cfg(any(target_os = "macos", target_os = "linux"))]
++            backdrop_blur_saturation: None,
 +            #[cfg(any(target_os = "macos", target_os = "linux"))]
 +            backdrop_blur_opacity: None,
 +            #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1616,8 +1850,28 @@ index b9c7cc8..1a8f7b2 100644
      /// Sets the opacity of this element and its children.
      fn opacity(mut self, opacity: f32) -> Self {
          self.style().opacity = Some(opacity);
+diff --git a/src/tab_stop.rs b/src/tab_stop.rs
+index 85c65f5..fa0e08e 100644
+--- a/src/tab_stop.rs
++++ b/src/tab_stop.rs
+@@ -126,6 +126,15 @@ impl TabStopMap {
+         self.focus_handle_for_order(node)
+     }
+ 
++    pub(crate) fn ordered_stops(&mut self) -> impl Iterator<Item = FocusHandle> + '_ {
++        self.ensure_sorted();
++        self.nodes.iter().filter(|node| node.tab_stop).filter_map(|node| {
++            let handle = self.focus_handle_for_order(node)?;
++            (self.nodes[self.by_id[&handle.id]].node_insertion_index == node.node_insertion_index)
++                .then_some(handle)
++        })
++    }
++
+     fn ensure_sorted(&mut self) {
+         if self.sorted {
+             return;
 diff --git a/src/taffy.rs b/src/taffy.rs
-index 35ee914..11a6bf2 100644
+index 35ee914..4275834 100644
 --- a/src/taffy.rs
 +++ b/src/taffy.rs
 @@ -1,10 +1,6 @@
@@ -1735,7 +1989,18 @@ index 35ee914..11a6bf2 100644
                          },
                      )
                  },
-@@ -663,8 +680,8 @@ impl TaffyLayoutEngine {
+@@ -636,6 +653,10 @@ impl TaffyLayoutEngine {
+     // snapped independently, but the raw content-box origin can carry a
+     // 1dp residual into descendants.
+ 
++    pub(crate) fn layout_is_absolute(&self, id: LayoutId) -> bool {
++        self.taffy.style(id.0).expect(EXPECT_MESSAGE).position == taffy::Position::Absolute
++    }
++
+     pub fn layout_bounds(&mut self, id: LayoutId, scale_factor: f32) -> Bounds<Pixels> {
+         if let Some(layout) = self.absolute_layout_bounds.get(&id).cloned() {
+             return layout;
+@@ -663,8 +684,8 @@ impl TaffyLayoutEngine {
  
          let absolute_far = absolute_outer_origin + Point::from(Size::from(layout_size));
          let snapped_bounds = Bounds::from_corners(
@@ -1746,7 +2011,7 @@ index 35ee914..11a6bf2 100644
          );
  
          let bounds = (snapped_bounds / scale_factor).map(Pixels);
-@@ -737,20 +754,16 @@ impl From<LayoutId> for NodeId {
+@@ -737,20 +758,16 @@ impl From<LayoutId> for NodeId {
      }
  }
  
@@ -1771,7 +2036,7 @@ index 35ee914..11a6bf2 100644
      };
      TaffyRect {
          top: snap(&widths.top),
-@@ -761,7 +774,7 @@ fn border_widths_to_taffy(
+@@ -761,7 +778,7 @@ fn border_widths_to_taffy(
  }
  
  trait ToTaffy<Output> {
@@ -1780,7 +2045,7 @@ index 35ee914..11a6bf2 100644
  }
  
  // Conversion reads the copied fields, not `Style`, so a field can't affect layout
-@@ -774,21 +787,35 @@ macro_rules! layout_style {
+@@ -774,21 +791,35 @@ macro_rules! layout_style {
          struct LayoutStyle {
              rem_size: Pixels,
              scale_factor: f32,
@@ -1818,7 +2083,7 @@ index 35ee914..11a6bf2 100644
                      $(&& self.$field == style.$field)*
              }
          }
-@@ -829,6 +856,7 @@ impl LayoutStyle {
+@@ -829,6 +860,7 @@ impl LayoutStyle {
  
          let rem_size = self.rem_size;
          let scale_factor = self.scale_factor;
@@ -1826,7 +2091,7 @@ index 35ee914..11a6bf2 100644
  
          fn to_grid_line(
              placement: &Range<crate::GridPlacement>,
-@@ -873,24 +901,26 @@ impl LayoutStyle {
+@@ -873,24 +905,26 @@ impl LayoutStyle {
          taffy::style::Style {
              display: self.display.into(),
              overflow: self.overflow.into(),
@@ -1863,7 +2128,7 @@ index 35ee914..11a6bf2 100644
              flex_grow: self.flex_grow,
              flex_shrink: self.flex_shrink,
              grid_template_rows: to_grid_repeat(&self.grid_rows),
-@@ -911,8 +941,8 @@ impl LayoutStyle {
+@@ -911,8 +945,8 @@ impl LayoutStyle {
  }
  
  impl ToTaffy<f32> for AbsoluteLength {
@@ -1874,7 +2139,7 @@ index 35ee914..11a6bf2 100644
      }
  }
  
-@@ -921,27 +951,38 @@ impl ToTaffy<taffy::style::LengthPercentageAuto> for Length {
+@@ -921,27 +955,38 @@ impl ToTaffy<taffy::style::LengthPercentageAuto> for Length {
          &self,
          rem_size: Pixels,
          scale_factor: f32,
@@ -1918,7 +2183,7 @@ index 35ee914..11a6bf2 100644
              DefiniteLength::Fraction(fraction) => {
                  taffy::style::LengthPercentage::percent(*fraction)
              }
-@@ -950,9 +991,14 @@ impl ToTaffy<taffy::style::LengthPercentage> for DefiniteLength {
+@@ -950,9 +995,14 @@ impl ToTaffy<taffy::style::LengthPercentage> for DefiniteLength {
  }
  
  impl ToTaffy<taffy::style::LengthPercentageAuto> for DefiniteLength {
@@ -1935,7 +2200,7 @@ index 35ee914..11a6bf2 100644
              DefiniteLength::Fraction(fraction) => {
                  taffy::style::LengthPercentageAuto::percent(*fraction)
              }
-@@ -961,29 +1007,49 @@ impl ToTaffy<taffy::style::LengthPercentageAuto> for DefiniteLength {
+@@ -961,29 +1011,49 @@ impl ToTaffy<taffy::style::LengthPercentageAuto> for DefiniteLength {
  }
  
  impl ToTaffy<taffy::style::Dimension> for DefiniteLength {
@@ -1993,7 +2258,7 @@ index 35ee914..11a6bf2 100644
      }
  }
  
-@@ -1016,10 +1082,15 @@ impl<T, U> ToTaffy<TaffySize<U>> for Size<T>
+@@ -1016,10 +1086,15 @@ impl<T, U> ToTaffy<TaffySize<U>> for Size<T>
  where
      T: ToTaffy<U> + Clone + Debug + Default + PartialEq,
  {
@@ -2012,7 +2277,7 @@ index 35ee914..11a6bf2 100644
          }
      }
  }
-@@ -1028,12 +1099,17 @@ impl<T, U> ToTaffy<TaffyRect<U>> for Edges<T>
+@@ -1028,12 +1103,17 @@ impl<T, U> ToTaffy<TaffyRect<U>> for Edges<T>
  where
      T: ToTaffy<U> + Clone + Debug + Default + PartialEq,
  {
@@ -2035,7 +2300,7 @@ index 35ee914..11a6bf2 100644
          }
      }
  }
-@@ -1623,7 +1699,12 @@ mod tests {
+@@ -1623,7 +1703,12 @@ mod tests {
              bottom: Pixels(0.5).into(),
              left: Pixels(1.6).into(),
          };
@@ -2344,8 +2609,57 @@ index e184c3f..3a8b867 100644
  
      // Numeric properties.
      if let Some(v) = node.numeric_value() {
+diff --git a/src/window/a11y.rs b/src/window/a11y.rs
+index 882e661..7fd896c 100644
+--- a/src/window/a11y.rs
++++ b/src/window/a11y.rs
+@@ -147,6 +147,7 @@ pub(crate) struct A11y {
+     /// At the end of the frame, we re-call [`Self::sync_active_flag`] to
+     /// determine whether we should actually send the finished [`TreeUpdate`].
+     active_this_frame: bool,
++    pub(crate) hidden_subtree: bool,
+     pub(crate) nodes: A11yNodeBuilder,
+     pub(crate) focus_ids: FxHashMap<NodeId, FocusId>,
+     pub(crate) node_bounds: FxHashMap<NodeId, Bounds<Pixels>>,
+@@ -175,6 +176,7 @@ impl A11y {
+             force_disabled,
+             active_flag,
+             active_this_frame: false,
++            hidden_subtree: false,
+             nodes: A11yNodeBuilder::new(),
+             focus_ids: FxHashMap::default(),
+             node_bounds: FxHashMap::default(),
+@@ -220,7 +222,7 @@ impl A11y {
+     }
+ 
+     pub(crate) fn is_active(&self) -> bool {
+-        self.active_this_frame
++        self.active_this_frame && !self.hidden_subtree
+     }
+ 
+     pub(crate) fn set_focusable(&mut self, node_id: NodeId, focus_id: FocusId) {
+@@ -362,6 +364,19 @@ impl<'a> A11ySubtreeBuilder<'a> {
+         pushed
+     }
+ 
++    /// Put this element first among its accessibility siblings without changing paint order.
++    pub fn move_to_front(&mut self) {
++        let len = self.nodes.nodes_stack.len();
++        if len >= 2 {
++            let outer = &mut self.nodes.nodes_stack[len - 2];
++            let mut children = outer.children().to_vec();
++            if let Some(index) = children.iter().position(|id| *id == self.parent_id) {
++                children[..=index].rotate_right(1);
++                outer.set_children(children);
++            }
++        }
++    }
++
+     /// A mutable reference to the parent node.
+     pub fn parent_node(&mut self) -> &mut accesskit::Node {
+         self.nodes
 diff --git a/src/window.rs b/src/window.rs
-index 1e993e6..c2f551b 100644
+index 1e993e6..6f3e8c5 100644
 --- a/src/window.rs
 +++ b/src/window.rs
 @@ -13,8 +13,8 @@ use crate::{
@@ -2368,7 +2682,15 @@ index 1e993e6..c2f551b 100644
  };
  pub use prompts::*;
  
-@@ -1534,6 +1534,8 @@ pub struct Window {
+@@ -1034,6 +1034,7 @@ impl std::ops::Deref for ElementIdStack {
+ }
+ 
+ pub(crate) struct DeferredDraw {
++    a11y_hidden: bool,
+     current_view: EntityId,
+     priority: usize,
+     parent_node: DispatchNodeId,
+@@ -1534,6 +1535,8 @@ pub struct Window {
      rem_size_override_stack: SmallVec<[Pixels; 8]>,
      pub(crate) viewport_size: Size<Pixels>,
      layout_engine: Option<TaffyLayoutEngine>,
@@ -2377,7 +2699,7 @@ index 1e993e6..c2f551b 100644
      pub(crate) root: Option<AnyView>,
      pub(crate) element_id_stack: ElementIdStack,
      pub(crate) text_style_stack: Vec<TextStyleRefinement>,
-@@ -2742,6 +2744,8 @@ impl Window {
+@@ -2742,6 +2745,8 @@ impl Window {
              rem_size_override_stack: SmallVec::new(),
              viewport_size: content_size,
              layout_engine: Some(TaffyLayoutEngine::new()),
@@ -2386,7 +2708,7 @@ index 1e993e6..c2f551b 100644
              root: None,
              element_id_stack: ElementIdStack::default(),
              text_style_stack: Vec::new(),
-@@ -3035,6 +3039,15 @@ impl Window {
+@@ -3035,6 +3040,15 @@ impl Window {
          }
      }
  
@@ -2402,8 +2724,18 @@ index 1e993e6..c2f551b 100644
      /// Close this window.
      pub fn remove_window(&mut self) {
          self.removed = true;
-@@ -3118,6 +3131,9 @@ impl Window {
+@@ -3116,8 +3130,19 @@ impl Window {
+         }
+     }
  
++    /// Mounted tab stops within a focus scope, in keyboard traversal order.
++    pub fn tab_stops_in(&mut self, scope: &FocusHandle) -> Vec<FocusHandle> {
++        let frame = &mut self.rendered_frame;
++        frame.tab_stops.ordered_stops()
++            .filter(|handle| frame.dispatch_tree.focus_contains(scope.id, handle.id))
++            .collect()
++    }
++
      /// Accessor for the text system.
      pub fn text_system(&self) -> &Rc<WindowTextSystem> {
 +        self.text_system.set_css_scale(
@@ -2412,7 +2744,7 @@ index 1e993e6..c2f551b 100644
          &self.text_system
      }
  
-@@ -3556,6 +3572,28 @@ impl Window {
+@@ -3556,6 +3581,28 @@ impl Window {
              .render_to_image(&self.rendered_frame.scene)
      }
  
@@ -2441,7 +2773,7 @@ index 1e993e6..c2f551b 100644
      /// Borrows the most recently rendered frame's scene, so benchmarks can validate their
      /// output and report batch counts without cloning it.
      #[cfg(feature = "bench-support")]
-@@ -3900,6 +3938,55 @@ impl Window {
+@@ -3900,6 +3947,55 @@ impl Window {
          self.text_style().line_height_in_pixels(self.rem_size())
      }
  
@@ -2497,7 +2829,7 @@ index 1e993e6..c2f551b 100644
      /// Rounds a logical value to the nearest device pixel.
      #[inline]
      pub fn pixel_snap(&self, value: Pixels) -> Pixels {
-@@ -3940,7 +4027,8 @@ impl Window {
+@@ -3940,7 +4036,8 @@ impl Window {
              thickness
          };
          Bounds {
@@ -2507,7 +2839,7 @@ index 1e993e6..c2f551b 100644
              size: size(self.snap_stroke(width), height),
          }
      }
-@@ -4020,10 +4108,20 @@ impl Window {
+@@ -4020,10 +4117,20 @@ impl Window {
      #[inline]
      fn snap_bounds(&self, bounds: Bounds<Pixels>) -> Bounds<ScaledPixels> {
          let scale_factor = self.scale_factor();
@@ -2532,7 +2864,7 @@ index 1e993e6..c2f551b 100644
          Bounds::from_corners(
              point(ScaledPixels(left), ScaledPixels(top)),
              point(ScaledPixels(right), ScaledPixels(bottom)),
-@@ -4033,7 +4131,10 @@ impl Window {
+@@ -4033,7 +4140,10 @@ impl Window {
      /// Rounds half-to-zero but clamps any non-zero input up to 1 dp so thin strokes do not disappear.
      #[inline]
      fn snap_stroke(&self, value: Pixels) -> ScaledPixels {
@@ -2544,7 +2876,7 @@ index 1e993e6..c2f551b 100644
      }
  
      #[inline]
-@@ -4520,7 +4621,12 @@ impl Window {
+@@ -4520,7 +4630,12 @@ impl Window {
              active_drag_element = Some(element);
              cx.active_drag = Some(active_drag);
          } else {
@@ -2558,7 +2890,57 @@ index 1e993e6..c2f551b 100644
          }
  
          self.mouse_hit_test = self.next_frame.hit_test(self.mouse_position);
-@@ -5481,6 +5587,40 @@ impl Window {
+@@ -4698,6 +4813,8 @@ impl Window {
+                 };
+                 self.next_frame.dispatch_tree.set_active_node(parent_node);
+ 
++                let was_hidden = self.a11y.hidden_subtree;
++                self.a11y.hidden_subtree = self.next_frame.deferred_draws[deferred_draw_ix].a11y_hidden;
+                 let prepaint_start = self.prepaint_index();
+                 if let Some(mut element) = element {
+                     let content_mask =
+@@ -4725,6 +4842,7 @@ impl Window {
+                     );
+                     self.reuse_prepaint(prepaint_range);
+                 }
++                self.a11y.hidden_subtree = was_hidden;
+                 let prepaint_end = self.prepaint_index();
+                 self.next_frame.deferred_draws[deferred_draw_ix].prepaint_range =
+                     prepaint_start..prepaint_end;
+@@ -4755,6 +4873,8 @@ impl Window {
+                 .dispatch_tree
+                 .set_active_node(deferred_draw.parent_node);
+ 
++            let was_hidden = self.a11y.hidden_subtree;
++            self.a11y.hidden_subtree = deferred_draw.a11y_hidden;
+             let paint_start = self.paint_index();
+             let content_mask = deferred_draw.content_mask;
+             if let Some(element) = deferred_draw.element.as_mut() {
+@@ -4771,6 +4891,7 @@ impl Window {
+             } else {
+                 self.reuse_paint(deferred_draw.paint_range.clone());
+             }
++            self.a11y.hidden_subtree = was_hidden;
+             let paint_end = self.paint_index();
+             deferred_draw.paint_range = paint_start..paint_end;
+         }
+@@ -4832,6 +4953,7 @@ impl Window {
+                 [range.start.deferred_draws_index..range.end.deferred_draws_index]
+                 .iter()
+                 .map(|deferred_draw| DeferredDraw {
++                    a11y_hidden: self.a11y.hidden_subtree || deferred_draw.a11y_hidden,
+                     current_view: deferred_draw.current_view,
+                     parent_node: reused_subtree.refresh_node_id(deferred_draw.parent_node),
+                     element_id_stack: deferred_draw.element_id_stack.clone(),
+@@ -5320,6 +5442,7 @@ impl Window {
+         self.invalidator.debug_assert_prepaint();
+         let parent_node = self.next_frame.dispatch_tree.active_node_id().unwrap();
+         self.next_frame.deferred_draws.push(DeferredDraw {
++            a11y_hidden: self.a11y.hidden_subtree,
+             current_view: self.current_view(),
+             parent_node,
+             element_id_stack: self.element_id_stack.clone(),
+@@ -5481,6 +5604,56 @@ impl Window {
          )
      }
  
@@ -2569,6 +2951,20 @@ index 1e993e6..c2f551b 100644
 +        &mut self,
 +        bounds: Bounds<Pixels>,
 +        radius: Pixels,
++        progress: f32,
++        tint: Option<crate::BackdropTint>,
++    ) -> bool {
++        self.paint_filtered_backdrop(bounds, Corners::default(), radius, 1., progress, tint)
++    }
++
++    /// Filters the backdrop inside a rounded rectangle and applies color saturation.
++    #[cfg(any(target_os = "macos", target_os = "linux"))]
++    pub fn paint_filtered_backdrop(
++        &mut self,
++        bounds: Bounds<Pixels>,
++        corner_radii: Corners<Pixels>,
++        radius: Pixels,
++        saturation: f32,
 +        progress: f32,
 +        tint: Option<crate::BackdropTint>,
 +    ) -> bool {
@@ -2586,6 +2982,8 @@ index 1e993e6..c2f551b 100644
 +                bounds,
 +                content_mask,
 +                radius: radius.scale(self.scale_factor()),
++                corner_radii: corner_radii.scale(self.scale_factor()),
++                saturation,
 +                opacity: progress,
 +                tint: tint.map(|tint| crate::BackdropTint {
 +                    fallback: tint.fallback.opacity(opacity),
@@ -2599,7 +2997,7 @@ index 1e993e6..c2f551b 100644
      /// Paint one or more quads into the scene for the next frame at the current stacking context.
      /// Quads are colored rectangular regions with an optional background, border, and corner radius.
      /// see [`fill`], [`outline`], and [`quad`] to construct this type.
-@@ -5645,7 +5785,8 @@ impl Window {
+@@ -5645,7 +5818,8 @@ impl Window {
          let scale_factor = self.scale_factor();
          let height = style.thickness;
          let bounds = Bounds {
@@ -2609,7 +3007,7 @@ index 1e993e6..c2f551b 100644
              size: size(self.snap_stroke(width), self.snap_stroke(height)),
          };
          let opacity = self.element_opacity();
-@@ -5683,17 +5824,33 @@ impl Window {
+@@ -5683,17 +5857,33 @@ impl Window {
          let scale_factor = self.scale_factor();
          let glyph_origin = origin.scale(scale_factor);
  
@@ -2652,7 +3050,7 @@ index 1e993e6..c2f551b 100644
          let subpixel_rendering = self.should_use_subpixel_rendering(font_id, font_size);
          let dilation = self.text_system().glyph_dilation_for_color(color);
          let params = RenderGlyphParams {
-@@ -5703,6 +5860,7 @@ impl Window {
+@@ -5703,6 +5893,7 @@ impl Window {
              subpixel_variant,
              scale_factor,
              is_emoji: false,
@@ -2660,7 +3058,7 @@ index 1e993e6..c2f551b 100644
              subpixel_rendering,
              dilation,
          };
-@@ -5790,6 +5948,7 @@ impl Window {
+@@ -5790,6 +5981,7 @@ impl Window {
              subpixel_variant: Default::default(),
              scale_factor,
              is_emoji: true,
@@ -2668,7 +3066,18 @@ index 1e993e6..c2f551b 100644
              subpixel_rendering: false,
              dilation: 0,
          };
-@@ -6271,7 +6430,9 @@ impl Window {
+@@ -6257,6 +6449,10 @@ impl Window {
+         self.layout_engine = Some(layout_engine);
+     }
+ 
++    pub(crate) fn layout_is_absolute(&self, layout_id: LayoutId) -> bool {
++        self.layout_engine.as_ref().unwrap().layout_is_absolute(layout_id)
++    }
++
+     /// Obtain the bounds computed for the given LayoutId relative to the window. This method will usually be invoked by
+     /// GPUI itself automatically in order to pass your element its `Bounds` automatically.
+     ///
+@@ -6271,7 +6467,9 @@ impl Window {
              .unwrap()
              .layout_bounds(layout_id, scale_factor)
              .map(Into::into);
@@ -2679,7 +3088,17 @@ index 1e993e6..c2f551b 100644
          bounds.origin += snapped_offset;
          bounds
      }
-@@ -8065,6 +8226,15 @@ impl Window {
+@@ -8058,6 +8256,9 @@ impl Window {
+         action: accesskit::Action,
+         listener: impl FnMut(Option<&accesskit::ActionData>, &mut Window, &mut App) + 'static,
+     ) {
++        if self.a11y.hidden_subtree {
++            return;
++        }
+         self.a11y
+             .action_listeners
+             .entry(node_id)
+@@ -8065,6 +8266,15 @@ impl Window {
              .push((action, Box::new(listener)));
      }
  
@@ -2695,7 +3114,7 @@ index 1e993e6..c2f551b 100644
      #[cfg(not(target_family = "wasm"))]
      pub(crate) fn handle_a11y_action(&mut self, request: accesskit::ActionRequest, cx: &mut App) {
          // Take listeners out temporarily so the closures can borrow Window
-@@ -8853,10 +9023,19 @@ pub fn quad(
+@@ -8853,10 +9063,19 @@ pub fn quad(
      border_color: impl Into<Hsla>,
      border_style: BorderStyle,
  ) -> PaintQuad {
@@ -2717,7 +3136,7 @@ index 1e993e6..c2f551b 100644
          border_widths: border_widths.into(),
          border_color: border_color.into(),
          border_style,
-@@ -9788,6 +9967,7 @@ mod tests {
+@@ -9788,6 +10007,7 @@ mod tests {
              subpixel_variant: Point::default(),
              scale_factor: 2.0,
              is_emoji: false,
@@ -2725,7 +3144,7 @@ index 1e993e6..c2f551b 100644
              subpixel_rendering: false,
              dilation: 0,
          };
-@@ -12045,6 +12225,7 @@ mod tests {
+@@ -12045,6 +12265,7 @@ mod tests {
              subpixel_variant: Point::default(),
              scale_factor: initial_scale,
              is_emoji: false,

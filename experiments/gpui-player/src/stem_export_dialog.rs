@@ -1,5 +1,4 @@
 //! Thin state/event adapter for the production shared UIKit export dialog.
-use crate::a11y::DialogSurface;
 use crate::i18n::t;
 use crate::{
     stem_export::{Format, Mode},
@@ -29,6 +28,7 @@ pub struct Dialog {
     mode: Mode,
     format: Format,
     busy: bool,
+    sources_ready: bool,
     status: String,
     scope: FocusHandle,
     controls: RefCell<HashMap<String, FocusHandle>>,
@@ -45,8 +45,8 @@ impl EventEmitter<Event> for Dialog {}
 impl Dialog {
     pub fn new(_w: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.bind_keys([
-            KeyBinding::new("tab", NextFocus, Some("SingZStemExport")),
-            KeyBinding::new("shift-tab", PreviousFocus, Some("SingZStemExport")),
+            KeyBinding::new("tab", NextFocus, Some("SingZExportControls")),
+            KeyBinding::new("shift-tab", PreviousFocus, Some("SingZExportControls")),
         ]);
         Self {
             tracks: vec![],
@@ -54,6 +54,7 @@ impl Dialog {
             mode: Mode::Stems,
             format: Format::Mp3,
             busy: false,
+            sources_ready: true,
             status: String::new(),
             scope: cx.focus_handle(),
             controls: Default::default(),
@@ -100,6 +101,21 @@ impl Dialog {
             cx.notify();
         }
     }
+    pub fn set_sources_ready(&mut self, ready: bool, cx: &mut Context<Self>) {
+        if self.sources_ready != ready {
+            self.sources_ready = ready;
+            cx.notify();
+        }
+    }
+
+    pub fn replace_tracks(&mut self, tracks: Vec<Lane>, cx: &mut Context<Self>) {
+        self.selected.retain(|id| tracks.iter().any(|track| &track.id == id));
+        self.selected.extend(tracks.iter().filter(|track| {
+            !self.tracks.iter().any(|old| old.id == track.id)
+        }).map(|track| track.id.clone()));
+        self.tracks = tracks;
+        cx.notify();
+    }
     pub fn set_status(&mut self, status: String, cx: &mut Context<Self>) {
         if self.status != status {
             self.status = status;
@@ -118,7 +134,7 @@ impl Dialog {
         self.bounds.borrow().get(id).copied()
     }
     pub fn state(&self, w: &Window, cx: &App) -> serde_json::Value {
-        serde_json::json!({"busy":self.busy,"status":self.status,"mode":if matches!(self.mode,Mode::Stems){"stems"}else{"karaoke"},"format":match self.format{Format::Mp3=>"mp3",Format::Wav=>"wav",Format::Flac=>"flac"},"selected":self.selected_ids(),"tracks":self.tracks.iter().map(|t|serde_json::json!({"id":t.id,"label":t.label,"displayLabel":Self::track_label(t)})).collect::<Vec<_>>(),"focusedControl":self.controls.borrow().iter().find(|(_,f)|f.is_focused(w)).map(|(id,_)|id.clone()),"focusInside":self.scope.contains_focused(w,cx),"focusOrder":self.order.borrow().clone(),"keyboardFocus":self.keyboard.get(),"scrollOffset":f32::from(self.scroll.offset().y),"animationSeconds":self.animation_time.unwrap_or_else(||self.opened_at.elapsed().as_secs_f32())})
+        serde_json::json!({"busy":self.busy,"status":self.status,"mode":if matches!(self.mode,Mode::Stems){"stems"}else{"karaoke"},"format":match self.format{Format::Mp3=>"mp3",Format::Wav=>"wav",Format::Flac=>"flac"},"selected":self.selected_ids(),"tracks":self.tracks.iter().map(|t|serde_json::json!({"id":t.id,"label":t.label,"displayLabel":Self::track_label(t)})).collect::<Vec<_>>(),"focusedControl":self.controls.borrow().iter().find(|(_,f)|f.is_focused(w)).map(|(id,_)|id.clone()),"focusInside":self.scope.contains_focused(w,cx),"focusOrder":self.order.borrow().clone(),"keyboardFocus":self.keyboard.get(),"scrollOffset":f32::from(self.scroll.offset().y),"scrollMax":f32::from(self.scroll.max_offset().y),"animationSeconds":self.animation_time.unwrap_or_else(||self.opened_at.elapsed().as_secs_f32())})
     }
     fn selected_ids(&self) -> Vec<String> {
         self.tracks
@@ -137,7 +153,7 @@ impl Dialog {
                 .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
     }
     fn can_run(&self) -> bool {
-        !self.busy
+        !self.busy && self.sources_ready
             && if matches!(self.mode, Mode::Stems) {
                 !self.selected_ids().is_empty()
             } else {
@@ -198,26 +214,14 @@ impl Dialog {
         }
         cx.notify();
     }
-    fn move_focus(&mut self, back: bool, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn focus_controls(&self) -> Vec<FocusHandle> {
+        let controls = self.controls.borrow();
+        self.order.borrow().iter().filter_map(|id| controls.get(id).cloned()).collect()
+    }
+
+    pub(super) fn focus_at(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
         self.keyboard.set(true);
         let order = self.order.borrow();
-        let current = order.iter().position(|id| {
-            self.controls
-                .borrow()
-                .get(id)
-                .is_some_and(|f| f.is_focused(w))
-        });
-        let i = match current {
-            Some(i) if back => (i + order.len() - 1) % order.len(),
-            Some(i) => (i + 1) % order.len(),
-            None => {
-                if back {
-                    order.len().saturating_sub(1)
-                } else {
-                    0
-                }
-            }
-        };
         if let Some(f) = order
             .get(i)
             .and_then(|id| self.controls.borrow().get(id).cloned())
@@ -244,14 +248,6 @@ impl Dialog {
     }
     fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         match e.keystroke.key.as_str() {
-            "escape" => {
-                cx.emit(Event::Close);
-                cx.stop_propagation();
-            }
-            "tab" => {
-                self.move_focus(e.keystroke.modifiers.shift, w, cx);
-                cx.stop_propagation();
-            }
             "enter" | "space" => {
                 let id = self
                     .order
@@ -264,9 +260,10 @@ impl Dialog {
                             .is_some_and(|f| f.is_focused(w))
                     })
                     .cloned();
-                if let Some(id) = id {
+                if !e.is_held && !e.keystroke.modifiers.modified() && let Some(id) = id {
                     self.activate(&id, cx);
                 }
+                w.prevent_default();
                 cx.stop_propagation();
             }
             _ => {}
@@ -376,16 +373,7 @@ impl Render for Dialog {
         })
         .collect::<Vec<_>>();
         let mut card = ui::stem_export_card(w, &self.scroll)
-            .key_context("SingZStemExport")
             .track_focus(&self.scope)
-            .on_action(cx.listener(|s, _: &NextFocus, w, cx| {
-                s.move_focus(false, w, cx);
-                cx.stop_propagation();
-            }))
-            .on_action(cx.listener(|s, _: &PreviousFocus, w, cx| {
-                s.move_focus(true, w, cx);
-                cx.stop_propagation();
-            }))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(|_, _, cx| cx.stop_propagation())
             .capture_key_down(cx.listener(|s, e, w, cx| s.key(e, w, cx)))
@@ -548,19 +536,19 @@ impl Render for Dialog {
                 f.focus(w, cx);
             }
         }
-        crate::dialog_scrim::modal()
-            .id("export-scrim")
-            .a11y_dialog(crate::i18n::t("player.stack.export"))
-            .on_click(cx.listener(|_, _, _, cx| {
-                cx.emit(Event::Close);
-                cx.stop_propagation();
-            }))
+        div()
+            .id("export-card-content")
+            .absolute().inset_0().flex().items_center().justify_center()
+            .role(Role::Group)
+            .accessibility_id("export-card-content")
+            .aria_label(t("player.stack.exportTitle"))
+            .a11y_synthetic_children(|b| b.move_to_front())
             // Keep the live node mounted and outside the scrolling content.
             .child(self.live_status())
             .child(ui::project_picker_entrance(
                 self.probe(
                     "export-card",
-                    ui::stem_export_frame(w).child(self.probe("export-content", card)),
+                    ui::stem_export_frame(w).occlude().child(self.probe("export-content", card)),
                 ),
                 elapsed / 0.25,
             ))

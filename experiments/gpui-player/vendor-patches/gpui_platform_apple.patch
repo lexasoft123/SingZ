@@ -228,10 +228,10 @@ index 0000000..1fcc913
 +}
 diff --git a/src/metal_backdrop.rs b/src/metal_backdrop.rs
 new file mode 100644
-index 0000000..2fc9080
+index 0000000..0d6dad7
 --- /dev/null
 +++ b/src/metal_backdrop.rs
-@@ -0,0 +1,213 @@
+@@ -0,0 +1,220 @@
 +use dispatch2::{DispatchQueue, DispatchTime, MainThreadBound};
 +use gpui::{BackdropBlur, BackdropTextureCache};
 +use objc2::{MainThreadMarker, rc::Retained, runtime::ProtocolObject};
@@ -347,10 +347,12 @@ index 0000000..2fc9080
 +        ambient: Option<&ProtocolObject<dyn MTLTexture>>,
 +        scratch: &ScratchTextures,
 +        blur: &BackdropBlur,
++        scissor: [u32; 4],
 +    ) -> bool {
 +        let [first, second] = scratch;
++        let region = blur.scratch_scissor(scissor, [first.width() as u32, first.height() as u32]);
 +        let has_ambient = u32::from(ambient.is_some());
-+        if !Self::pass(command_buffer, &self.downsample, first, |encoder| {
++        if !Self::pass(command_buffer, &self.downsample, first, region, |encoder| {
 +            // SAFETY: Bindings and argument sizes match the Metal shader.
 +            unsafe {
 +                encoder.setFragmentTexture_atIndex(Some(target), 0);
@@ -366,7 +368,7 @@ index 0000000..2fc9080
 +            (first, second, [1. / first.width() as f32, 0.]),
 +            (second, first, [0., 1. / first.height() as f32]),
 +        ] {
-+            if !Self::pass(command_buffer, &self.gaussian, output, |encoder| {
++            if !Self::pass(command_buffer, &self.gaussian, output, region, |encoder| {
 +                let params = [direction[0], direction[1], sigma, 0.];
 +                // SAFETY: The texture and float4 match the shader bindings.
 +                unsafe {
@@ -386,7 +388,7 @@ index 0000000..2fc9080
 +        target: &ProtocolObject<dyn MTLTexture>,
 +        scratch: &ScratchTextures,
 +        scissor: [u32; 4],
-+        opacity: f32,
++        blur: &BackdropBlur,
 +    ) {
 +        let [x, y, width, height] = scissor.map(|v| v as usize);
 +        encoder.setScissorRect(MTLScissorRect {
@@ -396,10 +398,11 @@ index 0000000..2fc9080
 +            height,
 +        });
 +        encoder.setRenderPipelineState(&self.upsample);
-+        encoder.setBlendColorRed_green_blue_alpha(0., 0., 0., opacity);
++        encoder.setBlendColorRed_green_blue_alpha(0., 0., 0., blur.composite_opacity());
 +        // SAFETY: The bindings match the shader, which generates its three vertices.
 +        unsafe {
 +            encoder.setFragmentTexture_atIndex(Some(&scratch[0]), 0);
++            set_bytes(encoder, &blur.shader_params());
 +            encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
 +        }
 +        encoder.setScissorRect(MTLScissorRect {
@@ -414,6 +417,7 @@ index 0000000..2fc9080
 +        buffer: &ProtocolObject<dyn MTLCommandBuffer>,
 +        pipeline: &ProtocolObject<dyn MTLRenderPipelineState>,
 +        output: &ProtocolObject<dyn MTLTexture>,
++        [x, y, width, height]: [u32; 4],
 +        bind: impl FnOnce(&ProtocolObject<dyn MTLRenderCommandEncoder>),
 +    ) -> bool {
 +        let pass = MTLRenderPassDescriptor::new();
@@ -426,6 +430,9 @@ index 0000000..2fc9080
 +            return false;
 +        };
 +        encoder.setRenderPipelineState(pipeline);
++        encoder.setScissorRect(MTLScissorRect {
++            x: x as usize, y: y as usize, width: width as usize, height: height as usize,
++        });
 +        bind(&encoder);
 +        // SAFETY: The vertex shader generates a triangle from these three vertex ids.
 +        unsafe { encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3) };
@@ -446,7 +453,7 @@ index 0000000..2fc9080
 +    };
 +}
 diff --git a/src/metal_renderer.rs b/src/metal_renderer.rs
-index 72f4643..0d2b695 100644
+index 72f4643..eac3319 100644
 --- a/src/metal_renderer.rs
 +++ b/src/metal_renderer.rs
 @@ -1,4 +1,6 @@
@@ -829,14 +836,14 @@ index 72f4643..0d2b695 100644
 +                let blur = &scene.backdrop_blurs[index];
 +                let scissor = blur.scissor(texture.width() as u32, texture.height() as u32);
 +                command_encoder.endEncoding();
-+                let filtered = scissor.filter(|_| {
-+                    backdrop.encode(&command_buffer, texture, ambient, scratch, blur)
++                let filtered = scissor.filter(|scissor| {
++                    backdrop.encode(&command_buffer, texture, ambient, scratch, blur, *scissor)
 +                });
 +                command_encoder = new_command_encoder_for_texture(
 +                    &command_buffer, texture, &depth_texture, viewport_size, None,
 +                )?;
 +                if let Some(scissor) = filtered {
-+                    backdrop.composite(&command_encoder, texture, scratch, scissor, blur.composite_opacity());
++                    backdrop.composite(&command_encoder, texture, scratch, scissor, blur);
 +                }
 +                let end = scene.backdrop_blurs.get(index + 1)
 +                    .map_or(quad_count, |next| next.quad_boundary(scene));
@@ -1143,7 +1150,7 @@ index 72f4643..0d2b695 100644
          path_tiles: writer.write(&path_tiles)?,
          path_curves: writer.write(&path_curves)?,
          path_paints: writer.write(&path_paints)?,
-@@ -1752,9 +2124,239 @@ mod tests {
+@@ -1752,9 +2124,241 @@ mod tests {
          CVPixelBufferUnlockBaseAddress, kCVPixelBufferIOSurfacePropertiesKey,
      };
  
@@ -1176,6 +1183,8 @@ index 72f4643..0d2b695 100644
 +            };
 +            let scrim = |bounds| gpui::Primitive::BackdropBlur(gpui::BackdropBlur {
 +                order: 0, bounds, content_mask: clip, radius: ScaledPixels(8.),
++                corner_radii: Default::default(),
++                saturation: 1.,
 +                opacity,
 +                tint: Some(gpui::BackdropTint {
 +                    fallback: gpui::rgba(0x080603d1).into(),
@@ -1383,7 +1392,7 @@ index 72f4643..0d2b695 100644
          use gpui::PlatformHeadlessRenderer as _;
  
          let bounds = Bounds {
-@@ -1793,6 +2395,7 @@ mod tests {
+@@ -1793,6 +2397,7 @@ mod tests {
  
      #[test]
      fn render_core_video_surface() {
@@ -1729,10 +1738,10 @@ index 0000000..bf7f881
 +    }
 +}
 diff --git a/src/shaders.metal b/src/shaders.metal
-index 0575768..9577324 100644
+index 0575768..14e8c9a 100644
 --- a/src/shaders.metal
 +++ b/src/shaders.metal
-@@ -1352,3 +1352,105 @@ bool has_border(Edges_ScaledPixels border_widths) {
+@@ -1352,3 +1352,120 @@ bool has_border(Edges_ScaledPixels border_widths) {
  bool is_shaped(Quad quad) {
    return has_rounded_corners(quad.corner_radii) || has_border(quad.border_widths);
  }
@@ -1835,8 +1844,23 @@ index 0575768..9577324 100644
 +}
 +
 +fragment float4 backdrop_upsample(BackdropVertex in [[stage_in]],
-+    texture2d<float> source [[texture(0)]]) {
-+  return source.sample(backdrop_sampler, in.uv);
++    texture2d<float> source [[texture(0)]],
++    constant float4 *params [[buffer(0)]]) {
++  const float4 bounds = params[0];
++  const float4 radii = params[1];
++  const float2 mid = (bounds.xy + bounds.zw) * 0.5;
++  const float2 position = in.position.xy;
++  const float radius = position.y < mid.y
++    ? (position.x < mid.x ? radii.x : radii.y)
++    : (position.x < mid.x ? radii.z : radii.w);
++  const float2 edge = min(position - bounds.xy, bounds.zw - position);
++  if (length(max(float2(radius) - edge, float2(0.0))) > radius) {
++    discard_fragment();
++  }
++  float4 color = source.sample(backdrop_sampler, in.uv);
++  const float luminance = dot(color.rgb, float3(0.213, 0.715, 0.072));
++  color.rgb = clamp(mix(float3(luminance), color.rgb, params[2].y), 0.0, color.a);
++  return color;
 +}
 diff --git a/src/text_system.rs b/src/text_system.rs
 index 6df45cc..1e7e8fe 100644

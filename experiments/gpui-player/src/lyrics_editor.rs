@@ -182,6 +182,7 @@ impl Editor {
             "help":self.help,"replace":self.replace,"discard":self.discard,"strip":self.strip,"focusedRow":self.rows.iter().find(|row|self.input(row.id).is_some_and(|input|input.read(cx).focus_handle(cx).is_focused(w))).map(|row|row.id),"focusEventRow":self.focused_row,
             "focusInside":self.scope.contains_focused(w,cx),"position":self.position,"playing":self.playing,
             "displayPosition":self.playhead.read(cx).clock.position_at(Instant::now()),
+            "scrollMax":f32::from(self.scroll.max_offset().y),
             "displayAnimating":self.playhead.read(cx).strip.is_some()&&self.playhead.read(cx).clock.advancing(Instant::now()),
             "progress":self.progress,"consent":self.consent,"check":self.check,
             "textInputFocused":self.text_input_focused(w,cx),"focusOrder":self.order.borrow().clone(),"focusedControl":self.focused_item(w,cx)})
@@ -446,7 +447,10 @@ impl Render for Editor {
         let blocked=self.busy||self.saving;let current=edit::active_row(&self.rows,self.position);
         let silent=edit::silent_row_ids(&self.rows,self.coarse.as_deref());
         let button=|s:&Self,id:&str,label:String,enabled:bool,primary:bool,cx:&mut Context<Self>|s.button(id.into(),ui::lyrics_editor_button(id.to_owned(),label,primary,enabled),enabled,true,cx);
-        let mut card=ui::lyrics_editor_card(w.viewport_size()).id("lyrics-editor-card").key_context("SingZLyricsEditor").track_focus(&self.scope)
+        let mut card=crate::dialog_scrim::panel_glass(
+            ui::lyrics_editor_card(w.viewport_size()), 28., 1.35,
+            rgb(0x171411).into(), transparent_black(),
+        ).id("lyrics-editor-card").key_context("SingZLyricsEditor").track_focus(&self.scope)
             .on_action(cx.listener(|s,_:&NextFocus,w,cx|{s.move_focus(false,w,cx);cx.stop_propagation();}))
             .on_action(cx.listener(|s,_:&PreviousFocus,w,cx|{s.move_focus(true,w,cx);cx.stop_propagation();}))
             // Textarea's own Input context otherwise consumes Tab as indent

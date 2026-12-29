@@ -101,6 +101,9 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
     cx.spawn(async move|cx|{
  let result:anyhow::Result<()>=async{
  std::fs::create_dir_all(&out)?;let source=PathBuf::from(std::env::var_os("SINGZ_GPUI_SOURCE_FILE").unwrap());let fake=std::env::var_os("SINGZ_GPUI_SOURCE_CONTROL").map(PathBuf::from);
+ if let Ok(project) = std::fs::read_to_string(out.join("export-overlay.fixture")) {
+     return crate::ui_stem_export::source_actions(handle, &view, &out, PathBuf::from(project), cx).await;
+ }
  macro_rules! wait {($predicate:expr)=>{{eprintln!("SOURCE_WAIT {}",stringify!($predicate));let deadline=Instant::now()+Duration::from_secs(if fake.is_some(){25}else{240});loop{cx.background_executor().timer(Duration::from_millis(30)).await;let ready=handle.update(cx,|_,_,cx|->anyhow::Result<bool>{let p=view.read(cx);anyhow::ensure!(p.notice.is_none(),"{:?}",p.notice);Ok(($predicate)(p))})??;if ready{eprintln!("SOURCE_READY {}",stringify!($predicate));break;}if Instant::now()>=deadline {let state=handle.update(cx,|_,_,cx|{let p=view.read(cx);format!("job={:?} loading={} working={} screen={:?} status={:?} native={:?} resume={:?} pendingSeek={:?} pausedSeek={:?}",p.source_job,p.loading,p.source_working,p.screen as u8,p.source_status,p.last_playback_status,p.source_resume_probe,p.playhead.pending_seek(),p.source_seek_receipt)})?;std::fs::write(out.join("wait-timeout.txt"),&state)?;anyhow::bail!("Source state timeout: {}: {state}",stringify!($predicate));}}}};}
  macro_rules! press {($id:expr)=>{{cx.background_executor().timer(Duration::from_millis(80)).await;handle.update(cx,|_,w,cx|button(&view,w,cx,$id))??;cx.background_executor().timer(Duration::from_millis(80)).await;}};}
  macro_rules! capture {($name:expr)=>{{cx.background_executor().timer(Duration::from_millis(1200)).await;handle.update(cx,|_,w,cx|->anyhow::Result<()>{draw(w,cx);w.render_to_image()?.save(out.join($name))?;Ok(())})??}};}
@@ -680,13 +683,20 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
   std::fs::write(&gate,b"hold")?;let _=std::fs::remove_file(gate.with_extension("ready"));
   split!("split-stems");
   wait!(|p:&Player|p.loading&&p.source_split_loading()&&gate.with_extension("ready").exists());
-  let disowned_epoch=handle.update(cx,|_,_,cx|view.read(cx).native_epoch)?;
+  let (disowned_epoch,disowned_handoff)=handle.update(cx,|_,_,cx|{let p=view.read(cx);(p.native_epoch,p.source_split_handoff.clone())})?;
   let newer=source.with_file_name("Newer navigation.wav");std::fs::copy(&source,&newer)?;
   handle.update(cx,|_,w,cx|{let at=point(px(500.),px(350.));w.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Entered{position:at,paths:ExternalPaths(vec![newer.clone()].into())}),cx);draw(w,cx);w.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Submit{position:at}),cx);})?;
   wait!(|p:&Player|p.source_job.is_none()&&!p.loading&&p.project.as_ref().is_some_and(|project|project.original&&project.name=="Newer navigation"));
   std::fs::remove_file(&gate)?;
   cx.background_executor().timer(Duration::from_millis(200)).await;
   handle.update(cx,|_,_,cx|->anyhow::Result<()>{let p=view.read(cx);anyhow::ensure!(p.native_epoch!=disowned_epoch&&p.source_split_handoff.is_none()&&p.source_combined_next.is_none()&&p.project.as_ref().unwrap().original&&p.project.as_ref().unwrap().name=="Newer navigation"&&p.notice.is_none(),"A late disowned split load overwrote newer navigation");Ok(())})??;
+  // Opening a library song keeps the older song's split state; it must not hold back this song's export.
+  handle.update(cx,|_,_,cx|view.update(cx,|p,_|->anyhow::Result<()>{
+   p.source_split_handoff=disowned_handoff;p.source_combined_next=Some((disowned_epoch,0));
+   let ready=p.stem_export_sources_ready();
+   p.source_split_handoff=None;p.source_combined_next=None;
+   anyhow::ensure!(ready,"Another song's split state blocked the export");Ok(())
+  }))??;
   capture!("newer-open-rejects-old-split-1060.png");
   std::fs::write(out.join("result.json"),serde_json::to_vec_pretty(&serde_json::json!({"phaseParity":true,"readinessDuringInference":true,"cancelUntilRetirement":true,"vocalFailureKeepsAcceptedStems":true,"vocalCancelKeepsAcceptedStems":true,"loadingCancelRestoresOriginal":true,"loadingErrorPreservesOriginal":true,"newerOpenRejectsLateHandoff":true,"hidden":true,"muted":true,"realModels":false}))?)?;
   return Ok(());

@@ -25,19 +25,28 @@ CSS text scaling and baselines, glyph masks, dictionary line breaks, pinch
 hit testing, tooltips of covered controls, border-only pill outlines, typed
 active drag inspection, repaint and accessibility test hooks, a scene
 boundary and texture lifetime for GPU-only backdrop blur, and public control
-identifiers and live-region metadata in the accessibility dump.
+identifiers and live-region metadata in the accessibility dump. They also add
+scoped keyboard traversal and accessibility ordering for layered controls,
+and exclude covered subtrees, including deferred children, from accessibility.
+Other changes
+exclude contained positioned overlays from scroll extents, expose progress and
+wait cursors on Linux and Windows, and support rounded, saturated backdrop
+filters with a padded scratch scissor.
 
   Added: FRACTIONAL_LAYOUT.md, src/backdrop_textures.rs,
   src/layout_precision.rs, src/singz_core_tests.rs.
-  Modified: src/app.rs, src/bounds_tree.rs, src/elements/div.rs,
+  Modified: src/app.rs, src/bounds_tree.rs, src/element.rs, src/elements/div.rs,
   src/elements/text.rs, src/gpui.rs, src/platform.rs, src/scene.rs, src/style.rs,
-  src/styled.rs, src/taffy.rs, src/text_system.rs, src/text_system/line.rs,
+  src/styled.rs, src/tab_stop.rs, src/taffy.rs, src/text_system.rs,
+  src/text_system/line.rs,
   src/text_system/line_layout.rs, src/text_system/line_wrapper.rs, src/window.rs,
-  src/window/a11y/debug.rs.
+  src/window/a11y.rs, src/window/a11y/debug.rs.
 
 SingZ modifies gpui_platform_apple 0.3.0. The changes in
 gpui_platform_apple.patch cover GPU grain and backdrop blur, drawable
 presentation observations, and CoreText rasterization and scaling for CSS text.
+Metal clips and saturates panel backdrops and scopes filtering to the padded
+region behind the panel.
 
   Added: GRAIN_EXTENSION.md, PRESENT_OBSERVER.md, src/grain_effect.rs,
   src/metal_backdrop.rs, src/present_observer.rs.
@@ -56,17 +65,20 @@ client frame's shadow and border sizes.
 SingZ modifies gpui_platform_linux 0.3.0. The changes in
 gpui_platform_linux.patch add offscreen capture of X11 and Wayland windows for
 tests, keep a window that is created hidden unmapped, and support opaque client
-frames without a compositor.
+frames without a compositor. Busy cursor styles map to Wayland cursor shapes
+and XCursor theme names.
 
   Added: OFFSCREEN_CAPTURE.md, src/linux/offscreen_tests.rs.
   Modified: Cargo.toml, Cargo.toml.orig, src/linux/platform.rs,
-  src/linux/wayland/window.rs, src/linux/x11/window.rs.
+  src/linux/wayland.rs, src/linux/wayland/window.rs, src/linux/x11/window.rs.
 
 SingZ modifies gpui_renderer_wgpu 0.3.0. The changes in
 gpui_renderer_wgpu.patch add the offscreen capture and texture readback that the
 Linux tests use and the GPU-only backdrop blur used by dialogs and file drag, and
 on Linux choose an upright text face for letters and symbols that a SingZ font
-alias does not cover, preferring the weight the alias encodes.
+alias does not cover, preferring the weight the alias encodes. The backdrop
+filter also clips and saturates glass panels and filters only their padded
+regions.
 
   Added: OFFSCREEN_CAPTURE.md, src/backdrop.wgsl, src/wgpu_backdrop.rs.
   Modified: src/cosmic_text_system.rs, src/gpui_renderer_wgpu.rs,
@@ -78,8 +90,10 @@ resized in code, correct the client area and resize borders of windows with a
 transparent title bar, give shortcuts the US key where the keyboard layout has
 no ASCII character for it, and select DirectWrite fallback fonts at the weight
 encoded by the SingZ font alias while preserving the original primary face.
+Busy controls can select the system progress and wait cursors.
 
   Added: BACKGROUND_RESIZE.md.
-  Modified: src/direct_write.rs, src/events.rs, src/keyboard.rs, src/window.rs.
+  Modified: src/direct_write.rs, src/events.rs, src/keyboard.rs, src/util.rs,
+  src/window.rs.
 
 SingZ distributes its changes to the above crates under Apache-2.0.

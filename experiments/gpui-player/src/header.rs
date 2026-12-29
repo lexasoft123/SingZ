@@ -52,7 +52,7 @@ pub struct Header {
     output_label: String,
     controls: std::collections::BTreeMap<&'static str, FocusHandle>,
     /// The live voice monitor's chip: accessible name and the delay it shows, while it is on.
-    voice_monitor: Option<(String, Option<String>)>,
+    voice_monitor: Option<(String, Option<String>, bool)>,
     monitor_status_focus: FocusHandle,
     save_status: u8,
     save_feedback: Option<(u64, std::time::Instant, Task<()>)>,
@@ -383,7 +383,7 @@ impl Header {
         }
     }
     /// The chip shows while the live voice monitor is on, on every screen.
-    pub fn set_voice_monitor(&mut self, chip: Option<(String, Option<String>)>, cx: &mut Context<Self>) {
+    pub fn set_voice_monitor(&mut self, chip: Option<(String, Option<String>, bool)>, cx: &mut Context<Self>) {
         if self.voice_monitor != chip {
             self.voice_monitor = chip;
             cx.notify();
@@ -589,6 +589,7 @@ impl Header {
             "header-projects"=>self.loaded && !self.catalog,
             "header-catalog"=>self.loaded && !self.training,
             "header-monitor-status"=>crate::integration::fixture_mode() || self.review_fixture,
+            "header-voice-monitor"=>self.voice_monitor.as_ref().is_some_and(|(_, _, stopping)| !stopping),
             _=>true,
         }
     }
@@ -1077,7 +1078,7 @@ impl Render for Header {
                             )
                         },
                     )
-                    .when_some(self.voice_monitor.clone(), |right, (label, delay)| {
+                    .when_some(self.voice_monitor.clone(), |right, (label, delay, stopping)| {
                         let color: Hsla = rgb(0x5be3b0).into();
                         let name = match &delay { Some(delay) => format!("{label}. {delay}"), None => label.clone() };
                         let pill = div().id("header-voice-monitor").h(px(26.)).flex_shrink_0().flex().gap(px(6.))
@@ -1088,7 +1089,8 @@ impl Render for Header {
                             .a11y_button(name);
                         right.child(self.guides.track(
                             crate::voice_takes_ui::lane_ui::hint(
-                                self.action_control("header-voice-monitor", pill, HeaderEvent::StopVoiceMonitor, cx),
+                                self.action_control("header-voice-monitor", pill, HeaderEvent::StopVoiceMonitor, cx)
+                                    .when(stopping, |pill| pill.cursor(CursorStyle::wait())),
                                 label,
                             ),
                             "voice-monitor",

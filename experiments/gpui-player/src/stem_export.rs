@@ -595,9 +595,6 @@ impl Drop for Process {
 }
 #[cfg(feature = "ui-tests")]
 fn before_encode_test_gate(cancel: &dyn Fn() -> bool) -> Result<()> {
-    if std::env::var_os("SINGZ_GPUI_STEM_EXPORT_TEST").is_none() {
-        return Ok(());
-    }
     let Some(gate) = std::env::var_os("SINGZ_GPUI_STEM_EXPORT_GATE")
         .map(PathBuf::from)
         .filter(|p| p.exists())

@@ -209,6 +209,7 @@ pub struct Transport {
     can_backing: bool,
     can_reveal_stems: bool,
     split_disabled: bool,
+    export_blocks_split: bool,
     #[cfg(feature = "ui-tests")]
     bounds: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, Bounds<Pixels>>>>,
 }
@@ -326,6 +327,7 @@ impl Transport {
             can_backing: true,
             can_reveal_stems: true,
             split_disabled: false,
+            export_blocks_split: false,
             #[cfg(feature = "ui-tests")]
             bounds: Default::default(),
         }
@@ -346,7 +348,7 @@ impl Transport {
             "split-cancel"=>self.progress.as_ref().is_some_and(|progress|progress.cancellable),
             "transport-karaoke"=>self.audio_available&&self.split&&self.progress.is_none(),
             "transport-carry"=>self.audio_available&&self.split&&!self.split_disabled,
-            "transport-split"=>self.audio_available&&self.progress.is_none()&&!self.split_disabled,
+            "transport-split"=>self.audio_available&&self.progress.is_none()&&!self.split_disabled&&!self.export_blocks_split,
             "transport-stem-files"=>self.audio_available&&self.split&&self.can_reveal_stems&&self.progress.is_none(),
             "split-vocals"=>self.audio_available&&self.split&&self.can_backing&&self.split_open,
             "split-stems"=>self.audio_available&&self.split&&self.can_resplit&&self.split_open,
@@ -411,10 +413,16 @@ impl Transport {
         let callback=move|w:&mut Window,cx:&mut App|{let _=weak.update(cx,|s,cx|s.activate_control(id,w,cx));};
         let starting_focus = (id == "transport-play" && self.starting && self.audio_available)
             .then(|| focus.clone());
-        let element=if menu{singz_uikit::settings_control_with_focus(element,focus,enabled,callback)}else{singz_uikit::song_button_with_focus(element,focus,enabled,callback)};
+        let control_owns_space = menu || crate::overlay_gate::exposes_transport(crate::overlay_gate::topmost());
+        let element = if control_owns_space {
+            singz_uikit::settings_control_with_focus(element, focus, enabled, callback)
+        } else {
+            singz_uikit::song_button_with_focus(element, focus, enabled, callback)
+        };
         // Keep any existing keyboard focus through native prepare while the
         // disabled Play button is skipped by Tab and cannot queue another Play.
-        let element = element.when_some(starting_focus, |d, focus| d.track_focus(&focus));
+        let element = element.when_some(starting_focus, |d, focus| d.track_focus(&focus))
+            .when(id == "transport-play" && self.starting, |d| d.cursor(CursorStyle::progress()));
         let bounds=self.control_bounds.clone();element.relative().child(canvas(move|b,_,_|{bounds.borrow_mut().insert(id,b);b},|_,_,_,_|{}).absolute().inset_0())
     }
     fn close_split(&mut self,w:&mut Window,cx:&mut Context<Self>){
@@ -755,6 +763,17 @@ impl Transport {
             cx.notify();
         }
     }
+
+    pub fn set_export_blocks_split(&mut self, blocked: bool, cx: &mut Context<Self>) {
+        if self.export_blocks_split != blocked {
+            self.export_blocks_split = blocked;
+            if blocked {
+                self.split_open = false;
+                self.split_focus_pending = false;
+            }
+            cx.notify();
+        }
+    }
     pub fn set_split_state(
         &mut self,
         split: bool,
@@ -782,6 +801,26 @@ impl Transport {
         }
         open
     }
+    pub(super) fn footer_focus(&self, id: &str) -> FocusHandle {
+        self.control_focus[id].clone()
+    }
+
+    pub(super) fn footer_tab_stops(&self, window: &mut Window) -> Vec<FocusHandle> {
+        window.tab_stops_in(&self.footer_scope)
+    }
+
+    pub(super) fn escape_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.split_open {
+            self.close_split(window, cx);
+        } else if self.output_open {
+            self.dismiss_popovers(cx);
+            self.footer_focus("transport-output").focus(window, cx);
+        } else {
+            return false;
+        }
+        true
+    }
+
     pub fn has_popover(&self) -> bool {
         self.split_open || self.output_open
     }
@@ -1110,9 +1149,9 @@ impl Render for Transport {
             cx.notify();
         }
         self.footer_order.borrow_mut().clear();self.split_order.borrow_mut().clear();self.control_bounds.borrow_mut().clear();
-        let focus_split=self.split_focus_pending&&self.split_open&&crate::overlay_gate::may_focus_player();
+        let focus_split=self.split_focus_pending&&self.split_open&&crate::overlay_gate::may_focus_transport();
         if focus_split{self.split_focus_pending=false;self.split_scope.focus(window,cx);}
-        if self.output_open&&self.output_focus_pending&&crate::overlay_gate::may_focus_player() {self.output_focus_pending=false;self.output_focus.focus(window,cx);}
+        if self.output_open&&self.output_focus_pending&&crate::overlay_gate::may_focus_transport() {self.output_focus_pending=false;self.output_focus.focus(window,cx);}
         if self.bpm_refresh_input {
             self.bpm_refresh_input = false;
             if self.bpm_draft.is_none() {
@@ -1134,11 +1173,16 @@ impl Render for Transport {
             singz_uikit::css_normal_line_metrics(window, "SingZ Mono 400", 11.);
         let transpose = self.transpose;
         let tempo = self.tempo;
-        let motion = !cx.reduce_motion() && crate::overlay_gate::may_focus_player();
+        let motion = !cx.reduce_motion() && crate::overlay_gate::may_focus_transport()
+            && crate::overlay_gate::topmost() != Some(crate::overlay_gate::Layer::StemExport);
         if motion && (self.progress.is_some() || self.play_scale.moving(0.15)) {
             window.request_animation_frame();
         }
-        let view=div()
+        let view=div().id("song-transport")
+            .when(crate::overlay_gate::exposes_transport(crate::overlay_gate::topmost()), |footer| {
+                footer.role(gpui_kit::accesskit::Role::Group).accessibility_id("song-transport")
+                    .aria_label(crate::i18n::t("settings.subject.songPlayback"))
+            })
             .track_focus(&self.footer_scope)
             .w_full()
             .min_h(px(86.))
@@ -1153,7 +1197,7 @@ impl Render for Transport {
             .py(px(12.))
             .border_t_1()
             .border_color(rgba(LINE))
-            .bg(rgba(0x1b1814b8))
+            .bg(if crate::overlay_gate::exposes_transport(crate::overlay_gate::topmost()) { rgba(0x181511ff) } else { rgba(0x1b1814b8) })
             .font_family("SingZ Display 400")
             .text_color(rgb(TEXT))
             .when_some(self.progress.as_ref(), |footer, progress| {

@@ -670,6 +670,22 @@ index 1afc57e..9071065 100644
      #[test]
      fn test_keyboard_mapper() {
          let mapper = WindowsKeyboardMapper::new();
+diff --git a/src/util.rs b/src/util.rs
+index 10e9034..1dd4406 100644
+--- a/src/util.rs
++++ b/src/util.rs
+@@ -99,7 +99,11 @@ pub(crate) fn load_cursor(style: CursorStyle) -> Option<HCURSOR> {
+     static SIZENWSE: OnceLock<SafeCursor> = OnceLock::new();
+     static SIZENESW: OnceLock<SafeCursor> = OnceLock::new();
+     static NO: OnceLock<SafeCursor> = OnceLock::new();
++    static APPSTARTING: OnceLock<SafeCursor> = OnceLock::new();
++    static WAIT: OnceLock<SafeCursor> = OnceLock::new();
+     let (lock, name) = match style {
++        CursorStyle::Progress => (&APPSTARTING, IDC_APPSTARTING),
++        CursorStyle::Wait => (&WAIT, IDC_WAIT),
+         CursorStyle::IBeam | CursorStyle::IBeamCursorForVerticalLayout => (&IBEAM, IDC_IBEAM),
+         CursorStyle::Crosshair => (&CROSS, IDC_CROSS),
+         CursorStyle::PointingHand | CursorStyle::DragLink => (&HAND, IDC_HAND),
 diff --git a/src/window.rs b/src/window.rs
 index 24677fa..fe537dd 100644
 --- a/src/window.rs

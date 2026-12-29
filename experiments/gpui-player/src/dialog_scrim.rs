@@ -12,6 +12,34 @@ pub(crate) fn file_drop() -> Div {
     scrim_style(div(), rgba(0x0c0905bf).into(), 0.55, 7., 1.)
 }
 
+#[cfg(all(target_os = "macos", feature = "ui-tests"))]
+thread_local! {
+    pub(crate) static BENCHMARK_PLAIN_PANELS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn panel_glass<E: Styled>(
+    mut panel: E,
+    radius: f32,
+    saturation: f32,
+    fallback: Hsla,
+    tint: Hsla,
+) -> E {
+    #[cfg(all(target_os = "macos", feature = "ui-tests"))]
+    if BENCHMARK_PLAIN_PANELS.get() {
+        return panel.bg(fallback);
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let style = panel.style();
+        style.backdrop_blur = Some(px(radius));
+        style.backdrop_blur_saturation = Some(saturation);
+        style.backdrop_blur_tint = Some(tint);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = (radius, saturation, tint);
+    panel.bg(fallback)
+}
+
 fn scrim_style<E: Styled>(
     mut scrim: E,
     fallback: Hsla,
