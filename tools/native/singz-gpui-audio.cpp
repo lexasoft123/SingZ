@@ -986,10 +986,15 @@ int run(int argc, char** argv) {
   // older status, cancel or refusal for it. Zero in every other answer.
   uint64_t unloadsAsked=0,unloadAnswer=0;
   bool initialReply = true;
+  // Set while answering the status request that found the song at its end.
+  bool songJustEnded=false;
   auto reply = [&](const NativePlaybackResult& receipt, bool peaks=false, bool closing=false,
                    const std::string& failedLane={}) {
     parkIdleOutput();
     auto s = parked?parkedStatus:engine.status();
+    // That request also parks the transport. The callback may already have
+    // applied it, but this reply is the only one that can name the song's end.
+    if(songJustEnded && s.transportState==NativePlaybackTransportState::Paused)s.transportState=NativePlaybackTransportState::Completed;
     const auto baseHost=service->status();
     if(emptyProject){
       const bool graphReleased=emptyNeverClaimed || (emptyCleanup && emptyCleanup->globallyComplete());
@@ -1252,7 +1257,7 @@ int run(int argc, char** argv) {
   std::string line;
   while (true) {
     line.clear();
-    lanesCommitted=false;carryCommitted=false;
+    lanesCommitted=false;carryCommitted=false;songJustEnded=false;
     bool oversized=false;
     char c;
     while(std::cin.get(c) && c!='\n') { if(line.size()>=4096)oversized=true;else line.push_back(c); }
@@ -1411,6 +1416,7 @@ int run(int argc, char** argv) {
       const auto parked=engine.pause(generation);
       if(!parked.ok){reply(parked);continue;}
       wantsPlaying=false;completionParked=true;
+      songJustEnded=command=="status" && before.transportState==NativePlaybackTransportState::Completed;
     }
     auto changeOutputRaw=[&](const AudioHostDeviceInfo& device,const std::string& preference,bool resume,bool openOutput,
                              const AudioHostInventory* automaticInventory){
