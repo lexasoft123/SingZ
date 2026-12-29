@@ -264,6 +264,30 @@ struct Active {
 }
 
 impl Active {
+    fn inferred_start(&self, transport: &Transport, frame: u64, point: &Presentation) -> Option<f64> {
+        let first = self.latency.aligned_host_ns(self.first_host).ok()?;
+        if transport != &self.transport
+            || !point.covered()
+            || self.initial.as_ref().is_some_and(|initial| point.fault_since(initial))
+            || point.mapping_start_host_ns.is_none_or(|edge| edge > first)
+        {
+            return None;
+        }
+        let start = point.song_seconds - frame as f64 / self.sidecar.sample_rate() as f64 * point.rate;
+        (start.is_finite() && start >= 0.).then_some(start)
+    }
+
+    fn set_inferred_start(&mut self, start: f64, anchors: Vec<Anchor>) -> Result<()> {
+        self.sidecar = self.sidecar.edit(|v| {
+            v["startPositionSec"] = json!(start);
+            v["anchors"] = json!(anchors);
+            v["timelineApproximate"] = true.into();
+        })?;
+        self.anchors = anchors;
+        self.approximate = true;
+        Ok(())
+    }
+
     fn accept_finish_receipt(&mut self, receipt: Value) -> Result<()> {
         if counter(&receipt, "generation")? != self.generation {
             return Err(invalid("Stale take receipt"));
@@ -295,6 +319,13 @@ impl<H> Service<H> {
     pub fn recording(&self) -> bool {
         self.active.is_some()
     }
+    pub(crate) fn needs_final_sample(&self, song: &str) -> bool {
+        self.active.as_ref().is_some_and(|take| {
+            take.sidecar.song_id() == song && take.anchors.is_empty() && take.first_host != 0
+                && take.finished.is_none() && take.note.is_none() && !take.fault
+        })
+    }
+
     pub(crate) fn has_finish_receipt(&self) -> bool {
         self.active.as_ref().is_some_and(|active| active.finished.is_some())
     }
@@ -800,22 +831,15 @@ impl<H: Helper> Service<H> {
             }));
         }
         if self.active.as_ref().unwrap().anchors.is_empty() {
-            if transport.is_none_or(|current| current != &self.active.as_ref().unwrap().transport)
-                || capture.take_frame.is_none()
-                || p.mapping_start_host_ns.is_none_or(|edge| edge > latency.aligned_host_ns(first_host).unwrap_or(0))
-            {
+            let Some(start) = transport.zip(capture.take_frame).and_then(|(current, frame)| {
+                self.active.as_ref().unwrap().inferred_start(current, frame, &p)
+            }) else {
                 return Ok(None);
-            }
-            let start = p.song_seconds - frame as f64 / capture_rate * p.rate;
-            if !start.is_finite() || start < 0. { return Ok(None); }
+            };
             let active = self.active.as_mut().unwrap();
-            active.anchors.push(Anchor { take_frame: 0, project_frame: (start * capture_rate).round() as u64 });
-            active.approximate = true;
-            active.sidecar = active.sidecar.edit(|v| {
-                v["startPositionSec"] = json!(start);
-                v["anchors"] = json!(active.anchors);
-                v["timelineApproximate"] = true.into();
-            })?;
+            active.set_inferred_start(start, vec![
+                Anchor { take_frame: 0, project_frame: (start * capture_rate).round() as u64 },
+            ])?;
             active.reservation.publish(&active.sidecar)?;
         }
         // Walk back over each landed mapping, even several changes between
@@ -981,8 +1005,66 @@ impl<H: Helper> Service<H> {
         }
         Ok(())
     }
-    pub fn stop(&mut self, note: Option<StopNote>) -> Result<StopResult> {
-        let mut note = note;
+    pub(crate) fn sample_finished_start(
+        &mut self,
+        capture: &Value,
+        transport: &Transport,
+        playback_generation: u64,
+        current: impl Fn() -> bool,
+    ) -> Result<()> {
+        let active = self.active.as_ref().unwrap();
+        let receipt = active.finished.as_ref().unwrap();
+        if transport != &active.transport || !active.playback_generations.contains(&playback_generation)
+            || receipt["ok"] != true || receipt["deviceLost"] == true || receipt["gapOverflow"] == true
+            || counter(receipt, "gapRegressions").unwrap_or(0) > 0
+        {
+            return Ok(());
+        }
+        let rate = active.sidecar.sample_rate() as f64;
+        let first = active.first_host;
+        let latency = active.latency;
+        let frames = counter(receipt, "frames")?;
+        let capture = Capture::parse(capture, active.generation)?;
+        let Some((frame, host)) = capture.take_frame.zip(capture.frame_host) else {
+            return Ok(());
+        };
+        if !current() || capture.rate != rate || capture.gap_fault || frame > frames || frames == 0
+            || host < first
+        {
+            return Ok(());
+        }
+        let point = self.recorded_presentation(latency.aligned_host_ns(host)?)?;
+        let active = self.active.as_mut().unwrap();
+        if !current() {
+            return Ok(());
+        }
+        if let Some(start) = active.inferred_start(transport, frame, &point) {
+            let mut anchors = vec![Anchor { take_frame: 0, project_frame: (start * rate).round() as u64 }];
+            append_anchor(&mut anchors, Anchor {
+                take_frame: frame, project_frame: (point.song_seconds * rate).round() as u64,
+            })?;
+            active.set_inferred_start(start, anchors)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish_writer(&mut self) -> Result<()> {
+        let Some(active) = self.active.as_mut().filter(|take| take.finished.is_none()) else {
+            return Ok(());
+        };
+        let take_id = active.sidecar.take_id();
+        let last = active.anchors.last().map(|anchor| (anchor.take_frame, anchor.project_frame));
+        let counters = active.initial.as_ref().map(|point| (point.discontinuity, point.fault));
+        crate::diagnostics::info("voice-take", format!("stop requested · take {take_id} · reason {:?} · placement fault {} · last take/project frames {last:?} · initial discontinuity/fault {counters:?}", active.note, active.fault));
+        self.client.call(Command::TakeFinish(active.generation))
+            .and_then(|receipt| active.accept_finish_receipt(receipt))
+            .inspect_err(|error| {
+                crate::diagnostics::failure("voice-take", crate::diagnostics::Level::Warn,
+                    "finalize failed before a finish receipt", error);
+            })
+    }
+
+    pub(crate) fn prepare_stop(&mut self, mut note: Option<StopNote>) {
         if note.is_none()
             && self
                 .active
@@ -1000,26 +1082,21 @@ impl<H: Helper> Service<H> {
                 }
             }
         }
+        if let Some(active) = self.active.as_mut() {
+            active.note = active.note.or(note);
+        }
+    }
+
+    pub fn stop(&mut self, note: Option<StopNote>) -> Result<StopResult> {
+        self.prepare_stop(note);
+        self.finish_writer()?;
         let Some(mut active) = self.active.take() else {
             return self
                 .finalized
                 .clone()
                 .ok_or_else(|| invalid("No active take"));
         };
-        active.note = active.note.or(note);
         let take_id = active.sidecar.take_id().to_owned();
-        if active.finished.is_none() {
-            let last = active.anchors.last().map(|anchor| (anchor.take_frame, anchor.project_frame));
-            let counters = active.initial.as_ref().map(|point| (point.discontinuity, point.fault));
-            crate::diagnostics::info("voice-take", format!("stop requested · take {take_id} · reason {:?} · placement fault {} · last take/project frames {last:?} · initial discontinuity/fault {counters:?}", active.note, active.fault));
-            let finish = self.client.call(Command::TakeFinish(active.generation))
-                .and_then(|receipt| active.accept_finish_receipt(receipt));
-            if let Err(error) = finish {
-                crate::diagnostics::failure("voice-take", crate::diagnostics::Level::Warn, "finalize failed before a finish receipt", &error);
-                self.active = Some(active);
-                return Err(error);
-            }
-        }
         let result = (|| -> Result<StopResult> {
             let receipt = active.finished.as_ref().unwrap();
             let wav = store::wav_info(

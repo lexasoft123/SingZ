@@ -84,9 +84,37 @@ impl Wire {
     }
 }
 
+const VOICE_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+const FINAL_SAMPLE_TIMEOUT: Duration = Duration::from_millis(100);
+
+#[derive(Clone, Copy)]
+pub(super) enum FinalSample {
+    Project(u64),
+    Quit,
+}
+
+pub(super) struct FinalVoiceRead {
+    deadline: Instant,
+    status: Option<Value>,
+}
+
+impl FinalVoiceRead {
+    fn transport(&mut self, load: u64, provider: crate::audio_devices::Provider) -> Result<(u64, Transport)> {
+        let reply = self.status.take().context("Missing final voice transport")?;
+        ensure!(reply["protocol"] == 1 && reply["graphGeneration"].is_u64(), "Invalid final voice transport");
+        crate::audio_devices::verify_provider_receipt(&reply, provider)?;
+        transport(&reply, load)
+    }
+}
+
 impl VoiceHelper for &mut Connection {
     fn exchange(&mut self, ticket: Ticket, command: &VoiceCommand) -> Result<Reply> {
         ensure!(ticket.epoch == self.voice_wire.epoch, "Stale voice helper");
+        let deadline = self.final_voice_read.as_ref().map(|read| read.deadline);
+        let sample_status = deadline.is_some() && matches!(command, VoiceCommand::CaptureStats);
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err(NativeCommandTimeout.into());
+        }
         let line = command.line()?;
         ensure!(line.len() <= 4096, "Voice command exceeds native bound");
         self.drain_late_reply()?;
@@ -96,10 +124,17 @@ impl VoiceHelper for &mut Connection {
         ensure!(written.is_none(), "Unsettled voice command");
         *written = Some(Written { serial: ticket.serial, load: self.load_id, action });
         drop(written);
-        self.write_unfenced(&line)?;
+        if sample_status {
+            // The finish ticket drained all preceding replies. Pair the
+            // untagged status read with the tagged cursor read so a missing
+            // status does not leave an ambiguous reply in the pipe.
+            self.write_unfenced(&format!("status\n{line}"))?;
+        } else {
+            self.write_unfenced(&line)?;
+        }
         // A newer song request cannot interrupt an old song's take finish. The
         // transport actor serializes both commands and checks the wire load.
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = deadline.unwrap_or_else(|| Instant::now() + VOICE_COMMAND_TIMEOUT);
         loop {
             match self.replies.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(Ok(reply)) if reply.ticket.is_some() => {
@@ -107,9 +142,16 @@ impl VoiceHelper for &mut Connection {
                     ensure!(completed == ticket, "Foreign voice completion");
                     crate::audio_devices::verify_provider_receipt(&reply.body, self.provider)?;
                     self.voice.update(&reply.body)?;
+                    if self.final_voice_read.is_some() && Instant::now() >= deadline {
+                        return Err(NativeCommandTimeout.into());
+                    }
                     return Ok(Reply { ticket: completed, body: reply.body });
                 }
-                Ok(Ok(_)) if Instant::now() < deadline => continue,
+                Ok(Ok(reply)) if Instant::now() < deadline => {
+                    if sample_status && reply["voiceCommand"].is_null() {
+                        self.final_voice_read.as_mut().unwrap().status = Some(reply.body);
+                    }
+                }
                 Ok(Err(error)) => return Err(error),
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     self.pipe_closed.store(true, Ordering::Release);
@@ -154,6 +196,10 @@ fn transport(receipt: &Value, load: u64) -> Result<(u64, Transport)> {
 impl Connection {
     pub(super) fn with_voice<T>(&mut self, run: impl FnOnce(&mut Service<&mut Self>) -> Result<T>) -> Result<T> {
         if self.awaiting_late_reply.is_some() { self.drain_late_reply()?; }
+        self.with_voice_service(run)
+    }
+
+    fn with_voice_service<T>(&mut self, run: impl FnOnce(&mut Service<&mut Self>) -> Result<T>) -> Result<T> {
         let detached = self.voice_service.take().context("Voice is unavailable")?;
         let mut service = detached.with_helper(&mut *self);
         let result = run(&mut service);
@@ -207,7 +253,7 @@ impl Connection {
         self.voice.update(&value)?;
         if self.voice_recording() {
             self.voice_service.as_mut().unwrap().accept_finish_receipt(value)?;
-            self.finish_stored_voice_take()?;
+            self.finish_stored_voice_take(None)?;
         } else {
             ensure!(value["ok"] == true, "Take could not be finished: {}", value["error"]);
             self.voice.finished_take = Some(value);
@@ -215,16 +261,18 @@ impl Connection {
         Ok(())
     }
 
-    pub(super) fn finish_stored_voice_take(&mut self) -> Result<()> {
-        match self.with_voice(|service| {
-            let first = service.stop(None);
-            if first.as_ref().is_err_and(|error| error.is::<voice::TakePublicationError>())
-                && service.has_finish_receipt()
-            {
-                return service.stop(None);
-            }
+    pub(super) fn finish_stored_voice_take(&mut self, sample: Option<FinalSample>) -> Result<()> {
+        let first = self.stop_voice(sample);
+        let result = if first.as_ref().is_err_and(|error| error.is::<voice::TakePublicationError>())
+            && self.voice_service.as_ref().is_some_and(Service::has_finish_receipt)
+        {
+            // A timed-out optional probe can still own the next wire reply.
+            // Retrying publication of an already closed writer needs no pipe.
+            self.with_voice_service(|service| service.stop(None))
+        } else {
             first
-        }) {
+        };
+        match result {
             Ok(take) => self.voice_notice(voice::Notice::Finished(take)),
             Err(error) if error.is::<voice::TakePublicationError>() => (),
             Err(error) => return Err(error),
@@ -232,12 +280,66 @@ impl Connection {
         Ok(())
     }
 
+    fn stop_voice(&mut self, sample: Option<FinalSample>) -> Result<voice::StopResult> {
+        let Some(sample) = sample else {
+            return self.with_voice(|service| service.stop(None));
+        };
+        let latest = self.latest.clone();
+        let alive = self.alive.clone();
+        let was_alive = alive.load(Ordering::Acquire);
+        let epoch = match sample {
+            FinalSample::Project(epoch) => epoch,
+            FinalSample::Quit => self.epoch,
+        };
+        let current = || {
+            (was_alive || matches!(sample, FinalSample::Quit))
+                && alive.load(Ordering::Acquire) == was_alive
+                && latest.load(Ordering::Acquire) == epoch
+        };
+        self.with_voice(|service| {
+            let needs_sample = |service: &Service<&mut Connection>| {
+                service.helper().voice_song_id.as_deref().is_some_and(|song| service.needs_final_sample(song))
+            };
+            if !needs_sample(service) {
+                return service.stop(None);
+            }
+            // Preserve a boundary or capture fault observed before finish.
+            service.prepare_stop(None);
+            let needs_final_sample = needs_sample(service);
+            let finish_deadline = Instant::now() + VOICE_COMMAND_TIMEOUT;
+            service.finish_writer()?;
+            // Use only time left in the existing finish budget. The writer
+            // now has a fixed file cursor, including its last committed block.
+            let deadline = finish_deadline.min(Instant::now() + FINAL_SAMPLE_TIMEOUT);
+            if needs_final_sample && current() && Instant::now() < deadline {
+                service.helper_mut().final_voice_read = Some(FinalVoiceRead { deadline, status: None });
+                let capture = service.native(VoiceCommand::CaptureStats);
+                let child = service.helper_mut();
+                let status = child.final_voice_read.as_mut().unwrap().transport(child.load_id, child.provider);
+                if let (Ok(capture), Ok((generation, transport))) = (capture, status)
+                    && current()
+                {
+                    let _ = service.sample_finished_start(&capture, &transport, generation, current);
+                }
+                service.helper_mut().final_voice_read = None;
+            }
+            let result = service.stop(None);
+            if matches!(sample, FinalSample::Project(_)) {
+                // Publication is independent of the optional probe. Give the
+                // ordered pipe its remaining finish budget before the next
+                // command, without attempting placement from a late sample.
+                let _ = service.helper_mut().drain_late_reply_until(Some(finish_deadline));
+            }
+            result
+        })
+    }
+
     pub(super) fn sample_voice(&mut self) -> Result<()> {
         if !self.voice_recording() { return Ok(()); }
         // The helper can finish its writer on input loss while the song keeps
         // playing. Finalize the take without waiting for a transport boundary.
         if self.ownership["takeCompleted"] == true {
-            return self.finish_stored_voice_take();
+            return self.finish_stored_voice_take(None);
         }
         let transport = if self.voice_service.as_ref().is_some_and(Service::has_finish_receipt) {
             // A closed writer needs only a store retry, even without telemetry.
@@ -422,7 +524,7 @@ impl Session {
                 Ok(Response::Done)
             }
             Request::Stop => {
-                let result = child.with_voice(|service| service.stop(None));
+                let result = child.stop_voice(Some(FinalSample::Project(child.epoch)));
                 if result.is_err() && !child.voice_recording() {
                     child.apply_take_mix(false)?;
                 }

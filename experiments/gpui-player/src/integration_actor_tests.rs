@@ -62,6 +62,14 @@ if mode=='retained-training':v.update(state=0,duration=0,position=0,trainingOnly
 if mode=='unload-revisions':v.update(graphGeneration=4,laneSetRevision=2,carryRevision=2,laneIds=['vocals'],playing=True)
 if mode.startswith('voice'):
  v.update(voice=1,voiceActive=True,captureArmed=True,monitorActive=True,takeActive=mode in ('voice-take','voice-timeout-take'),captureGeneration=17,monitorGeneration=29,takeId='old-song',takeDirectory='/old-song')
+short_take=mode.startswith('voice-short-')
+if short_take:
+ v.update(captureArmed=False,monitorActive=False,captureGeneration=0,monitorGeneration=0,
+          playing=True,transportState=2,transportTelemetryQuality=2,seekCount=4,loopCount=2,
+          playbackRate=1,transpose=0,laneIds=[])
+ short_finished=False
+ short_presentations=0
+ short_final_status=False
 unloads=0
 no_song=dict(state=0,duration=0,position=0,playing=False,trainingOnly=True,graphGeneration=0,laneIds=[],cueGeneration=1)
 for line in sys.stdin:
@@ -70,6 +78,80 @@ for line in sys.stdin:
  if len(sys.argv)>2 and sys.argv[2]!='-':
   with open(sys.argv[2],"a") as log:print(c,file=log,flush=True)
  if c=='quit':sys.exit(0)
+ if short_take:
+  import pathlib,shlex
+  action=c.split()[0]
+  reply=v.copy()
+  if action=='capture-begin':
+   generation=int(c.split()[1])
+   v.update(captureArmed=True,captureGeneration=generation)
+   reply=dict(v,voiceCommand=action,generation=generation,sampleRate=48000,bufferFrames=240)
+  elif action=='capture-stats':
+   host=2007812500 if short_finished else 2000000000
+   reply.update(voiceCommand=action,ownershipGeneration=generation,sampleRate=48000,
+                lastSampleHostNs=str(host),takeFrameHostNs=str(host),takeFrame=375 if short_finished else 0,
+                firstSampleCaptured=v['takeActive'],firstSampleHostNs='2000000000',firstSampleQuality='hardware',
+                inputLatencyFrames=0,inputLatencySource='reported')
+  elif action=='presentation':
+   short_presentations+=1
+   reply.update(voiceCommand=action,found=short_presentations!=3,generation=1,latestGeneration=1,
+                songSeconds=2.0078125,sampleRate=48000,rate=1,outputLatencyFrames=480,
+                mappingStartHostNs='1900000000',faultSerial=0,discontinuitySerial=0)
+   if not short_finished and short_presentations==4:
+    if mode=='voice-short-history-pause':reply['paused']=True
+    if mode=='voice-short-history-seek':reply['nonAffine']=True
+   if short_finished and mode=='voice-short-discontinuity':reply['faultSerial']=1
+   if short_finished and mode=='voice-short-late-edge':reply['mappingStartHostNs']='1991000000'
+  elif action=='take-start':
+   _,_,take,folder=shlex.split(c)
+   wav=pathlib.Path(folder)/(take+'.wav')
+   v.update(takeActive=True,takeId=take)
+   reply=dict(v,voiceCommand=action,generation=generation)
+  elif action=='take-finish':
+   frames=375
+   wav.write_bytes(struct.pack('<4sI4s4sIHHIIHH4sI',b'RIFF',36+frames*2,b'WAVE',b'fmt ',16,
+                               1,1,48000,96000,2,16,b'data',frames*2)+bytes(frames*2))
+   short_finished=True
+   v.update(takeActive=False)
+   reply=dict(v,voiceCommand=action,generation=generation,frames=frames,sampleRate=48000)
+  elif action=='status' and short_finished and not short_final_status:
+   short_final_status=True
+   if mode=='voice-short-timeout':time.sleep(.15)
+   if mode in ('voice-short-delayed', 'voice-short-delayed-exit'):
+    # Release the late reply only after publication and a further delay.
+    # This proves that publication does not wait on the pipe.
+    deadline=time.monotonic()+2
+    while time.monotonic()<deadline:
+     if json.loads(wav.with_suffix('.json').read_text())['status']=='partial-error':
+      pathlib.Path(sys.argv[2]).with_suffix('.published').touch()
+      break
+     time.sleep(.005)
+    time.sleep(.15)
+    if mode=='voice-short-delayed-exit':sys.exit(0)
+   if mode=='voice-short-missing-status':continue
+   if mode=='voice-short-exit':sys.exit(0)
+   if mode=='voice-short-stale-load':reply['loadId']+=1
+   if mode=='voice-short-stale-generation':reply['transportGeneration']+=1
+   if mode=='voice-short-stale-telemetry':reply['transportTelemetryQuality']=1
+   if mode=='voice-short-seek':reply['seekCount']+=1
+   if mode=='voice-short-loop':reply['loopCount']+=1
+   if mode=='voice-short-paused':reply['transportState']=3
+   if mode in ('voice-short-cancelled','voice-short-newer-epoch'):
+    gate=pathlib.Path(sys.argv[2])
+    gate.with_suffix('.waiting').touch()
+    deadline=time.monotonic()+2
+    while not gate.with_suffix('.release').exists() and time.monotonic()<deadline:time.sleep(.001)
+  elif action=='project-begin':
+   v.update(loadId=int(c.split()[1]),graphGeneration=0,playing=False,state=0,duration=0,position=0,
+            emptyProject=True,trainingOnly=False,lanes=[],laneDurations=[],peaks=[],physicalOutputReleased=True,
+            cleanupProof=dict(neverClaimed=True,generation=0,physicalOwnershipRetained=False,retainedBytes=0,
+                              parkedLaneBytes=0,quarantineBytes=0,quarantinePoisoned=False))
+   reply=v.copy()
+  elif action=='project-unload':
+   reply.update(no_song,unloadAnswer=unloads)
+  elif action=='next-status':
+   reply.update(position=42)
+  print(json.dumps(reply),flush=True);continue
  if mode.startswith('held-carry-') and c == mode.removeprefix('held-'):
   import pathlib,socket
   port=int((pathlib.Path(sys.argv[2]).parent/'actor-port').read_text())
@@ -166,6 +248,7 @@ for line in sys.stdin:
         voice_events: None,
         voice_capable: false,
         voice_cleanup: None,
+        final_voice_read: None,
         take_lane: None,
         provider: crate::audio_devices::Provider::platform_default(),
         pending_inventory: None,
@@ -973,6 +1056,186 @@ fn recovery_request(project: Project) -> AudioRecovery {
         project,
         mix,
         position: 0.,
+    }
+}
+
+#[test]
+fn short_take_stops_before_first_poll() {
+    short_take_case("short_take_stops_before_first_poll", "stop", &["place"]);
+}
+
+#[test]
+fn short_take_places_before_song_change() {
+    short_take_case("short_take_places_before_song_change", "change", &["place", "missing-status"]);
+}
+
+#[test]
+fn short_take_places_before_quit() {
+    short_take_case("short_take_places_before_quit", "quit", &["place"]);
+}
+
+#[test]
+fn short_take_kept_without_trustworthy_final_sample() {
+    short_take_case("short_take_kept_without_trustworthy_final_sample", "stop", &[
+        "cancelled", "newer-epoch", "other-song", "stale-load", "stale-generation", "stale-telemetry",
+        "timeout", "exit", "seek", "loop", "paused", "discontinuity", "late-edge",
+    ]);
+}
+
+#[test]
+fn short_take_quit_keeps_wav_when_final_status_times_out() {
+    short_take_case("short_take_quit_keeps_wav_when_final_status_times_out", "quit", &["timeout"]);
+}
+
+#[test]
+fn short_take_song_change_drains_delayed_final_reply() {
+    short_take_case("short_take_song_change_drains_delayed_final_reply", "change", &["delayed"]);
+}
+
+#[test]
+fn short_take_unload_drains_delayed_final_reply() {
+    short_take_case("short_take_unload_drains_delayed_final_reply", "unload", &["delayed"]);
+}
+
+#[test]
+fn short_take_stop_drains_delayed_final_reply() {
+    short_take_case("short_take_stop_drains_delayed_final_reply", "stop", &["delayed"]);
+}
+
+#[test]
+fn short_take_stop_keeps_take_when_helper_exits_during_late_reply_wait() {
+    short_take_case("short_take_stop_keeps_take_when_helper_exits_during_late_reply_wait", "stop", &["delayed-exit"]);
+}
+
+#[test]
+fn short_take_stop_preserves_history_boundary_note() {
+    short_take_case("short_take_stop_preserves_history_boundary_note", "stop", &["history-pause", "history-seek"]);
+}
+
+fn short_take_case(name: &str, action: &str, cases: &[&str]) {
+    use crate::voice::{self, Notice, Request, Response, Start, placement::StopNote};
+
+    let Some(root) = isolated(name) else { return; };
+    let cx = gpui_kit::TestAppContext::build(gpui_kit::TestDispatcher::new(495), None);
+    let next = root.join("next-song");
+    fs::create_dir(&next).unwrap();
+    fs::write(next.join("project.json"),
+        br#"{"version":2,"name":"Next song","settings":{"nativeEmptyTracks":true,"custom":[]}}"#).unwrap();
+    let mut project = read_project(&next).unwrap();
+    project.voice_song_id = Some("next-song".into());
+
+    for case in cases {
+        let backend = Backend::new(cx.text_system().clone());
+        backend.epoch.store(1, Ordering::Release);
+        let log = root.join(format!("{case}.commands"));
+        let mut child = fixture_connection_mode(&backend, Some(&log), &format!("voice-short-{case}"));
+        child.voice_capable = true;
+        child.voice_song_id = Some("original-song".into());
+        let (events, received) = mpsc::channel();
+        let mut session = voice_runtime::Session::default();
+        assert!(matches!(session.request(&mut child, &events,
+            Request::Arm { uid: String::new(), channel: 0 }).unwrap(), Response::Armed(_)));
+        assert!(matches!(session.request(&mut child, &events, Request::Start(Start {
+            song_title: "Short fixture".into(), song_artist: String::new(),
+            device_name: "Fake input".into(), channel: 0,
+        })).unwrap(), Response::Done));
+        let (song, take) = child.voice_service.as_ref().unwrap().interrupted_take().unwrap();
+        let store = voice::store::Store::new(&root).unwrap();
+        let dir = store.song_dir(&song, false).unwrap();
+        let initial = voice::sidecar::Sidecar::parse(&fs::read(dir.join(format!("{take}.json"))).unwrap()).unwrap();
+        assert!(initial.anchors().unwrap().is_none());
+
+        if *case == "other-song" {
+            child.voice_song_id = Some("next-song".into());
+        }
+        let revoker = matches!(*case, "cancelled" | "newer-epoch").then(|| {
+            let waiting = log.with_extension("waiting");
+            let release = log.with_extension("release");
+            let alive = backend.alive.clone();
+            let epoch = backend.epoch.clone();
+            let cancel = *case == "cancelled";
+            thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !waiting.exists() {
+                    assert!(Instant::now() < deadline, "Missing final status request");
+                    thread::sleep(Duration::from_millis(1));
+                }
+                if cancel { alive.store(false, Ordering::Release); }
+                else { epoch.store(2, Ordering::Release); }
+                fs::write(release, b"").unwrap();
+            })
+        });
+        let mut connection = Some(child);
+        let started = Instant::now();
+        match action {
+            "stop" => {
+                let result = session.request(connection.as_mut().unwrap(), &events, Request::Stop).unwrap();
+                let Response::Finished(result) = result else { panic!("{case}: missing take result"); };
+                match *case {
+                    "history-pause" => assert_eq!(result.note, Some(StopNote::Pause)),
+                    "history-seek" => assert_eq!(result.note, Some(StopNote::Seek)),
+                    "delayed" => {
+                        let child = connection.as_mut().unwrap();
+                        let status = child.command("next-status").unwrap();
+                        assert_eq!(status.position, 42.);
+                    }
+                    "delayed-exit" => {
+                        let child = connection.as_mut().unwrap();
+                        assert!(child.pipe_closed.load(Ordering::Acquire), "Stop returned before helper EOF");
+                        assert!(child.command("next-status").unwrap_err().is::<HelperEof>());
+                    }
+                    _ => {}
+                }
+            }
+            "change" => {
+                backend.epoch.store(2, Ordering::Release);
+                connection.as_mut().unwrap().load_project(&project, 2, None).unwrap();
+                assert_eq!(connection.as_ref().unwrap().voice_song_id, project.voice_song_id);
+                assert!(matches!(received.try_recv(), Ok(Event::Voice(Notice::Finished(_)))));
+            }
+            "unload" => {
+                backend.epoch.store(2, Ordering::Release);
+                let child = connection.as_mut().unwrap();
+                child.unload_project(2).unwrap();
+                assert!(child.voice_song_id.is_none());
+                assert!(matches!(received.try_recv(), Ok(Event::Voice(Notice::Finished(_)))));
+            }
+            "quit" => {
+                backend.alive.store(false, Ordering::Release);
+                retire_connection(&mut connection);
+                assert!(connection.is_none());
+                assert!(started.elapsed() < helper::QUIT_BOUND, "Final sample delayed quit");
+                assert!(matches!(received.try_recv(), Ok(Event::Voice(Notice::Finished(_)))));
+            }
+            _ => unreachable!(),
+        }
+        if let Some(revoker) = revoker { revoker.join().unwrap(); }
+        if case.starts_with("delayed") {
+            assert!(log.with_extension("published").is_file(), "{case}: publication waited on the late reply");
+            assert!(started.elapsed() < Duration::from_secs(2), "{case}: did not return promptly after the helper answered");
+        }
+        let commands = fs::read_to_string(&log).unwrap();
+        assert_eq!(commands.lines().filter(|line| line.starts_with("take-finish ")).count(), 1);
+        let sidecar = store.read(&song, &take).unwrap();
+        let wav = voice::store::wav_info(&dir.join(format!("{take}.wav"))).unwrap();
+        assert_eq!(wav.frames, 375, "{case}");
+        assert!(wav.header_complete, "{case}");
+        assert!(sidecar.value()["durationSec"].as_f64().unwrap() < 0.033, "{case}");
+        if *case == "place" {
+            assert_eq!(sidecar.value()["status"], "complete", "{action}");
+            assert_eq!(sidecar.value()["startPositionSec"], 2.0, "{action}");
+            let anchors = sidecar.anchors().unwrap().unwrap();
+            assert_eq!(anchors.len(), 2);
+            assert_eq!((anchors[0].take_frame, anchors[0].project_frame), (0, 96_000));
+            assert_eq!((anchors[1].take_frame, anchors[1].project_frame), (375, 96_375));
+            assert_eq!(commands.lines().filter(|line| *line == "capture-stats").count(), 4);
+            let final_commands = commands.lines().skip_while(|line| !line.starts_with("take-finish ")).collect::<Vec<_>>();
+            assert_eq!(final_commands[1], "status");
+        } else {
+            assert_eq!(sidecar.value()["status"], "partial-error", "{case}");
+            assert!(sidecar.anchors().unwrap().is_none(), "{case}");
+        }
+        retire_connection(&mut connection);
     }
 }
 
@@ -2779,9 +3042,8 @@ fn voice_actor_real_helper_runtime() {
             .filter(|path| path.extension().is_some_and(|extension| extension == "json")).collect()
     }
 
-    // The first sample can miss the timeline; a later one then places the take.
-    // A take that ends before that is rightly not complete, as in Electron, so
-    // a slow machine must get its placement before the test ends the take.
+    // Wait for the regular sampler to place the take before testing transport
+    // boundaries. Short takes with a missing first point have their own tests.
     fn start(backend: &Backend, takes: &Path) {
         let before = sidecars(takes);
         assert!(matches!(voice(backend, VoiceRequest::Start(Start {

@@ -2516,7 +2516,10 @@ fn take_connection(connection:&mut Option<Connection>,reason:ConnectionEnd)->Res
                 crate::diagnostics::event("audio",format!("Quarantine take finish unavailable; preserving recoverable WAV: {error:#}"),crate::diagnostics::Level::Warn);
                 child.helper.kill_and_wait()?;
             }
-        }else if matches!(reason,ConnectionEnd::Quit|ConnectionEnd::ProviderChange) {child.finish_take_before_transition()?;}
+        }else if matches!(reason,ConnectionEnd::Quit|ConnectionEnd::ProviderChange) {
+            let sample = matches!(reason, ConnectionEnd::Quit).then_some(voice_runtime::FinalSample::Quit);
+            child.finish_take_before_transition(sample)?;
+        }
     }
     Ok(connection.take())
 }
@@ -2708,6 +2711,7 @@ struct Connection {
     voice_events: Option<mpsc::Sender<Event>>,
     voice_capable: bool,
     voice_cleanup: Option<crate::voice::protocol::Command>,
+    final_voice_read: Option<voice_runtime::FinalVoiceRead>,
     take_lane: Option<take_lane::Installed>,
     provider:crate::audio_devices::Provider,
     pending_inventory: Option<PendingInventory>,
@@ -2818,6 +2822,7 @@ impl Connection {
             voice_events:None,
             voice_capable:false,
             voice_cleanup:None,
+            final_voice_read: None,
             take_lane:None,
             provider,
             pending_inventory:None,
@@ -2863,7 +2868,7 @@ impl Connection {
     }
     fn cancel_project(&mut self)->Result<()> {
         if self.load_id>0 {
-            self.finish_take_before_transition()?;
+            self.finish_take_before_transition(None)?;
             self.write_command(&format!("project-cancel {}",self.load_id))?;
         }
         Ok(())
@@ -2883,7 +2888,7 @@ impl Connection {
     }
     fn unload_project_inner(&mut self,epoch:u64)->Result<()> {
         self.epoch=epoch;
-        self.finish_take_before_transition()?;
+        self.finish_take_before_transition(Some(voice_runtime::FinalSample::Project(epoch)))?;
         if self.load_id>0 {
             self.write_command(&format!("project-unload {}",self.load_id))?;
             self.unloads+=1;
@@ -2923,7 +2928,7 @@ impl Connection {
         anyhow::ensure!(epoch>0 && epoch>self.load_id,"Project load identity must increase");
         anyhow::ensure!(project.graph.is_some()==manifest.is_some(),"Native graph admission differs from the saved project request");
         let sources=native_lane_sources(project)?;
-        self.finish_take_before_transition()?;
+        self.finish_take_before_transition(Some(voice_runtime::FinalSample::Project(epoch)))?;
         // A timed-out old command still owns the next reply. Drain it before
         // advancing the load fence; otherwise a refused retry could strand the
         // retained helper on a load ID it has never received.
@@ -2999,13 +3004,13 @@ impl Connection {
         }
         Ok(value)
     }
-    fn finish_take_before_transition(&mut self)->Result<()> {
+    fn finish_take_before_transition(&mut self, sample: Option<voice_runtime::FinalSample>)->Result<()> {
         if self.voice_recording() {
             // Draining may itself finalize an acknowledged take. Recheck the
             // reservation before issuing another finish or reporting failure.
             self.drain_late_reply()?;
             if self.voice_recording() {
-                return self.finish_stored_voice_take();
+                return self.finish_stored_voice_take(sample);
             }
         }
         self.finish_take_for(Duration::from_secs(10),false)
@@ -3266,38 +3271,61 @@ impl Connection {
     }
     fn raw_command(&mut self,command:&str)->Result<Value>{self.raw_command_for(command,Duration::from_secs(55))}
     fn raw_command_for(&mut self,command:&str,timeout:Duration)->Result<Value>{self.write_command(command)?;self.read(timeout)}
-    fn drain_late_reply(&mut self)->Result<()> {
-        if self.pipe_closed.load(Ordering::Acquire) {return Err(HelperEof.into());}
-        if let Some(fence)=&self.awaiting_late_reply {
-            // There are no command IDs on this ordered pipe. Keep a live voice
-            // owner, but send nothing until the timed-out reply has arrived
-            // and been discarded. Old load/cancel receipts cannot drain it.
-            // The production reader queue has four slots. Bound work per
-            // actor turn even if a broken endpoint floods foreign receipts.
-            for _ in 0..4 {match self.replies.try_recv() {
-                Ok(Ok(value))=>{
-                    if value["loadId"].as_u64()==Some(fence.load_id)
-                        && fence.capture_command.is_none_or(|action|value["voiceCommand"]==action)
-                        && fence.voice_ticket.is_none_or(|ticket|value.ticket==Some(ticket))
+    fn drain_late_reply(&mut self) -> Result<()> {
+        self.drain_late_reply_until(None)
+    }
+    fn drain_late_reply_until(&mut self, deadline: Option<Instant>) -> Result<()> {
+        if self.pipe_closed.load(Ordering::Acquire) { return Err(HelperEof.into()); }
+        let mut ready_reads = 0;
+        while let Some(fence) = &self.awaiting_late_reply {
+            // Ordered replies must clear the original load and command fence
+            // before a later request can write. The ordinary actor path scans
+            // at most the four entries in its reader queue.
+            let reply = if let Some(deadline) = deadline {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() || !self.alive.load(Ordering::Acquire) {
+                    return Err(NativeReplyPending.into());
+                }
+                // Yield promptly to quit, and wake immediately for any reply.
+                match self.replies.recv_timeout(left.min(Duration::from_millis(20))) {
+                    Ok(reply) => Ok(reply),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => Err(mpsc::TryRecvError::Disconnected),
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                }
+            } else {
+                if ready_reads == 4 { return Err(NativeReplyPending.into()); }
+                ready_reads += 1;
+                self.replies.try_recv()
+            };
+            match reply {
+                Ok(Ok(value)) => {
+                    let matches = value["loadId"].as_u64() == Some(fence.load_id)
+                        && fence.capture_command.is_none_or(|action| value["voiceCommand"] == action)
+                        && fence.voice_ticket.is_none_or(|ticket| value.ticket == Some(ticket))
                         && (fence.voice_ticket.is_some() || fence.take_generation.is_none_or(|generation|
-                            value["voiceCommand"]=="take-finish" && value["generation"].as_u64()==Some(generation))) {
-                        if fence.voice_ticket.is_some() {
-                            crate::audio_devices::verify_provider_receipt(&value.body,self.provider)?;
-                            self.voice.update(&value.body)?;
-                            if value["ok"]==true {self.voice_cleanup=fence.voice_cleanup.clone();}
-                        }
-                        self.awaiting_late_reply=None;
-                        if value["voiceCommand"]=="take-finish" && value["generation"].is_u64() && self.voice_recording() {
-                            self.read_finish_receipt(value.body)?;
-                        }
-                        break;
+                            value["voiceCommand"] == "take-finish" && value["generation"].as_u64() == Some(generation)));
+                    if !matches { continue; }
+                    if fence.voice_ticket.is_some() {
+                        crate::audio_devices::verify_provider_receipt(&value.body, self.provider)?;
+                        self.voice.update(&value.body)?;
+                        if value["ok"] == true { self.voice_cleanup = fence.voice_cleanup.clone(); }
                     }
-                },
-                Ok(Err(error))=>{self.pipe_closed.store(true,Ordering::Release);return Err(error);},
-                Err(mpsc::TryRecvError::Disconnected)=>{self.pipe_closed.store(true,Ordering::Release);return Err(HelperEof.into());},
-                Err(mpsc::TryRecvError::Empty)=>return Err(NativeReplyPending.into()),
-            }}
-            if self.awaiting_late_reply.is_some() {return Err(NativeReplyPending.into());}
+                    self.awaiting_late_reply = None;
+                    if value["voiceCommand"] == "take-finish" && value["generation"].is_u64() && self.voice_recording() {
+                        self.read_finish_receipt(value.body)?;
+                    }
+                    break;
+                }
+                Ok(Err(error)) => {
+                    self.pipe_closed.store(true, Ordering::Release);
+                    return Err(error);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.pipe_closed.store(true, Ordering::Release);
+                    return Err(HelperEof.into());
+                }
+                Err(mpsc::TryRecvError::Empty) => return Err(NativeReplyPending.into()),
+            }
         }
         Ok(())
     }
