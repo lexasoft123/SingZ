@@ -117,7 +117,7 @@ TOAST_TEXT, NOTICE_TEXT, STATUS_TEXT = 'Accessibility audit toast', 'Accessibili
 EXPECTED_TAB_ORDER = {
     'announce-model-failed': [
         'header-version', 'header-songs', 'header-training', 'header-downloads', 'header-monitor', 'header-log', 'header-engine',
-        'header-language', 'header-help', 'header-settings', 'library-downloads', 'input-state', 'library-song:"demo-0"',
+        'header-language', 'header-help', 'header-settings', 'library-downloads', 'input-state', 'library-storage', 'library-song:"demo-0"',
         'library-delete:"demo-0"', 'library-song:"demo-1"', 'library-delete:"demo-1"', 'library-song:"demo-2"',
         'library-delete:"demo-2"', 'library-song:"demo-3"', 'library-delete:"demo-3"', 'library-song:"demo-4"',
         'library-delete:"demo-4"', 'library-song:"demo-5"', 'library-delete:"demo-5"', 'library-song:"demo-6"',
@@ -128,7 +128,7 @@ EXPECTED_TAB_ORDER = {
     ],
     'announce-model-installed': [
         'header-version', 'header-songs', 'header-training', 'header-downloads', 'header-monitor', 'header-log', 'header-engine',
-        'header-language', 'header-help', 'header-settings', 'library-downloads', 'input-state', 'library-song:"demo-0"',
+        'header-language', 'header-help', 'header-settings', 'library-downloads', 'input-state', 'library-storage', 'library-song:"demo-0"',
         'library-delete:"demo-0"', 'library-song:"demo-1"', 'library-delete:"demo-1"', 'library-song:"demo-2"',
         'library-delete:"demo-2"', 'library-song:"demo-3"', 'library-delete:"demo-3"', 'library-song:"demo-4"',
         'library-delete:"demo-4"', 'library-song:"demo-5"', 'library-delete:"demo-5"', 'library-song:"demo-6"',
@@ -139,7 +139,7 @@ EXPECTED_TAB_ORDER = {
     ],
     'announce-model-installing': [
         'header-version', 'header-songs', 'header-training', 'header-downloads', 'header-monitor', 'header-log', 'header-engine',
-        'header-language', 'header-help', 'header-settings', 'library-downloads', 'input-state', 'library-song:"demo-0"',
+        'header-language', 'header-help', 'header-settings', 'library-downloads', 'input-state', 'library-storage', 'library-song:"demo-0"',
         'library-delete:"demo-0"', 'library-song:"demo-1"', 'library-delete:"demo-1"', 'library-song:"demo-2"',
         'library-delete:"demo-2"', 'library-song:"demo-3"', 'library-delete:"demo-3"', 'library-song:"demo-4"',
         'library-delete:"demo-4"', 'library-song:"demo-5"', 'library-delete:"demo-5"', 'library-song:"demo-6"',
@@ -150,7 +150,7 @@ EXPECTED_TAB_ORDER = {
     ],
     'announce-recording-failed': [
         'header-version', 'header-songs', 'header-training', 'header-downloads', 'header-monitor', 'header-log', 'header-engine',
-        'header-language', 'header-help', 'header-settings', 'library-downloads', 'input-state', 'library-song:"demo-0"',
+        'header-language', 'header-help', 'header-settings', 'library-downloads', 'input-state', 'library-storage', 'library-song:"demo-0"',
         'library-delete:"demo-0"', 'library-song:"demo-1"', 'library-delete:"demo-1"', 'library-song:"demo-2"',
         'library-delete:"demo-2"', 'library-song:"demo-3"', 'library-delete:"demo-3"', 'library-song:"demo-4"',
         'library-delete:"demo-4"', 'library-song:"demo-5"', 'library-delete:"demo-5"', 'library-song:"demo-6"',
@@ -161,7 +161,7 @@ EXPECTED_TAB_ORDER = {
     ],
     'announce-recording-started': [
         'header-version', 'header-songs', 'header-training', 'header-downloads', 'header-monitor', 'header-log', 'header-engine',
-        'header-language', 'header-help', 'header-settings', 'library-downloads', 'input-state', 'library-song:"demo-0"',
+        'header-language', 'header-help', 'header-settings', 'library-downloads', 'input-state', 'library-storage', 'library-song:"demo-0"',
         'library-delete:"demo-0"', 'library-song:"demo-1"', 'library-delete:"demo-1"', 'library-song:"demo-2"',
         'library-delete:"demo-2"', 'library-song:"demo-3"', 'library-delete:"demo-3"', 'library-song:"demo-4"',
         'library-delete:"demo-4"', 'library-song:"demo-5"', 'library-delete:"demo-5"', 'library-song:"demo-6"',
@@ -172,7 +172,7 @@ EXPECTED_TAB_ORDER = {
     ],
     'announce-recording-stopped': [
         'header-version', 'header-songs', 'header-training', 'header-downloads', 'header-monitor', 'header-log', 'header-engine',
-        'header-language', 'header-help', 'header-settings', 'library-downloads', 'input-state', 'library-song:"demo-0"',
+        'header-language', 'header-help', 'header-settings', 'library-downloads', 'input-state', 'library-storage', 'library-song:"demo-0"',
         'library-delete:"demo-0"', 'library-song:"demo-1"', 'library-delete:"demo-1"', 'library-song:"demo-2"',
         'library-delete:"demo-2"', 'library-song:"demo-3"', 'library-delete:"demo-3"', 'library-song:"demo-4"',
         'library-delete:"demo-4"', 'library-song:"demo-5"', 'library-delete:"demo-5"', 'library-song:"demo-6"',
@@ -183,7 +183,7 @@ EXPECTED_TAB_ORDER = {
     ],
     'announce-training-result': [
         'header-version', 'header-songs', 'header-training', 'header-downloads', 'header-monitor', 'header-log', 'header-engine',
-        'header-language', 'header-help', 'header-settings', 'library-downloads', 'input-state', 'library-song:"demo-0"',
+        'header-language', 'header-help', 'header-settings', 'library-downloads', 'input-state', 'library-storage', 'library-song:"demo-0"',
         'library-delete:"demo-0"', 'library-song:"demo-1"', 'library-delete:"demo-1"', 'library-song:"demo-2"',
         'library-delete:"demo-2"', 'library-song:"demo-3"', 'library-delete:"demo-3"', 'library-song:"demo-4"',
         'library-delete:"demo-4"', 'library-song:"demo-5"', 'library-delete:"demo-5"', 'library-song:"demo-6"',
@@ -193,14 +193,14 @@ EXPECTED_TAB_ORDER = {
         'library-delete:"demo-11"',
     ],
     'dialog-drive-projects': [
-        'input-state', 'drive-projects-close',
+        'drive-projects-close', 'input-state',
     ],
     'dialog-downloads': ['downloads-close'],
     'dialog-engine-setup': [
         'engine-setup-recheck', 'engine-setup-github', 'engine-setup-close', 'engine-setup-copy',
     ],
     'dialog-language-menu': [
-        'header-help', 'header-settings', 'library-downloads', 'input-state', 'library-song:"demo-0"', 'library-delete:"demo-0"',
+        'header-help', 'header-settings', 'library-downloads', 'input-state', 'library-storage', 'library-song:"demo-0"', 'library-delete:"demo-0"',
         'library-song:"demo-1"', 'library-delete:"demo-1"', 'library-song:"demo-2"', 'library-delete:"demo-2"',
         'library-song:"demo-3"', 'library-delete:"demo-3"', 'library-song:"demo-4"', 'library-delete:"demo-4"',
         'library-song:"demo-5"', 'library-delete:"demo-5"', 'library-song:"demo-6"', 'library-delete:"demo-6"',
@@ -237,7 +237,7 @@ EXPECTED_TAB_ORDER = {
     ],
     'library': [
         'header-version', 'header-songs', 'header-training', 'header-downloads', 'header-monitor', 'header-log', 'header-engine',
-        'header-language', 'header-help', 'header-settings', 'library-downloads', 'input-state', 'library-song:"demo-0"',
+        'header-language', 'header-help', 'header-settings', 'library-downloads', 'input-state', 'library-storage', 'library-song:"demo-0"',
         'library-delete:"demo-0"', 'library-song:"demo-1"', 'library-delete:"demo-1"', 'library-song:"demo-2"',
         'library-delete:"demo-2"', 'library-song:"demo-3"', 'library-delete:"demo-3"', 'library-song:"demo-4"',
         'library-delete:"demo-4"', 'library-song:"demo-5"', 'library-delete:"demo-5"', 'library-song:"demo-6"',
@@ -283,12 +283,11 @@ EXPECTED_TAB_ORDER = {
     ],
     'settings': [
         'settings-quick-start', 'settings-tab-audio', 'settings-output', 'settings-native-row',
-        'settings-input', 'settings-monitor-output', 'settings-monitor-gain', 'settings-headphones-row',
-        'settings-close',
+        'settings-input', 'settings-close',
     ],
     'status': [
         'header-version', 'header-songs', 'header-training', 'header-downloads', 'header-monitor', 'header-log', 'header-engine',
-        'header-language', 'header-help', 'header-settings', 'library-downloads', 'input-state', 'library-song:"demo-0"',
+        'header-language', 'header-help', 'header-settings', 'library-downloads', 'input-state', 'library-storage', 'library-song:"demo-0"',
         'library-delete:"demo-0"', 'library-song:"demo-1"', 'library-delete:"demo-1"', 'library-song:"demo-2"',
         'library-delete:"demo-2"', 'library-song:"demo-3"', 'library-delete:"demo-3"', 'library-song:"demo-4"',
         'library-delete:"demo-4"', 'library-song:"demo-5"', 'library-delete:"demo-5"', 'library-song:"demo-6"',
@@ -299,7 +298,7 @@ EXPECTED_TAB_ORDER = {
     ],
     'toast': [
         'header-version', 'header-songs', 'header-training', 'header-downloads', 'header-monitor', 'header-log', 'header-engine',
-        'header-language', 'header-help', 'header-settings', 'library-downloads', 'input-state', 'library-song:"demo-0"',
+        'header-language', 'header-help', 'header-settings', 'library-downloads', 'input-state', 'library-storage', 'library-song:"demo-0"',
         'library-delete:"demo-0"', 'library-song:"demo-1"', 'library-delete:"demo-1"', 'library-song:"demo-2"',
         'library-delete:"demo-2"', 'library-song:"demo-3"', 'library-delete:"demo-3"', 'library-song:"demo-4"',
         'library-delete:"demo-4"', 'library-song:"demo-5"', 'library-delete:"demo-5"', 'library-song:"demo-6"',
@@ -363,7 +362,9 @@ def judge_state(entry, tree, tab, back, native):
     ids = [n['id'] for n in native]
     if len(ids) != len(set(ids)):
         fails.append(f'{where}: duplicate native AX identifiers {sorted({i for i in ids if ids.count(i) > 1})}')
-    editors = [k for k, n in tree['nodes'].items() if element_of(n.get('element_id')) == 'input-state']
+    # The text inside an input is a TextRun child with the same element id; the input itself carries the name.
+    editors = [k for k, n in tree['nodes'].items() if element_of(n.get('element_id')) == 'input-state'
+               and n['aria'].get('role') != 'TextRun']
     for n in native:
         if n.get('role') in ('AXTextField', 'AXTextArea') and not (n.get('title') or '').strip():
             fails.append(f'{where}: native AX text input {n["id"]!r} has no title')
@@ -507,6 +508,11 @@ def self_test_judge():
         stuck = dict(entry, keyboard={'opener': None, 'openedByKeyboard': False, 'escapeCloses': False, 'focusAfterClose': None})
         assert any('Escape' in f for f in judge_state(stuck, live(tree), tab, back, native + [{'id': 'live-notice', 'value': NOTICE_TEXT}])), 'Escape that does not close not rejected'
         assert any('live region' in f for f in judge_state(entry, tree, tab, back, native)), 'missing live region not rejected'
+        for name in ('Search', None):
+            tree, tab, back, native = make()
+            tree['nodes'].update(i=node('input-state', 'TextInput', name, children=['r']), r=node('input-state', 'TextRun'))
+            found = [f for f in judge_state(entry, live(tree), tab, back, native + [{'id': 'live-notice', 'value': NOTICE_TEXT}]) if 'no accessible name' in f]
+            assert len(found) == (name is None), f'text input named {name!r}: {found}'
     finally:
         EXPECTED_TAB_ORDER = saved
 

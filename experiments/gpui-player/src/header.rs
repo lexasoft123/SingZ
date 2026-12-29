@@ -548,7 +548,6 @@ impl Header {
         let shortened: Vec<_> = labels.iter().filter(|pill| pill["ellipsis"] == true).collect();
         for pill in &labels {
             let room = pill["room"].as_f64().ok_or_else(|| anyhow::anyhow!("Label cannot give way: {pill}"))?;
-            if !shown("import") { continue; }
             let ellipsis = label_text_width(window, &"…".into(), singz_uikit::tokens::DISPLAY_600, 12., 0.01);
             anyhow::ensure!(room >= pill["text"].as_f64().unwrap() || room >= f64::from(f32::from(ellipsis)),
                 "No room for even the ellipsis: {pill}");
