@@ -21,8 +21,10 @@ pub fn read(dir: &Path, name: &str) -> Result<(Value, String)> {
     if !matches!(name, "project.json" | "lyrics.json") {
         bail!("Invalid project member")
     }
+    // Both sides resolved: Windows spells a resolved path differently (`\\?\C:\…`).
+    let dir = dir.canonicalize()?;
     let path = dir.join(name).canonicalize()?;
-    if !path.starts_with(dir) {
+    if !path.starts_with(&dir) {
         bail!("Project member leaves its folder")
     }
     let mut bytes = vec![];
@@ -1034,6 +1036,28 @@ mod tests {
         m.metronome.volume = f64::NAN;
         assert!(update_mix(saved, &m).is_err());
     }
+    #[test]
+    fn members_are_read_through_an_unresolved_folder_but_never_outside_it() {
+        let base = std::env::temp_dir().join(format!("singz-read-root-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("song")).unwrap();
+        fs::write(base.join("song/project.json"), b"{\"name\":\"Song\"}").unwrap();
+        fs::write(base.join("outside.json"), b"{}").unwrap();
+        // An unresolved spelling of the same folder. On Windows the plain drive path is one too.
+        let unresolved = base.join("song/../song");
+        assert_eq!(read(&unresolved, "project.json").unwrap().0["name"], "Song");
+        assert_eq!(read(&base.join("song"), "project.json").unwrap().0["name"], "Song");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(base.join("song"), base.join("link")).unwrap();
+            assert_eq!(read(&base.join("link"), "project.json").unwrap().0["name"], "Song");
+            std::os::unix::fs::symlink(base.join("outside.json"), base.join("song/lyrics.json")).unwrap();
+            assert!(read(&base.join("song"), "lyrics.json").unwrap_err().to_string().contains("leaves its folder"));
+            assert!(read(&base.join("link"), "lyrics.json").is_err());
+        }
+        fs::remove_dir_all(&base).unwrap();
+    }
+
     #[test]
     fn mix_save_preserves_unknown_data_and_detects_conflicts() {
         let dir = std::env::temp_dir().join(format!("singz-save-{}", std::process::id()));

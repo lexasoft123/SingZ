@@ -275,10 +275,17 @@ with tempfile.TemporaryDirectory(prefix='singz-locale-ui-') as temporary:
                     assert Image.open(out/stage/(name+'.png')).size == (narrow[0]*scale, narrow[1]*scale)
                     # No clipped control at the minimum width: every header pill is at least
                     # as wide as its whole translated label (no ellipsis), in every locale.
+                    # The window buttons of Linux and Windows take 138 px of the title bar, so
+                    # there labels may give way while the song is renamed, as in Electron. An
+                    # ellipsis alone takes less than 14 px, so the pill never looks empty.
+                    gives_way = route == 'title' and platform.system() != 'Darwin'
                     pills = data['header']
                     assert {row['id'] for row in pills} >= {'header-log', 'header-help'}, (name, pills)
                     for row in pills:
                         assert row['actual'] is not None, (name, row)
+                        if gives_way and row['ellipsis']:
+                            assert row['room'] >= 14, f'Header pill has no room for its label at {narrow[0]}: {name} {row}'
+                            continue
                         assert not row['ellipsis'], f'Header pill ellipsizes at {narrow[0]}: {name} {row}'
                         # Layout quantizes box widths to 1/64 px, so allow a hair; a real clip is more.
                         assert row['actual'] >= row['needed'] - 0.5, f'Header pill narrower than its label at {narrow[0]}: {name} {row}'
