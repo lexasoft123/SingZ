@@ -1,6 +1,6 @@
 'use strict'
 // Hidden, muted remote control of the built Electron app: the reference side of tests/visual/compare.py.
-// Same request.json / receipt.json protocol as the native ui_remote.rs.
+// Same request.json / receipt.json protocol as the native src/ui_tests/ui_remote.rs.
 const watchdog = require('../shared/watchdog.cjs').arm('visual-electron', { totalMinutes: 240, idleMinutes: 50 })
 const { _electron } = require('playwright-core')
 const { quietLaunch } = require('../e2e/mac/quiet-launch.cjs')

@@ -13,7 +13,7 @@ values = {key: ast.literal_eval(value) for key, value in re.findall(pattern, tex
 assert len(values) > 65 and values['lyrics.editor.title'] == 'Edit lyrics'
 values['_sourceSha256'] = hashlib.sha256(source.read_bytes()).hexdigest()
 output = json.dumps(values, ensure_ascii=False, indent=2) + '\n'
-target = root / 'experiments/gpui-player/src/lyrics_editor_copy.json'
+target = root / 'experiments/gpui-player/src/lyrics/lyrics_editor_copy.json'
 if args.check:
     assert target.read_text() == output, 'Native lyrics editor copy is stale'
 else:

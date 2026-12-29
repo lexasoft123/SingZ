@@ -154,8 +154,8 @@ See [ADR 0019](../../../docs/adr/0019-gpui-voice-through-the-common-mixer.md) fo
 
 - Cues (test tone, exercise notes, confirmations) are rendered by the C++ helper and work without a loaded song.
   "Playing" ends after callback completion plus output latency.
-- Entering Training pauses the song. Leaving, changing instrument or route, or opening Settings cancels cues; opening
-  another song lets a running one finish. A cancelled cue cannot arrive late. The song stays paused afterwards.
+- Entering Training pauses the song. Leaving, changing instrument or route, opening Settings or opening a song cancels
+  cues. The helper itself would keep one across a song switch. A cancelled cue cannot arrive late. The song stays paused afterwards.
 - Scoring is scalar work in Rust (`training_scoring.rs`, `training_lock.rs`); audio and pitch detection stay in the
   helper. Telemetry from another owner or generation, stale, duplicated or older than the response window is
   rejected.

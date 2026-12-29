@@ -119,8 +119,8 @@ def main():
                TMPDIR=str(private / 'tmp'), XDG_CACHE_HOME=str(private / 'cache'),
                HF_HOME=str(private / 'cache/huggingface'), TORCH_HOME=str(private / 'cache/torch'),
                PYTHONDONTWRITEBYTECODE='1')
-    source_files = [Path(__file__), TESTS.parent / 'src/ui_lyrics_scroll.rs',
-                    TESTS.parent / 'src/lyric_scroll_geometry.rs', TESTS.parent / 'src/main.rs']
+    source_files = [Path(__file__), TESTS.parent / 'src/ui_tests/ui_lyrics_scroll.rs',
+                    TESTS.parent / 'src/lyrics/lyric_scroll_geometry.rs', TESTS.parent / 'src/main.rs']
     before = front()
     assert before.get('available'), before
     observed, fronts, samples, reads, errors, discards = {}, [], [], [], [], []
@@ -187,8 +187,8 @@ def main():
             assert len(samples) >= 3, 'Insufficient post-warmup resource samples'
             result = json.loads((out / 'journey/result.json').read_text())
             assert result['passed'] and result['binarySha256'] == sha(app), 'Invalid/stale result'
-            assert result['journeySourceSha256'] == pins[str(TESTS.parent / 'src/ui_lyrics_scroll.rs')], 'Stale compiled journey adapter'
-            assert result['geometrySourceSha256'] == pins[str(TESTS.parent / 'src/lyric_scroll_geometry.rs')], 'Stale compiled geometry module'
+            assert result['journeySourceSha256'] == pins[str(TESTS.parent / 'src/ui_tests/ui_lyrics_scroll.rs')], 'Stale compiled journey adapter'
+            assert result['geometrySourceSha256'] == pins[str(TESTS.parent / 'src/lyrics/lyric_scroll_geometry.rs')], 'Stale compiled geometry module'
             assert result['mainSourceSha256'] == pins[str(TESTS.parent / 'src/main.rs')], 'Stale compiled player source'
             expected = {'short-future', 'active-paragraph', 'wrapped-future', 'oversized-left',
                         'horizontal-thumb-drag', 'horizontal-wheel', 'shift-wheel', 'oversized-right', 'replacement-reset', 'vertical-retained'}

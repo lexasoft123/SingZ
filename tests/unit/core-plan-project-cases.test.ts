@@ -1,7 +1,7 @@
 /**
  * The TypeScript end of tests/shared/core/plan-project-cases.json. The native
- * desktop runs the same rows against `plan_project` in drive_plan.rs
- * (experiments/gpui-player/src/core_case_tables_tests.rs).
+ * desktop runs the same rows against `plan_project` in src/drive/drive_plan.rs
+ * (experiments/gpui-player/src/drive/core_case_tables_tests.rs).
  */
 import { describe, expect, it } from 'vitest'
 import cases from '../shared/core/plan-project-cases.json'

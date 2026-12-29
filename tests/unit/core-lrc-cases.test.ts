@@ -1,7 +1,7 @@
 /**
  * The TypeScript end of tests/shared/core/lrc-cases.json. The native desktop runs
- * the same rows against `parse_lrc` in experiments/gpui-player/src/lrclib.rs
- * (core_case_tables_tests.rs). tests/shared/lrc-fixture.json stays the larger
+ * the same rows against `parse_lrc` in experiments/gpui-player/src/lyrics/lrclib.rs
+ * (src/drive/core_case_tables_tests.rs). tests/shared/lrc-fixture.json stays the larger
  * real-world fixture; this table pins the individual rules.
  */
 import { describe, expect, it } from 'vitest'

@@ -77,7 +77,7 @@ describe('native handover export contract', () => {
     expect(readdirSync(dir)).toEqual(['native-handover.json'])
   })
   // Round trip: the committed fixture is what native's reader test consumes
-  // (experiments/gpui-player/src/migrate_tests.rs reads it). It must be exactly
+  // (experiments/gpui-player/src/library/migrate_tests.rs reads it). It must be exactly
   // what this writer produces; regenerate with UPDATE_HANDOVER_FIXTURE=1.
   it('produces the fixture native imports', () => {
     const dir = tmp()

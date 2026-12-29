@@ -19,6 +19,6 @@ for index,word in enumerate(dict.fromkeys(words)):
   x+=font['hmtx'][name][0]*scale
  svg=f'<svg xmlns="http://www.w3.org/2000/svg" width="{x+2*pad}" height="{lh+2*pad}" viewBox="0 0 {x+2*pad} {lh+2*pad}"><defs><filter id="glow" x="-100%" y="-200%" width="300%" height="500%" color-interpolation-filters="sRGB"><feGaussianBlur stdDeviation="7"/></filter></defs><g filter="url(#glow)" fill="white">'+''.join(paths)+'</g></svg>'
  (out/f'{index}.svg').write_text(svg)
- rust.append(f'    "{word}" => include_bytes!("../assets/glow/{index}.svg"),')
+ rust.append(f'    "{word}" => include_bytes!("../../assets/glow/{index}.svg"),')
 rust+=['    _ => return None,','}) }']
-(root.parent/'src/lyric_glow.rs').write_text('\n'.join(rust)+'\n')
+(root.parent/'src/lyrics/lyric_glow.rs').write_text('\n'.join(rust)+'\n')

@@ -152,9 +152,23 @@ the left. Windows and Linux draw their own controls on the right (150 px) and ke
 
 ## Folder map
 
+The folders only group files and are not part of module names: `main.rs` names each file with `#[path]`, so
+`src/drive/drive_auth.rs` is `crate::drive_auth`. Only `voice` is a module of its own.
+
 | Folder | Contents |
 |---|---|
-| `src` | The app, one module per file |
+| `src/main.rs` | Start-up, the player window and the list of all modules |
+| `src/audio` | Transport, mixing, metronome, devices, recovery |
+| `src/recording`, `src/voice` | Microphone, takes, pitch strip |
+| `src/training` | Exercises, scoring, progress |
+| `src/library` | Songs, projects, import, export, song key and pitch, first-run import from Electron |
+| `src/drive` | Google Drive sign-in, sync, restore |
+| `src/lyrics` | Lookup, alignment, editor, highlighting |
+| `src/analysis` | Beat detection, analysis runs, models, engines |
+| `src/downloads` | Song downloads |
+| `src/desktop` | Settings, updater, log, window, quick start, release notes |
+| `src/ui` | Shared drawing: header, waveforms, timeline, dialogs, translations |
+| `src/ui_tests` | In-app test drivers for `ui-tests` builds, and two small test hooks that every build contains |
 | `crates/downloads-core` | Client for the torrent helper |
 | `assets` | Icons, textures, fixtures and font licences |
 | `packaging` | Platform packaging files |

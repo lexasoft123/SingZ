@@ -118,7 +118,7 @@ def main() -> None:
         path = engines / name; ordinary(path); assert os.access(path, os.X_OK)
         engine_pins[name] = {'path': str(path), 'sha256': sha(path)}
     repo = Path(__file__).resolve().parents[3]
-    code_paths = [Path(__file__).resolve(), repo / 'experiments/gpui-player/src/ui_lyrics_sidebar.rs', repo / 'experiments/gpui-player/src/ui_lyrics_align.rs', repo / 'experiments/gpui-player/src/main.rs']
+    code_paths = [Path(__file__).resolve(), repo / 'experiments/gpui-player/src/ui_tests/ui_lyrics_sidebar.rs', repo / 'experiments/gpui-player/src/ui_tests/ui_lyrics_align.rs', repo / 'experiments/gpui-player/src/main.rs']
     selection = {'app': str(app), 'appSha256': sha(app), 'helperSha256': sha(helper), 'nativeEngines': engine_pins,
                  'priorModelEvidence': prior_pins, 'modelPath': str(model), 'modelSha256': MODEL_SHA256,
                  'sourceFiles': source_records, 'sourceAttribution': attribution, 'audioSeconds': duration,

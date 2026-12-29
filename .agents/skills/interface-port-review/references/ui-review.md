@@ -76,7 +76,7 @@ remains invisible and unfocused. Drive DOM/CDP input and capture renderer conten
 Load fixture files through the hidden file input when exercising the normal loading path.
 
 **GPUI candidate:** build with `--features ui-tests`; launch with
-`SINGZ_GPUI_BACKGROUND=1`. The existing `src/ui_smoke.rs` dispatches input directly into the
+`SINGZ_GPUI_BACKGROUND=1`. The existing `src/ui_tests/ui_smoke.rs` dispatches input directly into the
 hidden window and captures with `Window::render_to_image`. Extend this pattern for parity
 states; do not substitute OS mouse automation. Keep test adapters behind `ui-tests`.
 

@@ -84,7 +84,7 @@ with tempfile.TemporaryDirectory(prefix='singz-native-lyrics-editor-') as temp, 
         folder.mkdir()
         shutil.copyfile(source, folder / 'song.wav')
         # Karaoke is a split-project control, and a song counts as split only with
-        # the four core stems (integration.rs), so every editor fixture has them.
+        # the four core stems (src/audio/integration.rs), so every editor fixture has them.
         (folder / 'stems').mkdir()
         for stem in ('vocals', 'drums', 'bass', 'other'):
             shutil.copyfile(source, folder / 'stems' / f'{stem}.wav')

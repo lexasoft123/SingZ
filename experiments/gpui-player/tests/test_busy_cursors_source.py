@@ -25,9 +25,9 @@ class BusyCursorSourceTest(unittest.TestCase):
 
     def test_busy_widgets_request_their_cursor(self):
         cases = (
-            ("transport.rs", 'id == "transport-play" && self.starting', "progress"),
-            ("header.rs", ".when(stopping,", "wait"),
-            ("training_running.rs", ".when(!enabled,", "wait"),
+            ("audio/transport.rs", 'id == "transport-play" && self.starting', "progress"),
+            ("ui/header.rs", ".when(stopping,", "wait"),
+            ("training/training_running.rs", ".when(!enabled,", "wait"),
         )
         for path, state, cursor in cases:
             with self.subTest(path=path):

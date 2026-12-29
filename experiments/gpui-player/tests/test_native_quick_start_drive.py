@@ -20,8 +20,8 @@ assert result['unconfiguredTargets'] == ['browse', 'saved', 'training', 'setting
 assert result['gridScrollKeepsDriveVisible']
 assert result['sizes'] == 2 and len(result['cases']) == 18 and len(result['reveals']) == 2
 source = result['source']
-for name, relative in [('mainSha256', 'src/main.rs'), ('librarySha256', 'src/library.rs'),
-                       ('observerSha256', 'src/ui_quick_start.rs'), ('copySha256', 'src/quick_start_copy.json')]:
+for name, relative in [('mainSha256', 'src/main.rs'), ('librarySha256', 'src/library/library.rs'),
+                       ('observerSha256', 'src/ui_tests/ui_quick_start.rs'), ('copySha256', 'src/desktop/quick_start_copy.json')]:
     assert source[name] == sha(TESTS.parent / relative), ('Stale compiled source', name)
 for width, height in ((1280, 800), (1060, 640)):
     cases = {c['case']: c for c in result['cases'] if c['viewport'] == [width, height]}

@@ -12,7 +12,7 @@ values.update(saved=['Your saved songs','Your saved projects live here. Choose a
 ui=Path('src/renderer/src/components/QuickStart.tsx').read_text()
 for value in [*values['saved'],*values['karaoke'],values['tempo'],values['loop'],values['intro']]:
  assert "'"+value+"'" in ui, 'QuickStart.tsx copy changed; reconcile native generator'
-output=json.dumps(values,ensure_ascii=False,indent=2)+'\n';dest=Path('experiments/gpui-player/src/quick_start_copy.json')
+output=json.dumps(values,ensure_ascii=False,indent=2)+'\n';dest=Path('experiments/gpui-player/src/desktop/quick_start_copy.json')
 if args.check:assert dest.read_text()==output, 'Native Quick start copy is stale'
 else:dest.write_text(output)
 print('Quick start desktop English copy matches source')

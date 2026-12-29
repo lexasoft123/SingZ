@@ -29,7 +29,7 @@ DRAFT = "Recovered draft survives owned helper loss"
 WORKING_DRAFT = "Offline working lyric survives publication"
 MISSING_ROUTE = "singz:ui-test-output-that-does-not-exist"
 PROCESS_TIMEOUT = 150
-RUST_SOURCE = Path(__file__).resolve().parents[1] / "src/ui_audio_recovery.rs"
+RUST_SOURCE = Path(__file__).resolve().parents[1] / "src/ui_tests/ui_audio_recovery.rs"
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("app", type=Path)

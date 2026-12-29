@@ -4,7 +4,7 @@ of the last seconds, and streamed-lane starvation counters.
 
 A separate launch from test_native_transport_timing_ui.py, whose 120 s budget is
 unchanged. Each of these legs is a real click on the transport controls with the
-helper's accepted status as the authority (see src/ui_transport_legs.rs).
+helper's accepted status as the authority (see src/ui_tests/ui_transport_legs.rs).
 """
 import argparse
 import hashlib

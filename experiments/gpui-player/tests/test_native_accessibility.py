@@ -26,7 +26,7 @@ def isolated(app, out):
     result, observation = run(app, iso, lambda out: {'SINGZ_GPUI_ACCESSIBILITY_TEST': str(out)})
     assert result['passed'] and result['hidden'] and result['liveFPS'] == 'unmeasured'
     assert result['compiledUikitSource'] == locked_uikit_source()
-    assert result['compiledAdapterSha256'] == sha(TESTS.parent / 'src/ui_accessibility.rs')
+    assert result['compiledAdapterSha256'] == sha(TESTS.parent / 'src/ui_tests/ui_accessibility.rs')
     assert {c['width'] for c in result['cases']} == {1060, 1280} and len(result['cases']) == 2
     for case in result['cases']:
         assert all(case[key] for key in ('nativeAXPress', 'nativeAXToggle', 'nativeAXIncrementDecrementSetValue',
@@ -102,7 +102,7 @@ POPOVER_ROLES = {'dialog-language-menu': 'Menu', 'popover-carry-line': 'Dialog'}
 POPOVER_STATES = tuple(POPOVER_ROLES)
 HEADING_STATES = ('library', 'player', 'training', 'settings', 'log', 'models')
 # The fixture has no native audio backend, so the hook opens these dialogs by filling the dialog entity and setting
-# the host's flag (see ui_accessibility_routes.rs); nothing is unreachable any more.
+# the host's flag (see src/ui_tests/ui_accessibility_routes.rs); nothing is unreachable any more.
 UNREACHED_ON_FIXTURE = ()
 # Reviewed allow-list (D-06 rule 1): the settings checkbox glyph is hidden from assistive technology on purpose;
 # its row (`<id>-row`) carries the name, state and action, and is in the native readback.

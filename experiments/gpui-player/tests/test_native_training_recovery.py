@@ -29,7 +29,7 @@ parser.add_argument('--song-backed', action='store_true', help='Retain a dirty s
 args = parser.parse_args()
 app, out = args.app.resolve(), args.out.resolve()
 out.mkdir(parents=True, exist_ok=True)
-source = Path(__file__).resolve().parents[1] / 'src/ui_training_recovery.rs'
+source = Path(__file__).resolve().parents[1] / 'src/ui_tests/ui_training_recovery.rs'
 sha = lambda p: hashlib.sha256(Path(p).read_bytes()).hexdigest()
 
 
@@ -224,7 +224,7 @@ with tempfile.TemporaryDirectory(prefix='singz-training-recovery-') as temporary
     assert receipt['sessionId'] == result['sessionId'] and receipt['aggregate']['sessions'] == 1
     (out / 'persisted-training-history.json').write_text(json.dumps(receipt, indent=2))
     (out / 'fixture.json').write_text(json.dumps({'appSha256': binary_hash, 'helperSha256': helper_hash,
-        'testSourceSha256': source_hash, 'sourceFilesSha256': {str(p.relative_to(source.parent.parent)): sha(p) for p in [source, source.with_name('main.rs'), source.with_name('audio_recovery_host.rs'), source.with_name('training.rs'), source.with_name('training_run.rs')]},
+        'testSourceSha256': source_hash, 'sourceFilesSha256': {str(p.relative_to(source.parents[2])): sha(p) for p in [source, (source.parents[1] / 'main.rs'), (source.parents[1] / 'audio/audio_recovery_host.rs'), (source.parents[1] / 'training/training.rs'), (source.parents[1] / 'training/training_run.rs')]},
         'syntheticPcmSha256': fixture_hash, 'projectMetadataSha256': metadata_hash, 'lyricsSha256': lyrics_hash,
         'platform': platform.platform(), 'songBacked': args.song_backed, 'noNode': True, 'hidden': True, 'muted': True,
         'isolatedProfilesAndLibrary': True, 'localLyricsMissServer': True, 'analyzerAndModels': 'absent isolated paths',

@@ -313,7 +313,7 @@ http.server.HTTPServer(('127.0.0.1', port), Handler).serve_forever()
             'helperSha256': sha(app.with_name('singz-gpui-audio.exe' if os.name == 'nt' else 'singz-gpui-audio')),
             'vocalsSha256': sha(vocals), 'runtimeHashes': {str(p.relative_to(root)): sha(p) for p in [crisp, python, llama]},
             'modelCatalog': fixture, 'modelRequests': model_requests, 'calls': records, 'platform': platform.platform(), 'architecture': platform.machine(),
-            'sourceHashes': {str(p): sha(p) for p in [Path(__file__).resolve(), Path(__file__).resolve().parents[1]/'src/lyrics_sidebar.rs', Path(__file__).resolve().parents[1]/'src/ui_lyrics_sidebar.rs', Path(__file__).resolve().parents[4]/'singz-ui/gpui/src/lyrics_sidebar_controls.rs'] if p.is_file()},
+            'sourceHashes': {str(p): sha(p) for p in [Path(__file__).resolve(), Path(__file__).resolve().parents[1]/'src/lyrics/lyrics_sidebar.rs', Path(__file__).resolve().parents[1]/'src/ui_tests/ui_lyrics_sidebar.rs', Path(__file__).resolve().parents[4]/'singz-ui/gpui/src/lyrics_sidebar_controls.rs'] if p.is_file()},
             'originalProject': original_project, 'originalLyrics': original_lyrics, 'warmHeard': heard,
             'noNode': True, 'hiddenConfigured': True, 'mutedConfigured': True,
             'scope': 'real sidebar controls, LRCLIB HTTP, publication and model protocols with deterministic runtime fixtures; no neural inference quality claim', 'requests': request_records, 'initialHashes': initial_hashes,

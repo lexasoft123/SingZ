@@ -160,7 +160,7 @@ class WiringTests(unittest.TestCase):
         names = json.loads((ROOT / "tests/shared/gpui-gated-env-names.json").read_text())
         self.assertIn(gate.INJECT_ENV, names)
         self.assertEqual(names, sorted(names))
-        source = (ROOT / "experiments/gpui-player/src/ui_benchmark.rs").read_text()
+        source = (ROOT / "experiments/gpui-player/src/ui_tests/ui_benchmark.rs").read_text()
         self.assertIn(f'gated_env!("{gate.INJECT_ENV}")', source)  # gated_env! compiles to None outside ui-tests
 
 

@@ -26,7 +26,7 @@ parser.add_argument('out', type=Path)
 args = parser.parse_args()
 app, out = args.app.resolve(), args.out.resolve()
 out.mkdir(parents=True, exist_ok=True)
-source = Path(__file__).resolve().parents[1] / 'src/ui_training_recording_recovery.rs'
+source = Path(__file__).resolve().parents[1] / 'src/ui_tests/ui_training_recording_recovery.rs'
 sha = lambda p: hashlib.sha256(Path(p).read_bytes()).hexdigest()
 
 
@@ -215,7 +215,7 @@ with tempfile.TemporaryDirectory(prefix='singz-training-recording-recovery-') as
     (out / 'synthetic-e4.wav').write_bytes(fixture.read_bytes())
     (out / 'fixture.json').write_text(json.dumps({'appSha256': binary_hash,
         'audioHelperSha256': audio_hash, 'crepeModelSha256': model_hash,
-        'testSourceSha256': source_hash, 'sourceFilesSha256': {str(p.relative_to(source.parent.parent)): sha(p) for p in [source, source.with_name('main.rs'), source.with_name('microphone.rs'), source.with_name('training_recording.rs'), source.with_name('training_recording_host.rs')]},
+        'testSourceSha256': source_hash, 'sourceFilesSha256': {str(p.relative_to(source.parents[2])): sha(p) for p in [source, (source.parents[1] / 'main.rs'), (source.parents[1] / 'recording/microphone.rs'), (source.parents[1] / 'training/training_recording.rs'), (source.parents[1] / 'training/training_recording_host.rs')]},
         'syntheticPcmSha256': fixture_hash, 'sampleRate': 16000, 'frequencyHz': 330, 'platform': platform.platform(),
         'isolatedProfilesAndLibrary': True, 'oneAppProcess': True, 'noNode': True, 'hidden': True, 'muted': True,
         'physicalMicrophoneQualified': False, 'nativeOsDialogQualified': False, 'failedActiveAudioSalvaged': False,

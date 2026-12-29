@@ -3,7 +3,7 @@
 
 Drives the REAL native Player root (no replace_root) through every route it can
 reach in fixture mode, at both record window sizes, hidden and muted, via
-ui_accessibility_routes.rs. For each route it reads the GPUI accessibility tree,
+src/ui_tests/ui_accessibility_routes.rs. For each route it reads the GPUI accessibility tree,
 the native macOS AX readback and the Tab order, then judges them against the L2
 floor of D-06 section 4.2 and writes an inventory plus gap counts per route.
 

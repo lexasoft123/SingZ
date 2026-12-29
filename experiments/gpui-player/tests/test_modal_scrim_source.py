@@ -63,14 +63,14 @@ def patch_additions(crate, path):
 
 class ModalScrimSourceTest(unittest.TestCase):
     def test_modal_and_drop_use_the_gpu_style_only_on_supported_platforms(self):
-        scrim = (SRC / "dialog_scrim.rs").read_text(encoding="utf-8")
+        scrim = (SRC / "ui/dialog_scrim.rs").read_text(encoding="utf-8")
         self.assertIn('cfg(any(target_os = "macos", target_os = "linux"))', scrim)
         self.assertIn("style.backdrop_blur = Some(px(radius));", scrim)
         self.assertIn("style.backdrop_blur_opacity = Some(progress);", scrim)
         self.assertIn("rgba(0x080603d1).into(), 0.62, 8., progress", scrim)
         self.assertIn("rgba(0x0c0905bf).into(), 0.55, 7., 1.", scrim)
         self.assertIn("singz_uikit::modal_scrim()", scrim)
-        for name in ("main.rs", "settings.rs", "project_delete_dialog.rs", "whats_new.rs"):
+        for name in ("main.rs", "desktop/settings.rs", "library/project_delete_dialog.rs", "desktop/whats_new.rs"):
             self.assertRegex((SRC / name).read_text(encoding="utf-8"),
                              r"crate::dialog_scrim::(?:modal|fade)\(")
 

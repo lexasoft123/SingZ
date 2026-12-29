@@ -72,7 +72,7 @@ function Get-Percentile([double[]]$sorted,[double]$p){
 function Get-NullFrames($reason,[int]$samples){
   return [ordered]@{fps=$null;frameTimeMs=$null;dropped=$null;reason=$reason;presentedSamples=$samples;skipped=0;windowS=$null;demandSamples=0}
 }
-# Same formulas as experiments/gpui-player/src/frame_log.rs (D-02 5.2).
+# Same formulas as experiments/gpui-player/src/ui/frame_log.rs (D-02 5.2).
 # $times: presented times in seconds, in order; $null/<=0 marks a drawable that was never shown.
 function Get-FrameStats([object[]]$times,[double]$periodS,[bool]$demand){
   $skipped=@($times|Where-Object{$null -eq $_ -or $_ -le 0}).Count
@@ -85,7 +85,7 @@ function Get-FrameStats([object[]]$times,[double]$periodS,[bool]$demand){
   $period=if($periodS -gt 0){$periodS}else{Get-Percentile $sorted 0.5}
   $dropped=[int64]$skipped
   if($demand){
-    # Same rule as frame_log.rs: a late gap repaid by early ones within the next 3 frames spans
+    # Same rule as src/ui/frame_log.rs: a late gap repaid by early ones within the next 3 frames spans
     # fewer slots together than apart; the vsync grid kept its phase, so only net missing slots count.
     $slots={param([double]$d) [int64][Math]::Max([Math]::Round($d/$period,[MidpointRounding]::AwayFromZero),1)}
     $i=0

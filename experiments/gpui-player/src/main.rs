@@ -8,380 +8,673 @@ macro_rules! gated_env {
         { None::<std::ffi::OsString> }
     }};
 }
+
+// Voice attachment
 mod voice;
+
+// Audio playback and transport
+#[path = "audio/playhead_overlay.rs"]
+mod playhead_overlay;
+#[path = "audio/restart_cycle.rs"]
+mod restart_cycle;
+#[path = "audio/audio_devices.rs"]
+mod audio_devices;
+#[path = "audio/audio_buffer.rs"]
+mod audio_buffer;
+#[path = "audio/audio_provider_host.rs"]
+mod audio_provider_host;
+#[path = "audio/native_graph.rs"]
+mod native_graph;
+#[path = "audio/playback_graph.rs"]
+mod playback_graph;
+#[path = "audio/integration.rs"]
+mod integration;
+#[path = "audio/audio_recovery_host.rs"]
+mod audio_recovery_host;
+#[path = "audio/playback_failure.rs"]
+mod playback_failure;
+#[path = "audio/carry_line.rs"]
+mod carry_line;
+#[path = "audio/carry_line_host.rs"]
+mod carry_line_host;
+#[path = "audio/carry_line_popover.rs"]
+mod carry_line_popover;
+#[path = "audio/metronome.rs"]
+mod metronome;
+#[path = "audio/metronome_store.rs"]
+mod metronome_store;
+#[path = "audio/transport.rs"]
+mod transport;
+#[path = "audio/transport_timing.rs"]
+mod transport_timing;
+#[path = "audio/transport_host.rs"]
+mod transport_host;
+#[path = "audio/metronome_host.rs"]
+mod metronome_host;
+#[path = "audio/save_edits_host.rs"]
+mod save_edits_host;
+
+// Microphone and recording
+#[path = "recording/voice_takes_ui.rs"]
 mod voice_takes_ui;
-#[cfg(feature = "ui-tests")]
-mod ui_voice_takes;
-mod gated_env;
-mod a11y;
+#[path = "recording/voice_monitor_ui.rs"]
+mod voice_monitor_ui;
+#[path = "recording/voice_strip_model.rs"]
+mod voice_strip_model;
+#[path = "recording/microphone.rs"]
+mod microphone;
+#[path = "recording/pitch_strip.rs"]
+mod pitch_strip;
+#[path = "recording/recording_recovery.rs"]
+mod recording_recovery;
+
+// Training
+#[path = "training/training.rs"]
+mod training;
+#[path = "training/training_audio.rs"]
+mod training_audio;
+#[path = "training/training_capture.rs"]
+mod training_capture;
+#[path = "training/training_domain.rs"]
+mod training_domain;
+#[path = "training/training_lock.rs"]
+mod training_lock;
+#[path = "training/training_music.rs"]
+mod training_music;
+#[path = "training/training_preparation.rs"]
+mod training_preparation;
+#[path = "training/training_program.rs"]
+mod training_program;
+#[path = "training/training_progress.rs"]
+mod training_progress;
+#[path = "training/training_recording.rs"]
+mod training_recording;
+#[path = "training/training_recording_host.rs"]
+mod training_recording_host;
+#[path = "training/training_recording_store.rs"]
+mod training_recording_store;
+#[path = "training/training_run.rs"]
+mod training_run;
+#[path = "training/training_scoring.rs"]
+mod training_scoring;
+#[path = "training/training_session.rs"]
+mod training_session;
+#[path = "training/training_store.rs"]
+mod training_store;
+
+// Drive and synchronization
+#[path = "drive/sync_dirty.rs"]
+mod sync_dirty;
+#[path = "drive/drive_auth.rs"]
+mod drive_auth;
+#[path = "drive/drive_http.rs"]
+mod drive_http;
+#[path = "drive/drive_plan.rs"]
+mod drive_plan;
+#[path = "drive/drive_remote.rs"]
+mod drive_remote;
+#[path = "drive/drive_hash_cache.rs"]
+mod drive_hash_cache;
+#[path = "drive/drive_snapshot.rs"]
+mod drive_snapshot;
+#[path = "drive/drive_empty.rs"]
+mod drive_empty;
+#[path = "drive/drive_local_ops.rs"]
+mod drive_local_ops;
+#[path = "drive/drive_retirement.rs"]
+mod drive_retirement;
+#[path = "drive/drive_retire_transaction.rs"]
+mod drive_retire_transaction;
+#[path = "drive/drive_publication.rs"]
+mod drive_publication;
+#[path = "drive/drive_graph.rs"]
+mod drive_graph;
+#[path = "drive/drive_state.rs"]
+mod drive_state;
+#[path = "drive/drive_sync.rs"]
+mod drive_sync;
+#[cfg(test)]
+#[path = "drive/drive_sync_tests.rs"]
+mod drive_sync_tests;
+#[path = "drive/drive_adopt.rs"]
+mod drive_adopt;
+#[path = "drive/drive_service.rs"]
+mod drive_service;
+#[path = "drive/drive_host.rs"]
+mod drive_host;
+#[path = "drive/drive_restore.rs"]
+mod drive_restore;
+#[path = "drive/drive_restore_service.rs"]
+mod drive_restore_service;
+#[path = "drive/drive_restore_host.rs"]
+mod drive_restore_host;
+#[path = "drive/drive_projects.rs"]
+mod drive_projects;
+#[path = "drive/sync_scheduler.rs"]
+mod sync_scheduler;
+#[cfg(test)]
+#[path = "drive/core_case_tables_tests.rs"]
+mod core_case_tables_tests;
+
+// Library and projects
+#[path = "library/project_key.rs"]
+mod project_key;
+#[path = "library/audio_tags.rs"]
+mod audio_tags;
+#[path = "library/dates.rs"]
+mod dates;
+#[path = "library/directory_identity.rs"]
+mod directory_identity;
+#[path = "library/file_lease.rs"]
+mod file_lease;
+#[path = "library/tracks.rs"]
+mod tracks;
+#[path = "library/custom_tracks_host.rs"]
+mod custom_tracks_host;
+#[path = "library/empty_project_host.rs"]
+mod empty_project_host;
+#[path = "library/stem_export.rs"]
+mod stem_export;
+#[path = "library/stem_export_dialog.rs"]
+mod stem_export_dialog;
+#[path = "library/stem_export_host.rs"]
+mod stem_export_host;
+#[path = "library/library.rs"]
+mod library;
+#[path = "library/project_analysis.rs"]
+mod project_analysis;
+#[path = "library/project_lyrics.rs"]
+mod project_lyrics;
+#[path = "library/project_library.rs"]
+mod project_library;
+#[path = "library/project_import.rs"]
+mod project_import;
+#[path = "library/library_import.rs"]
+mod library_import;
+#[path = "library/project_picker.rs"]
+mod project_picker;
+#[path = "library/project_pitch.rs"]
+mod project_pitch;
+#[path = "library/project_publish.rs"]
+mod project_publish;
+#[path = "library/project_rename.rs"]
+mod project_rename;
+#[path = "library/project_delete.rs"]
+mod project_delete;
+#[path = "library/project_delete_dialog.rs"]
+mod project_delete_dialog;
+#[path = "library/project_delete_host.rs"]
+mod project_delete_host;
+#[path = "library/project_store.rs"]
+mod project_store;
+#[path = "library/migrate.rs"]
+mod migrate;
+#[path = "library/source_jobs.rs"]
+mod source_jobs;
+
+// Lyrics and karaoke
+#[path = "lyrics/lyrics_countdown.rs"]
+mod lyrics_countdown;
+#[path = "lyrics/lyrics_view.rs"]
+mod lyrics_view;
+#[path = "lyrics/lyric_scroll_geometry.rs"]
+mod lyric_scroll_geometry;
+#[path = "lyrics/karaoke_host.rs"]
+mod karaoke_host;
+#[path = "lyrics/lrclib.rs"]
+mod lrclib;
+#[path = "lyrics/lyrics_resolution.rs"]
+mod lyrics_resolution;
+#[path = "lyrics/lyrics_sidebar.rs"]
+mod lyrics_sidebar;
+#[path = "lyrics/lyrics_sidebar_host.rs"]
+mod lyrics_sidebar_host;
+#[path = "lyrics/lyrics_edit.rs"]
+mod lyrics_edit;
+#[path = "lyrics/lyrics_editor.rs"]
+mod lyrics_editor;
+#[path = "lyrics/lyrics_store.rs"]
+mod lyrics_store;
+#[path = "lyrics/lyrics_envelope.rs"]
+mod lyrics_envelope;
+#[path = "lyrics/lyrics_align.rs"]
+mod lyrics_align;
+#[path = "lyrics/alignmentoutcome_domain.rs"]
+mod alignmentoutcome_domain;
+#[path = "lyrics/lyric_glow.rs"]
+mod lyric_glow;
+
+// Analysis and models
+#[path = "analysis/analysis_host.rs"]
+mod analysis_host;
+#[path = "analysis/analyze_provenance.rs"]
+mod analyze_provenance;
+#[path = "analysis/engine_status.rs"]
+mod engine_status;
+#[path = "analysis/engine_setup.rs"]
+mod engine_setup;
+#[path = "analysis/engine_setup_host.rs"]
+mod engine_setup_host;
+#[path = "analysis/beat.rs"]
+mod beat;
+#[path = "analysis/beat_grid.rs"]
+mod beat_grid;
+#[path = "analysis/beat_analysis.rs"]
+mod beat_analysis;
+#[path = "analysis/model_catalog.rs"]
+mod model_catalog;
+#[path = "analysis/model_install.rs"]
+mod model_install;
+#[path = "analysis/model_service.rs"]
+mod model_service;
+#[path = "analysis/speech_model_offer.rs"]
+mod speech_model_offer;
+#[path = "analysis/models.rs"]
+mod models;
+
+// Downloads
+#[path = "downloads/downloads_view.rs"]
+mod downloads_view;
+
+// Desktop shell and lifecycle
+#[path = "desktop/desktop_drop.rs"]
 mod desktop_drop;
-mod notice;
-mod shell_motion;
 #[cfg(any(test, target_os = "linux", target_os = "windows"))]
+#[path = "desktop/system_motion.rs"]
 mod system_motion;
+#[path = "desktop/desktop_actions.rs"]
+mod desktop_actions;
+#[path = "desktop/desktop_keyboard.rs"]
+mod desktop_keyboard;
+#[path = "desktop/desktop_window_state.rs"]
+mod desktop_window_state;
+#[path = "desktop/desktop_lifecycle.rs"]
+mod desktop_lifecycle;
+#[path = "desktop/native_build_info.rs"]
+mod native_build_info;
+#[path = "desktop/diagnostics.rs"]
+mod diagnostics;
+#[path = "desktop/process_registry.rs"]
+mod process_registry;
+#[path = "desktop/diagnostics_host.rs"]
+mod diagnostics_host;
+#[path = "desktop/system_ui.rs"]
+mod system_ui;
+#[path = "desktop/log_panel.rs"]
+mod log_panel;
+#[path = "desktop/quick_start.rs"]
+mod quick_start;
+#[path = "desktop/quick_start_store.rs"]
+mod quick_start_store;
+#[path = "desktop/release_highlights.rs"]
+mod release_highlights;
+#[path = "desktop/whats_new.rs"]
+mod whats_new;
+#[path = "desktop/settings.rs"]
+mod settings;
+#[path = "desktop/updater_manifest.rs"]
+mod updater_manifest;
+#[path = "desktop/updater_apply.rs"]
+mod updater_apply;
+#[path = "desktop/updater_fetch.rs"]
+mod updater_fetch;
+#[path = "desktop/updater_host.rs"]
+mod updater_host;
+#[path = "desktop/updater_lock.rs"]
+mod updater_lock;
+#[path = "desktop/updater_stage.rs"]
+mod updater_stage;
+#[path = "desktop/updater_state.rs"]
+mod updater_state;
+#[path = "desktop/updater_swap.rs"]
+mod updater_swap;
+#[path = "desktop/updater_zip.rs"]
+mod updater_zip;
+#[path = "desktop/updater_uninstall.rs"]
+mod updater_uninstall;
+#[cfg(windows)]
+#[path = "desktop/updater_winsec.rs"]
+mod updater_winsec;
+#[path = "desktop/window_chrome.rs"]
+mod window_chrome;
+
+// Shared interface
+#[path = "ui/a11y.rs"]
+mod a11y;
+#[path = "ui/notice.rs"]
+mod notice;
+#[path = "ui/shell_motion.rs"]
+mod shell_motion;
+#[path = "ui/text_context_menu.rs"]
 mod text_context_menu;
-use crate::a11y::DialogSurface as _;
-use notice::Notice;
+#[path = "ui/timeline_viewport.rs"]
+mod timeline_viewport;
+#[path = "ui/frame_demand.rs"]
+mod frame_demand;
+#[path = "ui/poll_cadence.rs"]
+mod poll_cadence;
+#[path = "ui/timeline_host.rs"]
+mod timeline_host;
+#[path = "ui/ruler_clearance.rs"]
+mod ruler_clearance;
+#[path = "ui/region_gesture.rs"]
+mod region_gesture;
+#[path = "ui/region_host.rs"]
+mod region_host;
+#[path = "ui/backdrop_clock.rs"]
+mod backdrop_clock;
+#[path = "ui/dialog_scrim.rs"]
+mod dialog_scrim;
+#[path = "ui/background.rs"]
+mod background;
+#[path = "ui/guide_layout.rs"]
+mod guide_layout;
+#[path = "ui/header.rs"]
+mod header;
+#[path = "ui/i18n.rs"]
+mod i18n;
+#[path = "ui/locale_service.rs"]
+mod locale_service;
+#[path = "ui/locale_host.rs"]
+mod locale_host;
+#[path = "ui/language_menu.rs"]
+mod language_menu;
+#[cfg(test)]
+#[path = "ui/native_line_break_tests.rs"]
+mod native_line_break_tests;
+#[path = "ui/overlay_gate.rs"]
+mod overlay_gate;
+#[path = "ui/text_rendering.rs"]
+mod text_rendering;
+#[path = "ui/inflight.rs"]
+mod inflight;
+#[cfg(test)]
+#[path = "ui/inflight_tests.rs"]
+mod inflight_tests;
 #[cfg(feature = "ui-tests")]
-#[used]
-static SINGZ_GPUI_UI_TESTS_BUILD_MARKER: &[u8] = b"SINGZ_GPUI_UI_TESTS_BUILD_MARKER";
+#[path = "ui/frame_log.rs"]
+mod frame_log;
+#[path = "ui/waveform.rs"]
+mod waveform;
+
+// UI test drivers and instrumentation
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_voice_takes.rs"]
+mod ui_voice_takes;
+#[path = "ui_tests/gated_env.rs"]
+mod gated_env;
 #[cfg(all(feature="ui-tests",target_os="macos"))]
+#[path = "ui_tests/ui_desktop_lifecycle.rs"]
 mod ui_desktop_lifecycle;
 #[cfg(feature="ui-tests")]
+#[path = "ui_tests/ui_project_key.rs"]
 mod ui_project_key;
 #[cfg(feature="ui-tests")]
+#[path = "ui_tests/ui_region.rs"]
 mod ui_region;
 #[cfg(feature="ui-tests")]
+#[path = "ui_tests/ui_catalog.rs"]
 mod ui_catalog;
 #[cfg(feature="ui-tests")]
+#[path = "ui_tests/ui_song_output.rs"]
 mod ui_song_output;
 #[cfg(feature="ui-tests")]
+#[path = "ui_tests/ui_timeline.rs"]
 mod ui_timeline;
-mod timeline_viewport;
+#[path = "ui_tests/alloc_probe.rs"]
 mod alloc_probe;
-mod frame_demand;
-mod poll_cadence;
-mod playhead_overlay;
-mod timeline_host;
-mod ruler_clearance;
-mod restart_cycle;
-mod lyrics_countdown;
-mod lyrics_view;
-mod lyric_scroll_geometry;
 #[cfg(feature="ui-tests")]
+#[path = "ui_tests/ui_lyrics_countdown.rs"]
 mod ui_lyrics_countdown;
-mod region_gesture;
-mod region_host;
-mod karaoke_host;
-mod analysis_host;
-mod backdrop_clock;
-mod dialog_scrim;
-#[cfg(feature = "ui-tests")]
-static UI_FRAME_REQUESTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-#[cfg(feature = "ui-tests")]
-static UI_FRAME_DEMAND_BITS: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
-mod analyze_provenance;
-mod project_key;
-mod desktop_actions;
-mod desktop_keyboard;
 #[cfg(feature="ui-tests")]
+#[path = "ui_tests/ui_desktop_keyboard.rs"]
 mod ui_desktop_keyboard;
 #[cfg(feature="ui-tests")]
+#[path = "ui_tests/ui_metronome_keyboard.rs"]
 mod ui_metronome_keyboard;
-mod desktop_window_state;
-mod desktop_lifecycle;
-mod native_build_info;
+#[cfg(feature="ui-tests")]
+#[path = "ui_tests/ui_crash.rs"]
+mod ui_crash;
+#[cfg(feature="ui-tests")]
+#[path = "ui_tests/ui_drive_restore.rs"]
+mod ui_drive_restore;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_audio_provider.rs"]
+mod ui_audio_provider;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_empty_drive.rs"]
+mod ui_empty_drive;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_drive_retirement.rs"]
+mod ui_drive_retirement;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_audio_settings.rs"]
+mod ui_audio_settings;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_audio_recovery.rs"]
+mod ui_audio_recovery;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_benchmark.rs"]
+mod ui_benchmark;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_grain.rs"]
+mod ui_grain;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_integration.rs"]
+mod ui_integration;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_perf_scenario.rs"]
+mod ui_perf_scenario;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_library_review.rs"]
+mod ui_library_review;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_log_review.rs"]
+mod ui_log_review;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_lyrics_review.rs"]
+mod ui_lyrics_review;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_lyrics_scroll.rs"]
+mod ui_lyrics_scroll;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_lyrics_editor.rs"]
+mod ui_lyrics_editor;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_lyrics_align.rs"]
+mod ui_lyrics_align;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_analysis_lyrics_races.rs"]
+mod ui_analysis_lyrics_races;
+#[cfg(feature="ui-tests")]
+#[path = "ui_tests/ui_lyrics_sidebar.rs"]
+mod ui_lyrics_sidebar;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_project_picker.rs"]
+mod ui_project_picker;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_library_import.rs"]
+mod ui_library_import;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_whats_new.rs"]
+mod ui_whats_new;
+#[cfg(feature="ui-tests")]
+#[path = "ui_tests/ui_engine_setup.rs"]
+mod ui_engine_setup;
+#[cfg(feature="ui-tests")]
+#[path = "ui_tests/ui_diagnostics.rs"]
+mod ui_diagnostics;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_metronome.rs"]
+mod ui_metronome;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_beat_detection.rs"]
+mod ui_beat_detection;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_microphone.rs"]
+mod ui_microphone;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_models.rs"]
+mod ui_models;
+#[cfg(feature="ui-tests")]
+#[path = "ui_tests/ui_drive.rs"]
+mod ui_drive;
+#[cfg(feature="ui-tests")]
+#[path = "ui_tests/ui_locale.rs"]
+mod ui_locale;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_native_lyrics.rs"]
+mod ui_native_lyrics;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_quick_start.rs"]
+mod ui_quick_start;
+#[cfg(all(feature = "ui-tests", target_os = "macos"))]
+#[path = "ui_tests/ui_accessibility.rs"]
+mod ui_accessibility;
+#[cfg(all(feature = "ui-tests", any(target_os = "macos", target_os = "windows")))]
+#[path = "ui_tests/ui_accessibility_routes.rs"]
+mod ui_accessibility_routes;
+#[cfg(all(feature = "ui-tests", target_os = "macos"))]
+#[path = "ui_tests/ui_shell_parity.rs"]
+mod ui_shell_parity;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_remote.rs"]
+mod ui_remote;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_review.rs"]
+mod ui_review;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_smoke.rs"]
+mod ui_smoke;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_project_lifecycle.rs"]
+mod ui_project_lifecycle;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_source.rs"]
+mod ui_source;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_migration.rs"]
+mod ui_migration;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_text_phase.rs"]
+mod ui_text_phase;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_title.rs"]
+mod ui_title;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_training.rs"]
+mod ui_training;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_training_audio.rs"]
+mod ui_training_audio;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_training_capture.rs"]
+mod ui_training_capture;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_training_history.rs"]
+mod ui_training_history;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_training_preparation.rs"]
+mod ui_training_preparation;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_training_run.rs"]
+mod ui_training_run;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_training_keyboard.rs"]
+mod ui_training_keyboard;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_training_running_keyboard.rs"]
+mod ui_training_running_keyboard;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_training_song_keyboard.rs"]
+mod ui_training_song_keyboard;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_training_feedback.rs"]
+mod ui_training_feedback;
+#[cfg(feature="ui-tests")]
+#[path = "ui_tests/ui_playback_graph.rs"]
+mod ui_playback_graph;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_training_recovery.rs"]
+mod ui_training_recovery;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_training_input_recovery.rs"]
+mod ui_training_input_recovery;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_training_recording.rs"]
+mod ui_training_recording;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_training_recording_recovery.rs"]
+mod ui_training_recording_recovery;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_recording_publication_recovery.rs"]
+mod ui_recording_publication_recovery;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_project_delete.rs"]
+mod ui_project_delete;
+#[cfg(feature="ui-tests")]
+#[path = "ui_tests/ui_custom_tracks.rs"]
+mod ui_custom_tracks;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_during_save.rs"]
+mod ui_during_save;
+#[cfg(feature="ui-tests")]
+#[path = "ui_tests/ui_empty_project.rs"]
+mod ui_empty_project;
+#[cfg(feature="ui-tests")]
+#[path = "ui_tests/ui_carry_line.rs"]
+mod ui_carry_line;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_transport_timing.rs"]
+mod ui_transport_timing;
+#[cfg(feature="ui-tests")]
+#[path = "ui_tests/ui_transport_legs.rs"]
+mod ui_transport_legs;
+#[cfg(feature="ui-tests")]
+#[path = "ui_tests/ui_stem_export.rs"]
+mod ui_stem_export;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_open_steps.rs"]
+mod ui_open_steps;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_long_library.rs"]
+mod ui_long_library;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_bar_edit.rs"]
+mod ui_bar_edit;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_first_run.rs"]
+mod ui_first_run;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_space_focus.rs"]
+mod ui_space_focus;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_played_edge.rs"]
+mod ui_played_edge;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_settings_relaunch.rs"]
+mod ui_settings_relaunch;
+#[cfg(feature = "ui-tests")]
+#[path = "ui_tests/ui_voice_monitor.rs"]
+mod ui_voice_monitor;
+
+// Build-time shared modules exercised by unit tests
 #[cfg(test)]
 #[path="../build_config.rs"]
 mod build_config;
 #[cfg(test)]
 #[path="../build_graph.rs"]
 mod build_graph;
-mod audio_devices;
-mod audio_buffer;
-mod voice_monitor_ui;
-mod voice_strip_model;
-mod audio_provider_host;
-mod audio_tags;
-mod diagnostics;
-mod downloads_view;
-mod process_registry;
-#[cfg(feature="ui-tests")]
-mod ui_crash;
-mod diagnostics_host;
-mod dates;
-mod engine_status;
-mod engine_setup;
-mod engine_setup_host;
-mod sync_dirty;
-mod drive_auth;
-mod drive_http;
-mod drive_plan;
-mod drive_remote;
-mod drive_hash_cache;
-mod drive_snapshot;
-mod drive_empty;
-mod directory_identity;
-mod drive_local_ops;
-mod drive_retirement;
-mod drive_retire_transaction;
-mod drive_publication;
-mod drive_graph;
-mod native_graph;
-mod playback_graph;
-mod drive_state;
-mod drive_sync;
-#[cfg(test)]
-mod drive_sync_tests;
-mod drive_adopt;
-mod drive_service;
-mod drive_host;
-mod drive_restore;
-mod drive_restore_service;
-mod drive_restore_host;
-mod drive_projects;
-#[cfg(feature="ui-tests")]
-mod ui_drive_restore;
+
+use crate::a11y::DialogSurface as _;
+use notice::Notice;
 #[cfg(feature = "ui-tests")]
-mod ui_audio_provider;
+#[used]
+static SINGZ_GPUI_UI_TESTS_BUILD_MARKER: &[u8] = b"SINGZ_GPUI_UI_TESTS_BUILD_MARKER";
 #[cfg(feature = "ui-tests")]
-mod ui_empty_drive;
+static UI_FRAME_REQUESTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg(feature = "ui-tests")]
-mod ui_drive_retirement;
-mod sync_scheduler;
-mod lrclib;
-mod lyrics_resolution;
-mod lyrics_sidebar;
-mod lyrics_sidebar_host;
-mod background;
-mod beat;
-mod beat_grid;
-mod beat_analysis;
-mod lyrics_edit;
-mod lyrics_editor;
-mod lyrics_store;
-mod lyrics_envelope;
-mod lyrics_align;
-mod alignmentoutcome_domain;
-mod file_lease;
-mod guide_layout;
-mod header;
-mod i18n;
-mod locale_service;
-mod locale_host;
-mod language_menu;
-#[cfg(test)]
-mod native_line_break_tests;
-#[cfg(test)]
-mod core_case_tables_tests;
-mod integration;
-mod tracks;
-mod custom_tracks_host;
-mod audio_recovery_host;
-mod playback_failure;
-mod empty_project_host;
-mod carry_line;
-mod carry_line_host;
-mod carry_line_popover;
-mod stem_export;
-mod stem_export_dialog;
-mod stem_export_host;
-mod system_ui;
-mod library;
-mod log_panel;
-mod lyric_glow;
-mod metronome;
-mod metronome_store;
-mod microphone;
-mod model_catalog;
-mod model_install;
-mod model_service;
-mod speech_model_offer;
-mod models;
-mod overlay_gate;
-mod pitch_strip;
-mod project_analysis;
-mod project_lyrics;
-mod project_library;
-mod project_import;
-mod library_import;
-mod project_picker;
-mod project_pitch;
-mod project_publish;
-mod project_rename;
-mod project_delete;
-mod project_delete_dialog;
-mod project_delete_host;
-mod project_store;
-mod quick_start;
-mod quick_start_store;
-mod release_highlights;
-mod whats_new;
-mod settings;
-mod migrate;
-mod source_jobs;
-mod text_rendering;
-mod training;
-mod training_audio;
-mod training_capture;
-mod training_domain;
-mod training_lock;
-mod training_music;
-mod training_preparation;
-mod training_program;
-mod training_progress;
-mod training_recording;
-mod training_recording_host;
-mod training_recording_store;
-mod recording_recovery;
-mod training_run;
-mod training_scoring;
-mod training_session;
-mod training_store;
-mod transport;
-mod transport_timing;
-mod transport_host;
-mod metronome_host;
-mod save_edits_host;
-mod inflight;
-mod updater_manifest;
-mod updater_apply;
-mod updater_fetch;
-mod updater_host;
-mod updater_lock;
-mod updater_stage;
-mod updater_state;
-mod updater_swap;
-mod updater_zip;
-mod updater_uninstall;
-#[cfg(windows)]
-mod updater_winsec;
-#[cfg(test)]
-mod inflight_tests;
-#[cfg(feature = "ui-tests")]
-mod ui_audio_settings;
-#[cfg(feature = "ui-tests")]
-mod ui_audio_recovery;
-#[cfg(feature = "ui-tests")]
-mod ui_benchmark;
-#[cfg(feature = "ui-tests")]
-mod ui_grain;
-#[cfg(feature = "ui-tests")]
-mod ui_integration;
-#[cfg(feature = "ui-tests")]
-mod ui_perf_scenario;
-#[cfg(feature = "ui-tests")]
-mod frame_log;
-#[cfg(feature = "ui-tests")]
-mod ui_library_review;
-#[cfg(feature = "ui-tests")]
-mod ui_log_review;
-#[cfg(feature = "ui-tests")]
-mod ui_lyrics_review;
-#[cfg(feature = "ui-tests")]
-mod ui_lyrics_scroll;
-#[cfg(feature = "ui-tests")]
-mod ui_lyrics_editor;
-#[cfg(feature = "ui-tests")]
-mod ui_lyrics_align;
-#[cfg(feature = "ui-tests")]
-mod ui_analysis_lyrics_races;
-#[cfg(feature="ui-tests")]
-mod ui_lyrics_sidebar;
-#[cfg(feature = "ui-tests")]
-mod ui_project_picker;
-#[cfg(feature = "ui-tests")]
-mod ui_library_import;
-#[cfg(feature = "ui-tests")]
-mod ui_whats_new;
-#[cfg(feature="ui-tests")]
-mod ui_engine_setup;
-#[cfg(feature="ui-tests")]
-mod ui_diagnostics;
-#[cfg(feature = "ui-tests")]
-mod ui_metronome;
-#[cfg(feature = "ui-tests")]
-mod ui_beat_detection;
-#[cfg(feature = "ui-tests")]
-mod ui_microphone;
-#[cfg(feature = "ui-tests")]
-mod ui_models;
-#[cfg(feature="ui-tests")]
-mod ui_drive;
-#[cfg(feature="ui-tests")]
-mod ui_locale;
-#[cfg(feature = "ui-tests")]
-mod ui_native_lyrics;
-#[cfg(feature = "ui-tests")]
-mod ui_quick_start;
-#[cfg(all(feature = "ui-tests", target_os = "macos"))]
-mod ui_accessibility;
-#[cfg(all(feature = "ui-tests", any(target_os = "macos", target_os = "windows")))]
-mod ui_accessibility_routes;
-#[cfg(all(feature = "ui-tests", target_os = "macos"))]
-mod ui_shell_parity;
-#[cfg(feature = "ui-tests")]
-mod ui_remote;
-#[cfg(feature = "ui-tests")]
-mod ui_review;
-#[cfg(feature = "ui-tests")]
-mod ui_smoke;
-#[cfg(feature = "ui-tests")]
-mod ui_project_lifecycle;
-#[cfg(feature = "ui-tests")]
-mod ui_source;
-#[cfg(feature = "ui-tests")]
-mod ui_migration;
-#[cfg(feature = "ui-tests")]
-mod ui_text_phase;
-#[cfg(feature = "ui-tests")]
-mod ui_title;
-#[cfg(feature = "ui-tests")]
-mod ui_training;
-#[cfg(feature = "ui-tests")]
-mod ui_training_audio;
-#[cfg(feature = "ui-tests")]
-mod ui_training_capture;
-#[cfg(feature = "ui-tests")]
-mod ui_training_history;
-#[cfg(feature = "ui-tests")]
-mod ui_training_preparation;
-#[cfg(feature = "ui-tests")]
-mod ui_training_run;
-#[cfg(feature = "ui-tests")]
-mod ui_training_keyboard;
-#[cfg(feature = "ui-tests")]
-mod ui_training_running_keyboard;
-#[cfg(feature = "ui-tests")]
-mod ui_training_song_keyboard;
-#[cfg(feature = "ui-tests")]
-mod ui_training_feedback;
-#[cfg(feature="ui-tests")]
-mod ui_playback_graph;
-#[cfg(feature = "ui-tests")]
-mod ui_training_recovery;
-#[cfg(feature = "ui-tests")]
-mod ui_training_input_recovery;
-#[cfg(feature = "ui-tests")]
-mod ui_training_recording;
-#[cfg(feature = "ui-tests")]
-mod ui_training_recording_recovery;
-#[cfg(feature = "ui-tests")]
-mod ui_recording_publication_recovery;
-#[cfg(feature = "ui-tests")]
-mod ui_project_delete;
-#[cfg(feature="ui-tests")]
-mod ui_custom_tracks;
-#[cfg(feature = "ui-tests")]
-mod ui_during_save;
-#[cfg(feature="ui-tests")]
-mod ui_empty_project;
-#[cfg(feature="ui-tests")]
-mod ui_carry_line;
-#[cfg(feature = "ui-tests")]
-mod ui_transport_timing;
-#[cfg(feature="ui-tests")]
-mod ui_transport_legs;
-#[cfg(feature="ui-tests")]
-mod ui_stem_export;
-#[cfg(feature = "ui-tests")]
-mod ui_open_steps;
-#[cfg(feature = "ui-tests")]
-mod ui_long_library;
-#[cfg(feature = "ui-tests")]
-mod ui_bar_edit;
-#[cfg(feature = "ui-tests")]
-mod ui_first_run;
-#[cfg(feature = "ui-tests")]
-mod ui_space_focus;
-#[cfg(feature = "ui-tests")]
-mod ui_played_edge;
-#[cfg(feature = "ui-tests")]
-mod ui_settings_relaunch;
-#[cfg(feature = "ui-tests")]
-mod ui_voice_monitor;
-mod waveform;
-mod window_chrome;
+static UI_FRAME_DEMAND_BITS: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::collections::HashMap;

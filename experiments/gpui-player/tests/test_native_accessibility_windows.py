@@ -2,7 +2,7 @@
 """Windows accessibility, D-06 floor (C-61): the whole native app read through UI Automation.
 
 The Windows counterpart of test_native_accessibility.py. The app is the real Player root, driven through every
-route and dialog of the fixture at both record sizes by ui_accessibility_routes.rs, exactly as on macOS. What
+route and dialog of the fixture at both record sizes by src/ui_tests/ui_accessibility_routes.rs, exactly as on macOS. What
 differs is the readback: macOS reads its own AX tree in process; here an out-of-process UI Automation client
 (this script, comtypes) reads the window through the same adapter Narrator uses, once per state, on a hand-
 shake through the app's progress file. The judge is the macOS judge (named, role-bearing, modal dialogs; Tab

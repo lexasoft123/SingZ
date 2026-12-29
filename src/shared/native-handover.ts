@@ -5,7 +5,7 @@ import { TRAINING_SOUNDS } from './training-sound'
  * Pure helpers only: what the offer looks like, how the release feed is read for
  * the native manifest, and how renderer preferences become the
  * `native-handover.json` export that native's first-run import (C-40,
- * `experiments/gpui-player/src/migrate.rs`) reads. Contract:
+ * `experiments/gpui-player/src/library/migrate.rs`) reads. Contract:
  * `experiments/gpui-player/docs/electron-handover-format.md`.
  */
 

@@ -214,9 +214,9 @@ with tempfile.TemporaryDirectory(prefix='singz-locale-ui-') as temporary:
         repository/'src/renderer/src/components/Flags.tsx', repository/'src/shared/i18n/rules.ts',
         repository/'src/shared/i18n/index.ts',
         uikit/'src/primitives/LanguageSwitcher.tsx', uikit/'src/styles/primitives.css',
-        uikit/'gpui/src/language_controls.rs', repository/'experiments/gpui-player/src/language_menu.rs',
-        repository/'experiments/gpui-player/src/header.rs', repository/'experiments/gpui-player/src/pitch_strip.rs',
-        repository/'experiments/gpui-player/src/i18n.rs', repository/'experiments/gpui-player/src/locale_service.rs']
+        uikit/'gpui/src/language_controls.rs', repository/'experiments/gpui-player/src/ui/language_menu.rs',
+        repository/'experiments/gpui-player/src/ui/header.rs', repository/'experiments/gpui-player/src/recording/pitch_strip.rs',
+        repository/'experiments/gpui-player/src/ui/i18n.rs', repository/'experiments/gpui-player/src/ui/locale_service.rs']
     font_root = uikit/'gpui/assets/fonts'
     (out/'fixture.json').write_text(json.dumps({'appSha256': sha(app), 'helperSha256': sha(helper),
         'sourceFiles': {str(path): sha(path) for path in sources},
@@ -255,7 +255,7 @@ with tempfile.TemporaryDirectory(prefix='singz-locale-ui-') as temporary:
             # copies the English value.
             import re
             gpui = repository/'experiments/gpui-player'
-            for source, literal in (('settings.rs', 'Quick start'), ('library.rs', 'Project folders · Saved in place')):
+            for source, literal in (('desktop/settings.rs', 'Quick start'), ('library/library.rs', 'Project folders · Saved in place')):
                 assert f'"{literal}"' not in (gpui/'src'/source).read_text(), f'{source} hard-codes {literal!r}'
             def dictionary(locale):
                 text = (repository/'src/shared/i18n'/locale/'native.ts').read_text()
@@ -384,7 +384,7 @@ with tempfile.TemporaryDirectory(prefix='singz-locale-ui-') as temporary:
             assert not search['playing'] and not search['native']['playing'], search['native']
             alternate = (1060,640) if width == 1280 else (1280,800)
             capture(out/stage, f'resized-open-from-{width}', alternate)
-            guide = json.loads((repository/'experiments/gpui-player/src/quick_start_copy.json').read_text())
+            guide = json.loads((repository/'experiments/gpui-player/src/desktop/quick_start_copy.json').read_text())
             release = json.loads((repository/'src/shared/release-content.json').read_text(encoding='utf-8'))
             for locale in ('en','ru'):
                 log = capture(out/stage, f'log-{locale}-{width}', (width,height))

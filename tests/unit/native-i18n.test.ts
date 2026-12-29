@@ -4,7 +4,7 @@ import { native as enNative } from '../../src/shared/i18n/en/native'
 import { torrent as enTorrent } from '../../src/shared/i18n/en/torrent'
 import { voice as enVoice } from '../../src/shared/i18n/en/voice'
 import { readFileSync, readdirSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { basename, resolve } from 'node:path'
 
 const LOCALES = ['ru', 'zh-CN', 'hi', 'ja', 'ko', 'th', 'id', 'vi', 'fil', 'ms', 'zh-TW', 'tr', 'es-419', 'pt-BR'] as const
 const holes = (s: string): string => [...s.matchAll(/\{(\w+)\}/g)].map((m) => m[1]).sort().join()
@@ -33,8 +33,8 @@ describe('native-only strings', () => {
         const [, literal] = match
         if (NON_KEY_LITERALS.has(literal)) continue
         let key = literal
-        if (file === 'downloads_view.rs') {
-          if (['downloads_e2e.rs', 'downloads_host.rs', 'downloads_import.rs', 'Fixture.wav'].includes(literal)) continue
+        if (basename(file) === 'downloads_view.rs') {
+          if (['downloads_host.rs', 'downloads_import.rs', 'Fixture.wav'].includes(literal)) continue
           // copy()/fill() prepend downloads. Includes branch and button label
           // literals passed indirectly, such as downloads.readyHint.
           if (literal.split('.').length === 2 && literal !== 'downloads.finishing') key = `downloads.${literal}`

@@ -14,12 +14,12 @@ for index,word in enumerate(dict.fromkeys(words)):
  # GPUI's image atlas expects BGRA; a baked amber texture has blue and red swapped.
  image=Image.new('RGBA',alpha.size,(40,160,255,0));image.putalpha(alpha)
  path=root/'glow'/f'{index}.png';image.save(path)
- lines.append(f'    result.insert("{word}",Arc::new(RenderImage::new(vec![image::Frame::new(image::load_from_memory(include_bytes!("../assets/glow/{index}.png")).expect("glyph mask").into_rgba8())])));')
-lines+=['    result','}'];(root.parent/'src/lyric_glow.rs').write_text('\n'.join(lines)+'\n')
+ lines.append(f'    result.insert("{word}",Arc::new(RenderImage::new(vec![image::Frame::new(image::load_from_memory(include_bytes!("../../assets/glow/{index}.png")).expect("glyph mask").into_rgba8())])));')
+lines+=['    result','}'];(root.parent/'src/lyrics/lyric_glow.rs').write_text('\n'.join(lines)+'\n')
 # Opacity variants for a moving, feathered horizontal light band.
 lines += ['pub fn load_bands() -> HashMap<&\'static str,Vec<Arc<RenderImage>>> {','    let mut result=HashMap::new();']
 for index,word in enumerate(dict.fromkeys(words)):
- lines += [f'    let source=image::load_from_memory(include_bytes!("../assets/glow/{index}.png")).expect("word glow").into_rgba8();',
+ lines += [f'    let source=image::load_from_memory(include_bytes!("../../assets/glow/{index}.png")).expect("word glow").into_rgba8();',
     '    let bands=(1..=8).map(|level| {let mut pixels=source.clone();for pixel in pixels.pixels_mut(){pixel[3]=(pixel[3] as u16*level/8) as u8;}Arc::new(RenderImage::new(vec![image::Frame::new(pixels)]))}).collect();',
     f'    result.insert("{word}",bands);']
-lines+=['    result','}'];(root.parent/'src/lyric_glow.rs').write_text('\n'.join(lines)+'\n')
+lines+=['    result','}'];(root.parent/'src/lyrics/lyric_glow.rs').write_text('\n'.join(lines)+'\n')

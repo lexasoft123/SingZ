@@ -1,6 +1,6 @@
 /**
  * The TypeScript end of tests/shared/core/staleness-cases.json. The native desktop
- * runs the same rows in experiments/gpui-player/src/core_case_tables_tests.rs, so
+ * runs the same rows in experiments/gpui-player/src/drive/core_case_tables_tests.rs, so
  * "when must a stored analysis be re-derived" has one statement, not two.
  */
 import { describe, expect, it } from 'vitest'

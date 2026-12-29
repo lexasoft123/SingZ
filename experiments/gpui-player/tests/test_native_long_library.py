@@ -1,7 +1,7 @@
 """Hidden muted native long songs and a large library (Q-14; budgets N9, N10, N11).
 
 Generates its fixtures in a scratch folder (synthetic mono WAV stems, nothing
-committed) and drives the app's `ui-tests` hook (src/ui_long_library.rs), one launch
+committed) and drives the app's `ui-tests` hook (src/ui_tests/ui_long_library.rs), one launch
 per stage:
 
   songs    a 12-minute and a 60-minute six-lane song: open, play, seek near the end,
