@@ -7,7 +7,7 @@ description: Implement and review the SingZ interface port from Electron to GPUI
 
 Use the current built production Electron interface for ported layout, typography and
 controls. Lyrics highlighting has an explicit user-approved native standard:
-[approved GPUI After preview](../../../experiments/gpui-player/LYRICS_HIGHLIGHT_STANDARD.md).
+[approved GPUI After preview](../../../experiments/gpui-player/docs/lyrics-highlight-standard.md).
 Preserve that continuous partial-glyph fill, advancing bright core/glow and word halo.
 The user prefers it to Electron. Do not flatten, replace or weaken it to improve an
 Electron pixel diff. Change the approved effect only after an explicit later user

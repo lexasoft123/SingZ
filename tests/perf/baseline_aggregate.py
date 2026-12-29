@@ -2,10 +2,10 @@
 """Turn three C-06 `baseline` runs per app into the Q-01 / Q-02 baseline files (G0).
 
   python3 tests/perf/baseline_aggregate.py --app electron --runs e1.json e2.json e3.json \
-      --shipped-package SingZ-0.26.7-mac-arm64.dmg --out-json Q-01-electron-baseline.json --out-md Q-01-electron-baseline.md
+      --shipped-package SingZ-0.26.7-mac-arm64.dmg --out-json electron-mac.json --out-md electron-mac.md
   python3 tests/perf/baseline_aggregate.py --app native --runs n1.json n2.json n3.json \
       --frames static-1.json static-2.json static-3.json idle-1.json idle-2.json idle-3.json \
-      --shipped-package SingZ.dmg --electron-baseline Q-01-electron-baseline.json --out-json ... --out-md ...
+      --shipped-package SingZ.dmg --electron-baseline electron-mac.json --out-json ... --out-md ...
 
 Three runs per cell, median and worst (plan 3.2). Nothing is invented: a figure that no run
 produced stays null with a reason, and a budget that cannot be judged says `unvalidated` or
@@ -296,13 +296,13 @@ def cell_line(label: str, cell: dict[str, Any]) -> str:
     return f"| {label} | {_fmt(cell['median'], cell['unit'])} | {_fmt(cell['worst'], cell['unit'])} | {runs} |"
 
 
-WINDOWS_STEPS = """## Windows legs (separate task: the field laptop or the Dell)
+WINDOWS_STEPS = """## Windows legs (separate task: the field laptop or the second Windows laptop)
 
 1. Reserve the machine (`singz-dev` handbook: hosts, testing); mains power, display awake, nothing over the window.
 2. Build Electron `v0.26.7` (`npm ci && npm run build`) and the native release `ui-tests` build with helpers against the codec pack; take the real v0.26.7 `SingZ-0.26.7-win-x64.exe` and the native installer for N14.
 3. `node tests/perf/make_reference.cjs <fresh-dir>` per run; run `perf_harness.py --run-kind baseline` three times per app (hidden: CPU, memory, growth, startup, open), exactly as the Mac legs, then `baseline_aggregate.py`.
 4. Visible runs: `experiments/gpui-player/tests/windows_gpu_sampler.ps1` (PresentMon 2.3.1+) for the process tree, three per app, merged with `--frames-json`; this also gives N8 (GPU and DWM share).
-5. Write `Q-01-electron-baseline-windows.json` and `Q-02-native-baseline-windows.json` beside the Mac files; the Windows Electron figures are the reference for the Windows native gaps.
+5. Write `electron-windows.json` and `native-windows.json` beside the Mac files in `tests/perf/baselines/`; the Windows Electron figures are the reference for the Windows native gaps.
 """
 
 

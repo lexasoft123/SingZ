@@ -6,7 +6,7 @@ import { TRAINING_SOUNDS } from './training-sound'
  * the native manifest, and how renderer preferences become the
  * `native-handover.json` export that native's first-run import (C-40,
  * `experiments/gpui-player/src/migrate.rs`) reads. Contract:
- * `experiments/gpui-player/plan/C-44-handover-export.md`.
+ * `experiments/gpui-player/docs/electron-handover-format.md`.
  */
 
 /** Build-time switch. The last Electron desktop build flips this to true; until

@@ -90,7 +90,7 @@
   },
   "comparison": {
     "resvgVersion": "0.46.0",
-    "resvgArtifact": "/Users/maxplanck/Dev/my/SingZ/experiments/gpui-player/target/debug/deps/libresvg-ba7a3e3898333fde.rlib",
+    "resvgArtifact": "~/Dev/my/SingZ/experiments/gpui-player/target/debug/deps/libresvg-ba7a3e3898333fde.rlib",
     "method": "Same unchanged SVG and scale; straight RGBA pixel comparison; no realignment, filtering, masking or thresholding",
     "statistics": [
       {

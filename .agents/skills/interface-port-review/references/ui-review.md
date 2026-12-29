@@ -28,7 +28,7 @@ Do not relax thresholds, blur text, rescale screenshots, or mask defects to manu
 
 The user explicitly designated the GPUI **After · partial-glyph sweep** shown in the
 120 Hz frame-by-frame preview as the de facto standard, preferred to Electron.
-Read [the standard and immutable evidence](../../../../experiments/gpui-player/LYRICS_HIGHLIGHT_STANDARD.md)
+Read [the standard and immutable evidence](../../../../experiments/gpui-player/docs/lyrics-highlight-standard.md)
 before changing lyrics rendering. Its manifest preserves all 161 approved preview images,
 original full-frame hashes and timestamps. Before is the rejected whole-glyph switch.
 

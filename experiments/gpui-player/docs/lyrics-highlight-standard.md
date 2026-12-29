@@ -9,15 +9,15 @@ as the standard. Electron is not the authority for replacing this effect.
 
 ## Immutable evidence
 
-- [Approved interactive before/after preview](tests/reference/approved-lyrics-120hz-v1/preview.html).
-- [Manifest, timestamps and SHA-256 identities](tests/reference/approved-lyrics-120hz-v1/manifest.json).
+- [Approved interactive before/after preview](../tests/reference/approved-lyrics-120hz-v1/preview.html).
+- [Manifest, timestamps and SHA-256 identities](../tests/reference/approved-lyrics-120hz-v1/manifest.json).
 - 161 exact approved After preview images: 63.85–65.18333333333334 seconds,
   sampled at 120 Hz. These are timeline samples, not proof of live display FPS.
 - The manifest identifies the original full-window PNGs in the session's durable
   visualization directory. The embedded JPEG preview bytes are preserved without
   re-encoding. Before is the rejected whole-glyph implementation, not a baseline.
 
-[Recovered historical paint code and generator](tests/reference/approved-lyrics-120hz-v1/implementation/)
+[Recovered historical paint code and generator](../tests/reference/approved-lyrics-120hz-v1/implementation/)
 are archived with provenance. The approved advancing band is 18px wide, divided into
 12 slices; its intensity is `(1 - abs(2u - 1))^1.5`, with bright core `#ffdf9c`
 and eight cached halo-opacity levels. The amber trail remains feathered and progress
@@ -46,8 +46,7 @@ checks. State the fixture, font, viewport, crop and scale when comparing images.
 Historical full-player captures have different window/layout geometry from later
 ports; do not rescale or align them to manufacture a pixel-exact pass.
 
-The approved paint layers have been restored and checked in a separate 363-frame batch;
-see [the restoration review and limits](LYRICS_RESTORATION_REVIEW.md). This does not certify
-a pixel-identical match to historical screenshots with older geometry or establish live
+The approved paint layers have been restored and checked in a separate 363-frame batch.
+This does not certify a pixel-identical match to historical screenshots with older geometry or establish live
 display FPS. Keep the approved evidence immutable; do not silently regenerate it from
 current code.

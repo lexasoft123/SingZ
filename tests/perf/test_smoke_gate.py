@@ -14,7 +14,7 @@ spec = importlib.util.spec_from_file_location("smoke_gate", HERE / "smoke_gate.p
 gate = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gate)
 SPEC = json.loads(gate.THRESHOLDS.read_text())
-Q02 = json.loads((ROOT / "experiments/gpui-player/plan/Q-02-native-baseline.json").read_text())
+Q02 = json.loads((ROOT / "tests/perf/baselines/native-mac.json").read_text())
 
 # What a healthy hidden run on the reference Mac looks like (Q-02 medians; offscreen from the README receipt).
 HEALTHY = {"idleLibraryDemandedFrames": 0, "pausedPlayerDemandedFrames": 0, "modalOpenDemandedFrames": 0,

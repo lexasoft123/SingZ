@@ -105,7 +105,7 @@ impl Background {
 
 /// Reproduce the source's isolated RGBA8 ambient layer before compositing it
 /// over body BG. Skia's pinned GPU dither uses an 8x8 A8 lookup; it perturbs
-/// premultiplied RGB only, leaving alpha unchanged (see REVIEW.md).
+/// premultiplied RGB only, leaving alpha unchanged.
 pub(crate) fn ambient_raster(width: u32, height: u32, scale: f32) -> RgbaImage {
     let logical_width = width as f32 / scale;
     let logical_height = height as f32 / scale;

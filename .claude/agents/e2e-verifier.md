@@ -262,9 +262,9 @@ drive_retirement 300 s, lyrics_live 1200 s, lyrics_real 3900 s, Qwen drivers 900
 | `test_native_accessibility.py` | <app> <out> | - | hidden | 180 s (native_ui_observer.run) |
 | `test_native_accessibility_routes.py` | <app> <out> | --deadline --step --report --enforce-floor --self-test | hidden | 600 s |
 | `test_native_alsa_recovery.py` | <helper> <out> | --output-uid | hidden | unmeasured |
-| `test_native_analysis.py` | sys.argv, see the driver and NATIVE_INTEGRATION.md "Verification" | - | hidden | unmeasured |
+| `test_native_analysis.py` | sys.argv, see the driver | - | hidden | unmeasured |
 | `test_native_analysis_lyrics_races.py` | <app> <out> | --case --tools | hidden | unmeasured |
-| `test_native_audio.py` | sys.argv, see the driver and NATIVE_INTEGRATION.md "Verification" | - | hidden | unmeasured |
+| `test_native_audio.py` | sys.argv, see the driver | - | hidden | unmeasured |
 | `test_native_accessibility_windows.py` | <app> <out> | --step --deadline --self-test | hidden | 900 s |
 | `test_native_audio_provider_ui.py` | <app> <out> | - | hidden | unmeasured |
 | `test_native_audio_recovery.py` | <app> <out> | --publication-fault --live-publication-fault --playback-failure-panel | hidden | unmeasured |
@@ -293,7 +293,7 @@ drive_retirement 300 s, lyrics_live 1200 s, lyrics_real 3900 s, Qwen drivers 900
 | `test_native_graph_ui.py` | <app> <out> | --karaoke --navigation --region --output --catalog --timeline --lyrics-countdown --keyboard --footer-keyboard | hidden | unmeasured |
 | `test_native_helper_lifecycle.py` | <app> <out> | - | hidden | unmeasured |
 | `test_native_idle_redraw.py` | <app> <out> | --only-models | hidden | unmeasured |
-| `test_native_input.py` | sys.argv, see the driver and NATIVE_INTEGRATION.md "Verification" | - | hidden | unmeasured |
+| `test_native_input.py` | sys.argv, see the driver | - | hidden | unmeasured |
 | `test_native_library_import.py` | <app> <out> | - | hidden | unmeasured |
 | `test_native_locale_ui.py` | <app> <out> | --voice-takes-helper <helper> | hidden; 2x display for the full locale menu, fake host for the take fit leg | 110 s for the take fit leg |
 | `test_native_long_library.py` | <app> <out> | --stages songs,cycles,library,exfat,smb --scratch --smb-root --minutes --burst-seconds --projects | hidden | 2400 s |
@@ -311,8 +311,8 @@ drive_retirement 300 s, lyrics_live 1200 s, lyrics_real 3900 s, Qwen drivers 900
 | `test_native_metronome.py` | <helper> <out> | --hardware | hidden | unmeasured |
 | `test_native_metronome_gain.py` | <helper> <out> | - | hidden | unmeasured |
 | `test_native_metronome_ui.py` | <app> <out> | - | hidden | unmeasured |
-| `test_native_microphone.py` | sys.argv, see the driver and NATIVE_INTEGRATION.md "Verification" | - | hidden | unmeasured |
-| `test_native_models.py` | sys.argv, see the driver and NATIVE_INTEGRATION.md "Verification" | - | hidden | unmeasured |
+| `test_native_microphone.py` | sys.argv, see the driver | - | hidden | unmeasured |
+| `test_native_models.py` | sys.argv, see the driver | - | hidden | unmeasured |
 | `test_native_open_steps_ui.py` | <app> <out> | --sample | hidden | unmeasured |
 | `test_native_playback_graph.py` | <app> <out> | --timeout | hidden | 240 s |
 | `test_native_played_edge_ui.py` | <app> <out> | --sample | hidden | unmeasured |
@@ -326,7 +326,7 @@ drive_retirement 300 s, lyrics_live 1200 s, lyrics_real 3900 s, Qwen drivers 900
 | `test_native_quick_start.py` | <app> <out> | - | hidden | unmeasured |
 | `test_native_quick_start_drive.py` | <app> <out> | - | hidden | 180 s (native_ui_observer.run) |
 | `test_native_recording_publication_recovery.py` | <app> <out> | --helper-stage | hidden | unmeasured |
-| `test_native_settings.py` | sys.argv, see the driver and NATIVE_INTEGRATION.md "Verification" | - | hidden | unmeasured |
+| `test_native_settings.py` | sys.argv, see the driver | - | hidden | unmeasured |
 | `test_native_settings_relaunch_ui.py` | <app> <out> | - | hidden | unmeasured |
 | `test_native_shell_parity.py` | <app> <out> | - | hidden | 45 s app wait, plus up to 5 s for cleanup |
 | `test_native_site_helper.py` | --helper <test site helper> --release-helper <release site helper> | --case for one browser-check regression | hidden, loopback only | 23 s for a check that needs the user, 10 s for ordinary replies and helper exit |
@@ -338,26 +338,26 @@ drive_retirement 300 s, lyrics_live 1200 s, lyrics_real 3900 s, Qwen drivers 900
 | `test_native_streaming_rss.py` | <app> <helper> <sample> <out> | --label --baseline | hidden | unmeasured |
 | `test_native_title.py` | <app> <out> | - | hidden | unmeasured |
 | `test_native_torrent_helper.py` | --helper <test torrent helper> --fixture <gpui_torrent_fixture> | --release-helper --scratch-dir --measure-copy --slow-copy | no window, loopback only | 10 s per normal reply, up to 120 s for measured copy replies and 300 s for copy start |
-| `test_native_training.py` | sys.argv, see the driver and NATIVE_INTEGRATION.md "Verification" | - | hidden | unmeasured |
-| `test_native_training_capture.py` | sys.argv, see the driver and NATIVE_INTEGRATION.md "Verification" | - | hidden | unmeasured |
+| `test_native_training.py` | sys.argv, see the driver | - | hidden | unmeasured |
+| `test_native_training_capture.py` | sys.argv, see the driver | - | hidden | unmeasured |
 | `test_native_training_feedback.py` | <app> <out> | --timeout | hidden | 300 s |
 | `test_native_training_input_recovery.py` | <app> <out> | --completing | hidden | unmeasured |
 | `test_native_training_keyboard.py` | <app> <out> | --timeout | hidden | 300 s |
 | `test_native_training_melody.py` | <app> <out> | - | hidden | 90 s for practice and 45 s each for the blocked and restore launches |
-| `test_native_training_only.py` | sys.argv, see the driver and NATIVE_INTEGRATION.md "Verification" | - | hidden | unmeasured |
-| `test_native_training_preparation.py` | sys.argv, see the driver and NATIVE_INTEGRATION.md "Verification" | - | hidden | unmeasured |
-| `test_native_training_progress.py` | sys.argv, see the driver and NATIVE_INTEGRATION.md "Verification" | - | hidden | unmeasured |
+| `test_native_training_only.py` | sys.argv, see the driver | - | hidden | unmeasured |
+| `test_native_training_preparation.py` | sys.argv, see the driver | - | hidden | unmeasured |
+| `test_native_training_progress.py` | sys.argv, see the driver | - | hidden | unmeasured |
 | `test_native_training_recording.py` | <app> <out> | - | hidden | unmeasured |
-| `test_native_training_recording_input.py` | sys.argv, see the driver and NATIVE_INTEGRATION.md "Verification" | - | hidden | unmeasured |
+| `test_native_training_recording_input.py` | sys.argv, see the driver | - | hidden | unmeasured |
 | `test_native_training_recording_recovery.py` | <app> <out> | - | hidden | unmeasured |
 | `test_native_training_recovery.py` | <app> <out> | --song-backed | hidden | unmeasured |
-| `test_native_training_run.py` | sys.argv, see the driver and NATIVE_INTEGRATION.md "Verification" | - | hidden | unmeasured |
+| `test_native_training_run.py` | sys.argv, see the driver | - | hidden | unmeasured |
 | `test_native_training_running_keyboard.py` | <app> <out> | --timeout | hidden | 300 s |
 | `test_native_training_song_keyboard.py` | <app> <out> | --timeout | hidden | 300 s |
-| `test_native_training_ui.py` | sys.argv, see the driver and NATIVE_INTEGRATION.md "Verification" | - | hidden | unmeasured |
+| `test_native_training_ui.py` | sys.argv, see the driver | - | hidden | unmeasured |
 | `test_native_transport_legs_ui.py` | <app> <out> | - | hidden | unmeasured |
 | `test_native_transport_timing_ui.py` | <app> <out> | - | hidden | unmeasured |
-| `test_native_updater.py` | sys.argv, see the driver and NATIVE_INTEGRATION.md "Verification" | --binary --audio-helper --runtime-dir --engines-dir --uikit-dir --keep --work-dir --only | visible muted window (desktop session) | unmeasured |
+| `test_native_updater.py` | sys.argv, see the driver | --binary --audio-helper --runtime-dir --engines-dir --uikit-dir --keep --work-dir --only | visible muted window (desktop session) | unmeasured |
 | `test_native_voice_helper.py` | <helper> <out> | --baseline-helper, --master-only, --capture-contract-only, --file-contract-only | none (fake host) | 10 s per reply or file command, 750 ms for quit, 5 s per cleanup wait |
 | `test_native_voice_monitor_ui.py` | <app> <out> [run\|strip\|platform\|negative\|all] [legacy app] | - | hidden, muted, fake-host helper behind a logging proxy | 150 s per launch, 900 s overall |
 | `test_native_voice_takes_ui.py` | <app> <helper> <out> | --negative placement\|bypass, --locales-only | hidden, muted, fake host | 100 s per launch, 5 s to reap a timed-out launch |
@@ -426,7 +426,7 @@ ceiling column is the driver's own deadline and the script deadline above bounds
 | `test_native_training_recording.py` | <app> <out> | - | hidden | unmeasured |
 | `test_native_training_recording_recovery.py` | <app> <out> | - | hidden | unmeasured |
 | `test_native_training_recovery.py` | <app> <out> | --song-backed | hidden | unmeasured |
-| `test_native_training_run.py` | sys.argv, see the driver and NATIVE_INTEGRATION.md "Verification" | - | hidden | unmeasured |
+| `test_native_training_run.py` | sys.argv, see the driver | - | hidden | unmeasured |
 
 `test_native_accessibility_windows.py` (C-61) is not a `run_windows_ui.ps1` case: run it by hand in the
 interactive session (a one-off `schtasks /it` task) with a **debug** `ui-tests` build and a venv that has
@@ -485,7 +485,7 @@ check, proving that the driver detects the regression. UI XML, native dumps and
 screenshots are saved under `E2E_ARTIFACTS` (a temporary directory by default).
 The driver requires an explicit emulator serial, mutes it and never plays audio.
 
-Do iOS first, then Android. All mobile commands run from /Users/maxplanck/Dev/my/SingZ/mobile.
+Do iOS first, then Android. All mobile commands run from `mobile/` in this checkout.
 
 Environment traps (do not re-learn):
 - `pod install` needs `LANG=en_US.UTF-8`; move ios/build-device aside if pod chokes scanning it.

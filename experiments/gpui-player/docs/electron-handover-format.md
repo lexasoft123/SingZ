@@ -1,4 +1,4 @@
-# C-44 native handover export contract (C-40 consumer)
+# Electron handover format
 
 The last Electron **desktop** build writes `<userData>/native-handover.json`
 atomically from renderer preferences. Box never writes this file. It contains no
@@ -36,7 +36,7 @@ non-default value. Absent file/items retain native defaults and are recorded as
 skipped; a later export does not override a recorded skip. Invalid JSON,
 oversized, unreadable, linked or changing files retry on a later launch.
 
-`audio` may include the existing Electron `AudioPrefs` object. C-44 additionally
+`audio` may include the existing Electron `AudioPrefs` object. The export additionally
 exports `nativeOutputUid` **only if the current native playback route proves it**;
 never relabel a Chromium `outputId` as a native UID. The native consumer ignores
 Chromium `inputId` and ordinary `outputId`; Linux's explicit `native:<uid>` output
@@ -59,7 +59,7 @@ values that have no Electron equivalent; export a complete Controls object.
 
 Training profile preferences and completion receipts are imported separately
 from `training-preferences.json` and `training-receipts/` using their shared
-schemas, not from this export. Drive auth and dirty-ledger adoption are C-41.
+schemas, not from this export. Drive sign-in and the pending-changes ledger are adopted separately.
 
 Electron default discovery was checked in Electron v38's
 [`ElectronPathProvider`](https://github.com/electron/electron/blob/v38.0.0/shell/app/electron_main_delegate.cc)
@@ -70,9 +70,9 @@ identities are packaged `SingZ`, development `singz`, then driver `Electron`, in
 that precedence, with one profile pinned for the whole import. No Box candidate
 is considered and custom Electron userData overrides are not searched.
 
-C-40 retains `qwenOfferDismissed` as `qwen_offer_dismissed` (a boolean) in the native migration receipt: no native Qwen launch-offer store or consumer exists in this checkout. A future offer owner must honor that imported boolean. Custom native config overrides and fixture/review launches suppress automatic source discovery, so automation never reads the real Electron profile.
+The import keeps `qwenOfferDismissed` as `qwen_offer_dismissed` (a boolean) in the native migration receipt: `speech_model_offer.rs` honors it, so an offer dismissed in Electron is not shown again. Custom native config overrides and fixture/review launches suppress automatic source discovery, so automation never reads the real Electron profile.
 
-## Startup and retry behavior after C-40 review
+## Startup and retry behavior
 
 Electron `settings.json` has a 4 MiB read bound because its unrelated Drive dirty
 ledger can contain many absolute project paths. The handover export remains

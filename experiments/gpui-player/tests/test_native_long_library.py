@@ -45,7 +45,7 @@ LAUNCH_DEADLINES = {'songs': 900.0, 'cycles': 400.0, 'library': 240.0}
 # Open: the Q-05 per-step budget (2x its worst measured open of the six-lane sample). A
 # song's length must not show in it: streamed lanes are opened, not decoded.
 OPEN_BUDGET_MS = 1800.0
-# N9. The Electron all-process total is recorded by Q-01 (plan/Q-01-electron-baseline.json),
+# N9. The Electron all-process total is recorded by Q-01 (tests/perf/baselines/electron-mac.json),
 # which does not exist yet, so the comparison with Electron cannot be asserted here. What
 # this driver proves instead is the property that makes the budget hold for any length:
 # a 60-minute song costs no more memory than a 12-minute one (streamed, nothing buffered).

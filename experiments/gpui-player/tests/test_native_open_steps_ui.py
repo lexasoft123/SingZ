@@ -42,7 +42,7 @@ STEP_BUDGETS = {'fixtures': 60.0, 'app': 180.0}
 # poll, so all four share one distribution: first open median 319 ms / max 889 ms (the cold
 # open), second open median 243 / max 256, re-open median 240 / max 247. Budget = 2x the
 # worst measured value (889 ms) = 1800 ms for every step. Do not raise it to make a run
-# pass without recording why in plan/Q-05-coverage.md.
+# pass without recording why beside the number.
 OPEN_BUDGET_MS = {'identity': 1800.0, 'ready': 1800.0, 'duration': 1800.0, 'graph': 1800.0}
 N13_RELEASE_MS = 560.0
 

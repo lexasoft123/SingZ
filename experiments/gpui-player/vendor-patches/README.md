@@ -31,7 +31,7 @@ Port one crate at a time.
 
 1. `scripts/gpui-vendor.py` extracts the pristine archive into `vendor/<crate>` and stamps it
    `pending` (a loud warning lists every pending crate).
-2. Edit `vendor/<crate>`, carrying over the behavior of the old patch it replaces.
+2. Edit `vendor/<crate>`.
 3. `scripts/gpui-vendor.py --update-patch <crate>` writes `<crate>.patch`, records its hash and
    clears `patch_pending`. It refuses a tree identical to the archive. Commit the patch and
    `vendor.lock`; never commit `vendor/` and never hand-edit a `.patch`.

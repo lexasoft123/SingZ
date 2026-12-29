@@ -7,7 +7,7 @@ Branch measured: `codex/gpui-interface`; checked against the SingZ Box PR
 Related: [NATIVE-CORE-DESIGN.md](../NATIVE-CORE-DESIGN.md) (language profile,
 ABI and dependency policy this RFC must follow),
 [NATIVE-PLAYBACK-BRIDGE.md](../NATIVE-PLAYBACK-BRIDGE.md) (the manifest model
-reused here), [experiments/gpui-player/NATIVE_INTEGRATION.md](../../experiments/gpui-player/NATIVE_INTEGRATION.md),
+reused here), [experiments/gpui-player/docs/native-integration.md](../../experiments/gpui-player/docs/native-integration.md),
 and on the Box branch `docs/specs/singz-box/loopz-integration.md` (the audio
 host and LoopZ contract this RFC must sit beside)
 
@@ -667,7 +667,7 @@ cheaper to drop than to keep.
 ## Method and what was not verified
 
 Read for this RFC: CLAUDE.md, NATIVE-CORE-DESIGN.md, the Rust port review,
-`experiments/gpui-player/NATIVE_INTEGRATION.md`, the Electron sync, LRCLIB and
+`experiments/gpui-player/docs/native-integration.md`, the Electron sync, LRCLIB and
 analysis-contract sources, the Rust files cited, the phone sources and native
 bridge file lists, the workflow files, the bridge manifest's top-level shape,
 and, from the Box PR at `7548e043`:

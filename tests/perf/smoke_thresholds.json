@@ -1,6 +1,6 @@
 {
   "schema": "singz.perf.smoke-thresholds.v1",
-  "source": "experiments/gpui-player/plan/Q-02-native-baseline.json (commit f9c1a613, tip e40d24d0, Mac16,11 Apple M4 Pro)",
+  "source": "tests/perf/baselines/native-mac.json (commit f9c1a613, tip e40d24d0, Mac16,11 Apple M4 Pro)",
   "gates": {
     "idleLibraryDemandedFrames": {
       "label": "idle library: frames demanded in 5 s", "unit": "frames", "op": "<=", "limit": 0, "q02": 0,

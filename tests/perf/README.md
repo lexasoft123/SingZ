@@ -62,10 +62,10 @@ be the shipped installer. Run it three times per app on the same Mac, plus three
 ```
 python3 tests/perf/baseline_aggregate.py --app electron --tag v0.26.7 --runs e1.json e2.json e3.json \
     --shipped-package SingZ-0.26.7-mac-arm64.dmg --collect-identity \
-    --out-json experiments/gpui-player/plan/Q-01-electron-baseline.json --out-md experiments/gpui-player/plan/Q-01-electron-baseline.md
+    --out-json tests/perf/baselines/electron-mac.json --out-md build/perf/electron-mac.md
 python3 tests/perf/baseline_aggregate.py --app native --runs n1.json n2.json n3.json --frames static-*.json idle-*.json \
-    --shipped-package SingZ.dmg --electron-baseline .../Q-01-electron-baseline.json --collect-identity \
-    --out-json .../Q-02-native-baseline.json --out-md .../Q-02-native-baseline.md
+    --shipped-package SingZ.dmg --electron-baseline tests/perf/baselines/electron-mac.json --collect-identity \
+    --out-json tests/perf/baselines/native-mac.json --out-md build/perf/native-mac.md
 ```
 
 Median and worst per cell; the native file adds the verdict for each budget N1-N14 against the
@@ -220,7 +220,7 @@ silently plays through Web Audio. `electron_driver.cjs` refuses to play unless `
   60 s with `windows_gpu_sampler.ps1`, and writes a `singz.perf.frames-live.v1` document that carries the sampler's
   GPU and DWM share. The native visible scenario cannot open or play a song, so N1-N3 and N8 are judged only on the empty window.
 - `baseline_aggregate.py --platform windows --identity-json <file>` writes the Windows sections as sibling files
-  (`Q-01-electron-baseline-windows.*`, `Q-02-native-baseline-windows.*`); N8 is judged when both apps have `playing` runs.
+  (`baselines/electron-windows.json`, `baselines/native-windows.json`); N8 is judged when both apps have `playing` runs.
 
 Visible Windows runs measure the idle budget (N5) only on a quiet desktop. `frames_visible_windows.py` waits until the
 native app has finished its launch work (the Library showing, no Models wizard, notice or locale load; the quick start
@@ -228,5 +228,5 @@ overlay, which a fresh profile leaves open for good, does not count) instead of 
 Models wizard closes a variable 11 to 30 s after launch on the field laptop and presents while it does. It also samples
 the foreground window during the capture and rejects the run when the app lost it: anything that takes the foreground
 (a console window, a toast, a remote shell started to poll the machine) deactivates the window, and the deactivation and
-reactivation each repaint it, 2 or 3 presents per event. Do not poll a Dell run over a remote shell while it captures;
+reactivation each repaint it, 2 or 3 presents per event. Do not poll a Windows run over a remote shell while it captures;
 wait locally and read the result once.
