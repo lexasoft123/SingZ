@@ -7,6 +7,8 @@ export const native: Translation<typeof en> = {
   "app.edit.paste": "I-paste",
   "app.crash.previous": "Hindi inaasahang nagsara ang SingZ noong huli. Naka-save sa log ang mga detalye.",
   "app.crash.internal": "Nagkaroon ng internal na error. I-restart ang SingZ pagkatapos ma-save ang mga pagbabago.",
+  "app.tracks.pending": "Hintaying matapos ang mga nakabinbing pagbabago sa track.",
+  "app.tracks.queuedNotApplied": "Hindi nailapat ang mga nakabinbing pagbabago sa track.",
   "library.progress.updatingLyrics": "Ina-update ang lyrics…",
   "library.progress.readingAudio": "Binabasa ang audio…",
   "library.progress.decodingAudio": "Dine-decode ang audio…",

@@ -222,6 +222,7 @@ mod transport;
 mod transport_timing;
 mod transport_host;
 mod metronome_host;
+mod save_edits_host;
 mod inflight;
 mod updater_manifest;
 mod updater_apply;
@@ -351,6 +352,8 @@ mod ui_recording_publication_recovery;
 mod ui_project_delete;
 #[cfg(feature="ui-tests")]
 mod ui_custom_tracks;
+#[cfg(feature = "ui-tests")]
+mod ui_during_save;
 #[cfg(feature="ui-tests")]
 mod ui_empty_project;
 #[cfg(feature="ui-tests")]
@@ -842,6 +845,7 @@ struct Player {
     last: Instant,
     transport_flight: transport_host::TransportFlight,
     metronome_flight: metronome_host::MetronomeFlight,
+    save_edits: save_edits_host::SaveEdits,
     carry_flight: carry_line_host::CarryFlight,
     lyrics_flight: lyrics_sidebar_host::LyricsFlight,
     tracks_flight: custom_tracks_host::TracksFlight,
@@ -1561,6 +1565,7 @@ impl Player {
         Self {
             transport_flight: Default::default(),
             metronome_flight: Default::default(),
+            save_edits: Default::default(),
             carry_flight: Default::default(),
             lyrics_flight: Default::default(),
             tracks_flight: Default::default(),
@@ -2196,6 +2201,11 @@ impl Player {
     }
     fn start_split_stage(&mut self, mode: source_jobs::Mode, continuation: bool, cx: &mut Context<Self>) {
         if self.stem_export_inputs_busy() { return; }
+        if self.has_save_edits() {
+            self.notice = Some(Notice::information(i18n::t("app.tracks.pending")));
+            cx.notify();
+            return;
+        }
         if (self.tracks_flight.tracks_pending.is_some()||self.carry_flight.carry.is_some()||self.rate_busy())||!self.audio_available(){return;}
         if self.lyrics_sidebar_editor_after||self.lyrics_sidebar_rename_after.is_some()||self.lyrics_sidebar_import_after.is_some(){return;}
         if self.metronome_flight.metronome.is_some()
@@ -2623,6 +2633,10 @@ impl Player {
         cx.notify();
     }
     fn rename_title(&mut self, name: String, cx: &mut Context<Self>) {
+        if self.has_save_edits() {
+            self.show_rename_error(i18n::t("app.tracks.pending"), cx);
+            return;
+        }
         // Validate the name the user means, as Electron does (`raw.trim()` before `safeName`): a
         // typed title keeps its surrounding spaces until here, and a trailing one is not part of it.
         let name = match source_jobs::typed_title(&name) {
@@ -2715,11 +2729,11 @@ impl Player {
         self.transport.update(cx,|s,cx|s.dismiss_popovers(cx));cx.notify();
     }
     fn start_library_import(&mut self,mode:project_import::Mode,cx:&mut Context<Self>){
-        if (self.tracks_flight.tracks_pending.is_some()||self.carry_flight.carry.is_some()||self.rate_busy())||self.tracks_audio_failed{return;}
+        if !self.has_save_edits() && ((self.tracks_flight.tracks_pending.is_some()||self.carry_flight.carry.is_some()||self.rate_busy())||self.tracks_audio_failed){return;}
         if !self.library_import_open||self.import_pending.is_some(){return;}
         let error=if self.native_epoch!=self.library_import_epoch||self.loading||self.source_working {
             Some("The project changed. Reopen Add to library before continuing.")
-        }else if self.saving||self.source_job.is_some()||self.source_publication.is_some()||self.rename_pending.is_some()
+        }else if self.has_save_edits()||self.saving||self.source_job.is_some()||self.source_publication.is_some()||self.rename_pending.is_some()
             ||self.metronome_flight.metronome.is_some()||self.metronome_flight.metronome_save_requested||self.metronome_flight.metronome_save_waiting
             ||self.transport_flight.counting_in||self.project_library_pending.is_some(){
             Some("Wait for the current project operation to finish before adding it to your library.")
@@ -2799,7 +2813,7 @@ impl Player {
     }
     fn choose_project_root(&mut self,path:Option<std::path::PathBuf>,cx:&mut Context<Self>){
         if !self.project_picker_open||self.drive_projects_open||self.project_library_moving||self.project_picker_prompt.is_some(){return;}
-        if self.saving||self.loading||self.source_job.is_some()||self.rename_pending.is_some()
+        if self.has_save_edits()||self.saving||self.loading||self.source_job.is_some()||self.rename_pending.is_some()
             ||self.metronome_flight.metronome.is_some()||self.metronome_flight.metronome_save_requested||self.metronome_flight.metronome_save_waiting{
             self.project_picker.update(cx,|s,cx|s.failure("Wait for the current project operation to finish before changing the library folder.".into(),cx));return;
         }
@@ -2912,6 +2926,8 @@ impl Player {
         if self.metronome_flight.metronome.is_some()
             || self.metronome_flight.metronome_save_requested
             || self.metronome_flight.metronome_save_waiting
+            || self.has_save_edits()
+            || self.tracks_flight.tracks_pending.is_some()
             || (self.metronome_flight.metronome_navigation.is_some() && self.notice.is_some())
         {
             self.metronome_flight.metronome_navigation = Some((path, source));
@@ -4019,6 +4035,7 @@ impl Player {
         self.poll_engine_setup(cx);
         self.poll_diagnostics(cx);
         self.flush_beat_detection(cx);
+        self.flush_save_edits(cx);
         self.flush_rate_intents(cx);
         self.flush_metronome_intents(cx);
         self.flush_carry(cx);
@@ -4034,7 +4051,7 @@ impl Player {
         // A save/publication already in flight must first publish its current
         // metadata hash. One deferred EOF intent then captures that same owned
         // document, rather than losing recovery to a transient busy refusal.
-        if self.saving || self.source_job.is_some() || self.source_publication.is_some()
+        if self.has_save_edits() || self.saving || self.source_job.is_some() || self.source_publication.is_some()
             || self.tracks_flight.tracks_pending.is_some() || self.carry_flight.carry.is_some()
             || self.metronome_flight.metronome.is_some() || self.rate_busy() || self.loading {return;}
         if !self.helper_recovery_budget.permits(epoch) {
@@ -4772,7 +4789,10 @@ impl Player {
         if self.beat_auto_save && self.metronome_flight.metronome.is_none() && !self.saving && !self.source_working
             && self.source_job.is_none() && self.rename_pending.is_none() && !self.metronome_flight.metronome_save_requested && !self.metronome_flight.metronome_save_waiting {
             self.save_project(cx);
-            if self.saving {self.beat_auto_save = false;self.metronome_flight.metronome_save_waiting = true;}
+            if self.saving || self.export_save_waiting() {
+                self.beat_auto_save = false;
+                self.metronome_flight.metronome_save_waiting = self.saving;
+            }
         }
     }
     fn apply_metronome(
@@ -4823,10 +4843,13 @@ impl Player {
             return;
         }
         if self.metronome_flight.metronome_save_requested {
+            if self.stem_export_save_conflicts() {
+                return;
+            }
             if self.lyrics_flight.lyrics_sidebar.is_some()||self.lyrics_sidebar_download_waiting||self.lyrics_sidebar_editor_after{return;}
             if self.loading
                 || self.saving
-                || self.library_import_open || self.stem_export_save_conflicts()
+                || self.library_import_open
                 || self.import_pending.is_some()
                 || self.lyrics_editor_open
                 || self.lyrics_flight.lyrics_editor_pending.is_some()
@@ -4845,6 +4868,7 @@ impl Player {
             }
             self.metronome_flight.metronome_save_requested = false;
             self.save_project(cx);
+            if self.metronome_flight.metronome_save_requested { return; }
             if self.saving || self.source_job.is_some() {
                 // Wait for completion as well as dispatch. This protects the
                 // asynchronous working-copy Save from Open's cancellation path.
@@ -4872,7 +4896,7 @@ impl Player {
         // A second correction may have been accepted during the previous Save.
         // Let the next poll dispatch its Save before releasing queued navigation.
         if self.beat_auto_save && !self.source_working {return;}
-        if self.notice.is_some() {
+        if self.notice.is_some() || self.has_save_edits() {
             return;
         }
         if let Some((path, source)) = self.metronome_flight.metronome_navigation.take() {
@@ -4884,8 +4908,8 @@ impl Player {
         }
     }
     fn save_project(&mut self, cx: &mut Context<Self>) {
-        if self.audio_recovery.is_some() || self.source_publication.is_some() || self.exit_after_save.is_some() { return; }
-        if self.drive_capture_busy() || self.stem_export_save_conflicts() {self.metronome_flight.metronome_save_requested=true;cx.notify();return;}
+        if self.audio_recovery.is_some() || self.source_publication.is_some() || !self.can_dispatch_save_on_exit() { return; }
+        if self.drive_capture_busy() {self.metronome_flight.metronome_save_requested=true;cx.notify();return;}
         if self.rate_busy(){self.transport_flight.native_rate_save_requested=true;cx.notify();return;}
         if self.carry_flight.carry.is_some(){self.carry_flight.carry_save_requested=true;cx.notify();return;}
         if self.tracks_flight.tracks_pending.is_some(){self.notice=Some(Notice::information("Wait for the track changes before saving."));cx.notify();return;}
@@ -4914,8 +4938,15 @@ impl Player {
             cx.notify();
             return;
         }
+        if self.stem_export_save_conflicts() {
+            self.metronome_flight.metronome_save_requested = true;
+            cx.notify();
+            return;
+        }
         self.commit_track_name(cx);
         if let (Some(backend), Some(project)) = (&self.backend, &self.project) {
+            self.metronome_flight.metronome_save_requested = false;
+            let seq = self.edit_seq;
             let mix = self.current_mix(project);
             if self.source_working {
                 match project_store::update_mix(project.raw.clone(), &mix) {
@@ -4933,7 +4964,7 @@ impl Player {
                 }
                 return;
             }
-            match backend.save(self.native_epoch, self.edit_seq, project, mix) {
+            match backend.save(self.native_epoch, seq, project, mix) {
                 Ok(()) => self.saving = true,
                 Err(error) => self.notice = Some(Notice::error(i18n::tv("app.project.saveFailed", &[("error", error.to_string())]))),
             }
@@ -5757,7 +5788,7 @@ impl Player {
         let ordinal=self.project.as_ref().and_then(|p|p.lanes.iter().position(|(slot,_)|*slot==i)).unwrap_or(i);
         let lane_count = self.project.as_ref().map_or(tracks::BUILTIN_SLOTS, |p| p.lanes.len());
         let dense = lane_count >= 6;
-        let track_editable = !self.saving && !self.source_saving && self.source_publication.is_none();
+        let track_editable = !self.source_saving && self.source_publication.is_none();
         let elapsed=lane_spec.and_then(|lane|self.lane_entered.get(&lane.id)).unwrap_or(&self.started).elapsed().as_secs_f32();
         let entrance = |delay: f32| {
             let phase = ((elapsed - ordinal as f32 * 0.07 - delay) / 0.55).clamp(0., 1.);
@@ -6037,9 +6068,10 @@ impl Render for Player {
         let can_reveal_stems=self.backend.is_none() || self.project.as_ref().is_some_and(|p|
             p.lane_id(0)==Some("vocals") && p.lanes.iter().any(|(slot,_)|*slot==0));
         let split_disabled = self.save_in_flight() || self.source_publication.is_some();
+        let add_track_disabled = self.source_saving || self.source_publication.is_some();
         let export_inputs_busy = self.stem_export_inputs_busy();
         self.transport.update(cx,|t,cx|{t.set_audio_available(audio_available,cx);t.set_stem_reveal(can_reveal_stems,cx);t.set_split_disabled(split_disabled,cx);t.set_export_blocks_split(export_inputs_busy,cx);});
-        if split_disabled && (self.track_header_focus[0].is_focused(window)
+        if add_track_disabled && (self.track_header_focus[0].is_focused(window)
             || self.track_action_focus.iter().flatten().any(|focus| focus.is_focused(window)))
         { self.focus_player = true; }
         if self.transport.update(cx,|t,_|t.take_focus_player(window)) && self.screen==Screen::Player {
@@ -6532,7 +6564,7 @@ impl Render for Player {
                         .child(div().relative().flex_1().min_h_0().overflow_hidden().pl(px(10.)).pr(px(22.)).pt(px(4.)).pb(px(10.)).flex().flex_col()
                             .child(div().h(px(30.)).flex_shrink_0().flex()
                                 .child(div().w(px(timeline_host::LANE_CONTROLS_WIDTH)).pl(px(14.)).flex().gap(px(5.)).items_center()
-                                    .child(singz_uikit::song_button_with_focus(self.track_probe("add".into(),a11y::hint(a11y::button(singz_uikit::ruler_button("add-track",i18n::t("player.stack.addTrack"),false,split_disabled),i18n::t("player.stack.addTrack")), i18n::t("player.stack.addTrackTitle"))),self.track_header_focus[0].clone(),!split_disabled,{
+                                    .child(singz_uikit::song_button_with_focus(self.track_probe("add".into(),a11y::hint(a11y::button(singz_uikit::ruler_button("add-track",i18n::t("player.stack.addTrack"),false,add_track_disabled),i18n::t("player.stack.addTrack")), i18n::t("player.stack.addTrackTitle"))),self.track_header_focus[0].clone(),!add_track_disabled,{
                                         let entity=cx.entity().downgrade();
                                         move|w,cx| {let _=entity.update(cx,|this,cx| {
                                             // Source Add blurs before invoking its chooser.
@@ -7107,6 +7139,11 @@ fn main() {
         #[cfg(feature="ui-tests")]
         ui_crash::run(window_handle, view.clone(), cx);
 
+        #[cfg(feature = "ui-tests")]
+        if let Some(directory) = gated_env!("SINGZ_GPUI_DURING_SAVE_TEST") {
+            assert!(background && std::env::var("SINGZ_MUTE").as_deref() == Ok("1"));
+            ui_during_save::run(window_handle, view.clone(), directory.into(), cx);
+        }
         #[cfg(all(feature="ui-tests",target_os="macos"))]
         if let Some(directory)=std::env::var_os("SINGZ_GPUI_DESKTOP_LIFECYCLE_TEST") {
             assert!(background&&std::env::var_os("SINGZ_MUTE").is_some());

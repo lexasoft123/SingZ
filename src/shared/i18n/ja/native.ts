@@ -7,6 +7,8 @@ export const native: Translation<typeof en> = {
   "app.edit.paste": "貼り付け",
   "app.crash.previous": "前回 SingZ が予期せず終了しました。詳細はログに保存されました。",
   "app.crash.internal": "内部エラーが発生しました。保存が完了したら SingZ を再起動してください。",
+  "app.tracks.pending": "保留中のトラック変更が完了するまでお待ちください。",
+  "app.tracks.queuedNotApplied": "保留中のトラック変更は適用されませんでした。",
   "library.progress.updatingLyrics": "歌詞を更新中…",
   "library.progress.readingAudio": "オーディオを読み込み中…",
   "library.progress.decodingAudio": "オーディオをデコード中…",

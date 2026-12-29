@@ -171,6 +171,7 @@ impl Player {
 
     pub(super) fn project_operation_blocks_recovery(&self) -> bool {
         self.saving
+            || self.has_save_edits()
             || self.source_job.is_some()
             || self.tracks_flight.tracks_pending.is_some()
             || self.carry_flight.carry.is_some()

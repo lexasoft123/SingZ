@@ -903,15 +903,30 @@ fn source_token_pid(token: &str) -> Option<u32> {
     fields.next()?.parse::<u64>().ok()?;
     fields.next().is_none().then_some(pid)
 }
+fn abandoned_save(entry: &fs::DirEntry) -> Result<bool> {
+    let name = entry.file_name();
+    let pid = name.to_str().and_then(|name| name.strip_prefix(".native-import-")).and_then(source_token_pid);
+    Ok(if let Some(pid) = pid {
+        entry.file_type()?.is_dir() && !legacy_owner_alive(pid)
+    } else {
+        false
+    })
+}
 fn clean_abandoned_saves(root: &Path) -> Result<()> {
     if !root.is_dir() { return Ok(()); }
+    let mut found = false;
+    for entry in fs::read_dir(root)? {
+        if abandoned_save(&entry?)? {
+            found = true;
+            break;
+        }
+    }
+    if !found { return Ok(()); }
     crate::project_publish::writable_filesystem(root)?;
     let _lease = crate::project_import::root_lease(root)?;
     for entry in fs::read_dir(root)? {
         let entry = entry?;
-        let name = entry.file_name();
-        let pid = name.to_str().and_then(|name| name.strip_prefix(".native-import-")).and_then(source_token_pid);
-        if let Some(pid) = pid && entry.file_type()?.is_dir() && !legacy_owner_alive(pid) {
+        if abandoned_save(&entry)? {
             match fs::remove_dir_all(entry.path()) {
                 Ok(()) => crate::diagnostics::info("projects", "Removed staging from an interrupted Save"),
                 Err(error) => cache_skip("remove interrupted Save staging", &entry.path(), error),
@@ -2541,6 +2556,30 @@ pub(crate) fn safe_name(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn save_cleanup_leases_only_when_an_abandoned_directory_exists() {
+        let fixture = Fixture::new();
+        let root = &fixture.0;
+        let live = root.join(format!(".native-import-{}-1-1", std::process::id()));
+        fs::create_dir(&live).unwrap();
+        let lock = root.join(".singz-native-import.lock");
+        let dead = i32::MAX as u32;
+        assert!(!legacy_owner_alive(dead), "Reserved fixture PID is unexpectedly in use");
+        let ordinary_file = root.join(format!(".native-import-{dead}-1-1"));
+        fs::write(&ordinary_file, b"not a staging directory").unwrap();
+
+        clean_abandoned_saves(root).unwrap();
+        assert!(!lock.exists());
+        assert!(live.is_dir() && ordinary_file.is_file());
+
+        let abandoned = root.join(format!(".native-import-{dead}-1-2"));
+        fs::create_dir(&abandoned).unwrap();
+        clean_abandoned_saves(root).unwrap();
+        assert!(lock.is_file());
+        assert!(!abandoned.exists());
+        assert!(live.is_dir() && ordinary_file.is_file());
+    }
 
     #[test]
     fn only_songs_and_projects_leave_the_training_pages() {

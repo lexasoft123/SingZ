@@ -20,7 +20,8 @@ impl Player {
         self.transport_flight.native_rate_pending.is_some() || self.transport_flight.native_rate_queued.is_some()
     }
     pub(super) fn requested_rate(&self) -> (f32, i32) {
-        self.transport_flight.native_rate_queued
+        (self.save_edits.epoch == self.native_epoch).then_some(self.save_edits.rate).flatten()
+            .or(self.transport_flight.native_rate_queued)
             .or_else(|| {
                 self.transport_flight.native_rate_pending.payload().copied()
             })
@@ -51,13 +52,10 @@ impl Player {
     pub(super) fn request_transpose(&mut self, value: i32, cx: &mut Context<Self>) {
         self.request_rate_pair(self.requested_rate().0, value.clamp(-12, 12), cx);
     }
-    fn request_rate_pair(&mut self, rate: f32, transpose: i32, cx: &mut Context<Self>) {
+    pub(super) fn request_rate_pair(&mut self, rate: f32, transpose: i32, cx: &mut Context<Self>) {
         if self.backend.is_none()
             || self.project.is_none()
             || self.loading
-            || self.saving
-            || self.live_song_blocked()
-            || self.metronome_flight.metronome.is_some()
             || self.delete_flight.delete.is_some()
             || self.project_delete.read(cx).is_open()
         {
@@ -66,7 +64,14 @@ impl Player {
         if self.requested_rate() == (rate, transpose) {
             return;
         }
-        if self.transport_flight.native_rate_pending.is_some() {
+        let native_busy = self.live_song_blocked() || self.metronome_flight.metronome.is_some();
+        if self.edit_during_save() && (native_busy
+            || (self.save_edits.epoch == self.native_epoch && self.save_edits.rate.is_some()))
+        {
+            self.save_edits_mut().rate = Some((rate, transpose));
+        } else if native_busy {
+            return;
+        } else if self.transport_flight.native_rate_pending.is_some() {
             self.transport_flight.native_rate_queued = Some((rate, transpose));
         } else {
             self.dispatch_rate(rate, transpose, cx);

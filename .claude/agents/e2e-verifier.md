@@ -275,6 +275,7 @@ drive_retirement 300 s, lyrics_live 1200 s, lyrics_real 3900 s, Qwen drivers 900
 | `test_native_count_in.py` | <helper> <out> | - | hidden | unmeasured |
 | `test_native_custom_tracks.py` | <helper> | --out | hidden | unmeasured |
 | `test_native_custom_tracks_ui.py` | <app> <out> | - | hidden | unmeasured |
+| `test_native_during_save.py` | <app> <out> | --case | hidden | unmeasured |
 | `test_native_default_route.py` | <helper> <out> | --check-real-guard | hidden | unmeasured |
 | `test_native_desktop_lifecycle_ui.py` | <app> <out> | - | hidden | unmeasured |
 | `test_native_diagnostics.py` | <app> <out> | - | hidden | unmeasured |

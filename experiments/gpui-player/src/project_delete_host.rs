@@ -21,7 +21,7 @@ impl Player {
         }
     }
     fn delete_project_operation_busy(&self) -> bool {
-        self.rate_busy() || self.carry_flight.carry.is_some() || self.tracks_flight.tracks_pending.is_some()
+        self.has_save_edits() || self.rate_busy() || self.carry_flight.carry.is_some() || self.tracks_flight.tracks_pending.is_some()
             || self.loading
             || self.saving
             || self.source_job.is_some()

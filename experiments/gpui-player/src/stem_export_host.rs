@@ -6,6 +6,10 @@ impl Player {
         self.stem_export_prompt || self.stem_export_job.is_some()
     }
 
+    pub(super) fn export_save_waiting(&self) -> bool {
+        self.metronome_flight.metronome_save_requested && self.stem_export_save_conflicts()
+    }
+
     pub(super) fn stem_export_sources_ready(&self) -> bool {
         !self.loading && self.audio_available() && !self.save_in_flight()
             && !self.source_writer_busy()

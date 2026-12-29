@@ -7,6 +7,8 @@ export const native: Translation<typeof en> = {
   "app.edit.paste": "Tampal",
   "app.crash.previous": "SingZ ditutup secara tidak dijangka sebelum ini. Butiran telah disimpan dalam log.",
   "app.crash.internal": "Ralat dalaman berlaku. Mulakan semula SingZ selepas penyimpanan selesai.",
+  "app.tracks.pending": "Tunggu sehingga perubahan trek yang tertunda selesai.",
+  "app.tracks.queuedNotApplied": "Perubahan trek yang tertunda tidak digunakan.",
   "library.progress.updatingLyrics": "Mengemas kini lirik…",
   "library.progress.readingAudio": "Membaca audio…",
   "library.progress.decodingAudio": "Menyahkod audio…",

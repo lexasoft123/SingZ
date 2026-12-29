@@ -140,14 +140,22 @@ impl Player {
         cx.notify();
     }
     pub(super) fn change_carry(&mut self, desired: carry_line::Desired, cx: &mut Context<Self>) {
-        if self.carry_flight.carry.is_some()
-            || self.loading
-            || self.saving
-            || self.source_blocks_player()
-            || self.metronome_flight.metronome.is_some()
+        if self.loading
+            || self.project.is_none()
             || self.rename_pending.is_some()
             || self.import_pending.is_some()
         {
+            return;
+        }
+        let native_busy = self.source_blocks_player() || self.metronome_flight.metronome.is_some();
+        if self.edit_during_save() && (native_busy
+            || (self.save_edits.epoch == self.native_epoch && self.save_edits.carry.is_some()))
+        {
+            self.save_edits_mut().carry = Some(desired);
+            cx.notify();
+            return;
+        }
+        if native_busy {
             return;
         }
         if desired == self.carry {
@@ -386,16 +394,21 @@ impl Player {
                 lane.label = self.lane_label(lane.slot).to_string();
             }
             let trigger = self.transport.read(cx).guides.get("carry");
-            let busy = self.carry_flight.carry.is_some()
-                || self.loading
-                || self.saving
-                || self.source_blocks_player()
-                || self.metronome_flight.metronome.is_some()
+            let busy = self.loading
+                || (!self.edit_during_save() && (self.source_blocks_player()
+                    || self.metronome_flight.metronome.is_some()))
                 || self.rename_pending.is_some()
                 || self.import_pending.is_some();
+            let desired = if self.edit_during_save() {
+                (self.save_edits.epoch == self.native_epoch).then_some(self.save_edits.carry.as_ref()).flatten()
+                    .or_else(|| self.carry_flight.carry.payload().map(|pending| &pending.plan.desired))
+                    .unwrap_or(&self.carry)
+            } else {
+                &self.carry
+            };
             self.carry_popover.update(cx, |p, cx| {
                 p.context(
-                    self.carry.clone(),
+                    desired.clone(),
                     lanes,
                     !self.lyric_document.lines.is_empty(),
                     busy,

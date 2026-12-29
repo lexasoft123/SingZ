@@ -157,30 +157,56 @@ impl Player {
             .map(|id|crate::i18n::t(&format!("stem.{id}")))
             .unwrap_or_else(||crate::i18n::t(if slot==6{"app.split.backingVocalsLabel"}else{"player.track.untitled"})).into()
     }
-    fn custom_tracks_busy(&self) -> bool {
-        self.rate_busy() || self.project.is_none()
+    pub(super) fn custom_tracks_blocked(&self, cx: &App) -> bool {
+        self.backend.is_none()
+            || self.project.is_none()
             || self.tracks_audio_failed
             || self.loading
-            || self.saving
-            || self.carry_flight.carry.is_some()
-            || self.tracks_flight.tracks_pending.is_some()
+            || self.audio_recovery.is_some()
             || self.source_job.is_some()
             || self.source_publication.is_some()
             || self.rename_pending.is_some()
             || self.import_pending.is_some()
             || self.project_library_moving
-            || self.transport_flight.counting_in
-            || self.metronome_flight.metronome.is_some()
-            || self.metronome_flight.metronome_save_requested
-            || self.metronome_flight.metronome_save_waiting
             || self.delete_flight.delete.is_some()
-            || self.lyrics_flight.lyrics_editor_pending.is_some()
+            || self.project_delete.read(cx).is_open()
             || self.lyrics_editor_open
+            || !self.lyrics_sidebar_needs.is_empty()
+    }
+
+    pub(super) fn custom_track_other_operations_pending(&self) -> bool {
+        self.transport_flight.counting_in
+            || self.lyrics_flight.lyrics_editor_pending.is_some()
             || self.lyrics_flight.lyrics_alignment.is_some()
             || self.lyrics_flight.lyrics_sidebar.is_some()
             || self.lyrics_sidebar_download_waiting
-            || !self.lyrics_sidebar_needs.is_empty()
             || self.lyrics_sidebar_next.is_some()
+    }
+
+    pub(super) fn custom_track_commands_pending(&self) -> bool {
+        self.rate_busy() || self.carry_flight.carry.is_some()
+            || self.tracks_flight.tracks_pending.is_some()
+            || self.metronome_flight.metronome.is_some()
+    }
+
+    fn can_edit_custom_tracks(&self, cx: &App) -> bool {
+        !self.custom_tracks_blocked(cx) && !self.custom_track_other_operations_pending()
+            && !self.export_save_waiting()
+            && (self.saving || (self.save_edits.epoch == self.native_epoch && !self.save_edits.tracks.is_empty())
+                || (!self.custom_track_commands_pending()
+                    && !self.metronome_flight.metronome_save_requested
+                    && !self.metronome_flight.metronome_save_waiting))
+    }
+
+    fn refuse_track_edit(&mut self, cx: &mut Context<Self>) {
+        let message = "Wait for the current project operation before changing tracks.";
+        if self.source_publication.is_some() {
+            // First Save leaves the mixer usable while its published media is read.
+            self.show_rename_error(message.into(), cx);
+        } else {
+            self.notice = Some(Notice::information(message));
+            cx.notify();
+        }
     }
     pub(super) fn begin_track_name(
         &mut self,
@@ -188,7 +214,10 @@ impl Player {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.custom_tracks_busy() {
+        if self.custom_tracks_blocked(cx)
+            || (!self.export_save_waiting() && !self.can_edit_custom_tracks(cx))
+        {
+            self.refuse_track_edit(cx);
             return;
         }
         let Some(lane) = self
@@ -218,15 +247,11 @@ impl Player {
         if self.source_publication.is_some() { cx.notify(); return; }
         let name = self.track_name_input.read(cx).value().trim().to_owned();
         if !name.is_empty() {
-            if let Some(lane) = self
-                .project
-                .as_mut()
-                .and_then(|p| p.lane_specs.iter_mut().find(|l| l.id == id && l.custom))
-            {
-                if lane.label != name {
-                    lane.label = name;
-                    self.edit_seq += 1;
-                }
+            let edit = save_edits_host::TrackEdit::Rename { id, name };
+            if self.tracks_flight.tracks_pending.is_some() {
+                self.save_edits_mut().tracks.push_back(edit);
+            } else {
+                self.apply_track_edit(edit, cx);
             }
         }
         cx.notify();
@@ -235,10 +260,8 @@ impl Player {
         if self.backend.is_none() {
             return;
         }
-        if self.custom_tracks_busy() {
-            self.notice =
-                Some(Notice::information("Wait for the current project operation before changing tracks."));
-            cx.notify();
+        if !self.can_edit_custom_tracks(cx) {
+            self.refuse_track_edit(cx);
             return;
         }
         let epoch = self.native_epoch;
@@ -250,7 +273,9 @@ impl Player {
             }
         }
         #[cfg(feature = "ui-tests")]
-        if std::env::var_os("SINGZ_GPUI_CUSTOM_TRACK_TEST").is_some() {
+        if std::env::var_os("SINGZ_GPUI_CUSTOM_TRACK_TEST").is_some()
+            || gated_env!("SINGZ_GPUI_DURING_SAVE_TEST").is_some()
+        {
             if let Ok(files) = std::env::var("SINGZ_GPUI_CUSTOM_TRACK_FILES") {
                 if let Ok(paths) = serde_json::from_str::<Vec<PathBuf>>(&files) {
                     self.add_custom_tracks(paths, cx);
@@ -268,7 +293,7 @@ impl Player {
             Ok(Ok(Some(paths))) => {
                 let _ = this.update(cx, |this, cx| {
                     if this.native_epoch == epoch {
-                        this.add_custom_tracks(paths, cx);
+                        this.request_track_edit(save_edits_host::TrackEdit::Add(paths), cx);
                     }
                 });
             }
@@ -284,33 +309,65 @@ impl Player {
         })
         .detach();
     }
+    #[cfg(feature = "ui-tests")]
     pub(super) fn add_custom_tracks(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        if self.custom_tracks_busy() {
-            return;
-        }
-        let Some(candidate) = self.project.clone() else {
-            return;
-        };
-        if paths.is_empty() {
-            return;
-        }
-        self.replace_custom_lanes_with_paths(candidate, paths, cx);
+        self.request_track_edit(save_edits_host::TrackEdit::Add(paths), cx);
     }
 
     pub(super) fn remove_custom_track(&mut self, slot: usize, cx: &mut Context<Self>) {
-        if self.custom_tracks_busy() {
+        let Some(id) = self.project.as_ref().and_then(|project|
+            project.lane_specs.iter().find(|lane| lane.slot == slot && lane.custom)
+        ).map(|lane| lane.id.clone()) else {
+            return;
+        };
+        self.request_track_edit(save_edits_host::TrackEdit::Remove(id), cx);
+    }
+
+    fn request_track_edit(&mut self, edit: save_edits_host::TrackEdit, cx: &mut Context<Self>) {
+        if matches!(&edit, save_edits_host::TrackEdit::Add(paths) if paths.is_empty()) {
+            return;
+        }
+        if !self.can_edit_custom_tracks(cx) {
+            self.refuse_track_edit(cx);
+        } else if self.saving || (self.save_edits.epoch == self.native_epoch && !self.save_edits.tracks.is_empty()) {
+            self.save_edits_mut().tracks.push_back(edit);
+            cx.notify();
+        } else {
+            self.apply_track_edit(edit, cx);
+        }
+    }
+
+    pub(super) fn apply_track_edit(&mut self, edit: save_edits_host::TrackEdit, cx: &mut Context<Self>) {
+        use save_edits_host::TrackEdit;
+        if let TrackEdit::Rename { id, name } = edit {
+            if let Some(lane) = self.project.as_mut().and_then(|project|
+                project.lane_specs.iter_mut().find(|lane| lane.id == id && lane.custom)
+            ) && lane.label != name
+            {
+                lane.label = name;
+                self.edit_seq += 1;
+                cx.notify();
+            }
             return;
         }
         let Some(mut candidate) = self.project.clone() else {
             return;
         };
-        if !candidate
-            .lane_specs
-            .iter()
-            .any(|l| l.slot == slot && l.custom)
-        {
+        let id = match edit {
+            TrackEdit::Add(paths) => {
+                self.replace_custom_lanes_with_paths(candidate, paths, cx);
+                return;
+            }
+            TrackEdit::Remove(id) => id,
+            TrackEdit::Rename { .. } => unreachable!(),
+        };
+        // Slots can be reused by an earlier queued edit. Resolve by lane ID
+        // against the reanchored project only when this operation can run.
+        let Some(slot) = candidate.lane_specs.iter().find(|lane| lane.id == id && lane.custom)
+            .map(|lane| lane.slot)
+        else {
             return;
-        }
+        };
         candidate.lane_specs.retain(|l| l.slot != slot);
         candidate.lanes.retain(|(i, _)| *i != slot);
         candidate.empty_tracks = candidate.lanes.is_empty();
@@ -323,9 +380,6 @@ impl Player {
         candidate.gain[slot] = 1.;
         candidate.muted[slot] = false;
         candidate.solo[slot] = false;
-        self.replace_custom_lanes(candidate, cx);
-    }
-    fn replace_custom_lanes(&mut self, candidate: integration::Project, cx: &mut Context<Self>) {
         self.replace_custom_lanes_with_paths(candidate, vec![], cx);
     }
     fn replace_custom_lanes_with_paths(

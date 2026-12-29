@@ -7,6 +7,8 @@ export const native: Translation<typeof en> = {
   "app.edit.paste": "Yapıştır",
   "app.crash.previous": "SingZ son seferinde beklenmedik şekilde kapandı. Ayrıntılar günlüğe kaydedildi.",
   "app.crash.internal": "Bir iç hata oluştu. Kayıt işlemleri tamamlandıktan sonra SingZ’yi yeniden başlatın.",
+  "app.tracks.pending": "Bekleyen kanal değişikliklerinin tamamlanmasını bekleyin.",
+  "app.tracks.queuedNotApplied": "Bekleyen kanal değişiklikleri uygulanmadı.",
   "library.progress.updatingLyrics": "Şarkı sözleri güncelleniyor…",
   "library.progress.readingAudio": "Ses okunuyor…",
   "library.progress.decodingAudio": "Ses çözülüyor…",

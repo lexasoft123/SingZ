@@ -9,6 +9,7 @@ pub(super) struct SaveExit {
     requested: DesktopExit,
     deadline: Instant,
     cancelled_job: Option<u64>,
+    waiting_for_export: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -35,21 +36,40 @@ impl Player {
             if matches!(exit, DesktopExit::Quit) { queued.requested = exit; }
             return;
         }
-        if self.save_in_flight() {
+        let waiting_for_export = self.export_save_waiting();
+        if self.save_in_flight() || waiting_for_export {
             self.exit_after_save = Some(SaveExit {
                 requested: exit,
                 deadline: Instant::now() + SAVE_EXIT_WAIT,
                 cancelled_job: None,
+                waiting_for_export,
             });
+            if waiting_for_export {
+                self.detach_stem_export(cx);
+            }
             cx.notify();
             return;
         }
         self.finish_desktop_exit(exit, cx);
     }
 
+    pub(super) fn can_dispatch_save_on_exit(&self) -> bool {
+        self.exit_after_save.is_none_or(|pending| pending.waiting_for_export)
+    }
+
     pub(super) fn poll_exit_after_save(&mut self, cx: &mut Context<Self>) {
         let Some(mut pending) = self.exit_after_save else { return; };
         let now = Instant::now();
+        if pending.waiting_for_export {
+            if self.save_in_flight() {
+                // Once the queued Save is admitted, give it the normal exit budget.
+                pending.waiting_for_export = false;
+                pending.deadline = now + SAVE_EXIT_WAIT;
+                self.exit_after_save = Some(pending);
+            } else if self.metronome_flight.metronome_save_requested && now < pending.deadline {
+                return;
+            }
+        }
         if let Some(job) = pending.cancelled_job {
             let retired = self.source_service.as_ref().is_none_or(|source| source.retired(job));
             if !retired && now < pending.deadline { return; }
@@ -83,6 +103,10 @@ impl Player {
             // A quit requested while the window is closing still quits the app.
             if matches!(exit, DesktopExit::Quit) { self.desktop_exit = Some(exit); }
             return;
+        }
+        if self.save_edits.epoch == self.native_epoch && !self.save_edits.tracks.is_empty() {
+            self.save_edits.tracks.clear();
+            diagnostics::event("projects", i18n::t("app.tracks.queuedNotApplied"), diagnostics::Level::Warn);
         }
         self.retain_source_edits();
         let Some(backend) = self.backend.take() else {

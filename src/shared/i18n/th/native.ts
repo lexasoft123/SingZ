@@ -7,6 +7,8 @@ export const native: Translation<typeof en> = {
   "app.edit.paste": "วาง",
   "app.crash.previous": "SingZ ปิดโดยไม่คาดคิดในครั้งก่อน รายละเอียดถูกบันทึกไว้ในบันทึกแล้ว",
   "app.crash.internal": "เกิดข้อผิดพลาดภายใน โปรดเริ่ม SingZ ใหม่หลังจากบันทึกเสร็จ",
+  "app.tracks.pending": "รอให้การเปลี่ยนแปลงแทร็กที่ค้างอยู่เสร็จสิ้น",
+  "app.tracks.queuedNotApplied": "ไม่ได้ใช้การเปลี่ยนแปลงแทร็กที่ค้างอยู่",
   "library.progress.updatingLyrics": "กำลังอัปเดตเนื้อเพลง…",
   "library.progress.readingAudio": "กำลังอ่านเสียง…",
   "library.progress.decodingAudio": "กำลังถอดรหัสเสียง…",

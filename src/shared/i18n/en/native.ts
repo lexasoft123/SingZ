@@ -5,6 +5,8 @@ export const native = {
   'app.edit.paste': 'Paste',
   "app.crash.previous": "SingZ closed unexpectedly last time. Details were saved to the log.",
   "app.crash.internal": "An internal error occurred. Please restart SingZ after your saves finish.",
+  'app.tracks.pending': 'Wait for the pending track changes to finish.',
+  'app.tracks.queuedNotApplied': 'The queued track changes were not applied.',
   "library.progress.updatingLyrics": "Updating lyrics…",
   "library.progress.readingAudio": "Reading audio…",
   "library.progress.decodingAudio": "Decoding audio…",
