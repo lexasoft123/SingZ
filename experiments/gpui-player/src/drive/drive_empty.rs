@@ -652,7 +652,7 @@ mod tests {
             let base=base.canonicalize().unwrap();let root=root.canonicalize().unwrap();
             let local=serde_json::to_vec(&json!({"version":2,"name":"Song","songFile":"original.wav","songHash":{"old":true},"stemHashes":{"custom-a.wav":{"old":true}},"settings":{"nativeEmptyTracks":true,"nativeOriginalDisabled":true,"custom":[]}})).unwrap();
             fs::write(root.join("Song/project.json"),&local).unwrap();fs::write(root.join("Song/stems/custom-a.wav"),b"retained audio").unwrap();fs::write(root.join("Song/original.wav"),b"retained original").unwrap();
-            let mut server=Command::new("python3").arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/drive_fixture.py")).arg(base.join("remote")).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().unwrap();
+            let mut server=Command::new("python3").arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/drive_fixture.py")).arg(base.join("remote")).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().unwrap();
             let mut line=String::new();BufReader::new(server.stdout.take().unwrap()).take(4096).read_line(&mut line).unwrap();let url=serde_json::from_str::<Value>(&line).unwrap()["base"].as_str().unwrap().to_owned();
             let config=Config::from_json(&json!({"clientId":"fixture-client","clientSecret":"fixture-secret","authBase":url,"apiBase":url,"uploadBase":url}).to_string()).unwrap();let store=TokenStore::new(&base.join("prefs")).unwrap();
             let session=OAuthSession::start(config.clone(),store.clone()).unwrap();let auth=http_response(&url,"GET",session.authorization_url(),None);assert_eq!(auth.status,302);let callback=auth.header("location").unwrap().to_owned();

@@ -40,6 +40,16 @@ DRIVERS = {
     'recording-publication': 'test_native_recording_publication_recovery.py',
     'recording-publication-helper': 'test_native_recording_publication_recovery.py',
 }
+
+
+def find_driver(directory, name):
+    matches = sorted(path for path in directory.rglob(name)
+                     if path.is_file() and path.relative_to(directory).parts[0] not in {'fixtures', 'reference', 'tools'})
+    if len(matches) != 1:
+        raise ValueError(f'Expected exactly one driver named {name}, found {len(matches)}')
+    return matches[0]
+
+
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('app', type=Path)
 parser.add_argument('out', type=Path)
@@ -47,6 +57,10 @@ parser.add_argument('--case', choices=DRIVERS, required=True)
 parser.add_argument('--display', default=':97')
 parser.add_argument('--timeout', type=float, default=900)
 args = parser.parse_args()
+try:
+    driver = find_driver(Path(__file__).resolve().parent, DRIVERS[args.case])
+except ValueError as error:
+    parser.error(str(error))
 app, out = args.app.resolve(), args.out.resolve()
 out.mkdir(parents=True, exist_ok=False)
 sha = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
@@ -219,7 +233,7 @@ with tempfile.TemporaryDirectory(prefix='singz-linux-ui-runtime-') as runtime:
         with (out / 'vulkan-summary.log').open('wb') as log:
             subprocess.run(['vulkaninfo', '--summary'], env=env, stdout=log,
                            stderr=subprocess.STDOUT, timeout=30)
-        command = [sys.executable, str(Path(__file__).with_name(DRIVERS[args.case])),
+        command = [sys.executable, str(driver),
                    str(app), str(out / 'workflow')]
         if args.case == 'publication':
             command.append('--publication-fault')

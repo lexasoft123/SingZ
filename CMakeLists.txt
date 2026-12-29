@@ -703,10 +703,10 @@ if(SINGZ_CORE_TESTS)
     SingZ::zcore_legacy SingZ::zcore_audio_export)
   if(APPLE)
     add_test(NAME gpui_voice_singleton_negative COMMAND "${Python3_EXECUTABLE}" -c
-      "import re,subprocess,sys; p=subprocess.run([r'${Python3_EXECUTABLE}',r'${SINGZ_REPO_ROOT}/experiments/gpui-player/tests/test_native_voice_helper.py',r'$<TARGET_FILE:gpui_voice_singleton_negative>',r'${CMAKE_CURRENT_BINARY_DIR}/singleton-negative','--master-only'],capture_output=True,text=True,timeout=60); print(p.stdout+p.stderr); sys.exit(0 if p.returncode!=0 and re.search(r'^AssertionError: WP2 singleton: monitor must follow quarter master gain$',p.stderr,re.M) else 1)")
+      "import re,subprocess,sys; p=subprocess.run([r'${Python3_EXECUTABLE}',r'${SINGZ_REPO_ROOT}/experiments/gpui-player/tests/recording/test_native_voice_helper.py',r'$<TARGET_FILE:gpui_voice_singleton_negative>',r'${CMAKE_CURRENT_BINARY_DIR}/singleton-negative','--master-only'],capture_output=True,text=True,timeout=60); print(p.stdout+p.stderr); sys.exit(0 if p.returncode!=0 and re.search(r'^AssertionError: WP2 singleton: monitor must follow quarter master gain$',p.stderr,re.M) else 1)")
     set_tests_properties(gpui_voice_singleton_negative PROPERTIES TIMEOUT 90)
     add_test(NAME gpui_voice_file_contract COMMAND "${Python3_EXECUTABLE}"
-      "${SINGZ_REPO_ROOT}/experiments/gpui-player/tests/test_native_voice_helper.py"
+      "${SINGZ_REPO_ROOT}/experiments/gpui-player/tests/recording/test_native_voice_helper.py"
       "$<TARGET_FILE:singz-gpui-audio>" "${CMAKE_CURRENT_BINARY_DIR}/voice-file-contract" --file-contract-only)
     set_tests_properties(gpui_voice_file_contract PROPERTIES TIMEOUT 90)
     add_dependencies(gpui_voice_tests singz-gpui-audio)

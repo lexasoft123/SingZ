@@ -3,7 +3,7 @@
 //! Unlike `ui_accessibility.rs` this never calls `replace_root`: it drives the
 //! production header events and dialog openers, and per route and window size it
 //! writes the GPUI accessibility tree, the native macOS AX readback and the Tab
-//! order. `tests/test_native_accessibility_routes.py` judges the files; this
+//! order. `tests/ui/test_native_accessibility_routes.py` judges the files; this
 //! module only measures. With `SINGZ_GPUI_ACCESSIBILITY_ROUTES_INJECT=1` it
 //! instead replaces the root with a two-control probe, one named and one
 //! deliberately unnamed, as the auditor's negative control.
@@ -97,7 +97,7 @@ pub(super) fn native_ax() -> Vec<serde_json::Value> {
 }
 
 /// Windows has no in-process readback: an out-of-process UI Automation client
-/// (`tests/test_native_accessibility_windows.py`) reads the window and writes the file.
+/// (`tests/ui/test_native_accessibility_windows.py`) reads the window and writes the file.
 /// Asking for it is what makes AccessKit's adapter activate, so the client is the other half
 /// of `is_a11y_active`.
 #[cfg(not(target_os = "macos"))]

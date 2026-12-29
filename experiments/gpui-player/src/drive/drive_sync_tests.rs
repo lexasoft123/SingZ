@@ -34,7 +34,7 @@ struct Fixture {
 
 impl Fixture {
     fn new(projects: usize) -> Self {
-        Self::with_server(projects, &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/drive_fixture.py"))
+        Self::with_server(projects, &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/drive_fixture.py"))
     }
 
     fn with_server(projects: usize, script: &Path) -> Self {

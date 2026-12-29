@@ -9,7 +9,7 @@ import re
 import time
 from pathlib import Path
 
-source = Path(__file__).resolve().parents[2] / 'experiments/gpui-player/tests/drive_fixture.py'
+source = Path(__file__).resolve().parents[2] / 'experiments/gpui-player/tests/support/drive_fixture.py'
 spec = importlib.util.spec_from_file_location('drive_fixture', source)
 fixture = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fixture)

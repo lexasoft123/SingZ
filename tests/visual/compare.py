@@ -22,7 +22,7 @@ import argparse, json, math, os, shutil, signal, subprocess, sys, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "experiments/gpui-player/tests"))
+sys.path.insert(0, str(ROOT / "experiments/gpui-player/tests/recording"))
 from test_native_voice_takes_ui import take_song_id  # noqa: E402
 
 SAMPLE = ROOT / "mobile/assets/sample"

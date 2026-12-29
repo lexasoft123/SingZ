@@ -113,12 +113,12 @@ every 60th frame, at least 1 dropped per second), `idle` (0 samples), `notify100
 TODO: the ScreenCaptureKit cross-check needs Screen Recording permission for the
 runner; not implemented (see `PRESENT_OBSERVER.md`).
 
-**Windows** — `experiments/gpui-player/tests/windows_gpu_sampler.ps1` wraps
+**Windows** — `experiments/gpui-player/tests/support/windows_gpu_sampler.ps1` wraps
 PresentMon for a named process tree and writes per-frame present times, fps,
 frame-time p50/p99/max, dropped, GPU use per adapter (by LUID) and the DWM share:
 
 ```
-powershell -NoProfile -ExecutionPolicy Bypass -File experiments\gpui-player\tests\windows_gpu_sampler.ps1 `
+powershell -NoProfile -ExecutionPolicy Bypass -File experiments\gpui-player\tests\support\windows_gpu_sampler.ps1 `
   -ProcessName singz-gpui-player -Seconds 60 -ExpectedHz 60 -CaptureOut out\frames-win.json
 python tests/perf/perf_harness.py ... --frames-json out/frames-win.json   # merge into the C-06 report
 ```

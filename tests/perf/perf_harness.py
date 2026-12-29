@@ -202,7 +202,7 @@ def reject_busy_machine(load_avg1: float, cpu_count: int, max_per_core: float) -
 
 
 def merge_frames_json(report: dict[str, Any], document: dict[str, Any]) -> None:
-    """Merge the Windows sampler's (tests/windows_gpu_sampler.ps1) JSON into a C-06 report."""
+    """Merge the Windows sampler's (experiments/gpui-player/tests/support/windows_gpu_sampler.ps1) JSON into a C-06 report."""
     if document.get("schema") != "singz.perf.windows-frames.v1":
         raise ValueError("unsupported frames document schema")
     frames = document.get("frames")
@@ -236,7 +236,7 @@ def _tree(root: int) -> list[int]:
 
 @functools.lru_cache(maxsize=1)
 def _mac_sampler_module() -> Any:
-    path = Path(__file__).resolve().parents[2] / "experiments/gpui-player/tests/interface-perf.py"
+    path = Path(__file__).resolve().parents[2] / "experiments/gpui-player/tests/support/interface-perf.py"
     spec = importlib.util.spec_from_file_location("interface_perf", path)
     if spec is None or spec.loader is None:
         raise RuntimeError("macOS footprint sampler unavailable")

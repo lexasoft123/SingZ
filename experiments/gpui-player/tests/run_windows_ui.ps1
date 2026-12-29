@@ -82,7 +82,13 @@ $driverName=switch($Case){
  'training-run'{'test_native_training_run.py'}
  'voice-monitor'{'test_native_voice_monitor_ui.py'}
 }
-$driver=Join-Path $PSScriptRoot $driverName
+$driverMatches = @(Get-ChildItem -LiteralPath $PSScriptRoot -Directory |
+    Where-Object { $_.Name -notin @('fixtures','reference','tools') } |
+    ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -Recurse -File -Filter $driverName })
+if ($driverMatches.Count -ne 1) {
+    throw "Expected exactly one driver named $driverName, found $($driverMatches.Count)"
+}
+$driver = $driverMatches[0].FullName
 $driverOut=Join-Path $Out 'workflow'
 # Each driver runs its maintained default matrix. Allow each app its own
 # driver's timeout plus bounded fixture/sidecar shutdown overhead.
@@ -151,7 +157,7 @@ $gpuFlag=Join-Path $Out 'gpu-running';[IO.File]::WriteAllText($gpuFlag,'running'
 $gpuFile=Join-Path $Out 'gpu.jsonl'
 $gpuStart=New-Object Diagnostics.ProcessStartInfo
 $gpuStart.FileName=(Get-Process -Id $PID).Path
-$gpuStart.Arguments='-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "'+(Join-Path $PSScriptRoot 'windows_gpu_sampler.ps1')+'" -App "'+$App+'" -Flag "'+$gpuFlag+'" -Out "'+$gpuFile+'"'
+$gpuStart.Arguments='-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "'+(Join-Path $PSScriptRoot 'support/windows_gpu_sampler.ps1')+'" -App "'+$App+'" -Flag "'+$gpuFlag+'" -Out "'+$gpuFile+'"'
 $gpuStart.UseShellExecute=$false;$gpuStart.CreateNoWindow=$true
 $gpuStart.RedirectStandardOutput=$true;$gpuStart.RedirectStandardError=$true
 $gpuRun=New-Object Diagnostics.Process;$gpuRun.StartInfo=$gpuStart

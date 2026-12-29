@@ -2,7 +2,7 @@
 
 Run: python3 -m unittest tests.shared.test_native_lane_deadlines
 
-A driver is experiments/gpui-player/tests/test_native_*.py. It must
+A driver is experiments/gpui-player/tests/<area>/test_native_*.py. It must
 
   1. set an explicit overall timeout (a timeout/deadline/budget name, a `--timeout` or
      `--deadline` option, a `timeout=` argument), or hand the whole run to
@@ -35,7 +35,7 @@ NAME = re.compile(r"timeout|deadline|budget", re.I)
 SUBPROCESS_CALLS = {"run", "call", "check_call", "check_output"}
 
 def _helper_run_has_timeout_default() -> bool:
-    tree = ast.parse((DRIVERS / "native_ui_observer.py").read_text())
+    tree = ast.parse((DRIVERS / "support" / "native_ui_observer.py").read_text())
     for node in tree.body:
         if isinstance(node, ast.FunctionDef) and node.name == "run":
             names = [a.arg for a in node.args.kwonlyargs] + [a.arg for a in node.args.args]
@@ -89,7 +89,11 @@ def check_driver(path: Path) -> tuple[bool, Counter]:
 
 
 def drivers(directory: Path = DRIVERS) -> list[Path]:
-    return sorted(directory.glob("test_native_*.py"))
+    found = sorted(path for path in directory.rglob("test_native_*.py")
+                   if path.is_file() and path.relative_to(directory).parts[0] not in {"fixtures", "reference", "tools"})
+    if not found:
+        raise ValueError(f"No native drivers found under {directory}")
+    return found
 
 
 def lane_text() -> str:
@@ -110,6 +114,15 @@ class NativeDriverDeadlines(unittest.TestCase):
     def test_subprocess_waits_have_timeouts(self):
         found = {p.name: dict(check_driver(p)[1]) for p in drivers() if check_driver(p)[1]}
         self.assertEqual(found, {}, "subprocess waits without a timeout (file -> call kind -> count)")
+
+    def test_empty_driver_directory_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            for excluded in ("fixtures", "reference", "tools"):
+                (directory / excluded).mkdir()
+                (directory / excluded / "test_native_fixture.py").touch()
+            with self.assertRaisesRegex(ValueError, "No native drivers"):
+                drivers(directory)
 
     def test_planted_driver_without_a_deadline_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -133,7 +146,7 @@ class NativeDriverDeadlines(unittest.TestCase):
 
     def test_lane_list_names_every_driver(self):
         lane = lane_text()
-        missing = [p.name for p in drivers() if f"`{p.name}`" not in lane]
+        missing = [p.name for p in drivers() if f"`{p.relative_to(DRIVERS).as_posix()}`" not in lane]
         missing += [name for name in perf_drivers() if f"`{name}`" not in lane]
         self.assertEqual(missing, [], "drivers not named in the native lane of .claude/agents/e2e-verifier.md")
 

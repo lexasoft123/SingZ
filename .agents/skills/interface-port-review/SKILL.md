@@ -29,7 +29,7 @@ directory, including when the session runs in a worktree.
    `SINGZ_MUTE=1`, `SINGZ_NO_SYNC=1` and isolated userData. Keep GPUI hidden with
    `SINGZ_GPUI_BACKGROUND=1` and use its `ui-tests` renderer captures. Dispatch input
    inside the app; never activate/raise a window or send global pointer/keyboard events.
-3. Run `experiments/gpui-player/tests/compare-ui.py`. Read the full screenshots,
+3. Run `experiments/gpui-player/tests/support/compare-ui.py`. Read the full screenshots,
    overlay and difference image. Measure defects in layout, font metrics/wrapping,
    controls/icons, colors, shadows and temporal behavior, in that order.
 4. Fix the cause, rebuild, recapture and compare again. Keep reusable controls and
@@ -55,6 +55,6 @@ directory, including when the session runs in a worktree.
   capture/diff paths, interaction results and available performance evidence.
 
 The comparator's self-checks are in
-`experiments/gpui-player/tests/test_compare_ui.py`. Use the detailed procedure for the
+`experiments/gpui-player/tests/support/test_compare_ui.py`. Use the detailed procedure for the
 current test commands and artifact structure. Keep one maintained copy of that procedure
 in this skill's reference file; the prototype documentation links to it.

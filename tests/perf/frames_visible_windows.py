@@ -2,7 +2,7 @@
 """Visible presented-frame runs for the native app on Windows (C-07 Windows leg, Q-02).
 
 The macOS observer behind `frames_visible.py` does not exist on Windows; the frames come from
-PresentMon through `experiments/gpui-player/tests/windows_gpu_sampler.ps1` (capture mode), which
+PresentMon through `experiments/gpui-player/tests/support/windows_gpu_sampler.ps1` (capture mode), which
 also gives the GPU and DWM share (N8). This driver launches the `ui-tests` binary with a visible,
 muted window, puts it in the same scenario `frames_visible.py` uses (`static`: a continuously
 animating empty window; `idle`: nothing animating), records `--seconds` of it with the sampler,
@@ -35,7 +35,7 @@ spec = importlib.util.spec_from_file_location("frames_visible", HERE / "frames_v
 visible = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(visible)
 perf = visible.perf
-SAMPLER = HERE.parents[1] / "experiments/gpui-player/tests/windows_gpu_sampler.ps1"
+SAMPLER = HERE.parents[1] / "experiments/gpui-player/tests/support/windows_gpu_sampler.ps1"
 SCENARIOS = {"static": "static", "idle": "off", "playing": "off"}  # `playing` is Electron only: the native visible scenario cannot open or play a song
 
 

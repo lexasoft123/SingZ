@@ -52,7 +52,7 @@
     },
     "offscreenStructuralFailures": {
       "label": "offscreen run checks failed (hidden, glow painted, frames, samples, readback, memory growth)", "unit": "failures", "op": "<=", "limit": 0, "q02": null,
-      "basis": "interface-offscreen-perf.py's own verdict, excluding its throughput line (gated above). A run whose glow never painted, that measured too few frames, or whose RSS grew more than 128 MiB during measurement must not pass on throughput alone."
+      "basis": "experiments/gpui-player/tests/support/interface-offscreen-perf.py's own verdict, excluding its throughput line (gated above). A run whose glow never painted, that measured too few frames, or whose RSS grew more than 128 MiB during measurement must not pass on throughput alone."
     }
   },
   "info": {

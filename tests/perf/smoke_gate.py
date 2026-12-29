@@ -218,7 +218,7 @@ def run_harness(binary: Path, reference: dict[str, Any], scratch: Path, helpers:
 def run_offscreen(binary: Path, out_dir: Path, minimum_fps: float) -> dict[str, Any]:
     out = out_dir / "offscreen.json"
     # Its own exit status reflects its own (throughput) gate; the report is judged here either way.
-    subprocess.run([sys.executable, str(GPUI / "tests" / "interface-offscreen-perf.py"), "--skip-build", "--binary", str(binary),
+    subprocess.run([sys.executable, str(GPUI / "tests" / "support" / "interface-offscreen-perf.py"), "--skip-build", "--binary", str(binary),
                     "--seconds", "6", "--min-offscreen-fps", str(minimum_fps), "--out", str(out)], check=False, timeout=300,
                    stdout=subprocess.DEVNULL)
     return offscreen_metrics(json.loads(out.read_text()))

@@ -296,7 +296,7 @@ The helper now passes its real provider id to `SharedAudioService`, which activa
   generation, pitch analysis, a training cue or recording. The output stream stays open across
   the switch only while a monitor or cue holds it; otherwise it is parked, as today. This is
   proven for the training cue now: while a cue spans a switch,
-  `experiments/gpui-player/tests/test_native_project_lifecycle.py` asserts zero output reopens
+  `experiments/gpui-player/tests/audio/test_native_project_lifecycle.py` asserts zero output reopens
   and no silent block. The helper has no capture lease, monitor or pitch analysis until WP2, so
   it is proven for capture in WP2.
 - **A take never spans two songs.** Opening another song first stops the take exactly as Stop
@@ -497,9 +497,9 @@ Proposed; WP0 records the baseline and WP11 the result, on the Q-02 baseline Mac
 | Helper RSS, voice never used | +0 MiB against today: voice state, including the 16 MiB `TakeWriter` ring, is constructed on first arm, not at start-up (decision 3) | `tests/perf/perf_harness.py`, which samples the app's whole process tree, after the first project open and within the no-project row's +2 MiB tolerance |
 | Helper RSS, armed + monitoring + recording | at most +24 MiB steady. From code constants: take ring 128 x 32768 floats = 16 MiB, delivery ring 32 x 16384 floats = 2 MiB, history 32768 frames = 0.13 MiB, the rest margin. The CREPE model is not in this row: it moves from the input helper | same, 10-minute take, RSS flat within 2 MiB after the first minute |
 | All processes, pitch-only | no higher than today's two helpers together | same |
-| GPUI process RSS with 50 takes on one song | at most +16 MiB (peaks capped at 20000 per take, loaded for visible clips) | `experiments/gpui-player/tests/interface-perf.py` footprint column |
-| Helper, no project, no cue, no input | CPU under 0.1% of one core (no output stream, no input, blocked on stdin); RSS no higher than the pre-WP1 `--empty-project` helper + 2 MiB | `experiments/gpui-player/tests/test_native_project_lifecycle.py` asserts it today: 10 s idle, CPU under 0.1%, RSS at most its `--baseline` sample + 2048 KiB. `perf_harness.py` gains a new idle phase before the first open |
-| Helper memory over project switches | 20 switches (same two projects alternating): RSS after switch 20 within 8 MiB of after switch 2, and live heap bytes and blocks exactly constant over the last 10. 200 switches: RSS exactly flat over the last 50, live heap constant from switch 3, RSS growth from switch 2 to 200 within 8 MiB (decision 8) | `experiments/gpui-player/tests/test_native_project_lifecycle.py` and `test_native_project_soak.py` (macOS fake host) |
+| GPUI process RSS with 50 takes on one song | at most +16 MiB (peaks capped at 20000 per take, loaded for visible clips) | `experiments/gpui-player/tests/support/interface-perf.py` footprint column |
+| Helper, no project, no cue, no input | CPU under 0.1% of one core (no output stream, no input, blocked on stdin); RSS no higher than the pre-WP1 `--empty-project` helper + 2 MiB | `experiments/gpui-player/tests/audio/test_native_project_lifecycle.py` asserts it today: 10 s idle, CPU under 0.1%, RSS at most its `--baseline` sample + 2048 KiB. `perf_harness.py` gains a new idle phase before the first open |
+| Helper memory over project switches | 20 switches (same two projects alternating): RSS after switch 20 within 8 MiB of after switch 2, and live heap bytes and blocks exactly constant over the last 10. 200 switches: RSS exactly flat over the last 50, live heap constant from switch 3, RSS growth from switch 2 to 200 within 8 MiB (decision 8) | `experiments/gpui-player/tests/audio/test_native_project_lifecycle.py` and `test_native_project_soak.py` (macOS fake host) |
 | Project switch with monitor on | zero missing history frames and zero output reopens; monitor generation unchanged | `monitor-status` counters |
 | CPU, paused, input idle | under 1% of one core, helper and GPUI each (unchanged budget) | `perf_harness.py` pause phase (`test_native_idle_redraw.py` guards demanded frames only) |
 | CPU, paused, input armed or monitor on | helper at most 3%, GPUI at most 2% (30 Hz meter only). The under-1% budget does not apply here: both callbacks must run | `perf_harness.py` with a new `--voice` phase |
@@ -535,9 +535,9 @@ three runs. Evidence: the table and baseline JSON. Depends: none.
 / high; Sonnet review; Opus reads the final diff. Files: `tools/native/singz-gpui-audio.cpp`
 (start-up, `project-*`, removal of the argv roles), `integration.rs`, `integration_transport.rs`,
 `integration_recovery.rs`, `integration_provider.rs`, `main.rs` and `ui_project_lifecycle.rs` with
-their tests, the new drivers `test_native_project_lifecycle.py`, `test_native_project_soak.py`,
-`test_native_project_crash.py` and `test_native_project_cue_failure.py`, and edits to
-`test_native_helper_lifecycle.py` (all under `experiments/gpui-player/tests/`). Scope: "Helper
+their tests, the new drivers `audio/test_native_project_lifecycle.py`, `audio/test_native_project_soak.py`,
+`library/test_native_project_crash.py` and `audio/test_native_project_cue_failure.py`, and edits to
+`audio/test_native_helper_lifecycle.py` (all under `experiments/gpui-player/tests/`). Scope: "Helper
 lifecycle" without the voice parts. The training cue stands in for monitor and take; the
 capture-lease stand-in and the evidence that capture leases survive a switch move to WP2.
 Evidence: one helper pid across 20 project switches, with the RSS row of the NFR table; after each
@@ -556,7 +556,7 @@ per open song.
 Codex `gpt-6.1-sol` / high; Sonnet review. Files: `tools/native/gpui_voice.{h,cpp}` (new),
 `tools/native/gpui_voice_tests.cpp` (new), `tools/native/singz-gpui-audio.cpp` (dispatch only),
 the GPUI block of `CMakeLists.txt`, `scripts/build-gpui-native.py`, permission source and plist
-for the audio helper, `experiments/gpui-player/tests/test_native_voice_helper.py` (new), and the
+for the audio helper, `experiments/gpui-player/tests/recording/test_native_voice_helper.py` (new), and the
 retirement policy of the WP2 rule in `integration.rs` (`retire_failed_connection`),
 `integration_transport.rs` and `integration_provider.rs`; WP3's `integration.rs` pass-through
 comes after it. Failed output swaps restore the physical route and logical selection; a song
@@ -616,7 +616,7 @@ pitch and one training recording on real WASAPI. Depends: WP2.
 **WP5. Monitoring and buffer-size UI.** Repo-convention coding (i18n, UI rules, test harness) /
 Claude `sonnet` / medium. Files: `settings.rs` (audio section), `audio_devices.rs`
 (`bufferFrames`), `voice_monitor_ui.rs` (new: Speaker, gain, ms pill, typed reasons),
-`ui_voice_monitor.rs` and `tests/test_native_voice_monitor_ui.py` (new). Evidence: turning the
+`ui_voice_monitor.rs` and `tests/recording/test_native_voice_monitor_ui.py` (new). Evidence: turning the
 monitor on while a song plays sends no `park`, the playhead keeps advancing and the playback
 generation is unchanged (this fails against today's park flow, which is the negative control);
 gain changes keep the monitor generation; relaunch restores the per-device size
@@ -628,7 +628,7 @@ Depends: WP3.
 **WP6. Take lanes UI.** Risky (sync: placement and lane swap) / Codex `gpt-6.1-sol` / medium;
 Sonnet review. Files: `voice_takes_ui.rs` (new: arm, record, clips, select, move, delete,
 Solo/Mute, color, recovery, and the Pitch follow indicator and bypass with a port of
-`pitchFollowShift`), `ui_voice_takes.rs` and `tests/test_native_voice_takes_ui.py` (new); the
+`pitchFollowShift`), `ui_voice_takes.rs` and `tests/recording/test_native_voice_takes_ui.py` (new); the
 transient `voice:take` lane in `integration.rs` (decision 6). Runs in parallel with WP5 (disjoint
 files). Evidence: a fixture input with a click, recorded over a fixture song with the same click,
 lands within 1 ms after conform; selecting another take replaces the lane without a helper

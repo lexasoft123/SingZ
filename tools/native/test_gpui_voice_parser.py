@@ -31,7 +31,7 @@ def main():
     args=parser.parse_args(); fixture=args.fixture.resolve(); out=args.out.resolve()
     out.mkdir(parents=True,exist_ok=True)
     if args.helper:
-        subprocess.run([os.sys.executable,str(ROOT/'experiments/gpui-player/tests/test_native_voice_helper.py'),str(args.helper.resolve()),str(fixture.parent),'--capture-contract-only'],env=dict(os.environ,SINGZ_MUTE='1'),check=True)
+        subprocess.run([os.sys.executable,str(ROOT/'experiments/gpui-player/tests/recording/test_native_voice_helper.py'),str(args.helper.resolve()),str(fixture.parent),'--capture-contract-only'],env=dict(os.environ,SINGZ_MUTE='1'),check=True)
     source=(ROOT/'experiments/gpui-player/src/voice/mod.rs').read_text()
     capture=source[source.index('#[derive(Clone)]\nstruct Capture {'):source.index('impl<H: Helper> Service<H> {')]
     error=source[source.index('pub(super) fn invalid('):source.index('/// Shared across service/helper replacements')]

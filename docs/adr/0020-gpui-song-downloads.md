@@ -307,7 +307,7 @@ in `main.rs`; it touches `Cargo.toml` and `Cargo.lock` only. The app passes in i
 | Id | Deliverable | Files | Needs | Contested |
 |---|---|---|---|---|
 | DL0 | Spike: hardened, ad hoc signed macOS `singz-gpui-site` skeleton shows a loopback page, keeps cookies, evaluates a hidden script (1 d) | `native/torrent/gpui/site_macos.mm` (new), scratch packaging | — | no |
-| DL1 | Engine helper, protocol v1, root lock, measured shutdown bound, helper tests (2 d) | `native/torrent/gpui/torrent_helper.cpp` (new), `native/torrent/CMakeLists.txt`, `experiments/gpui-player/tests/test_native_torrent_helper.py` (new) | — | no |
+| DL1 | Engine helper, protocol v1, root lock, measured shutdown bound, helper tests (2 d) | `native/torrent/gpui/torrent_helper.cpp` (new), `native/torrent/CMakeLists.txt`, `experiments/gpui-player/tests/downloads/test_native_torrent_helper.py` (new) | — | no |
 | DL2 | Producer script, Windows CRT decision, notices, tooling tests (1 d) | `scripts/build-gpui-torrent.py` (new), `scripts/vendor-torrent.py`, `tests/tooling/` | DL1 | no |
 | DL3 | Rust engine client: own helper owner, codec, deadlines, respawn (1.5 d) | `crates/downloads-core/` (new), `Cargo.toml`, `Cargo.lock` | DL1 | no; must not reuse `integration_helper.rs` |
 | DL4 | macOS site helper complete: policy, commands, fourth script target, loopback fixtures (2 d) | `native/torrent/gpui/`, `scripts/sync-torrent-scripts.cjs`, test fixtures | DL0 | no |

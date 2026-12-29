@@ -150,7 +150,7 @@ review.md
 Run the strict pair comparator from the repository root (Python + Pillow):
 
 ```sh
-python3 experiments/gpui-player/tests/compare-ui.py \
+python3 experiments/gpui-player/tests/support/compare-ui.py \
   --reference /tmp/singz-ui-parity/run/case/reference.png \
   --candidate /tmp/singz-ui-parity/run/case/candidate.png \
   --out /tmp/singz-ui-parity/run/case/diff

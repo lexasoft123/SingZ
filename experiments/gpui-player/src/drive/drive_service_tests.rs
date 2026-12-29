@@ -34,7 +34,7 @@ impl Fixture {
         )
         .unwrap();
         let mut server = Command::new("python3")
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/drive_fixture.py"))
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/drive_fixture.py"))
             .arg(base.join("remote"))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

@@ -45,7 +45,7 @@ All of these, or it is a no-go. No code states this list; this document is its r
   replay generated audio.
 - Real file and save dialogs: drivers substitute a callback.
 - VoiceOver and Narrator announcements. CI does not run the route audit: run
-  `tests/test_native_accessibility_routes.py` with `--enforce-floor`.
+  `tests/ui/test_native_accessibility_routes.py` with `--enforce-floor`.
 - Lyrics alignment quality, and Precise mode with the real weights: tests use stub runtimes.
 - A signed, notarized package on a clean machine and on the oldest macOS it declares.
 

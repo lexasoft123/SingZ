@@ -106,15 +106,15 @@ Some real-model tests are ignored by default and need explicit local paths.
 
 ## UI and helper drivers
 
-Drivers are Python scripts in `tests/` named `test_native_*.py`. They start hidden, muted processes with
+Drivers are Python scripts grouped by area under `tests/` and named `test_native_*.py`. They start hidden, muted processes with
 isolated settings, send input inside the app, and never move the pointer or take focus. Each takes the binary
 under test and, for UI drivers, an output folder.
 
 ```sh
 cargo build --locked --features ui-tests --manifest-path experiments/gpui-player/Cargo.toml
-python3 experiments/gpui-player/tests/test_native_settings.py \
+python3 experiments/gpui-player/tests/desktop/test_native_settings.py \
   experiments/gpui-player/target/debug/singz-gpui-player /tmp/native-settings
-python3 experiments/gpui-player/tests/test_native_audio.py \
+python3 experiments/gpui-player/tests/audio/test_native_audio.py \
   experiments/gpui-player/target/debug/singz-gpui-audio
 ```
 
@@ -134,7 +134,7 @@ interface is the reference: same fixture, viewport, scale, locale, state and ani
 # needs a build with --features ui-tests
 SINGZ_MUTE=1 SINGZ_NO_SYNC=1 SINGZ_GPUI_BACKGROUND=1 SINGZ_GPUI_REVIEW_CAPTURE=/tmp/review \
   experiments/gpui-player/target/debug/singz-gpui-player
-python3 experiments/gpui-player/tests/compare-ui.py \
+python3 experiments/gpui-player/tests/support/compare-ui.py \
   --reference /tmp/reference.png --candidate /tmp/candidate.png --out /tmp/diff
 ```
 
@@ -172,7 +172,10 @@ The folders only group files and are not part of module names: `main.rs` names e
 | `crates/downloads-core` | Client for the torrent helper |
 | `assets` | Icons, textures, fixtures and font licences |
 | `packaging` | Platform packaging files |
-| `tests` | Drivers, observers and fixtures |
+| `tests/{audio,recording,training,library,drive,lyrics,analysis,downloads,desktop,ui}` | Driver scripts by area |
+| `tests/support` | Shared fixtures, observers, comparison and performance tools, and their tests |
+| `tests/fixtures`, `tests/reference`, `tests/tools` | Fixture data, archived references and fixture generators |
+| `tests/run_linux_ui.py`, `tests/run_windows_ui.ps1`, `tests/scrollbar_layout.rs` | Platform entry points and the Cargo integration test |
 | `vendor-patches` | Patches and lock for the vendored GPUI crates |
 | `docs` | The documents listed above |
 

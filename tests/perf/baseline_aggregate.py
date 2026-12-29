@@ -301,7 +301,7 @@ WINDOWS_STEPS = """## Windows legs (separate task: the field laptop or the secon
 1. Reserve the machine (`singz-dev` handbook: hosts, testing); mains power, display awake, nothing over the window.
 2. Build Electron `v0.26.7` (`npm ci && npm run build`) and the native release `ui-tests` build with helpers against the codec pack; take the real v0.26.7 `SingZ-0.26.7-win-x64.exe` and the native installer for N14.
 3. `node tests/perf/make_reference.cjs <fresh-dir>` per run; run `perf_harness.py --run-kind baseline` three times per app (hidden: CPU, memory, growth, startup, open), exactly as the Mac legs, then `baseline_aggregate.py`.
-4. Visible runs: `experiments/gpui-player/tests/windows_gpu_sampler.ps1` (PresentMon 2.3.1+) for the process tree, three per app, merged with `--frames-json`; this also gives N8 (GPU and DWM share).
+4. Visible runs: `experiments/gpui-player/tests/support/windows_gpu_sampler.ps1` (PresentMon 2.3.1+) for the process tree, three per app, merged with `--frames-json`; this also gives N8 (GPU and DWM share).
 5. Write `electron-windows.json` and `native-windows.json` beside the Mac files in `tests/perf/baselines/`; the Windows Electron figures are the reference for the Windows native gaps.
 """
 

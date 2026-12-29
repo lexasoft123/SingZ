@@ -390,7 +390,7 @@ use std::{io::{BufRead,BufReader},process::{Child,Command,Stdio}};
         fn new()->Self {
             let base=Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("singz-publication-http-{}",crate::drive_http::random_id().unwrap()));
             fs::create_dir_all(base.join("library/Song")).unwrap();let base=base.canonicalize().unwrap();let root=base.join("library");let storage=base.join("preferences/gdrive/retirements");
-            let mut server=Command::new("python3").arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/drive_fixture.py")).arg(base.join("remote")).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+            let mut server=Command::new("python3").arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/drive_fixture.py")).arg(base.join("remote")).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
             let mut line=String::new();BufReader::new(server.stdout.take().unwrap()).read_line(&mut line).unwrap();let url=serde_json::from_str::<Value>(&line).unwrap()["base"].as_str().unwrap().to_owned();
             let config=Config::from_json(&json!({"clientId":"fixture-client","clientSecret":"fixture-secret","authBase":url,"apiBase":url,"uploadBase":url}).to_string()).unwrap();
             let store=TokenStore::new(&base.join("preferences")).unwrap();let session=OAuthSession::start(config.clone(),store.clone()).unwrap();
