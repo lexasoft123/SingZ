@@ -192,6 +192,9 @@ source. The registry package inventory and checksums are unchanged from the
 audit above. The Component patch now covers the input menu and Linux frame.
 The Linux, wgpu and Windows patches add no crate or version: the Linux crate's
 test support gains an optional edge to the `image` crate already in the lock.
+The app itself now names `async-process` 2.6.0 (Linux) and `windows-sys` 0.61.2
+(Windows) to read the system's animation setting. Both versions were already in
+the lock, so the audited inventory and the notices are unchanged.
 
 Re-audit the changed crates, update the affected upstream texts and package
 index, and update NOTICE for changes to the SingZ patch set. Record the SHA-256

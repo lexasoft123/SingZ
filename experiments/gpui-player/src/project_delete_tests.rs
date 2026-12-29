@@ -79,6 +79,17 @@ impl Drop for Fixture {
     }
 }
 #[test]
+fn delete_summary_counts_only_present_builtin_stems() {
+    let f = Fixture::new();
+    let stems = f.project.join("stems");
+    for name in ["vocals.flac", "custom-backing-vocals.wav", "custom-harmony.flac"] {
+        fs::write(stems.join(name), b"audio").unwrap();
+    }
+
+    assert_eq!(f.target().stem_count, 2);
+}
+
+#[test]
 fn delete_note_applies_only_to_the_open_project() {
     use crate::project_delete_host::is_open_project;
 

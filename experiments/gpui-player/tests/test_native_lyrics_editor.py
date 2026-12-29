@@ -83,13 +83,16 @@ with tempfile.TemporaryDirectory(prefix='singz-native-lyrics-editor-') as temp, 
         folder = root / name
         folder.mkdir()
         shutil.copyfile(source, folder / 'song.wav')
-        # Karaoke is a split-project control, so every editor fixture needs a stem.
+        # Karaoke is a split-project control, and a song counts as split only with
+        # the four core stems (integration.rs), so every editor fixture has them.
         (folder / 'stems').mkdir()
-        shutil.copyfile(source, folder / 'stems/other.wav')
+        for stem in ('vocals', 'drums', 'bass', 'other'):
+            shutil.copyfile(source, folder / 'stems' / f'{stem}.wav')
         project = {'version': 2, 'name': name, 'songFile': 'song.wav',
             'foreignProject': {'keep': name}, 'settings': {
-                # Keep unrelated harmonic analysis/autosave out of editor Save checks.
+                # Keep unrelated harmonic and melody analysis/autosave out of editor Save checks.
                 'key': {'pc': 9, 'minor': True, 'detVersion': 2},
+                'melody': {'detVersion': 4, 'hopSec': .025034, 'f0': ' '.join(['1200'] * 476)},
                 'metronome': {'grid': False, 'click': False, 'countInBars': 1, 'volume': .7, 'accent': True}}}
         (folder / 'project.json').write_text(json.dumps(project, ensure_ascii=False))
         (folder / 'notes.txt').write_text('preserve unrelated notes\n')

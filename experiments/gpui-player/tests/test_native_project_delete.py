@@ -92,6 +92,8 @@ with tempfile.TemporaryDirectory(prefix='singz-native-project-delete-') as tempo
             with wave.open(str(audio_path), 'wb') as audio:
                 audio.setparams((1, 2, 16000, 0, 'NONE', 'not compressed'))
                 audio.writeframes(block * seconds)
+            if role == 'other':
+                shutil.copyfile(audio_path, folder / 'stems' / 'custom-backing-vocals.wav')
             (folder / 'project.json').write_text(json.dumps(metadata, ensure_ascii=False))
             (folder / 'notes.txt').write_text(f'Private project notes: {role}-{width}\n')
             identities[folder.name] = {'path': str(folder), 'title': metadata['name'],

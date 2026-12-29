@@ -189,6 +189,19 @@ pub fn run(handle:AnyWindowHandle,view:Entity<Player>,out:PathBuf,cx:&mut App){l
    // selected-row focus, real flags/hints, and native continuity.
    for (index,language) in Language::ALL.into_iter().enumerate() {
     choose!(language,if index%2==0 {"enter"}else{"space"});audio_unchanged!();
+    if width == 1060. && language != Language::System {
+        handle.update(cx, |_, w, cx| -> anyhow::Result<()> {
+            let header = view.read(cx).header.clone();
+            header.update(cx, |h, cx| h.set_engine(false, cx));
+            draw(w, cx);
+            let shortened = header.read(cx).crowded_fit(w)?;
+            anyhow::ensure!(shortened.is_empty() || !cfg!(target_os = "macos")
+                || !matches!(language, Language::Locale(Locale::Ru | Locale::En)),
+                "The title bar has room for every label in {}: {shortened:?}", language.as_str());
+            eprintln!("PASS splitter setup at 1060px in {}, shortened: {shortened:?}", language.as_str());
+            Ok(())
+        })??;
+    }
     open!();handle.update(cx,|_,w,cx|->anyhow::Result<()>{draw(w,cx);let menu=view.read(cx).language_menu.read(cx);let state=menu.state(w,cx);
      anyhow::ensure!(state["rows"].as_array().unwrap().len()==Language::ALL.len(),"Missing actual locale rows");
      let selected:Vec<_>=state["rows"].as_array().unwrap().iter().filter(|r|r["selected"]==true).collect();
@@ -325,6 +338,29 @@ pub fn run(handle:AnyWindowHandle,view:Entity<Player>,out:PathBuf,cx:&mut App){l
     handle.update(cx,|_,w,cx|shot(&view,w,cx,&out,&format!("{}-library-{}",prefix,language.as_str())))??;
     handle.update(cx,|_,w,cx|header(&view,w,cx,"catalog"))??;wait!(p,w,app=>p.screen==Screen::Player);
    }
+   }
+   // Last, because it edits the song: the fullest title bar, with an unsaved song from outside the library.
+   for width in [1060.,940.] {
+    handle.update(cx,|_,w,_|w.resize(size(px(width),px(640.))))?;
+    wait!(p,w,app=>w.viewport_size()==size(px(width),px(640.)));
+    for language in Language::ALL.into_iter().filter(|language|*language!=Language::System) {
+     choose!(language,"enter");
+     handle.update(cx,|_,w,cx|->anyhow::Result<()>{
+      let header=view.read(cx).header.clone();
+      // A song outside the library offers "Add"; an edit shows the unsaved dot.
+      let (root,seq)=view.update(cx,|p,cx|{cx.notify();let old=(std::mem::replace(&mut p.catalog_root,out.join("elsewhere")),p.edit_seq);p.edit_seq+=1;old});
+      header.update(cx,|h,cx|h.set_engine(false,cx));
+      draw(w,cx);
+      let fit=header.read(cx).crowded_fit(w);
+      if fit.is_err()||matches!(language,Language::Locale(Locale::Ru|Locale::En)) {
+       shot(&view,w,cx,&out,&format!("crowded-{}-{}",width as u32,language.as_str()))?;
+      }
+      view.update(cx,|p,cx|{p.catalog_root=root;p.edit_seq=seq;cx.notify();});
+      let shortened=fit.map_err(|error|anyhow::anyhow!("{} at {width}px: {error}",language.as_str()))?;
+      eprintln!("PASS fullest title bar at {width}px in {}, shortened: {shortened:?}",language.as_str());
+      Ok(())
+     })??;
+    }
    }
   }
   if stage=="exercise" {

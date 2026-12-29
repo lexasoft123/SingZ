@@ -309,7 +309,7 @@ pub struct LibraryScreen {
     drop_mounted_at: Option<Instant>,
     entry_time: Option<f32>,
     animate_entry: bool,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     _motion_observer: Subscription,
     scroll: ScrollHandle,
     _search_subscription: Subscription,
@@ -399,6 +399,8 @@ impl LibraryScreen {
             animate_entry: false,
             #[cfg(target_os = "macos")]
             _motion_observer: Self::observe_system_motion(cx),
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            _motion_observer: crate::system_motion::observe(window, cx),
             scroll: ScrollHandle::new(),
             _search_subscription: subscription,
             #[cfg(feature = "ui-tests")]

@@ -36,9 +36,13 @@ impl ProgressMotion {
         self.from + (self.target - self.from) * blend
     }
 
+    /// Electron eases every step over 400 ms. A download reports a small step several
+    /// times a second, so that would redraw the window for its whole length: only a
+    /// jump the eye can follow glides, smaller steps are painted once.
     fn retarget(&mut self, target: f32, now: Instant) {
         if self.target != target {
-            self.from = self.value(now);
+            let shown = self.value(now);
+            self.from = if (target - shown).abs() < 5. { target } else { shown };
             self.target = target;
             self.started = now;
         }
@@ -478,7 +482,24 @@ pub fn cancel_on_close(origin: Origin, busy: bool) -> bool {
 }
 #[cfg(test)]
 mod tests {
-    use super::{Origin, cancel_on_close};
+    use super::{Duration, Instant, Origin, ProgressMotion, cancel_on_close};
+    #[test]
+    fn small_download_steps_are_painted_once_and_large_jumps_glide() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut motion = ProgressMotion { from: 0., target: 0., started: start };
+        for step in 1..=20 {
+            motion.retarget(step as f32 * 2.5, at(step * 250));
+            assert_eq!(motion.from, motion.target, "step {step} asked for a glide");
+            assert_eq!(motion.value(at(step * 250)), step as f32 * 2.5);
+        }
+        motion.retarget(90., at(6000));
+        assert_eq!((motion.from, motion.target), (50., 90.));
+        // A small step during that glide continues it instead of jumping ahead.
+        motion.retarget(91., at(6050));
+        assert!(motion.from > 50. && motion.from < 86., "{}", motion.from);
+        assert_eq!(motion.value(at(6450)), 91.);
+    }
     #[test]
     fn source_skip_policy_keeps_automatic_jobs_and_cancels_manual_jobs() {
         assert!(!cancel_on_close(Origin::Auto, true));

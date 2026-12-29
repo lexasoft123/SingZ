@@ -401,7 +401,7 @@ fn inspect_cancel(root: &Path, dir: &Path, cancel: &impl Fn() -> bool) -> Result
     );
     let ordinary =
         |path: &Path| fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && !linked(&m));
-    let stem_count = crate::integration::STEMS
+    let stem_count = crate::tracks::BUILTIN_IDS
         .iter()
         .filter(|stem| {
             ["wav", "flac"]

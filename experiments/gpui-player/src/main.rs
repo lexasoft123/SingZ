@@ -17,6 +17,8 @@ mod a11y;
 mod desktop_drop;
 mod notice;
 mod shell_motion;
+#[cfg(any(test, target_os = "linux", target_os = "windows"))]
+mod system_motion;
 mod text_context_menu;
 use crate::a11y::DialogSurface as _;
 use notice::Notice;

@@ -25,6 +25,7 @@ impl Fixture {
         config.pack = self.0.join("pack");
         config.models = self.0.join("models");
         config.flavor = flavor;
+        config.entries = crate::model_catalog::registry(flavor, "0.0.0");
         config.fixture = true;
         config
     }

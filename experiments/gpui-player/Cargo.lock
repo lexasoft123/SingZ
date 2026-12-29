@@ -7077,6 +7077,7 @@ dependencies = [
  "async-channel",
  "async-io",
  "async-net",
+ "async-process",
  "base64 0.22.1",
  "block2 0.6.2",
  "chrono",
@@ -7113,6 +7114,7 @@ dependencies = [
  "unicode-normalization",
  "ureq",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

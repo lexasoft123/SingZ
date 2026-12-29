@@ -43,9 +43,12 @@ pub enum UpdateChip {
 
 pub struct Header {
     pub guides: singz_uikit::GuideAnchors,
-    /// Labels of the compact right-hand pills from the last render (ui-tests probe).
+    /// Labels of the right-hand pills from the last render (ui-tests probe).
     #[cfg(feature = "ui-tests")]
-    pill_labels: std::cell::RefCell<Vec<(&'static str, SharedString, bool)>>,
+    pill_labels: std::cell::RefCell<Vec<(&'static str, SharedString)>>,
+    /// The pills whose label could give way in the last render (ui-tests probe).
+    #[cfg(feature = "ui-tests")]
+    label_boxes: std::cell::RefCell<std::collections::BTreeSet<&'static str>>,
     output_label: String,
     controls: std::collections::BTreeMap<&'static str, FocusHandle>,
     /// The live voice monitor's chip: accessible name and the delay it shows, while it is on.
@@ -100,6 +103,8 @@ impl Header {
             guides: Default::default(),
             #[cfg(feature = "ui-tests")]
             pill_labels: Default::default(),
+            #[cfg(feature = "ui-tests")]
+            label_boxes: Default::default(),
             controls: ["header-language","header-help","header-settings","header-log","header-save","header-import","header-projects","header-catalog","header-songs","header-training","header-version","header-engine","header-rename","header-update","header-downloads","header-voice-monitor"].into_iter().map(|id|(id,cx.focus_handle().tab_stop(true))).collect(),
             output_label: "System default output".into(),
             voice_monitor: None,
@@ -491,44 +496,71 @@ impl Header {
     /// pill narrower than its label is ellipsized (a clipped control).
     #[cfg(feature = "ui-tests")]
     pub fn pill_fit(&self, window: &Window) -> serde_json::Value {
-        let guide = |id: &str| match id {
-            "header-save" => "save",
-            "header-import" => "import",
-            "header-projects" => "projects",
-            "header-log" => "log",
-            "header-help" => "help",
-            _ => "",
-        };
-        let rows: Vec<_> = self
-            .pill_labels
-            .borrow()
-            .iter()
-            .map(|(id, label, ellipsizes)| {
-                let run = TextRun {
-                    len: label.len(),
-                    font: Font { family: singz_uikit::tokens::DISPLAY_600.into(), ..Default::default() },
-                    color: rgb(TEXT).into(),
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                // TrackedText spaces shaped clusters. Multiple characters can
-                // form one cluster, for example a Devanagari letter and matra.
-                let line = window.text_system().shape_line(label.clone(), px(12.), &[run], None);
-                let clusters: std::collections::BTreeSet<_> = line.runs.iter()
-                    .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.index)).collect();
-                let text = f32::from(line.width) + 0.12 * clusters.len() as f32;
-                // Include the configured padding and a 1 px border on each side.
-                let padding = Self::right_pill_padding(id, window.viewport_size().width <= px(1000.));
-                let needed = text + 2. * (padding + 1.);
-                let bounds = self.guides.get(guide(id));
-                let actual = bounds.map(|b| f32::from(b.size.width));
-                serde_json::json!({"id": id, "label": label.as_ref(), "text": text, "needed": needed, "actual": actual, "ellipsis": ellipsizes,
-                    "left": bounds.map(|b| f32::from(b.left())), "right": bounds.map(|b| f32::from(b.right()))})
-            })
-            .collect();
-        serde_json::Value::Array(rows)
+        self.label_rows(window).into_iter().filter(|row| row["id"] != "header-engine").collect()
     }
+
+    #[cfg(feature = "ui-tests")]
+    fn label_rows(&self, window: &Window) -> Vec<serde_json::Value> {
+        let tight = window.viewport_size().width <= px(1000.);
+        self.pill_labels.borrow().iter().map(|(id, label)| {
+            let (pill, label_box) = match *id {
+                "header-save" => ("save", "save-label"),
+                "header-import" => ("import", "import-label"),
+                "header-projects" => ("projects", "projects-label"),
+                "header-log" => ("log", "log-label"),
+                "header-help" => ("help", ""),
+                "header-engine" => ("engine", "engine-label"),
+                _ => ("", ""),
+            };
+            // The engine chip adds its 7 px dot and gap; every pill has a 1 px border on each side.
+            let (text, around) = if *id == "header-engine" {
+                (f32::from(label_text_width(window, label, singz_uikit::tokens::DISPLAY_500, 11.5, 0.02)), 38.)
+            } else {
+                (f32::from(label_text_width(window, label, singz_uikit::tokens::DISPLAY_600, 12., 0.01)),
+                    2. * (Self::right_pill_padding(id, tight) + 1.))
+            };
+            let bounds = self.guides.get(pill);
+            let room = self.label_boxes.borrow().contains(id).then(|| self.guides.get(label_box)).flatten()
+                .map(|b| f32::from(b.size.width));
+            serde_json::json!({"id": id, "label": label.as_ref(), "text": text, "needed": text + around,
+                "actual": bounds.map(|b| f32::from(b.size.width)), "room": room, "ellipsis": room.is_some_and(|room| room < text),
+                "left": bounds.map(|b| f32::from(b.left())), "right": bounds.map(|b| f32::from(b.right()))})
+        }).collect()
+    }
+
+    /// The narrow title bar: the song name gives up its space first, then the splitter label, and
+    /// the buttons last. With Add to library in the row they all give way together, as in Electron.
+    /// Each ends in an ellipsis; nothing overlaps or leaves the window. Returns the shortened labels.
+    #[cfg(feature = "ui-tests")]
+    pub fn crowded_fit(&self, window: &Window) -> anyhow::Result<Vec<String>> {
+        let bounds = |id| self.guides.get(id).ok_or_else(|| anyhow::anyhow!("Header {id} is missing"));
+        let pills = self.label_rows(window);
+        let shown = |id: &str| pills.iter().any(|pill| pill["id"] == format!("header-{id}"));
+        let mut previous = ("title", bounds("title")?.right());
+        for id in ["save", "import", "projects", "log", "engine", "language", "help", "settings"] {
+            if id == "import" && !shown(id) { continue; }
+            let b = bounds(id)?;
+            anyhow::ensure!(previous.1 <= b.left() + px(0.5), "Header {id} overlaps {}", previous.0);
+            previous = (id, b.right());
+        }
+        anyhow::ensure!(previous.1 <= window.viewport_size().width, "Settings leaves the window");
+        let labels: Vec<_> = pills.iter().filter(|pill| pill["id"] != "header-help").collect();
+        let shortened: Vec<_> = labels.iter().filter(|pill| pill["ellipsis"] == true).collect();
+        for pill in &labels {
+            let room = pill["room"].as_f64().ok_or_else(|| anyhow::anyhow!("Label cannot give way: {pill}"))?;
+            if !shown("import") { continue; }
+            let ellipsis = label_text_width(window, &"…".into(), singz_uikit::tokens::DISPLAY_600, 12., 0.01);
+            anyhow::ensure!(room >= pill["text"].as_f64().unwrap() || room >= f64::from(f32::from(ellipsis)),
+                "No room for even the ellipsis: {pill}");
+        }
+        if !shortened.is_empty() {
+            anyhow::ensure!(if shown("import") { shortened.len() == labels.len() } else { shortened.len() == 1 && shortened[0]["id"] == "header-engine" },
+                "The wrong labels gave way: {pills:?}");
+            anyhow::ensure!(bounds("title")?.size.width <= px(26.5), "Labels gave way while the song name still had room: {pills:?}");
+        }
+        Ok(shortened.iter().map(|pill| pill["label"].as_str().unwrap().to_owned()).collect())
+    }
+
     fn button(
         &self,
         id: &'static str,
@@ -578,25 +610,50 @@ impl Header {
         }
     }
 
+    /// A label that gives way with an ellipsis. Its box is a whole number of device pixels: rounded
+    /// down even slightly, it would shorten a label that fits.
+    fn yielding_label(&self, id: &'static str, label: SharedString, font: &'static str, size: f32, tracking: f32, window: &Window) -> Div {
+        let scale = window.scale_factor();
+        let spare = if scale.fract() == 0. { 0. } else { 1. };
+        let width = ((f32::from(label_text_width(window, &label, font, size, tracking)) * scale).ceil() + spare) / scale;
+        let label = div().w(px(width)).min_w_0().truncate().child(singz_uikit::tracked_label(label, tracking));
+        #[cfg(feature = "ui-tests")]
+        {
+            self.label_boxes.borrow_mut().insert(id);
+            let key = match id {
+                "header-save" => "save-label",
+                "header-import" => "import-label",
+                "header-projects" => "projects-label",
+                "header-log" => "log-label",
+                _ => "engine-label",
+            };
+            return self.guides.track_box(label, key, [0.; 4]);
+        }
+        #[cfg(not(feature = "ui-tests"))]
+        { let _ = id; label }
+    }
+
     fn right_button(
         &self,
         id: &'static str,
         label: impl Into<SharedString>,
         action: HeaderEvent,
-        tight: bool,
+        (compact, tight): (bool, bool),
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let label: SharedString = label.into();
-        // Only the engine status text may ellipsize. Keep the other pills'
-        // translated labels intact down to the 940 px minimum.
-        #[allow(unused_mut)]
-        let mut pill = self.button(id, label.clone(), action, cx)
-            .text_center().px(px(Self::right_pill_padding(id, tight)));
         #[cfg(feature = "ui-tests")]
-        self.pill_labels
-            .borrow_mut()
-            .push((id, label, pill.style().text.text_overflow.is_some()));
-        pill
+        self.pill_labels.borrow_mut().push((id, label.clone()));
+        // Electron's `.header-right > .pill` below 1100 px; the help button keeps its size.
+        let yields = compact && matches!(id, "header-save" | "header-import" | "header-projects" | "header-log");
+        let pill = if yields {
+            self.button(id, "", action, cx).aria_label(label.clone()).min_w_0().flex_shrink_1()
+                .child(self.yielding_label(id, label, singz_uikit::tokens::DISPLAY_600, 12., 0.01, window))
+        } else {
+            self.button(id, label, action, cx)
+        };
+        pill.text_center().px(px(Self::right_pill_padding(id, tight)))
     }
 
     /// Exact UK mark from Flags.tsx, keeping its independent fill colors.
@@ -673,6 +730,23 @@ mod save_label_tests {
     }
 }
 
+/// The painted width of a tracked label: its shaped line plus the tracking after every cluster.
+/// Several characters can form one cluster, for example a Devanagari letter and its matra.
+fn label_text_width(window: &Window, label: &SharedString, font: &'static str, size: f32, tracking: f32) -> Pixels {
+    let run = TextRun {
+        len: label.len(),
+        font: Font { family: font.into(), ..Default::default() },
+        color: rgb(TEXT).into(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let line = window.text_system().shape_line(label.clone(), px(size), &[run], None);
+    let clusters: std::collections::BTreeSet<_> = line.runs.iter()
+        .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.index)).collect();
+    line.width + px(size * tracking * clusters.len() as f32)
+}
+
 impl Render for Header {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // GPUI's blur event is gated by window activation. Reconcile local
@@ -681,7 +755,7 @@ impl Render for Header {
             self.commit_title(cx);
         }
         #[cfg(feature = "ui-tests")]
-        self.pill_labels.borrow_mut().clear();
+        { self.pill_labels.borrow_mut().clear(); self.label_boxes.borrow_mut().clear(); }
         if self.monitor_status_focus.is_focused(window) && !self.action_enabled("header-monitor-status") {
             self.controls["header-settings"].focus(window,cx);
             cx.notify();
@@ -854,7 +928,8 @@ impl Render for Header {
                             "header-update",
                             crate::i18n::tv("app.update.get", &[("version", version)]),
                             HeaderEvent::Update,
-                            tight,
+                            (compact, tight),
+                            window,
                             cx,
                         ).ml(px(4.)),
                         t("app.update.availableTitle"),
@@ -883,6 +958,7 @@ impl Render for Header {
                         .when(!self.editing && self.rename_enabled, |title| title.min_w(px(26.)))
                         .when(self.editing && self.voice_monitor.is_none(), |title| title.min_w(px(96.)))
                         .overflow_hidden()
+                        .when(cfg!(feature = "ui-tests"), |title| self.guides.track_box(title, "title", [0.; 4]))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -996,7 +1072,8 @@ impl Render for Header {
                                 "header-save",
                                 self.save_label(),
                                 HeaderEvent::Save,
-                                tight,
+                                (compact, tight),
+                                window,
                                 cx,
                             ), t(if self.saved_project { "app.save.tooltipProject" } else { "app.save.tooltipLibrary" }))
                             .when(self.saved_project && self.dirty && self.save_status == 0, |button| {
@@ -1022,7 +1099,8 @@ impl Render for Header {
                                     "header-import",
                                     t("app.library.add"),
                                     HeaderEvent::AddToLibrary,
-                                    tight,
+                                    (compact, tight),
+                                    window,
                                     cx,
                                 ), t("app.library.addTooltip"))
                                 .when(true, |button| {
@@ -1037,7 +1115,8 @@ impl Render for Header {
                                 "header-projects",
                                 t("app.library.open"),
                                 HeaderEvent::Projects,
-                                tight,
+                                (compact, tight),
+                                window,
                                 cx,
                             )
                             .when(true, |button| {
@@ -1049,7 +1128,8 @@ impl Render for Header {
                         "header-log",
                         t("app.titlebar.log"),
                         HeaderEvent::Log,
-                        tight,
+                        (compact, tight),
+                        window,
                         cx,
                     ), t("app.titlebar.logTooltip")).when(true,|d|self.guides.track_box(d,"log",[1.;4])))
                     .child(
@@ -1057,9 +1137,16 @@ impl Render for Header {
                             .aria_label(engine_label.clone())
                             .when(true, |d| self.guides.track_box(d,"engine",[1.;4]))
                             .flex_none()
-                            .when(!show_engine_label, |chip| chip.gap_0())
-                            // 7 px dot and gap, 11 px padding and 1 px border on each side.
-                            .when(show_engine_label, |chip| chip.min_w(px(38.)).flex_shrink_1())
+                            .when(!show_engine_label || compact, |chip| chip.gap_0())
+                            // 7 px dot, 11 px padding and 1 px border on each side. In the narrow bar the
+                            // 7 px gap belongs to the label and goes with it.
+                            .when(show_engine_label, |mut chip| {
+                                // This label makes room before the buttons do. With Add to library in the
+                                // row it alone cannot, so all of them give way alike, as in Electron.
+                                let alike = !self.editing && (self.review_fixture || self.import_available);
+                                chip.style().flex_shrink = Some(if alike { 1. } else { 1e6 });
+                                chip.min_w(px(if compact { 31. } else { 38. }))
+                            })
                             .when_some(self.engine_command.as_ref().filter(|_| self.engine_ready), |chip, (command, key)| {
                                 let command = key.map_or_else(|| command.clone(), crate::i18n::t);
                                 with_tooltip(chip, crate::i18n::tv("app.engine.manageTitle", &[("command", command)]))
@@ -1076,13 +1163,13 @@ impl Render for Header {
                                     }),
                             )
                             .when(show_engine_label, |d| {
-                                d.child(
-                                    div()
-                                        .min_w_0()
-                                        .when(compact, |label| label.truncate())
-                                        .when(!compact, |label| label.whitespace_nowrap().overflow_hidden())
-                                        .child(singz_uikit::tracked_label(engine_label, 0.02)),
-                                )
+                                #[cfg(feature = "ui-tests")]
+                                self.pill_labels.borrow_mut().push(("header-engine", engine_label.clone().into()));
+                                d.child(if compact {
+                                    div().min_w_0().flex().overflow_hidden().child(div().w(px(7.)).flex_none()).child(self.yielding_label("header-engine", engine_label.into(), singz_uikit::tokens::DISPLAY_500, 11.5, 0.02, window))
+                                } else {
+                                    div().min_w_0().whitespace_nowrap().overflow_hidden().child(singz_uikit::tracked_label(engine_label, 0.02))
+                                })
                             })
                             .when(engine_ready || self.engine_checked, |d|self.action_control("header-engine",d,HeaderEvent::Engine,cx))
                             .when(!engine_ready && !self.engine_checked, |d|d.role(gpui_kit::accesskit::Role::Status)),
@@ -1098,7 +1185,8 @@ impl Render for Header {
                         "header-help",
                         "?",
                         HeaderEvent::Help,
-                        tight,
+                        (compact, tight),
+                        window,
                         cx,
                     ).aria_label(t("quickStart.title")).when(true,|d|self.guides.track_box(d,"help",[1.;4])), t("quickStart.title")))
                     .child(

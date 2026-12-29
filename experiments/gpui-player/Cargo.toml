@@ -91,4 +91,8 @@ gpui_renderer_wgpu = { path = "vendor/gpui_renderer_wgpu" }
 gpui-component = { path = "vendor/gpui-component" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+async-process = "=2.6.0"
 gpui_linux_capture = { package = "gpui_platform_linux", version = "=0.3.0", optional = true, features = ["test-support"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "=0.61.2", features = ["Win32_UI_WindowsAndMessaging"] }
