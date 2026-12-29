@@ -18,7 +18,7 @@ use image::{GrayImage, Luma, Rgba, RgbaImage};
 use std::sync::atomic::AtomicU64;
 use std::{
     cell::{Cell, RefCell},
-    sync::{Arc, OnceLock, atomic::{AtomicBool, Ordering}},
+    sync::{Arc, atomic::{AtomicBool, Ordering}},
 };
 
 #[path = "waveform_measure.rs"]
@@ -275,8 +275,12 @@ pub fn release_evicted(window: &mut Window) {
     }
 }
 
-static PEAKS: OnceLock<[Arc<Vec<f32>>; 6]> = OnceLock::new();
+#[cfg(feature = "ui-tests")]
+static PEAKS: std::sync::OnceLock<[Arc<Vec<f32>>; 6]> = std::sync::OnceLock::new();
 
+/// Waveforms of the silent sample song. Only test builds can show that song,
+/// so its 4.6 MB stay out of the shipped app.
+#[cfg(feature = "ui-tests")]
 fn peaks() -> &'static [Arc<Vec<f32>>; 6] {
     PEAKS.get_or_init(|| {
         let bytes = include_bytes!("../assets/review-peaks.bin");
@@ -295,12 +299,19 @@ fn peaks() -> &'static [Arc<Vec<f32>>; 6] {
     })
 }
 
+fn sample_envelope(_index: usize) -> Arc<Vec<f32>> {
+    #[cfg(feature = "ui-tests")]
+    return Arc::clone(&peaks()[_index.min(5)]);
+    #[cfg(not(feature = "ui-tests"))]
+    return Arc::new(vec![0.]);
+}
+
 fn project_envelope(index: usize) -> Arc<Vec<f32>> {
     PROJECT_PEAKS.with_borrow(|project| {
         project
             .as_ref()
             .map(|peaks| Arc::clone(&peaks[index]))
-            .unwrap_or_else(|| Arc::clone(&peaks()[index.min(5)]))
+            .unwrap_or_else(|| sample_envelope(index))
     })
 }
 

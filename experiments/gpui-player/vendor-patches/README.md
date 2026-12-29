@@ -15,18 +15,17 @@ This branch builds against Zed's standalone GPUI (`gpui` 0.3.0 and its `gpui_pla
 on Rust 1.100.0. `vendor.lock` pins the six official archives. A pending
 entry has `"patch_pending": true` until its SingZ patch lands.
 
-| Crate | Version | Official patch | Historical patch |
-|---|---|---|---|
-| `gpui` | 0.3.0 | `gpui.patch` | `gpui-pre.patch` |
-| `gpui_platform_apple` | 0.3.0 | `gpui_platform_apple.patch` | `gpui-pre-apple.patch` |
-| `gpui_platform_linux` | 0.3.0 | `gpui_platform_linux.patch` | `gpui-pre-linux.patch` |
-| `gpui_renderer_wgpu` | 0.3.0 | `gpui_renderer_wgpu.patch` | `gpui-pre-wgpu.patch` |
-| `gpui_platform_windows` | 0.3.0 | `gpui_platform_windows.patch` | `gpui-pre-windows.patch` |
-| `gpui-component` | 1.0.0 | `gpui-component.patch` | 0.9.0 patch in the parity branch history |
+| Crate | Version | Patch |
+|---|---|---|
+| `gpui` | 0.3.0 | `gpui.patch` |
+| `gpui_platform_apple` | 0.3.0 | `gpui_platform_apple.patch` |
+| `gpui_platform_linux` | 0.3.0 | `gpui_platform_linux.patch` |
+| `gpui_renderer_wgpu` | 0.3.0 | `gpui_renderer_wgpu.patch` |
+| `gpui_platform_windows` | 0.3.0 | `gpui_platform_windows.patch` |
+| `gpui-component` | 1.0.0 | `gpui-component.patch` |
 
-The historical patches remain as source material for the ports. The Component
-patch supplies the Linux `WindowFrameStyle` API and the application-wide input
-context menu. The Linux client frame still needs VM qualification.
+The Component patch supplies the Linux `WindowFrameStyle` API and the
+application-wide input context menu.
 
 Port one crate at a time.
 
@@ -40,8 +39,8 @@ Port one crate at a time.
 A pending crate is unpatched upstream code, so it is refused where it could ship: plain
 `--check` exits 1 for it (the package scripts and the CI/native-release vendor steps call exactly
 that), and `build.rs` panics for `release`/`qualify` profile builds while any vendored crate is
-pending. A tree left over from another lock (for example `vendor/gpui-pre` after switching from
-`codex/gpui-interface`) is pruned by the next plain run, or reported as an orphan by `--check`.
+pending. A tree left over from another lock is pruned by the next plain run, or reported as an
+orphan by `--check`.
 The check also verifies each active patch file against its pinned SHA-256.
 Update [NOTICE](NOTICE) and the [dependency review receipt](DEPENDENCY-REVIEW.md#refreshing-the-package-inputs)
 when the patch set changes.
@@ -52,10 +51,6 @@ when the patch set changes.
 `c58887390d35a4c6cbdc6f2687b8ece542ca28ab`. The app and UIKit both pin
 `gpui-kit` to 1.0.0. `build.rs` embeds the locked source in the application's
 build metadata and refuses local UIKit path overrides for release builds.
-
-Verified when the old `gpui-pre` set was generated: materializing from the published archives reproduces the previous
-committed `vendor/` byte for byte, excluding the per-crate `Cargo.lock` files (ignored by Cargo for
-path dependencies) and `.cargo-ok`. `--update-patch` round-trips to an identical patch.
 
 Notes for integration:
 - `gpui_platform_apple`'s build script looks for a sibling `../gpui` for cbindgen, which is
