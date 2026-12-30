@@ -236,8 +236,14 @@ jobs:
   # windows-2022 (the helper build asks CMake for the "Visual Studio 17 2022"
   # generator, which that image carries) and ubuntu-24.04. fail-fast is off so
   # one platform's red does not hide the other two.
+  #
+  # On a branch with a pull request the push run would build the same three
+  # systems a second time. Each run stores about 5 GB of build output, and two of
+  # them push every other job's cache (Android's compiler cache first) out of
+  # GitHub's 10 GB. A branch without a pull request can be started by hand.
   gpui-native:
     name: gpui-native (${{ matrix.name }})
+    if: github.event_name != 'push' || github.ref == 'refs/heads/main'
     strategy:
       fail-fast: false
       matrix:
@@ -440,7 +446,7 @@ jobs:
   # vendor, registry and target caches of gpui-native (the target cache by prefix:
   # same toolchain, lockfile and patches, so dependencies are not rebuilt; only
   # the ui-tests build of our own crate is) and the helpers gpui-native built.
-  # Runs on every push, a superset of "pushes touching the GPUI crate or the helpers".
+  # Runs whenever gpui-native does.
   gpui-perf-smoke:
     name: gpui-perf-smoke (macos)
     needs: gpui-native
@@ -496,17 +502,15 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
           key: gpui-cargo-home-${{ runner.os }}-${{ hashFiles('experiments/gpui-player/Cargo.lock', 'experiments/gpui-player/vendor-patches/vendor.lock') }}
-      # Own key (gpui-native saves the gpui-target- key for this sha, and a
-      # second save to the same key is refused); restored from gpui-native's.
-      - name: Cache cargo target
-        uses: actions/cache@v4
+      # Read only: gpui-native has just saved this key, and a second copy of
+      # 1.8 GB per run would crowd out the other jobs' caches.
+      - name: Restore cargo target
+        uses: actions/cache/restore@v4
         timeout-minutes: 15
         with:
           path: ${{ env.G }}/target
-          key: gpui-perf-target-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('experiments/gpui-player/Cargo.lock', 'experiments/gpui-player/vendor-patches/**') }}-${{ github.sha }}
-          restore-keys: |
-            gpui-target-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('experiments/gpui-player/Cargo.lock', 'experiments/gpui-player/vendor-patches/**') }}-
-            gpui-perf-target-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('experiments/gpui-player/Cargo.lock', 'experiments/gpui-player/vendor-patches/**') }}-
+          key: gpui-target-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('experiments/gpui-player/Cargo.lock', 'experiments/gpui-player/vendor-patches/**') }}-${{ github.sha }}
+          restore-keys: gpui-target-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('experiments/gpui-player/Cargo.lock', 'experiments/gpui-player/vendor-patches/**') }}-
       - name: Materialize vendored GPUI crates
         timeout-minutes: 15
         run: |
