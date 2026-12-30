@@ -1620,6 +1620,8 @@ mod tests {
                         }
                         Err(error) => panic!("Fixture listener failed: {error}"),
                     };
+                    // Windows and macOS hand the listener's non-blocking mode on.
+                    stream.set_nonblocking(false).unwrap();
                     stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
                     stream.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
                     let mut reader = BufReader::new(&stream);

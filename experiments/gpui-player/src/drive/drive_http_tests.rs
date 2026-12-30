@@ -362,6 +362,8 @@ fn redirect_does_not_contact_another_host_or_forward_bearer() {
         loop {
             match target.accept() {
                 Ok((mut socket, _)) => {
+                    // Windows and macOS hand the listener's non-blocking mode on.
+                    socket.set_nonblocking(false).unwrap();
                     socket
                         .set_read_timeout(Some(Duration::from_secs(3)))
                         .unwrap();
