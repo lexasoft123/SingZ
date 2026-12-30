@@ -18,6 +18,7 @@
 #include <zcore/device/audio_host_fake.h>
 #include "json_string.h"
 #include "gpui_playback_graph.h"
+#include "gpui_status_poll.h"
 #include "gpui_audio_provider.h"
 #include "gpui_voice.h"
 #include "gpui_voice_files.h"
@@ -27,6 +28,7 @@
 #include <thread>
 #include <filesystem>
 #include <cstdlib>
+#include <cstdio>
 #include <iostream>
 #include <iomanip>
 #include <sstream>
@@ -610,13 +612,39 @@ class TestDefaultAudioHost final : public singz::AudioHostBackend {
   std::shared_ptr<std::atomic<bool>> alternate_;
 };
 
-void printInventory(const singz::AudioHostInventory& inventory, const singz::tools::GpuiAudioProviderSelection& provider, bool newline=true) {
-  std::cout<<"{\"protocol\":1,\"ok\":true";singz::tools::writeGpuiAudioProviderIdentity(std::cout,provider);
-  std::cout<<",\"defaultInputUid\":"<<singz::tools::jsonString(inventory.defaultInputUid)<<",\"defaultOutputUid\":"<<singz::tools::jsonString(inventory.defaultOutputUid)<<",\"devices\":[";
-  for(size_t i=0;i<inventory.devices.size();++i){if(i)std::cout<<',';const auto& d=inventory.devices[i];std::cout<<"{\"uid\":"<<singz::tools::jsonString(d.uid)<<",\"label\":"<<singz::tools::jsonString(d.label)<<",\"inputChannels\":"<<d.inputChannels<<",\"outputChannels\":"<<d.outputChannels<<",\"sampleRate\":"<<d.nominalSampleRate<<",\"inputProbeBusy\":"<<(d.inputProbeBusy?"true":"false")<<",\"outputProbeBusy\":"<<(d.outputProbeBusy?"true":"false")<<",\"bufferMin\":"<<d.bufferFrames.minimumFrames<<",\"bufferMax\":"<<d.bufferFrames.maximumFrames<<",\"bufferFundamental\":"<<d.bufferFrames.fundamentalFrames;
-    if(!d.inputChannelLabels.empty()){std::cout<<",\"inputChannelLabels\":[";for(size_t c=0;c<d.inputChannelLabels.size();++c)std::cout<<(c?",":"")<<singz::tools::jsonString(d.inputChannelLabels[c]);std::cout<<']';}
-    std::cout<<'}';}
-  std::cout<<"]}";if(newline)std::cout<<'\n'<<std::flush;
+// Keep the capacity across replies while using the same numeric formatting
+// and JSON writers as the original stdout stream.
+class ReplyBuffer final : public std::streambuf {
+public:
+  void clear() { bytes_.clear(); }
+
+  void send() {
+    std::cout.write(bytes_.data(), static_cast<std::streamsize>(bytes_.size())).flush();
+  }
+
+protected:
+  std::streamsize xsputn(const char* data, std::streamsize size) override {
+    bytes_.append(data, static_cast<size_t>(size));
+    return size;
+  }
+
+  int_type overflow(int_type value) override {
+    if (!traits_type::eq_int_type(value, traits_type::eof()))
+      bytes_.push_back(traits_type::to_char_type(value));
+    return traits_type::not_eof(value);
+  }
+
+private:
+  std::string bytes_;
+};
+
+void printInventory(std::ostream& out, const singz::AudioHostInventory& inventory, const singz::tools::GpuiAudioProviderSelection& provider, bool newline=true) {
+  out<<"{\"protocol\":1,\"ok\":true";singz::tools::writeGpuiAudioProviderIdentity(out,provider);
+  out<<",\"defaultInputUid\":"<<singz::tools::jsonString(inventory.defaultInputUid)<<",\"defaultOutputUid\":"<<singz::tools::jsonString(inventory.defaultOutputUid)<<",\"devices\":[";
+  for(size_t i=0;i<inventory.devices.size();++i){if(i)out<<',';const auto& d=inventory.devices[i];out<<"{\"uid\":"<<singz::tools::jsonString(d.uid)<<",\"label\":"<<singz::tools::jsonString(d.label)<<",\"inputChannels\":"<<d.inputChannels<<",\"outputChannels\":"<<d.outputChannels<<",\"sampleRate\":"<<d.nominalSampleRate<<",\"inputProbeBusy\":"<<(d.inputProbeBusy?"true":"false")<<",\"outputProbeBusy\":"<<(d.outputProbeBusy?"true":"false")<<",\"bufferMin\":"<<d.bufferFrames.minimumFrames<<",\"bufferMax\":"<<d.bufferFrames.maximumFrames<<",\"bufferFundamental\":"<<d.bufferFrames.fundamentalFrames;
+    if(!d.inputChannelLabels.empty()){out<<",\"inputChannelLabels\":[";for(size_t c=0;c<d.inputChannelLabels.size();++c)out<<(c?",":"")<<singz::tools::jsonString(d.inputChannelLabels[c]);out<<']';}
+    out<<'}';}
+  out<<"]}";if(newline)out<<'\n'<<std::flush;
 }
 bool decodeUid(const std::string& encoded,std::string& uid){
   if(encoded=="default"){uid.clear();return true;}if(encoded.empty()||encoded.size()>4096||encoded.size()%2)return false;
@@ -832,7 +860,7 @@ int run(int argc, char** argv) {
     auto backend=fake?createFakeAudioHostBackend():singz::tools::createGpuiPlatformAudioProvider(providerSelection);
     backend=singz::tools::scopeGpuiOutputProvider(std::move(backend),providerSelection);
     if(!backend)return providerFailure(providerSelection.id,"runtime-unavailable","The selected native provider could not be created");
-    NativePlaybackSession inventoryHost(std::move(backend));printInventory(inventoryHost.enumerate(),providerSelection);return 0;
+    NativePlaybackSession inventoryHost(std::move(backend));printInventory(std::cout,inventoryHost.enumerate(),providerSelection);return 0;
   }
   std::string selectedOutput;
   if(first+1<argc && std::string(argv[first])=="--output"){selectedOutput=argv[first+1];first+=2;}
@@ -986,15 +1014,36 @@ int run(int argc, char** argv) {
   // older status, cancel or refusal for it. Zero in every other answer.
   uint64_t unloadsAsked=0,unloadAnswer=0;
   bool initialReply = true;
-  // Set while answering the status request that found the song at its end.
-  bool songJustEnded=false;
+  // The callback's completion is durable across the pause we send to park
+  // its desired transport. Play and seek receipts never publish that old end.
+  bool songEnded=false;
+  bool suppressSongEnd=false;
+  auto beforeSongEnd=[&](const NativePlaybackStatus& status) {
+    return status.transportGeneration==generation && status.renderedProjectFrame>=0 &&
+      static_cast<uint64_t>(status.renderedProjectFrame)<status.durationFrames;
+  };
+  // The protocol sends complete lines explicitly. Avoid a second stdio
+  // buffer splitting a formatted reply at its own buffer boundary.
+  std::setvbuf(stdout, nullptr, _IONBF, 0);
+  ReplyBuffer replyBuffer;
+  std::ostream out(&replyBuffer);
+  out.copyfmt(std::cout);
+  const bool advertisePoll = std::getenv("SINGZ_GPUI_STATUS_POLL") != nullptr;
+  singz::tools::GpuiStatusPoll pollVisuals;
   auto reply = [&](const NativePlaybackResult& receipt, bool peaks=false, bool closing=false,
-                   const std::string& failedLane={}) {
+                   const std::string& failedLane={},
+                   const std::optional<singz::tools::GpuiStatusPollToken>& poll={}) {
+    replyBuffer.clear();
     parkIdleOutput();
     auto s = parked?parkedStatus:engine.status();
-    // That request also parks the transport. The callback may already have
-    // applied it, but this reply is the only one that can name the song's end.
-    if(songJustEnded && s.transportState==NativePlaybackTransportState::Paused)s.transportState=NativePlaybackTransportState::Completed;
+    // A replacement may move the end beyond the frame where playback parked.
+    const bool insideSong=beforeSongEnd(s);
+    if (insideSong) songEnded=false;
+    if ((suppressSongEnd || insideSong) && s.transportState==NativePlaybackTransportState::Completed)
+      s.transportState=NativePlaybackTransportState::Paused;
+    else if (!suppressSongEnd && songEnded && s.transportState==NativePlaybackTransportState::Paused)
+      s.transportState=NativePlaybackTransportState::Completed;
+    if (poll) pollVisuals.observe(s, loadId, generation, laneSetRevision, parked);
     const auto baseHost=service->status();
     if(emptyProject){
       const bool graphReleased=emptyNeverClaimed || (emptyCleanup && emptyCleanup->globallyComplete());
@@ -1034,29 +1083,30 @@ int run(int argc, char** argv) {
       }else {countInPending=false;countInSeen=false;countInLandingSeconds=-1.;}
     }
     const bool countingIn=secondsToLanding.has_value();
-    std::cout << "{\"protocol\":1,\"ok\":" << (receipt.ok?"true":"false");
+    out << "{\"protocol\":1,\"ok\":" << (receipt.ok?"true":"false");
     if (std::exchange(initialReply, false)) {
+      if (advertisePoll) out << ",\"statusPoll\":true";
       const bool coreAudio = service->providerId() == "coreaudio";
       const auto requestedOutput = coreAudio ? service->requestedBufferFrames(outputUid) : config.requestedBufferFrames;
       const auto requestedInput = coreAudio ? service->requestedBufferFrames(inventory.defaultInputUid) : AudioInputConfig{}.requestedBufferFrames;
-      std::cout << ",\"startupBuffers\":{\"outputRequestedFrames\":" << requestedOutput
+      out << ",\"startupBuffers\":{\"outputRequestedFrames\":" << requestedOutput
                 << ",\"outputBufferFrames\":" << baseHost.latency.bufferFrames
                 << ",\"inputRequestedFrames\":" << requestedInput << ",\"inputBufferFrames\":0}";
     }
     if (!receipt.ok && !failedLane.empty()) {
-      std::cout << ",\"failedLaneId\":" << singz::tools::jsonString(failedLane);
+      out << ",\"failedLaneId\":" << singz::tools::jsonString(failedLane);
     }
     const bool outputFallback=!selectedOutput.empty() && !outputUid.empty() && outputUid!=selectedOutput;
     voice.outputPreference(outputFallback?"":selectedOutput);
-    voice.writeStatus(std::cout);
-    if(closing)voice.writeClosingRecording(std::cout);
-    std::cout<<",\"selectedOutput\":"<<singz::tools::jsonString(selectedOutput)<<",\"serviceOutputUid\":"<<singz::tools::jsonString(service->activeOutputUid());
-    std::cout<<",\"outputFallback\":"<<(outputFallback?"true":"false");
-    std::cout<<",\"serviceOwnsMasterGain\":"<<(config.serviceOwnsMasterGain?"true":"false");
-    if(testHost && peaks)testHost->writeProbe(std::cout);
-    singz::tools::writeGpuiAudioProviderIdentity(std::cout,providerSelection);
-    if(unloadAnswer)std::cout<<",\"unloadAnswer\":"<<std::exchange(unloadAnswer,0);
-    std::cout << ",\"trainingOnly\":" << (trainingOnly?"true":"false")
+    voice.writeStatus(out);
+    if(closing)voice.writeClosingRecording(out);
+    out<<",\"selectedOutput\":"<<singz::tools::jsonString(selectedOutput)<<",\"serviceOutputUid\":"<<singz::tools::jsonString(service->activeOutputUid());
+    out<<",\"outputFallback\":"<<(outputFallback?"true":"false");
+    out<<",\"serviceOwnsMasterGain\":"<<(config.serviceOwnsMasterGain?"true":"false");
+    if(testHost && peaks && !poll)testHost->writeProbe(out);
+    singz::tools::writeGpuiAudioProviderIdentity(out,providerSelection);
+    if(unloadAnswer)out<<",\"unloadAnswer\":"<<std::exchange(unloadAnswer,0);
+    out << ",\"trainingOnly\":" << (trainingOnly?"true":"false")
       << ",\"emptyProject\":" << (emptyProject&&!trainingOnly?"true":"false")
       << ",\"loadId\":" << loadId
       << ",\"laneSetRevision\":" << laneSetRevision
@@ -1074,10 +1124,12 @@ int run(int argc, char** argv) {
         << ",\"graphNodeCount\":" << s.graphNodeCount
         << ",\"graphConnectionCount\":" << s.graphConnectionCount
         << ",\"graphLatencyFrames\":" << s.graphLatencyFrames
-        << ",\"latencyCompensatedEdgeCount\":" << s.latencyCompensatedEdgeCount
-        << ",\"graphSnapshot\":";
-    singz::tools::writePlaybackGraphSnapshot(std::cout,s);
-    std::cout
+        << ",\"latencyCompensatedEdgeCount\":" << s.latencyCompensatedEdgeCount;
+    if (!poll || !pollVisuals.hasGraph(*poll)) {
+      out << ",\"graphSnapshot\":";
+      singz::tools::writePlaybackGraphSnapshot(out,s);
+    }
+    out
       << ",\"cueGeneration\":" << cueGeneration << ",\"cueStartHostNs\":\"" << cueStart << "\",\"cueEndHostNs\":\"" << cueEnd << '"'
       << ",\"cueGain\":" << cueGain
       << ",\"cueActive\":" << (cueMixer.active(cueGeneration)?"true":"false")
@@ -1110,7 +1162,7 @@ int run(int argc, char** argv) {
       << ",\"audibleCurrent\":" << (audible?"true":"false") << ",\"seekCount\":" << s.seekCount << ",\"loopCount\":" << s.loopCount
       << ",\"regionEnabled\":" << (s.regionEnabled?"true":"false") << ",\"regionStart\":" << (rate>0?s.regionStartFrame/rate:0.) << ",\"regionEnd\":" << (rate>0?s.regionEndFrame/rate:0.) << ",\"regionStopArmed\":" << (s.regionStopArmed?"true":"false")
       << ",\"looping\":" << (s.loopEnabled?"true":"false") << ",\"loopStart\":" << (rate>0?s.loopStartFrame/rate:0.) << ",\"loopEnd\":" << (rate>0?s.loopEndFrame/rate:0.);
-    std::cout << ",\"metronomeClick\":" << (metronome && metronome->click?"true":"false")
+    out << ",\"metronomeClick\":" << (metronome && metronome->click?"true":"false")
       << ",\"metronomeBars\":" << (metronome?metronome->countInBars:0)
       << ",\"metronomeVolume\":" << (metronome?metronome->volume:0.7)
       << ",\"metronomeAccent\":" << (!metronome || metronome->accent?"true":"false")
@@ -1124,28 +1176,28 @@ int run(int argc, char** argv) {
       << ",\"outputPeak\":" << s.outputPeak << ",\"outputClippedBlocks\":" << s.outputClippedBlocks << ",\"referenceGain\":" << s.referenceGain
       << ",\"previewClicksEnqueued\":" << s.previewClicksEnqueued << ",\"previewClicksStarted\":" << s.previewClicksStarted
       << ",\"previewClicksCompleted\":" << s.previewClicksCompleted;
-    std::cout << ",\"countInHeard\":";
-    if(secondsToLanding)std::cout << "{\"secondsToLanding\":" << *secondsToLanding
+    out << ",\"countInHeard\":";
+    if(secondsToLanding)out << "{\"secondsToLanding\":" << *secondsToLanding
       << ",\"landingSeconds\":" << countInLandingSeconds
       << ",\"total\":" << s.countInEventCount
       << ",\"perBar\":" << s.countInBeatsPerBar
       << ",\"preRollSeconds\":" << std::abs(static_cast<double>(s.preRollFrames))/rate << '}';
-    else std::cout << "null";
-    std::cout << ",\"carryCommitted\":" << (carryCommitted?"true":"false")
+    else out << "null";
+    out << ",\"carryCommitted\":" << (carryCommitted?"true":"false")
       << ",\"carryRevision\":" << carryRevision
       << ",\"carryEnabled\":" << (s.trainingEnabled?"true":"false")
       << ",\"carryRequested\":" << (carry && carry->enabled?"true":"false")
       << ",\"carryMode\":" << (carry?carry->mode:0)
       << ",\"carryPeriod\":" << (carry?carry->period:0.);
-    std::cout << ",\"carryLaneIds\":[";
-    if(carry)for(size_t i=0;i<carry->laneIds.size();++i){if(i)std::cout<<',';std::cout<<singz::tools::jsonString(carry->laneIds[i]);}
-    std::cout << "],\"carryWindows\":[";
-    if(carry)for(size_t i=0;i<carry->windows.size();++i){if(i)std::cout<<',';std::cout<<'['<<carry->windows[i].first<<','<<carry->windows[i].second<<']';}
-    std::cout << ']';
-    std::cout << ",\"cleanupProof\":";
+    out << ",\"carryLaneIds\":[";
+    if(carry)for(size_t i=0;i<carry->laneIds.size();++i){if(i)out<<',';out<<singz::tools::jsonString(carry->laneIds[i]);}
+    out << "],\"carryWindows\":[";
+    if(carry)for(size_t i=0;i<carry->windows.size();++i){if(i)out<<',';out<<'['<<carry->windows[i].first<<','<<carry->windows[i].second<<']';}
+    out << ']';
+    out << ",\"cleanupProof\":";
     if(emptyProject){
       const auto proof=emptyCleanup.value_or(NativePlaybackCleanupResult{});
-      std::cout << "{\"neverClaimed\":" << (emptyNeverClaimed?"true":"false")
+      out << "{\"neverClaimed\":" << (emptyNeverClaimed?"true":"false")
         << ",\"globallyComplete\":" << (emptyCleanup && proof.globallyComplete()?"true":"false")
         << ",\"generation\":" << proof.generation
         << ",\"safety\":" << static_cast<unsigned>(proof.safety)
@@ -1159,40 +1211,48 @@ int run(int argc, char** argv) {
         << ",\"quarantinePoisoned\":" << (proof.processQuarantinePoisoned?"true":"false")
         << ",\"coordinatorState\":" << static_cast<unsigned>(proof.coordinatorState)
         << ",\"handoffLease\":" << proof.handoffLease << '}';
-    }else std::cout << "null";
-    std::cout<<",\"lanes\":[";for(size_t i=0;i<s.lanes.size();++i){if(i)std::cout<<',';const auto& lane=s.lanes[i];std::cout<<"{\"id\":"<<singz::tools::jsonString(lane.id)<<",\"gain\":"<<lane.gain<<",\"muted\":"<<(lane.muted?"true":"false")<<",\"solo\":"<<(lane.solo?"true":"false")<<",\"streamed\":"<<(lane.streamed?"true":"false")<<",\"starvedBlocks\":"<<lane.starvedBlocks<<",\"stagedJumps\":"<<lane.stagedJumps<<"}";}std::cout<<']';
-    std::cout<<",\"laneIds\":[";for(size_t i=0;i<ids.size();++i){if(i)std::cout<<',';std::cout<<singz::tools::jsonString(ids[i]);}std::cout<<']';
-    std::cout<<",\"laneDurations\":[";for(size_t i=0;i<laneDurations.size();++i){if(i)std::cout<<',';std::cout<<(rate>0?std::floor(laneDurations[i]*rate+0.5)/rate:laneDurations[i]);}std::cout<<']';
-    std::cout<<",\"cueNotes\":[";for(size_t i=0;i<cueNotes.size();++i){if(i)std::cout<<',';const auto& note=cueNotes[i];std::cout<<"{\"midi\":"<<note.midi<<",\"cueIndex\":"<<note.cueIndex<<",\"start\":"<<note.start<<",\"end\":"<<note.end<<'}';}std::cout<<']';
-    if (emptyProject) std::cout << ",\"peaks\":[],\"peaksValid\":[]";
-    else if (peaks) {
-      std::cout << ",\"waveformSources\":" << waveformStamps;
+    }else out << "null";
+    out<<",\"lanes\":[";for(size_t i=0;i<s.lanes.size();++i){if(i)out<<',';const auto& lane=s.lanes[i];out<<"{\"id\":"<<singz::tools::jsonString(lane.id)<<",\"gain\":"<<lane.gain<<",\"muted\":"<<(lane.muted?"true":"false")<<",\"solo\":"<<(lane.solo?"true":"false")<<",\"streamed\":"<<(lane.streamed?"true":"false")<<",\"starvedBlocks\":"<<lane.starvedBlocks<<",\"stagedJumps\":"<<lane.stagedJumps<<"}";}out<<']';
+    out<<",\"laneIds\":[";for(size_t i=0;i<ids.size();++i){if(i)out<<',';out<<singz::tools::jsonString(ids[i]);}out<<']';
+    out<<",\"laneDurations\":[";for(size_t i=0;i<laneDurations.size();++i){if(i)out<<',';out<<(rate>0?std::floor(laneDurations[i]*rate+0.5)/rate:laneDurations[i]);}out<<']';
+    out<<",\"cueNotes\":[";for(size_t i=0;i<cueNotes.size();++i){if(i)out<<',';const auto& note=cueNotes[i];out<<"{\"midi\":"<<note.midi<<",\"cueIndex\":"<<note.cueIndex<<",\"start\":"<<note.start<<",\"end\":"<<note.end<<'}';}out<<']';
+    if (emptyProject) out << ",\"peaks\":[],\"peaksValid\":[]";
+    else if (peaks && (!poll || !pollVisuals.hasWaveforms(*poll))) {
+      out << ",\"waveformSources\":" << waveformStamps;
       const auto summaries = engine.lanePeaks(generation);
       std::vector<bool> peakIncluded(ids.size(),false);
-      std::cout << ",\"peaks\":[";
+      out << ",\"peaks\":[";
       for (size_t i=0;i<ids.size();++i) {
-        if(i) std::cout << ',';
-        std::cout << '[';
+        if(i) out << ',';
+        out << '[';
         const bool publish=i<summaries.lanes.size()&&summaries.lanes[i].valid;
         peakIncluded[i]=publish;
-        if(publish)for(size_t b=0;b<summaries.lanes[i].peaks.size();++b) { if(b)std::cout<<','; std::cout<<summaries.lanes[i].peaks[b]; }
-        std::cout << ']';
+        if(publish)for(size_t b=0;b<summaries.lanes[i].peaks.size();++b) { if(b)out<<','; out<<summaries.lanes[i].peaks[b]; }
+        out << ']';
       }
-      std::cout << "],\"peaksValid\":[";
+      out << "],\"peaksValid\":[";
       for (size_t i=0;i<ids.size();++i) {
-        if(i) std::cout << ',';
-        std::cout << (peakIncluded[i] ? "true" : "false");
+        if(i) out << ',';
+        out << (peakIncluded[i] ? "true" : "false");
       }
-      std::cout << ']';
+      out << ']';
+      if (poll) pollVisuals.waveformsReady(
+          !peakIncluded.empty() && std::all_of(peakIncluded.begin(), peakIncluded.end(),
+                                               [](bool included) { return included; }));
+    }
+    if (poll) {
+      const auto [session, graph, waveform] = pollVisuals.token();
+      out << ",\"pollCache\":[" << session << ',' << graph << ',' << waveform << ']';
     }
     // Play, preview and training may follow a newly available system default
     // without an explicit output command. Publish its proven capabilities on
     // that same receipt, before a fresh exclusive-device probe can see EBUSY.
     if(publishInventory || publishedOutputUid!=outputUid){
-      std::cout<<",\"deviceInventory\":";printInventory(engine.enumerate(),providerSelection,false);
+      out<<",\"deviceInventory\":";printInventory(out,engine.enumerate(),providerSelection,false);
       publishInventory=false;publishedOutputUid=outputUid;
     }
-    std::cout << "}\n" << std::flush;
+    out << "}\n";
+    replyBuffer.send();
   };
   if (!trainingOnly && !emptyProject && !engine.claimGeneration(generation)) return providerFailure(providerSelection.id,"generation-rejected","Cannot claim native playback generation");
   auto baseConfig=config;
@@ -1240,7 +1300,7 @@ int run(int argc, char** argv) {
     // The cue renderer is a service client, independent of the song client.
     // Never clear it or park its provider while it still owns output.
     if(!cueMixer.active(cueGeneration))if(!voice.monitoring())service->parkOutput();
-    generation=0;trainingOnly=true;emptyProject=true;
+    generation=0;trainingOnly=true;emptyProject=true;songEnded=false;
     ids.clear();sourceKeys.clear();pinned.clear();laneDurations.clear();
     lanes.clear();parked=false;parkedStatus={};parkedBytes=0;parkedHandoffLease=0;
     unparkAdoptedParkedPcm=false;started=false;songStarted=false;wantsPlaying=false;completionParked=false;
@@ -1257,7 +1317,7 @@ int run(int argc, char** argv) {
   std::string line;
   while (true) {
     line.clear();
-    lanesCommitted=false;carryCommitted=false;songJustEnded=false;
+    lanesCommitted=false;carryCommitted=false;suppressSongEnd=false;
     bool oversized=false;
     char c;
     while(std::cin.get(c) && c!='\n') { if(line.size()>=4096)oversized=true;else line.push_back(c); }
@@ -1265,11 +1325,22 @@ int run(int argc, char** argv) {
     if(oversized){projectDraft.reset();laneDraft.reset();carryDraft.reset();NativePlaybackResult invalid;invalid.message="Protocol command exceeds 4096 bytes";reply(invalid);continue;}
     std::istringstream input(line);
     std::string command; input >> command;
+    suppressSongEnd=command=="play" || command=="play-flat" || command=="seek";
     if(command=="output")publishInventory=true;
     double a=0,b=0; unsigned index=0,mute=0,solo=0;
     auto validEnd=[&] { input >> std::ws; return input.eof(); };
     auto invalid=[&] { NativePlaybackResult r; r.message="Invalid protocol command"; return r; };
     result=invalid();
+    std::optional<singz::tools::GpuiStatusPollToken> statusPoll;
+    if (command == "status-poll") {
+      singz::tools::GpuiStatusPollToken known{};
+      if (!(input >> known[0] >> known[1] >> known[2]) || !validEnd()) {
+        reply(result);
+        continue;
+      }
+      statusPoll = known;
+      command = "status";
+    }
     bool projectApplying=false;
     if(command=="test-fail-project-cleanup" && testHost && validEnd()) {
       testFailProjectCleanup=true;result.ok=true;reply(result);continue;
@@ -1287,12 +1358,13 @@ int run(int argc, char** argv) {
         if(state!=AudioHostState::Closed && state!=AudioHostState::Stopped && state!=AudioHostState::Unsupported)
           service->parkOutput();
       }
-      std::cout<<"{\"protocol\":1,\"loadId\":"<<loadId<<",\"graphGeneration\":"<<generation<<",\"voiceCommand\":"<<singz::tools::jsonString(command)<<','<<*members;
-      singz::tools::writeGpuiAudioProviderIdentity(std::cout,providerSelection);
-      voice.writeStatus(std::cout,command!="capture-stats");
+      replyBuffer.clear();
+      out<<"{\"protocol\":1,\"loadId\":"<<loadId<<",\"graphGeneration\":"<<generation<<",\"voiceCommand\":"<<singz::tools::jsonString(command)<<','<<*members;
+      singz::tools::writeGpuiAudioProviderIdentity(out,providerSelection);
+      voice.writeStatus(out,command!="capture-stats");
       const auto state=service->status().state;
-      std::cout<<",\"physicalOutputReleased\":"<<((state==AudioHostState::Closed||state==AudioHostState::Stopped||state==AudioHostState::Unsupported)?"true":"false");
-      std::cout<<"}\n"<<std::flush;continue;
+      out<<",\"physicalOutputReleased\":"<<((state==AudioHostState::Closed||state==AudioHostState::Stopped||state==AudioHostState::Unsupported)?"true":"false");
+      out<<"}\n";replyBuffer.send();continue;
     }
     if(command=="project-unload")unloadAnswer=++unloadsAsked;
     if((command=="project-begin" || command=="project-unload" || command=="project-cancel") && voice.taking()) {
@@ -1404,19 +1476,22 @@ int run(int argc, char** argv) {
       return sent;
     };
     const auto songFrames=static_cast<int64_t>(before.durationFrames);
+    const bool insideSong=beforeSongEnd(before);
+    if (insideSong) songEnded=false;
+    const bool completed=before.transportState==NativePlaybackTransportState::Completed && !insideSong;
     // A loop takes a seek past its end back inside, so that is not the song's end.
     const bool playFromStart=songFrames>0 && (seekPending ? !loopIntent && pendingSeek.frame>=songFrames :
-      before.transportState==NativePlaybackTransportState::Completed || before.audibleProjectFrame>=songFrames ||
+      songEnded || completed || before.audibleProjectFrame>=songFrames ||
       (before.transportState!=NativePlaybackTransportState::Playing && before.renderedProjectFrame>=songFrames));
     // Core completion is callback-owned; explicitly park its desired transport
     // before a later seek/resume, rather than confusing ended with paused.
     if(before.transportState!=NativePlaybackTransportState::Completed) completionParked=false;
-    if(wantsPlaying && !completionParked && (before.transportState==NativePlaybackTransportState::Completed ||
+    if(wantsPlaying && !completionParked && (completed ||
        (before.transportState==NativePlaybackTransportState::Paused && before.regionEnabled && !before.loopEnabled && !before.regionStopArmed && before.renderedProjectFrame>=before.regionEndFrame))) {
       const auto parked=engine.pause(generation);
       if(!parked.ok){reply(parked);continue;}
       wantsPlaying=false;completionParked=true;
-      songJustEnded=command=="status" && before.transportState==NativePlaybackTransportState::Completed;
+      if(completed)songEnded=true;
     }
     auto changeOutputRaw=[&](const AudioHostDeviceInfo& device,const std::string& preference,bool resume,bool openOutput,
                              const AudioHostInventory* automaticInventory){
@@ -1446,11 +1521,21 @@ int run(int argc, char** argv) {
         const auto scaleFrame=[&](int64_t frame) {
           return static_cast<int64_t>(frame*replacement.requestedSampleRate/before.host.format.sampleRate);
         };
-        replacement.preparedStartProjectFrame=scaleFrame(audibleFrame());
-        if(loopIntent)replacement.initialTransport.loop=NativePlaybackInitialLoop{scaleFrame(loopIntent->startProjectFrame),scaleFrame(loopIntent->endProjectFrame)};
+        // A seek accepted on the old stream may still be queued when that
+        // stream is retired. Start the new graph at its target instead.
+        auto startFrame=scaleFrame(seekPending?pendingSeek.frame:audibleFrame());
+        if (loopIntent) {
+          const auto start=scaleFrame(loopIntent->startProjectFrame);
+          const auto end=scaleFrame(loopIntent->endProjectFrame);
+          replacement.initialTransport.loop=NativePlaybackInitialLoop{start,end};
+          if (seekPending && end>start && startFrame>=end)
+            startFrame=start+(startFrame-start)%(end-start);
+        }
+        replacement.preparedStartProjectFrame=startFrame;
         if(regionIntent){
           replacement.initialTransport.region=NativePlaybackInitialLoop{scaleFrame(regionIntent->startProjectFrame),scaleFrame(regionIntent->endProjectFrame)};
-          replacement.initialTransport.regionStopArmed=before.regionStopArmed;
+          // With a seek, let the core arm the stop from the prepared start.
+          replacement.initialTransport.regionStopArmed=seekPending?std::nullopt:std::optional{before.regionStopArmed};
         }
         std::vector<NativePlaybackLaneSource> sources;
         for(size_t j=0;j<ids.size();++j){
@@ -1731,7 +1816,7 @@ int run(int argc, char** argv) {
           (hostState==AudioHostState::Stopped || hostState==AudioHostState::Closed || hostState==AudioHostState::Unsupported);
         result=retired.playback;result.ok=physicalReleased;
         if(!result.ok)result.message="Playback lanes were removed, but native output cleanup is uncertain. Close and reopen this project.";
-        if(physicalReleased)generation=0;
+        if(physicalReleased){generation=0;songEnded=false;}
         ids.clear();sourceKeys.clear();pinned.clear();laneDurations.clear();
         parked=false;parkedBytes=0;started=false;songStarted=false;wantsPlaying=false;completionParked=false;
         countInPending=false;countInSeen=false;countInLandingSeconds=-1.;loopIntent.reset();regionIntent.reset();metronome.reset();metDraft.reset();
@@ -1903,7 +1988,7 @@ int run(int argc, char** argv) {
         std::string token,uid;
         if(input>>token && validEnd() && decodeUid(token,uid))result=changeOutput(uid);
       }else result.message="Empty project has no audio graph; use a separate training or monitoring session";
-      reply(result);continue;
+      reply(result,false,false,{},statusPoll);continue;
     }
 
     if(command=="park" && validEnd()) {
@@ -2043,7 +2128,7 @@ int run(int argc, char** argv) {
         if(candidate==cueGeneration){cueGain=muted?0:a;cueMixer.setGain(candidate,static_cast<float>(cueGain));}result.ok=true;
       }
     }
-    else if(command=="status" && validEnd()) { result.ok=true;reply(result,true);continue; }
+    else if(command=="status" && validEnd()) { result.ok=true;reply(result,true,false,{},statusPoll);continue; }
     else if(trainingOnly && command=="output") {std::string token,uid;if(input>>token && validEnd() && decodeUid(token,uid))result=changeOutput(uid);}
     else if(trainingOnly){result.message="No song is loaded in this training session";}
     else if(command=="met-begin") {
@@ -2092,13 +2177,16 @@ int run(int argc, char** argv) {
       if(result.ok)started=true;
     }
     else if((command=="play" || command=="play-flat") && validEnd()) {
+      // Output reconciliation can change rate, while the pending seek still
+      // uses the previous stream's frame domain.
+      const double pendingSeekSeconds=seekPending && rate>0?pendingSeek.frame/rate:0.;
       result=reconcileSavedOutput();if(!result.ok){reply(result);continue;}
       if(command=="play" && !wantsPlaying && metronome && metronome->countInBars>0){
         auto replacement=baseConfig;replacement.playbackRate=before.playbackRate;replacement.transposeSemitones=before.transposeSemitones;
-        replacement.cuePlan=*metronome;replacement.cuePlan->volume=muted?0.:metronome->volume;replacement.cuePlan->countInAnchorSeconds=playFromStart?0.:(seekPending?pendingSeek.frame:audibleFrame())/rate;countInLandingSeconds=replacement.cuePlan->countInAnchorSeconds;
+        replacement.cuePlan=*metronome;replacement.cuePlan->volume=muted?0.:metronome->volume;replacement.cuePlan->countInAnchorSeconds=playFromStart?0.:(seekPending?pendingSeekSeconds:audibleFrame()/rate);countInLandingSeconds=replacement.cuePlan->countInAnchorSeconds;
         result=rebuild(std::move(replacement),true);
         if(result.ok){result=engine.openOutput(generation);if(result.ok)result=startSong();started=result.ok;}
-        if(result.ok){wantsPlaying=true;countInSeen=false;countInPending=true;}
+        if(result.ok){wantsPlaying=true;songEnded=false;countInSeen=false;countInPending=true;}
         reply(result);continue;
       }
       if(!started) { result=engine.openOutput(generation); if(result.ok) result=startSong(); started=result.ok; }
@@ -2106,7 +2194,7 @@ int run(int argc, char** argv) {
       else result.ok=true;
       if(result.ok && playFromStart) result=seekTo(0);
       if(result.ok && !wantsPlaying) result=engine.resume(generation);
-      if(result.ok) wantsPlaying=true;
+      if(result.ok){wantsPlaying=true;songEnded=false;}
     } else if(command=="pause" && validEnd()) {
       if(wantsPlaying) result=engine.pause(generation); else result.ok=true;
       if(result.ok){wantsPlaying=false;countInPending=false;countInSeen=false;countInLandingSeconds=-1.;}
@@ -2116,7 +2204,7 @@ int run(int argc, char** argv) {
       if(!started) { result=engine.openOutput(generation); if(result.ok) result=startSong(); started=result.ok; }
       else if(!songStarted)result=startSong();
       else result.ok=true;
-      if(result.ok){result=seekTo(std::min<int64_t>(engine.status().durationFrames,static_cast<int64_t>(a*rate)));if(result.ok){countInPending=false;countInSeen=false;countInLandingSeconds=-1.;}}
+      if(result.ok){result=seekTo(std::min<int64_t>(engine.status().durationFrames,static_cast<int64_t>(a*rate)));if(result.ok){songEnded=false;countInPending=false;countInSeen=false;countInLandingSeconds=-1.;}}
     } else if(command=="master" && input>>a && validEnd() && std::isfinite(a) && a>=0 && a<=4) {result=engine.setMasterGain(generation,muted?0.0F:static_cast<float>(a));if(result.ok){baseConfig.masterGain=muted?0.F:static_cast<float>(a);config.masterGain=baseConfig.masterGain;}}
     else if(command=="lane" && input>>index>>a>>mute>>solo && validEnd() && index<ids.size() && std::isfinite(a) && a>=0 && a<=4 && mute<=1 && solo<=1) result=engine.setLaneControl(generation,ids[index],static_cast<float>(a),mute,solo);
     else if(command=="rate" && input>>a>>b && validEnd() && std::isfinite(a)&&std::isfinite(b)&&a>=0.25&&a<=4.&&b>=-24.&&b<=24.&&std::floor(b)==b) {

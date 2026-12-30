@@ -687,6 +687,14 @@ if(APPLE)
   target_link_options(singz-gpui-audio PRIVATE "LINKER:-sectcreate,__TEXT,__info_plist,${CMAKE_CURRENT_SOURCE_DIR}/tools/native/gpui-audio-info.plist")
 endif()
 if(SINGZ_CORE_TESTS)
+  foreach(_gpui_audio_test IN ITEMS status_poll transport_seams)
+    add_test(NAME gpui_${_gpui_audio_test} COMMAND "${Python3_EXECUTABLE}"
+      "${SINGZ_REPO_ROOT}/tools/native/test_gpui_${_gpui_audio_test}.py"
+      "$<TARGET_FILE:singz-gpui-audio>")
+    set_tests_properties(gpui_${_gpui_audio_test} PROPERTIES
+      ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1" TIMEOUT 30)
+  endforeach()
+  add_dependencies(gpui_voice_tests singz-gpui-audio)
   file(READ "${SINGZ_REPO_ROOT}/tools/native/singz-gpui-audio.cpp" _gpui_audio_source)
   string(REPLACE "service->playbackBackend(nullptr,service->providerId()),*service"
     "service->playbackBackend(nullptr,service->providerId())"
@@ -709,7 +717,6 @@ if(SINGZ_CORE_TESTS)
       "${SINGZ_REPO_ROOT}/experiments/gpui-player/tests/recording/test_native_voice_helper.py"
       "$<TARGET_FILE:singz-gpui-audio>" "${CMAKE_CURRENT_BINARY_DIR}/voice-file-contract" --file-contract-only)
     set_tests_properties(gpui_voice_file_contract PROPERTIES TIMEOUT 90)
-    add_dependencies(gpui_voice_tests singz-gpui-audio)
     find_program(_gpui_contract_python NAMES python3.13 python3.12 python3.11 python3)
     find_program(_gpui_contract_cargo NAMES cargo HINTS "$ENV{HOME}/.rustup/toolchains/stable-aarch64-apple-darwin/bin")
     if(_gpui_contract_python AND _gpui_contract_cargo)

@@ -1734,11 +1734,11 @@ pub(super) fn run(
                 let status = if reconcile {
                     route_poll = Instant::now();
                     match child.classified_command("route-reconcile") {
-                        CommandOutcome::Applied(_) | CommandOutcome::Refused { .. } => child.command("status"),
+                        CommandOutcome::Applied(_) | CommandOutcome::Refused { .. } => child.poll_status(),
                         CommandOutcome::Fault(error) => Err(error),
                     }
                 } else {
-                    child.command("status")
+                    child.poll_status()
                 };
                 match status {
                     Ok(s) => {

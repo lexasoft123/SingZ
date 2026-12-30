@@ -742,9 +742,7 @@ impl Status {
             playing: v["playing"].as_bool().unwrap_or(false),
             waveform_peaks: peaks_from(v,allow_legacy_peaks)?,
             waveform_sources: if allow_legacy_peaks {
-                v["waveformSources"].as_array().filter(|rows| rows.len() == lane_ids.len())
-                    .map(|rows| rows.iter().map(|row| row.as_str().filter(|s| s.len() <= 168)
-                        .unwrap_or_default().to_owned()).collect()).unwrap_or_default()
+                waveform_sources_from(v, lane_ids.len())
             } else { Vec::new() },
             lane_ids,
         })
@@ -1990,6 +1988,12 @@ pub(super) fn lane_ids_match(expected:&[String],actual:&[String])->bool{
     }
     matches
 }
+fn waveform_sources_from(value: &Value, lane_count: usize) -> Vec<String> {
+    value["waveformSources"].as_array().filter(|rows| rows.len() == lane_count)
+        .map(|rows| rows.iter().map(|row| row.as_str().filter(|stamp| stamp.len() <= 168)
+            .unwrap_or_default().to_owned()).collect()).unwrap_or_default()
+}
+
 fn peaks_from(value:&Value,allow_legacy:bool)->Result<Vec<Vec<f32>>>{
     let Some(rows)=value["peaks"].as_array()else{return Ok(Vec::new());};
     if rows.is_empty(){return Ok(Vec::new());}
@@ -2703,6 +2707,93 @@ impl StarvationWatch {
         }
     }
 }
+#[derive(Default)]
+struct PollVisuals {
+    session: u64,
+    graph_revision: u64,
+    waveform_revision: u64,
+    load_id: u64,
+    graph_generation: u64,
+    lane_revision: u64,
+    lane_ids: Vec<String>,
+    graph: Option<Arc<crate::playback_graph::Snapshot>>,
+    peaks: Vec<Vec<f32>>,
+    waveform_sources: Vec<String>,
+}
+
+impl PollVisuals {
+    fn command(&self) -> String {
+        format!("status-poll {} {} {}", self.session, self.graph_revision, self.waveform_revision)
+    }
+
+    fn decode(
+        self,
+        value: &Value,
+        mut status: Status,
+        load_id: u64,
+    ) -> std::result::Result<(Status, Self), &'static str> {
+        let token = |index: usize| value["pollCache"][index].as_u64();
+        let (Some(session @ 1..), Some(graph_revision @ 1..), Some(waveform_revision)) =
+            (token(0), token(1), token(2))
+        else {
+            return Err("Invalid native status poll token");
+        };
+        let same_project = session == self.session
+            && load_id == self.load_id
+            && status.graph_generation == self.graph_generation
+            && status.lane_revision == self.lane_revision
+            && status.lane_ids == self.lane_ids;
+
+        if value.get("graphSnapshot").is_none() {
+            if !same_project || graph_revision != self.graph_revision {
+                return Err("Native status poll omitted a changed graph");
+            }
+            let graph = self.graph.ok_or("Native status poll omitted an uncached graph")?;
+            if status.graph_error.is_none() {
+                match crate::playback_graph::validate_status_identity(&graph, value) {
+                    Ok(()) => status.graph_snapshot = Some(graph),
+                    Err(error) => status.graph_error = Some(error.to_string()),
+                }
+            }
+        }
+
+        if value.get("peaks").is_none() {
+            if !same_project || waveform_revision == 0 || waveform_revision != self.waveform_revision
+                || value.get("peaksValid").is_some() || value.get("waveformSources").is_some()
+            {
+                return Err("Native status poll omitted changed waveforms");
+            }
+            status.waveform_peaks = self.peaks;
+            status.waveform_sources = self.waveform_sources;
+        } else {
+            status.waveform_sources = waveform_sources_from(value, status.lane_ids.len());
+        }
+
+        // If either visualization could not be decoded, request the complete
+        // reply on the next poll. Missing streamed rows arrive as revision zero.
+        let complete_waveforms = waveform_revision != 0
+            && status.waveform_peaks.len() == status.lane_ids.len()
+            && status.waveform_peaks.iter().all(|row| !row.is_empty() && row.iter().all(|peak| peak.is_finite()))
+            && status.waveform_sources.len() == status.lane_ids.len();
+        if status.graph_error.is_some() || (waveform_revision != 0 && !complete_waveforms) {
+            return Ok((status, Self::default()));
+        }
+        let cache = Self {
+            session,
+            graph_revision: if status.graph_snapshot.is_some() { graph_revision } else { 0 },
+            waveform_revision: if complete_waveforms { waveform_revision } else { 0 },
+            load_id,
+            graph_generation: status.graph_generation,
+            lane_revision: status.lane_revision,
+            lane_ids: status.lane_ids.clone(),
+            graph: status.graph_snapshot.clone(),
+            peaks: if complete_waveforms { status.waveform_peaks.clone() } else { Vec::new() },
+            waveform_sources: if complete_waveforms { status.waveform_sources.clone() } else { Vec::new() },
+        };
+        Ok((status, cache))
+    }
+}
+
 struct Connection {
     #[cfg(feature="ui-tests")]
     accepted_master_command: Option<f32>,
@@ -2728,6 +2819,9 @@ struct Connection {
     voice_song_id: Option<String>,
     helper: Helper,
     ownership: Value,
+    status_poll_supported: bool,
+    logged_poll_fallback: bool,
+    poll_visuals: PollVisuals,
     starvation: StarvationWatch,
     replies: Receiver<Result<voice_runtime::WireReply>>,
     epoch: u64,
@@ -2769,6 +2863,7 @@ impl Connection {
         };
         crate::audio_devices::validate_output_uid(provider,output_uid,cfg!(windows))?;
         let mut command = Command::new(audio_helper_path()?);
+        command.env("SINGZ_GPUI_STATUS_POLL", "1");
         #[cfg(test)]
         if voice_runtime::real_test_helper().is_some() { command.arg("--test-fake-host"); }
         anyhow::ensure!(project.is_some_and(|p|p.graph.is_some())==graph_manifest.is_some(),"Native graph admission differs from the saved project request");
@@ -2839,6 +2934,9 @@ impl Connection {
             voice_song_id: project.and_then(|p| p.voice_song_id.clone()),
             helper,
             ownership:Value::Null,
+            status_poll_supported: false,
+            logged_poll_fallback: false,
+            poll_visuals: PollVisuals::default(),
             starvation: StarvationWatch::default(),
             replies: rx,
             load_id:0,
@@ -2855,6 +2953,7 @@ impl Connection {
             }
         })?;
         connection.voice_capable=startup["voice"]==1;
+        connection.status_poll_supported = startup["statusPoll"] == true;
         let status = Status::parse_prepare(&startup)?;
         anyhow::ensure!(status.training_only && status.graph_generation==0 && status.lane_ids.is_empty(),
             "Native helper did not start without a project");
@@ -3137,6 +3236,38 @@ impl Connection {
         }
         status.context("Empty metronome transaction")
     }
+    fn poll_status(&mut self) -> Result<Status> {
+        if !self.status_poll_supported {
+            return self.command("status");
+        }
+        // Keep this cache with the connected pipe. A failed read or decode
+        // leaves it empty, including across restart or output recovery.
+        let cache = std::mem::take(&mut self.poll_visuals);
+        self.write_command(&cache.command())?;
+        #[cfg(feature = "ui-tests")]
+        self.old_status_test_gate()?;
+        let value = self.read(Duration::from_secs(10))?;
+        let status = Status::parse(&value)?;
+        admit_lane_revision(&mut self.lane_revision, &status)?;
+        admit_carry_revision(&mut self.carry_revision, &status)?;
+        let (status, cache) = match cache.decode(&value, status, self.load_id) {
+            Ok(decoded) => decoded,
+            Err(reason) => {
+                if !std::mem::replace(&mut self.logged_poll_fallback, true) {
+                    crate::diagnostics::event(
+                        "dsp", format!("{reason}. Requesting complete playback status."),
+                        crate::diagnostics::Level::Warn,
+                    );
+                }
+                return self.command("status");
+            }
+        };
+        self.poll_visuals = cache;
+        #[cfg(feature = "ui-tests")]
+        let status = self.with_master_receipt("status", status);
+        Ok(status)
+    }
+
     fn command(&mut self, command: &str) -> Result<Status> {
         self.write_command(command)?;
         #[cfg(feature="ui-tests")]
@@ -3774,6 +3905,100 @@ mod tests {
         value["peaksValid"]=serde_json::json!(vec![true;peak_count]);
         value
     }
+    #[test]
+    fn periodic_status_reuses_only_acknowledged_visuals_and_recovers_from_a_bad_graph() {
+        let decode = |cache: PollVisuals, packet: &Value| {
+            cache.decode(packet, Status::parse(packet).unwrap(), packet["loadId"].as_u64().unwrap())
+        };
+        let mut full = captured_lane_reply();
+        full["loadId"] = serde_json::json!(7);
+        full["pollCache"] = serde_json::json!([19, 2, 2]);
+        full["peaks"] = serde_json::json!([[0.25]]);
+        full["peaksValid"] = serde_json::json!([true]);
+        full["waveformSources"] = serde_json::json!(["original-source"]);
+        full["graphNodeCount"] = serde_json::json!(1);
+        full["graphConnectionCount"] = serde_json::json!(0);
+        full["graphLatencyFrames"] = serde_json::json!(0);
+        full["latencyCompensatedEdgeCount"] = serde_json::json!(0);
+        full["graphSnapshot"] = serde_json::json!({
+            "generation":"1", "formatVersion":1, "sampleRate":48000, "maximumFrames":512,
+            "outputLatencyFrames":0, "latencyCompensatedConnectionCount":0, "connections":[],
+            "nodes":[{
+                "id":"1", "label":"Original", "role":"output", "kind":"physical-output",
+                "typeHigh":"0", "typeLow":"0", "schemaVersion":1, "flags":0,
+                "inputBusCount":0, "outputBusCount":0, "inputBusChannels":[], "outputBusChannels":[],
+                "intrinsicLatencyFrames":0, "arrivalLatencyFrames":0, "outputLatencyFrames":0
+            }]
+        });
+
+        let (original, cache) = decode(PollVisuals::default(), &full).unwrap();
+        assert_eq!(cache.command(), "status-poll 19 2 2");
+        let mut mismatched_sources = full.clone();
+        mismatched_sources["waveformSources"] = serde_json::json!(["original-source", "extra"]);
+        let (unmatched, cache_with_bad_sources) =
+            decode(PollVisuals::default(), &mismatched_sources).unwrap();
+        assert!(unmatched.waveform_sources.is_empty());
+        assert_eq!(cache_with_bad_sources.command(), "status-poll 0 0 0");
+        let mut lean = full.clone();
+        for field in ["graphSnapshot", "peaks", "peaksValid", "waveformSources"] {
+            lean.as_object_mut().unwrap().remove(field);
+        }
+        let (reused, _) = decode(cache, &lean).unwrap();
+        assert!(Arc::ptr_eq(original.graph_snapshot.as_ref().unwrap(), reused.graph_snapshot.as_ref().unwrap()));
+        assert_eq!(reused.waveform_peaks, vec![vec![0.25]]);
+        assert_eq!(reused.waveform_sources, ["original-source"]);
+
+        for (field, changed) in [
+            ("loadId", serde_json::json!(8)),
+            ("graphGeneration", serde_json::json!(2)),
+            ("laneSetRevision", serde_json::json!(3)),
+            ("laneIds", serde_json::json!(["replacement"])),
+            ("pollCache", serde_json::json!([20, 2, 2])),
+            ("pollCache", serde_json::json!([19, 3, 2])),
+            ("pollCache", serde_json::json!([19, 2, 3])),
+            ("pollCache", serde_json::json!([19, 2])),
+            ("pollCache", serde_json::json!([19, 0, 0])),
+            ("pollCache", Value::Null),
+        ] {
+            let (_, cache) = decode(PollVisuals::default(), &full).unwrap();
+            let mut stale = lean.clone();
+            stale[field] = changed;
+            assert!(decode(cache, &stale).is_err(), "stale {field} was accepted");
+        }
+
+        let mut pending = full.clone();
+        pending["pollCache"] = serde_json::json!([19, 2, 0]);
+        pending["peaks"] = serde_json::json!([[]]);
+        pending["peaksValid"] = serde_json::json!([false]);
+        let (unmeasured, cache) = decode(PollVisuals::default(), &pending).unwrap();
+        assert_eq!(unmeasured.waveform_peaks, vec![Vec::<f32>::new()]);
+        assert_eq!(cache.command(), "status-poll 19 2 0");
+        let mut measured = full.clone();
+        measured.as_object_mut().unwrap().remove("graphSnapshot");
+        let (ready, cache) = decode(cache, &measured).unwrap();
+        assert_eq!(ready.waveform_peaks, vec![vec![0.25]]);
+        assert_eq!(cache.command(), "status-poll 19 2 2");
+
+        let (_, cache) = decode(PollVisuals::default(), &full).unwrap();
+        full["graphSnapshot"]["nodes"][0]["kind"] = serde_json::json!("unrecognized");
+        let (invalid, cache) = decode(cache, &full).unwrap();
+        assert!(invalid.graph_error.is_some());
+        assert_eq!(cache.command(), "status-poll 0 0 0");
+        assert!(invalid.graph_snapshot.is_none());
+        assert!(decode(cache, &lean).is_err());
+
+        full["pollCache"] = serde_json::json!([20, 1, 1]);
+        full["graphSnapshot"]["nodes"][0]["kind"] = serde_json::json!("physical-output");
+        full["graphSnapshot"]["nodes"][0]["label"] = serde_json::json!("Replacement");
+        full["peaks"] = serde_json::json!([[0.75]]);
+        full["waveformSources"] = serde_json::json!(["new-source"]);
+        let (replaced, cache) = decode(PollVisuals::default(), &full).unwrap();
+        assert_eq!(replaced.graph_snapshot.unwrap().nodes[0].label, "Replacement");
+        assert_eq!(replaced.waveform_peaks, vec![vec![0.75]]);
+        assert_eq!(replaced.waveform_sources, ["new-source"]);
+        assert_eq!(cache.command(), "status-poll 20 1 1");
+    }
+
     #[test]
     fn status_waveform_mask_is_required_and_must_cover_every_lane() {
         let mut packet = captured_lane_reply();

@@ -62,6 +62,20 @@ if mode=='retained-training':v.update(state=0,duration=0,position=0,trainingOnly
 if mode=='unload-revisions':v.update(graphGeneration=4,laneSetRevision=2,carryRevision=2,laneIds=['vocals'],playing=True)
 if mode.startswith('voice'):
  v.update(voice=1,voiceActive=True,captureArmed=True,monitorActive=True,takeActive=mode in ('voice-take','voice-timeout-take'),captureGeneration=17,monitorGeneration=29,takeId='old-song',takeDirectory='/old-song')
+if mode.startswith('poll-'):
+ v.update(playing=True,laneIds=['vocals'])
+ polls=0
+ poll_node=dict(id='1', label='Current output',role='output',kind='physical-output',
+                typeHigh='0',typeLow='0',schemaVersion=1,flags=0,inputBusCount=0,
+                outputBusCount=0,inputBusChannels=[],outputBusChannels=[],
+                intrinsicLatencyFrames=0,arrivalLatencyFrames=0,outputLatencyFrames=0)
+ def full_poll(generation):
+  graph=dict(generation=str(generation),formatVersion=1,sampleRate=48000,maximumFrames=512,
+             outputLatencyFrames=0,latencyCompensatedConnectionCount=0,nodes=[poll_node],connections=[])
+  return dict(v,graphGeneration=generation,graphNodeCount=1,graphConnectionCount=0,
+              graphLatencyFrames=0,latencyCompensatedEdgeCount=0,graphSnapshot=graph,
+              position=2 if generation==1 else 42,peaks=[[.25 if generation==1 else .75]],
+              peaksValid=[True],waveformSources=['fixture'])
 short_take=mode.startswith('voice-short-')
 if short_take:
  v.update(captureArmed=False,monitorActive=False,captureGeneration=0,monitorGeneration=0,
@@ -78,6 +92,17 @@ for line in sys.stdin:
  if len(sys.argv)>2 and sys.argv[2]!='-':
   with open(sys.argv[2],"a") as log:print(c,file=log,flush=True)
  if c=='quit':sys.exit(0)
+ if mode.startswith('poll-') and c.startswith('status-poll '):
+  polls+=1
+  if polls==2:
+   print(json.dumps(dict(v,graphGeneration=2,pollCache=[19,2,2],
+                        laneSetRevision=0 if mode=='poll-backwards' else 1)),flush=True)
+  else:
+   generation=1 if polls==1 else 2
+   print(json.dumps(dict(full_poll(generation),pollCache=[19,generation,generation])),flush=True)
+  continue
+ if mode.startswith('poll-') and c=='status':
+  print(json.dumps(full_poll(2)),flush=True);continue
  if short_take:
   import pathlib,shlex
   action=c.split()[0]
@@ -263,6 +288,9 @@ for line in sys.stdin:
         voice_song_id: None,
         helper,
         ownership: serde_json::json!({"graphGeneration":1,"laneSetRevision":1,"carryRevision":1}),
+        status_poll_supported: mode.starts_with("poll-"),
+        logged_poll_fallback: false,
+        poll_visuals: PollVisuals::default(),
         starvation: StarvationWatch::default(),
         replies,
         epoch: 1,
@@ -2457,6 +2485,62 @@ fn superseded_carry_receipt(name: &str, command: &str) {
     assert_eq!(error, ReadCancelled.to_string());
     assert_eq!(actor_owner_pid(&backend), Some(pid), "the actor retired the healthy Carry helper");
     drop(gate);
+}
+
+#[test]
+fn periodic_poll_omission_recovers_without_retiring_playback() {
+    let Some(root) = isolated("periodic_poll_omission_recovers_without_retiring_playback") else { return; };
+    for mode in ["poll-omission", "poll-backwards"] {
+        let log = root.join(mode);
+        let cx = gpui_kit::TestAppContext::build(gpui_kit::TestDispatcher::new(449), None);
+        let backend = Backend::new(cx.text_system().clone());
+        backend.epoch.store(1, Ordering::Release);
+        let mut child = fixture_connection_mode(&backend, Some(&log), mode);
+        child.project_dir = Some(root.clone());
+        let initial = child.poll_status().unwrap();
+        assert!(initial.playing);
+        assert_eq!(initial.waveform_peaks, vec![vec![0.25]]);
+        let pid = child.helper.id().unwrap();
+        let (ack, installed) = mpsc::sync_channel(1);
+        backend.requests.send(Request::InstallTestConnection(child, ack)).unwrap();
+        installed.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        if mode == "poll-backwards" {
+            let error = actor_event(&backend, |event| match event {
+                Event::TransportFailed(1, message) => Some(message),
+                _ => None,
+            });
+            assert_eq!(error, "Stale native lane-set status");
+            assert_eq!(actor_owner_pid(&backend), None);
+            assert!(!fs::read_to_string(&log).unwrap().lines().any(|line| line == "status"));
+            continue;
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let recovered = loop {
+            let mut reported = None;
+            for event in backend.drain() {
+                match event {
+                    Event::TransportFailed(1, message) => {
+                        assert_eq!(actor_owner_pid(&backend), None);
+                        panic!("Compact visualization omission retired playback: {message}");
+                    }
+                    Event::Status(1, status) if status.graph_generation == 2 => reported = Some(status),
+                    _ => {}
+                }
+            }
+            if let Some(status) = reported { break status; }
+            assert!(Instant::now() < deadline, "Missing recovered periodic status");
+            thread::sleep(Duration::from_millis(2));
+        };
+        assert!(recovered.playing);
+        assert_eq!(recovered.position, 42.);
+        assert_eq!(recovered.graph_snapshot.unwrap().generation, 2);
+        assert_eq!(recovered.waveform_peaks, vec![vec![0.75]]);
+        assert_eq!(actor_owner_pid(&backend), Some(pid));
+        assert_eq!(fs::read_to_string(&log).unwrap().lines().take(3).collect::<Vec<_>>(),
+            ["status-poll 0 0 0", "status-poll 19 1 1", "status"]);
+    }
 }
 
 #[test]

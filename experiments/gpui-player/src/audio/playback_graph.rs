@@ -87,16 +87,30 @@ fn counter(status: &Value, key: &str) -> Result<u64> {
         .with_context(|| format!("Invalid runtime graph {key}"))
 }
 
+// These fields also fence a previously validated snapshot reused by a poll.
+pub(super) fn validate_status_identity(graph: &Snapshot, status: &Value) -> Result<()> {
+    ensure!(
+        graph.generation != 0 && graph.generation == counter(status, "graphGeneration")?,
+        "Stale runtime graph generation"
+    );
+    ensure!(
+        graph.nodes.len() as u64 == counter(status, "graphNodeCount")?
+            && graph.connections.len() as u64 == counter(status, "graphConnectionCount")?
+            && graph.output_latency_frames as u64 == counter(status, "graphLatencyFrames")?
+            && graph.latency_compensated_connection_count as u64
+                == counter(status, "latencyCompensatedEdgeCount")?,
+        "Runtime graph totals disagree with status"
+    );
+    Ok(())
+}
+
 pub fn parse_status(status: &Value) -> Result<Option<Snapshot>> {
     let Some(value) = status.get("graphSnapshot").filter(|v| !v.is_null()) else {
         return Ok(None);
     };
     let graph: Snapshot =
         serde_json::from_value(value.clone()).context("Invalid structured runtime graph")?;
-    ensure!(
-        graph.generation != 0 && graph.generation == counter(status, "graphGeneration")?,
-        "Stale runtime graph generation"
-    );
+    validate_status_identity(&graph, status)?;
     ensure!(
         graph.format_version > 0
             && graph.sample_rate.is_finite()
@@ -109,14 +123,6 @@ pub fn parse_status(status: &Value) -> Result<Option<Snapshot>> {
             && graph.nodes.len() <= MAX_NODES
             && graph.connections.len() <= MAX_CONNECTIONS,
         "Runtime graph exceeds bounds"
-    );
-    ensure!(
-        graph.nodes.len() as u64 == counter(status, "graphNodeCount")?
-            && graph.connections.len() as u64 == counter(status, "graphConnectionCount")?
-            && graph.output_latency_frames as u64 == counter(status, "graphLatencyFrames")?
-            && graph.latency_compensated_connection_count as u64
-                == counter(status, "latencyCompensatedEdgeCount")?,
-        "Runtime graph totals disagree with status"
     );
     let mut nodes = HashMap::new();
     let mut inputs = 0;

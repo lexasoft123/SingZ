@@ -118,6 +118,9 @@ class ProfileTests(unittest.TestCase):
                     'SINGZ_GPUI_CONFIG_DIR', 'SINGZ_GPUI_PROJECTS_ROOT', 'SINGZ_LANG',
                     'SINGZ_MODELS_DIR', 'SINGZ_MUTE', 'SINGZ_NO_SYNC',
                     'SINGZ_NO_SYSTEM_ENGINES', 'SINGZ_PACK_DIR',
+                    # Not a setting: the shipped player sets it for its own
+                    # audio helper, to say it reads shortened status replies.
+                    'SINGZ_GPUI_STATUS_POLL',
                     # Electron's userData override; native reads it to find
                     # Electron's stem cache, as Electron's bootstrap honours it.
                     'SINGZ_USERDATA_DIR'}

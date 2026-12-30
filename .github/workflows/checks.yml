@@ -400,7 +400,8 @@ jobs:
       # drives, with its three failure-mode runs) and shared_audio_service_tests
       # (the common audio service), plus the cue-plan and contract
       # tests that read the same session. A second, tests-on configure builds
-      # those targets and the real helper for the macOS voice actor test.
+      # those targets and the real helper, which the status-poll and transport
+      # seam tests and the macOS voice actor test talk to.
       - name: Helper session tests (ctest)
         timeout-minutes: 30
         env:
@@ -410,13 +411,10 @@ jobs:
             -DSINGZ_BUILD_ELECTRON_CAPTURE=OFF -DSINGZ_ENABLE_FFMPEG_CODECS=OFF \
             -DCMAKE_BUILD_TYPE=Release
           targets=(native_playback_session_tests shared_audio_service_tests
-            playback_cue_plan_tests native_playback_contract_tests)
-          if [[ "${{ runner.os }}" == macOS ]]; then
-            targets+=(singz-gpui-audio)
-          fi
+            playback_cue_plan_tests native_playback_contract_tests singz-gpui-audio)
           cmake --build build/native/gpui-session-tests --config Release --parallel 4 --target "${targets[@]}"
           ctest --test-dir build/native/gpui-session-tests -C Release --output-on-failure --no-tests=error \
-            -R '^(native_playback_|shared_audio_service_tests|playback_cue_plan_tests)'
+            -R '^(native_playback_|shared_audio_service_tests|playback_cue_plan_tests|gpui_status_poll$|gpui_transport_seams$)'
           if [[ "${{ runner.os }}" == macOS ]]; then
             ctest --test-dir build/native/gpui-session-tests -C Release --output-on-failure --no-tests=error \
               -R '^gpui_voice_actor_real_helper$'
