@@ -9,7 +9,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::PathBuf,
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     sync::{
         Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
@@ -927,7 +927,7 @@ fn fetch(url: &str, cancel: &impl Fn() -> bool) -> Result<Response> {
         .write(true)
         .create_new(true)
         .open(&errors)?;
-    let mut command = Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
+    let mut command = crate::process_registry::windowless(if cfg!(windows) { "curl.exe" } else { "curl" });
     let client = format!(
         "SingZ/{} (https://github.com/lexasoft123/SingZ)",
         crate::release_highlights::CURRENT_VERSION

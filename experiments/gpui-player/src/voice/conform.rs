@@ -13,7 +13,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -299,7 +299,7 @@ impl OneShot {
             .create_new(true)
             .write(true)
             .open(&receipt_path)?;
-        let mut child = Child::adopt(Command::new(&self.executable)
+        let mut child = Child::adopt(crate::process_registry::windowless(&self.executable)
             .arg("--conform")
             .arg(raw)
             .arg(temp)
@@ -340,7 +340,7 @@ impl OneShot {
 /// File-only sister invocation to conform. The store holds the take fence until
 /// this child has exited and the repaired header has been independently read.
 pub(crate) fn recover_header(executable: &Path, path: &Path) -> Result<(u64, u32)> {
-    let mut child = Child::adopt(Command::new(executable)
+    let mut child = Child::adopt(crate::process_registry::windowless(executable)
         .arg("--recover-take")
         .arg(path)
         .stdin(Stdio::null())

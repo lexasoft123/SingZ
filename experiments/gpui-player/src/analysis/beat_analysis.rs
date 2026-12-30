@@ -416,7 +416,7 @@ impl Drop for Running {
         }
         #[cfg(windows)]
         {
-            let _ = Command::new("taskkill")
+            let _ = crate::process_registry::windowless("taskkill")
                 .args(["/PID", &self.child.id().to_string(), "/T", "/F"])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())

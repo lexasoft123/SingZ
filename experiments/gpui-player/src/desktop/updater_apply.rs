@@ -135,11 +135,11 @@ pub fn production() -> Hooks<'static> {
 pub fn recovery_entry(job: &Job, enable: bool) -> Result<()> {
     let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
     let value = format!("SingZUpdateRecover-{}", job.dir.file_name().and_then(|n| n.to_str()).unwrap_or("x"));
-    let query = || Command::new("reg").args(["query", key, "/v", &value]).stdin(Stdio::null()).output();
+    let query = || crate::process_registry::windowless("reg").args(["query", key, "/v", &value]).stdin(Stdio::null()).output();
     if enable {
         let exe = std::env::current_exe()?;
         let data = format!("\"{}\" {FLAG} \"{}\"", exe.display(), job_path(&job.dir).display());
-        let status = Command::new("reg")
+        let status = crate::process_registry::windowless("reg")
             .args(["add", key, "/v", &value, "/t", "REG_SZ", "/d", &data, "/f"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -153,7 +153,7 @@ pub fn recovery_entry(job: &Job, enable: bool) -> Result<()> {
             "the recovery entry did not read back"
         );
     } else {
-        let _ = Command::new("reg")
+        let _ = crate::process_registry::windowless("reg")
             .args(["delete", key, "/v", &value, "/f"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())

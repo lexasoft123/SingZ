@@ -1,9 +1,22 @@
 //! Long-lived helper registration. Keep a registration until, but never past,
 //! the operation that reaps its child, preventing PID reuse while registered.
 use std::{
-    process::{Child, ExitStatus},
+    process::{Child, Command, ExitStatus},
     sync::{Mutex, OnceLock},
 };
+
+/// Start a console program without its console window. SingZ has no console of
+/// its own on Windows, so any other start shows a black window and takes focus.
+pub fn windowless(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    #[allow(unused_mut)]
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    command
+}
 
 struct Entry {
     id: u32,
@@ -200,5 +213,93 @@ mod windows {
         unsafe {
             TerminateProcess(handle as Handle, 1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::BTreeMap, fs, path::Path};
+
+    /// Direct program starts per file. Each one hides its own console window,
+    /// starts SingZ itself, or exists only on macOS and Linux. Everything else
+    /// goes through `windowless`; raise a number only after checking that.
+    const DIRECT_STARTS: [(&str, usize); 19] = [
+        ("analysis/analyze_provenance.rs", 1),
+        ("analysis/beat_analysis.rs", 4),
+        ("analysis/engine_status.rs", 1),
+        ("analysis/model_install.rs", 3),
+        ("audio/audio_devices.rs", 1),
+        ("audio/integration.rs", 4),
+        ("desktop/diagnostics_system.rs", 1),
+        ("desktop/process_registry.rs", 1),
+        ("desktop/system_motion.rs", 1),
+        ("desktop/updater_apply.rs", 2),
+        ("desktop/updater_manifest.rs", 1),
+        ("desktop/updater_stage.rs", 3),
+        ("library/project_analysis.rs", 1),
+        ("library/project_key.rs", 2),
+        ("library/source_jobs.rs", 2),
+        ("library/stem_export.rs", 1),
+        ("lyrics/lyrics_align.rs", 2),
+        ("lyrics/lyrics_envelope.rs", 1),
+        ("ui/waveform_measure.rs", 1),
+    ];
+
+    /// Counts the whole file except its inline test modules, which end at the
+    /// first closing brace in column 0.
+    fn direct_starts(text: &str) -> usize {
+        let mut starts = 0;
+        let mut lines = text.lines().peekable();
+        while let Some(line) = lines.next() {
+            let inline_tests = line == "#[cfg(test)]"
+                && lines.peek().is_some_and(|next| {
+                    next.contains('{') && next.split_whitespace().any(|word| word == "mod")
+                });
+            if inline_tests {
+                if !lines.next().unwrap().ends_with('}') {
+                    lines.by_ref().find(|line| *line == "}");
+                }
+            } else {
+                starts += line.matches("Command::new(").count();
+            }
+        }
+        starts
+    }
+
+    #[test]
+    fn code_after_test_modules_is_counted() {
+        let start = "let c = Command::new(\"reg\");\r\n";
+        for tests in ["#[path = \"x.rs\"]\r\nmod x;\r\n", "mod x { fn y() {} }\r\n"] {
+            assert_eq!(direct_starts(&format!("{start}#[cfg(test)]\r\n{tests}{start}")), 2);
+        }
+        let inline = format!("#[cfg(test)]\r\npub(super) mod x {{\r\n    {start}}}\r\n{start}");
+        assert_eq!(direct_starts(&inline), 1);
+    }
+
+    fn collect(root: &Path, dir: &Path, found: &mut BTreeMap<String, usize>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_str().unwrap();
+            if path.is_dir() {
+                if name != "ui_tests" {
+                    collect(root, &path, found);
+                }
+            } else if name.ends_with(".rs") && !name.ends_with("tests.rs") {
+                let starts = direct_starts(&fs::read_to_string(&path).unwrap());
+                if starts > 0 {
+                    let relative = path.strip_prefix(root).unwrap().to_str().unwrap();
+                    found.insert(relative.replace('\\', "/"), starts);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn console_programs_start_without_a_window() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut found = BTreeMap::new();
+        collect(&root, &root, &mut found);
+        let expected = DIRECT_STARTS.map(|(file, count)| (file.to_owned(), count)).into();
+        assert_eq!(found, expected, "start console programs with process_registry::windowless");
     }
 }

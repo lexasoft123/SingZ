@@ -220,7 +220,7 @@ pub fn host_os_version() -> Option<String> {
     }
     #[cfg(target_os = "windows")]
     {
-        let out = std::process::Command::new("cmd").args(["/C", "ver"]).output().ok()?;
+        let out = crate::process_registry::windowless("cmd").args(["/C", "ver"]).output().ok()?;
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
         let start = text.find(|c: char| c.is_ascii_digit())?;
         let version: String = text[start..].chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
