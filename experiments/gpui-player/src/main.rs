@@ -1161,6 +1161,8 @@ impl Player {
             }).collect::<Vec<_>>().join(" · ");
             diagnostics::startup(service.sink(), &config, &user_data, &displays);
             diagnostics::install_global_sink(&service.sink());
+            #[cfg(target_os = "windows")]
+            dialog_scrim::log_windows_glass(window, service.sink());
             service
         });
         let track_name_input=cx.new(|cx|gpui_kit::component::input::InputState::new(window,cx));

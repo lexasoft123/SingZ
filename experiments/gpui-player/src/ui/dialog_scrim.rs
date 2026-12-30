@@ -28,14 +28,14 @@ pub(crate) fn panel_glass<E: Styled>(
     if BENCHMARK_PLAIN_PANELS.get() {
         return panel.bg(fallback);
     }
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     {
         let style = panel.style();
         style.backdrop_blur = Some(px(radius));
         style.backdrop_blur_saturation = Some(saturation);
         style.backdrop_blur_tint = Some(tint);
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     let _ = (radius, saturation, tint);
     panel.bg(fallback)
 }
@@ -49,7 +49,7 @@ fn scrim_style<E: Styled>(
 ) -> E {
     // The fallback is an ordinary quad. The backend substitutes the lighter
     // tint only when it has a sampleable frame and prepared scratch textures.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     {
         let style = scrim.style();
         style.backdrop_blur = Some(px(radius));
@@ -59,9 +59,27 @@ fn scrim_style<E: Styled>(
             ..fallback
         });
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     let _ = (blur_alpha, radius);
     scrim.bg(fallback.opacity(progress))
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn log_windows_glass(window: &Window, sink: crate::diagnostics::Sink) {
+    window.observe_backdrop_glass(Box::new(windows_glass_log(sink)));
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn windows_glass_log(sink: crate::diagnostics::Sink) -> impl FnMut(bool, &str) {
+    let mut previous: Option<(bool, String)> = None;
+    move |enabled, reason| {
+        if previous.as_ref().is_some_and(|(on, why)| *on == enabled && why == reason) {
+            return;
+        }
+        let state = if enabled { "on" } else { "off" };
+        sink.log("hw", &format!("glass {state} — {reason}"), crate::diagnostics::Level::Info);
+        previous = Some((enabled, reason.to_owned()));
+    }
 }
 
 #[cfg(test)]
@@ -77,7 +95,7 @@ mod tests {
         );
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     #[::core::prelude::v1::test]
     fn modal_fades_the_blur_and_both_dim_colors() {
         let mut dialog = fade(singz_uikit::modal_scrim(), 0.25);

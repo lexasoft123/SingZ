@@ -65,6 +65,25 @@ fn enqueue_list(service: &Service) -> u64 {
     id.unwrap()
 }
 #[test]
+fn windows_glass_logs_one_hardware_line_per_verdict() {
+    let fixture = Fixture::new();
+    let service = Service::new(fixture.config());
+    let mut observe = crate::dialog_scrim::windows_glass_log(service.sink());
+    observe(true, "forced on by SINGZ_GLASS");
+    observe(true, "forced on by SINGZ_GLASS");
+    observe(false, "compositing is disabled_software");
+    observe(false, "compositing is disabled_software");
+    let snapshot = service.snapshot();
+    let lines: Vec<_> = snapshot.entries.iter()
+        .map(|entry| (entry.source.as_str(), entry.line.as_str(), entry.level))
+        .collect();
+    assert_eq!(lines, [
+        ("hw", "glass on — forced on by SINGZ_GLASS", Level::Info),
+        ("hw", "glass off — compositing is disabled_software", Level::Info),
+    ]);
+}
+
+#[test]
 fn source_utf16_limit_preserves_two_unit_glyphs_and_replaces_cut_surrogate() {
     assert_eq!(truncate_line(&"é".repeat(2001)), "é".repeat(2000));
     assert_eq!(truncate_line(&"🦀".repeat(1001)), "🦀".repeat(1000));

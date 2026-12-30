@@ -694,6 +694,22 @@ index 1afc57e..9071065 100644
      #[test]
      fn test_keyboard_mapper() {
          let mapper = WindowsKeyboardMapper::new();
+diff --git a/src/platform.rs b/src/platform.rs
+index e8cd2a7..78e2d0b 100644
+--- a/src/platform.rs
++++ b/src/platform.rs
+@@ -778,6 +778,11 @@ impl Platform for WindowsPlatform {
+         options: WindowParams,
+     ) -> Result<Box<dyn PlatformWindow>> {
+         let window = WindowsWindow::new(handle, options, self.generate_creation_info()?)?;
++        #[cfg(feature = "d3d11")]
++        window.state.renderer.borrow_mut().set_backdrop_executors(
++            self.background_executor.clone(),
++            self.foreground_executor.clone(),
++        );
+         let handle = window.get_raw_handle();
+         self.raw_window_handles.write().push(TrackedWindow {
+             handle: handle.into(),
 diff --git a/src/util.rs b/src/util.rs
 index 10e9034..1dd4406 100644
 --- a/src/util.rs
@@ -711,7 +727,7 @@ index 10e9034..1dd4406 100644
          CursorStyle::Crosshair => (&CROSS, IDC_CROSS),
          CursorStyle::PointingHand | CursorStyle::DragLink => (&HAND, IDC_HAND),
 diff --git a/src/window.rs b/src/window.rs
-index 24677fa..fe537dd 100644
+index 24677fa..d5923fd 100644
 --- a/src/window.rs
 +++ b/src/window.rs
 @@ -33,6 +33,10 @@ use crate::graphics::{GraphicsRenderer, GraphicsSession};
@@ -743,7 +759,24 @@ index 24677fa..fe537dd 100644
                      )
                      .context("unable to set window content size")
                      .log_err();
-@@ -1418,7 +1422,12 @@ pub(crate) struct WindowBorderOffset {
+@@ -1085,6 +1089,16 @@ impl PlatformWindow for WindowsWindow {
+         self.inner.hwnd
+     }
+ 
++    #[cfg(feature = "d3d11")]
++    fn can_blur_backdrop(&self) -> bool {
++        self.state.renderer.borrow().can_blur_backdrop()
++    }
++
++    #[cfg(feature = "d3d11")]
++    fn observe_backdrop_glass(&self, observer: gpui::BackdropGlassObserver) {
++        self.state.renderer.borrow_mut().observe_backdrop_glass(observer);
++    }
++
+     fn gpu_specs(&self) -> Option<GpuSpecs> {
+         self.state.renderer.borrow().gpu_specs().log_err()
+     }
+@@ -1418,7 +1432,12 @@ pub(crate) struct WindowBorderOffset {
  }
  
  impl WindowBorderOffset {
@@ -757,7 +790,7 @@ index 24677fa..fe537dd 100644
          let window_rect = unsafe {
              let mut rect = std::mem::zeroed();
              GetWindowRect(hwnd, &mut rect)?;
-@@ -1752,10 +1761,31 @@ fn is_cloaked(hwnd: HWND) -> bool {
+@@ -1752,10 +1771,31 @@ fn is_cloaked(hwnd: HWND) -> bool {
  
  #[cfg(test)]
  mod tests {

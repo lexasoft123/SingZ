@@ -7,7 +7,7 @@
       "version": "0.3.0",
       "archive_sha256": "92c8921628e3982138048a3f759d156040a440ca299c99977a8472e4c311035c",
       "patch": "gpui.patch",
-      "patch_sha256": "13f7b8922ed6cb7870f3b2158c68287f45f005c97e6d5285ccf67fc5c402799d"
+      "patch_sha256": "66bb89247d365b33a4763d53659074fafb33f4765a0cea97469c7cfb61ceff8f"
     },
     {
       "name": "gpui_platform_apple",
@@ -35,7 +35,14 @@
       "version": "0.3.0",
       "archive_sha256": "95287a8a84146797f782a341fabb59650cb433cb24c5b02711406c3a5b30b700",
       "patch": "gpui_platform_windows.patch",
-      "patch_sha256": "0d5f6151d43c39bbd7f6e4eb0c8dabb246ee8a5283781279eaf8850b13a33a4d"
+      "patch_sha256": "cffdd66febea117b5191b6b7e8838842bafa105b55a28130290bbd94ea5e7fad"
+    },
+    {
+      "name": "gpui_renderer_d3d11",
+      "version": "0.3.0",
+      "archive_sha256": "45d177a9bb51b2ce8ec40209b89bee463d9571e4cb6844546ee8455512e07447",
+      "patch": "gpui_renderer_d3d11.patch",
+      "patch_sha256": "cb93d498aea0f2ea66978467234997979ab7be092747fd80d975fcea2c7a5354"
     },
     {
       "name": "gpui-component",

@@ -1,4 +1,4 @@
-"""Regression guards for the GPU-only modal path and Windows plain dim."""
+"""Regression guards for the GPU-only modal path including the Windows hardware gate."""
 import json
 import math
 import re
@@ -64,7 +64,7 @@ def patch_additions(crate, path):
 class ModalScrimSourceTest(unittest.TestCase):
     def test_modal_and_drop_use_the_gpu_style_only_on_supported_platforms(self):
         scrim = (SRC / "ui/dialog_scrim.rs").read_text(encoding="utf-8")
-        self.assertIn('cfg(any(target_os = "macos", target_os = "linux"))', scrim)
+        self.assertIn('cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))', scrim)
         self.assertIn("style.backdrop_blur = Some(px(radius));", scrim)
         self.assertIn("style.backdrop_blur_opacity = Some(progress);", scrim)
         self.assertIn("rgba(0x080603d1).into(), 0.62, 8., progress", scrim)
@@ -92,12 +92,15 @@ class ModalScrimSourceTest(unittest.TestCase):
         for crate, module, renderer in (
             ("gpui_platform_apple", "metal_backdrop", "metal_renderer"),
             ("gpui_renderer_wgpu", "wgpu_backdrop", "wgpu_renderer"),
+            ("gpui_renderer_d3d11", "backdrop", "directx_renderer"),
         ):
             gpu = patch_additions(crate, f"src/{module}.rs")
             self.assertIn("DOWNSAMPLE", gpu)
             self.assertEqual(gpu.count(".div_ceil(edge)"), 2)
-            self.assertIn("begin_idle()", gpu)
+            if crate != "gpui_renderer_d3d11":
+                self.assertIn("begin_idle()", gpu)
             for api in ("read_texture_to_image", "getBytes_", "map_async", "MAP_READ",
+                        "CopyResource", "CopySubresourceRegion",
                         "waitUntilCompleted", "PollType::Wait", "copy_texture_to_buffer",
                         "blitCommandEncoder", "copyFromTexture", "copy_texture_to_texture"):
                 self.assertNotIn(api, gpu)
@@ -108,6 +111,11 @@ class ModalScrimSourceTest(unittest.TestCase):
             for api in ("blitCommandEncoder", "copyFromTexture", "copy_texture_to_texture"):
                 self.assertNotIn(api, production)
             self.assertIn("quads_for_backdrop(", integration)
+            if crate == "gpui_renderer_d3d11":
+                self.assertIn("BackdropCache::begin_idle", production)
+                production = production.split("mod backdrop_tests {", 1)[0]
+                for api in ("CopyResource", "CopySubresourceRegion", "D3D11_MAP_READ"):
+                    self.assertNotIn(api, production)
 
     def test_idle_lease_is_bounded(self):
         lease = patch_additions("gpui", "src/backdrop_textures.rs")

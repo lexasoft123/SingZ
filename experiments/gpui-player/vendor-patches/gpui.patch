@@ -200,14 +200,14 @@ index 0000000..15b9710
 +    }
 +}
 diff --git a/src/bounds_tree.rs b/src/bounds_tree.rs
-index cdbc5ba..e75e80e 100644
+index cdbc5ba..35c4e82 100644
 --- a/src/bounds_tree.rs
 +++ b/src/bounds_tree.rs
 @@ -735,6 +735,11 @@ impl PageTree {
  }
  
  impl BoundsTree {
-+    #[cfg(any(target_os = "macos", target_os = "linux"))]
++    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 +    pub(crate) fn max_order(&self) -> u32 {
 +        self.max_leaf.map_or(0, |(_, key)| key.ordering())
 +    }
@@ -491,7 +491,7 @@ index 096e304..364532d 100644
                  .line_height
                  .to_pixels(font_size.into(), window.rem_size()),
 diff --git a/src/gpui.rs b/src/gpui.rs
-index 012d6a1..28fe22f 100644
+index 012d6a1..f07218f 100644
 --- a/src/gpui.rs
 +++ b/src/gpui.rs
 @@ -56,6 +56,9 @@ mod subscription;
@@ -508,9 +508,9 @@ index 012d6a1..28fe22f 100644
  pub use profiler::*;
  pub use refineable::*;
  pub use scene::*;
-+#[cfg(any(target_os = "macos", target_os = "linux"))]
++#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 +mod backdrop_textures;
-+#[cfg(any(target_os = "macos", target_os = "linux"))]
++#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 +pub use backdrop_textures::*;
 +
  pub use shared_uri::*;
@@ -731,10 +731,40 @@ index 0000000..406f8e3
 +    }
 +}
 diff --git a/src/platform.rs b/src/platform.rs
-index 5607135..6c33e0b 100644
+index 5607135..6482fc5 100644
 --- a/src/platform.rs
 +++ b/src/platform.rs
-@@ -1696,6 +1696,18 @@ pub trait PlatformTextSystem: Send + Sync {
+@@ -1286,6 +1286,10 @@ pub enum TextInputStateChange {
+     ContentChanged,
+ }
+ 
++/// Receives the renderer's current backdrop eligibility and any changes.
++#[cfg(target_os = "windows")]
++pub type BackdropGlassObserver = Box<dyn FnMut(bool, &str)>;
++
+ #[expect(missing_docs)]
+ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
+     fn bounds(&self) -> Bounds<Pixels>;
+@@ -1495,6 +1499,18 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
+     fn set_client_corner_radii(&self, _radii: Corners<Pixels>) {}
+     fn gpu_specs(&self) -> Option<GpuSpecs>;
+ 
++    /// Whether this window renderer can sample its backdrop.
++    #[cfg(target_os = "windows")]
++    fn can_blur_backdrop(&self) -> bool {
++        false
++    }
++
++    /// Observes backdrop eligibility without querying the graphics adapter.
++    #[cfg(target_os = "windows")]
++    fn observe_backdrop_glass(&self, mut observer: BackdropGlassObserver) {
++        observer(false, "no active GPU reported");
++    }
++
+     fn update_ime_position(&self, _bounds: Bounds<Pixels>);
+ 
+     // Mobile platform methods.
+@@ -1696,6 +1712,18 @@ pub trait PlatformTextSystem: Send + Sync {
      ) -> Result<(Size<DevicePixels>, Vec<u8>)>;
      /// Layout a line of text with the given font runs.
      fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout;
@@ -753,7 +783,7 @@ index 5607135..6c33e0b 100644
      /// Returns the recommended text rendering mode for the given font and size.
      fn recommended_rendering_mode(&self, _font_id: FontId, _font_size: Pixels)
      -> TextRenderingMode;
-@@ -3245,6 +3257,12 @@ pub enum CursorStyle {
+@@ -3245,6 +3273,12 @@ pub enum CursorStyle {
      /// The default cursor
      #[default]
      Arrow,
@@ -766,7 +796,7 @@ index 5607135..6c33e0b 100644
  
      /// A text input cursor
      /// corresponds to the CSS cursor value `text`
-@@ -3327,6 +3345,25 @@ pub enum CursorStyle {
+@@ -3327,6 +3361,25 @@ pub enum CursorStyle {
      ContextualMenu,
  }
  
@@ -792,7 +822,7 @@ index 5607135..6c33e0b 100644
  /// A clipboard item that should be copied to the clipboard
  #[derive(Clone, Debug, Eq, PartialEq)]
  pub struct ClipboardItem {
-@@ -4077,6 +4114,7 @@ mod atlas_tests {
+@@ -4077,6 +4130,7 @@ mod atlas_tests {
              subpixel_variant: Point::default(),
              scale_factor: 2.0,
              is_emoji: false,
@@ -801,7 +831,7 @@ index 5607135..6c33e0b 100644
              dilation: 0,
          });
 diff --git a/src/scene.rs b/src/scene.rs
-index b9f2d82..8017731 100644
+index b9f2d82..b158a87 100644
 --- a/src/scene.rs
 +++ b/src/scene.rs
 @@ -38,6 +38,7 @@ impl PaddedBool32 {
@@ -835,9 +865,9 @@ index b9f2d82..8017731 100644
 +    pub test_offscreen_gpu_times: Option<OffscreenGpuTimes>,
 +
      animations: Vec<SpriteAnimation>,
-+    #[cfg(any(target_os = "macos", target_os = "linux"))]
++    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 +    pub backdrop_blurs: Vec<BackdropBlur>,
-+    #[cfg(any(target_os = "macos", target_os = "linux"))]
++    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 +    order_offset: DrawOrder,
  }
  
@@ -846,7 +876,7 @@ index b9f2d82..8017731 100644
          self.surfaces.clear();
          self.native_views.clear();
          self.animations.clear();
-+        #[cfg(any(target_os = "macos", target_os = "linux"))]
++        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 +        {
 +            self.backdrop_blurs.clear();
 +            self.order_offset = 0;
@@ -888,7 +918,7 @@ index b9f2d82..8017731 100644
              return false;
          }
  
-+        #[cfg(any(target_os = "macos", target_os = "linux"))]
++        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 +        if let Primitive::BackdropBlur(mut blur) = primitive {
 +            // Flush the buffered prefix without closing any of its layers.
 +            // Backdrop sampling can see beyond the clipped output rectangle,
@@ -927,10 +957,10 @@ index b9f2d82..8017731 100644
      }
  
      fn push_primitive(&mut self, primitive: Primitive, order: DrawOrder) {
-+        #[cfg(any(target_os = "macos", target_os = "linux"))]
++        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 +        let order = order + self.order_offset;
          match primitive {
-+            #[cfg(any(target_os = "macos", target_os = "linux"))]
++            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 +            Primitive::BackdropBlur(_) => unreachable!("a blur is a scene boundary"),
              Primitive::Shadow(shadow) => self.shadows.push(Shadow { order, ..shadow }),
              Primitive::Quad(quad) => self.quads.push(Quad { order, ..quad }),
@@ -940,7 +970,7 @@ index b9f2d82..8017731 100644
      }
  
 +    /// Selects the app's scrim colors using the renderer's answer for this frame.
-+    #[cfg(any(target_os = "macos", target_os = "linux"))]
++    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 +    pub fn quads_for_backdrop(&self, can_blur_now: bool) -> std::borrow::Cow<'_, [Quad]> {
 +        let mut quads = std::borrow::Cow::Borrowed(self.quads.as_slice());
 +        if can_blur_now {
@@ -960,7 +990,7 @@ index b9f2d82..8017731 100644
              polychrome_sprites_iter: self.polychrome_sprites.iter().peekable(),
              surfaces_start: 0,
              surfaces_iter: self.surfaces.iter().peekable(),
-+            #[cfg(any(target_os = "macos", target_os = "linux"))]
++            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 +            backdrop_blurs: self.backdrop_blurs.iter().enumerate().peekable(),
              native_views_start: 0,
              native_views_iter: self.native_views.iter().peekable(),
@@ -969,7 +999,7 @@ index b9f2d82..8017731 100644
      PolychromeSprite,
      Surface,
      NativeView,
-+    #[cfg(any(target_os = "macos", target_os = "linux"))]
++    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 +    BackdropBlur,
  }
  
@@ -978,7 +1008,7 @@ index b9f2d82..8017731 100644
      PolychromeSprite(PolychromeSprite),
      Surface(PaintSurface),
      NativeView(PaintNativeView),
-+    #[cfg(any(target_os = "macos", target_os = "linux"))]
++    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 +    BackdropBlur(BackdropBlur),
  }
  
@@ -987,7 +1017,7 @@ index b9f2d82..8017731 100644
              Primitive::PolychromeSprite(_) => PrimitiveKind::PolychromeSprite,
              Primitive::Surface(_) => PrimitiveKind::Surface,
              Primitive::NativeView(_) => PrimitiveKind::NativeView,
-+            #[cfg(any(target_os = "macos", target_os = "linux"))]
++            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 +            Primitive::BackdropBlur(_) => PrimitiveKind::BackdropBlur,
          }
      }
@@ -996,7 +1026,7 @@ index b9f2d82..8017731 100644
              Primitive::PolychromeSprite(sprite) => &sprite.bounds,
              Primitive::Surface(surface) => &surface.bounds,
              Primitive::NativeView(native_view) => &native_view.bounds,
-+            #[cfg(any(target_os = "macos", target_os = "linux"))]
++            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 +            Primitive::BackdropBlur(blur) => &blur.bounds,
          }
      }
@@ -1005,7 +1035,7 @@ index b9f2d82..8017731 100644
              Primitive::PolychromeSprite(sprite) => &sprite.content_mask,
              Primitive::Surface(surface) => &surface.content_mask,
              Primitive::NativeView(native_view) => &native_view.content_mask,
-+            #[cfg(any(target_os = "macos", target_os = "linux"))]
++            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 +            Primitive::BackdropBlur(blur) => &blur.content_mask,
          }
      }
@@ -1014,7 +1044,7 @@ index b9f2d82..8017731 100644
      polychrome_sprites_iter: Peekable<slice::Iter<'a, PolychromeSprite>>,
      surfaces_start: usize,
      surfaces_iter: Peekable<slice::Iter<'a, PaintSurface>>,
-+    #[cfg(any(target_os = "macos", target_os = "linux"))]
++    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 +    backdrop_blurs: Peekable<std::iter::Enumerate<slice::Iter<'a, BackdropBlur>>>,
      native_views_start: usize,
      native_views_iter: Peekable<slice::Iter<'a, PaintNativeView>>,
@@ -1023,7 +1053,7 @@ index b9f2d82..8017731 100644
                      .map(|native_view| native_view.order),
                  PrimitiveKind::NativeView,
              ),
-+            #[cfg(any(target_os = "macos", target_os = "linux"))]
++            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 +            (
 +                self.backdrop_blurs.peek().map(|(_, blur)| blur.order),
 +                PrimitiveKind::BackdropBlur,
@@ -1035,7 +1065,7 @@ index b9f2d82..8017731 100644
          };
  
          match batch_kind {
-+            #[cfg(any(target_os = "macos", target_os = "linux"))]
++            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 +            PrimitiveKind::BackdropBlur => {
 +                let (index, _) = self.backdrop_blurs.next().unwrap();
 +                Some(PrimitiveBatch::BackdropBlur(index))
@@ -1047,7 +1077,7 @@ index b9f2d82..8017731 100644
      },
      Surfaces(Range<usize>),
      NativeViews(Range<usize>),
-+    #[cfg(any(target_os = "macos", target_os = "linux"))]
++    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 +    BackdropBlur(usize),
  }
  
@@ -1056,14 +1086,14 @@ index b9f2d82..8017731 100644
              }
              Self::Surfaces(range) => format!("surfaces ({})", range.len()),
              Self::NativeViews(range) => format!("native views ({})", range.len()),
-+            #[cfg(any(target_os = "macos", target_os = "linux"))]
++            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 +            Self::BackdropBlur(_) => "backdrop blur".into(),
          }
      }
  }
  
 +/// A scene boundary that filters the GPU color already drawn in its rectangle.
-+#[cfg(any(target_os = "macos", target_os = "linux"))]
++#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 +#[derive(Clone, Copy, Debug)]
 +pub struct BackdropBlur {
 +    /// Scene order assigned at insertion.
@@ -1085,7 +1115,7 @@ index b9f2d82..8017731 100644
 +}
 +
 +/// The dim colors supplied by an app for one backdrop scrim.
-+#[cfg(any(target_os = "macos", target_os = "linux"))]
++#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 +#[derive(Clone, Copy, Debug)]
 +pub struct BackdropTint {
 +    /// Dim shown when filtering cannot be done on the current GPU target.
@@ -1094,7 +1124,7 @@ index b9f2d82..8017731 100644
 +    pub blurred: Hsla,
 +}
 +
-+#[cfg(any(target_os = "macos", target_os = "linux"))]
++#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 +impl BackdropTint {
 +    /// Choose the dim from a single capability decision.
 +    pub fn dim(self, can_blur_now: bool) -> Hsla {
@@ -1102,7 +1132,7 @@ index b9f2d82..8017731 100644
 +    }
 +}
 +
-+#[cfg(any(target_os = "macos", target_os = "linux"))]
++#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 +impl BackdropBlur {
 +    /// Scratch textures contain one pixel per four device pixels per side.
 +    pub const DOWNSAMPLE: u32 = 4;
@@ -1173,7 +1203,7 @@ index b9f2d82..8017731 100644
      }
  }
 +
-+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
++#[cfg(all(test, any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 +mod backdrop_order_tests {
 +    use super::*;
 +    use crate::{point, size};
@@ -1767,7 +1797,7 @@ index 0000000..0905117
 +    let _ = size(px(0.), px(0.));
 +}
 diff --git a/src/style.rs b/src/style.rs
-index 7ec12d3..63ec49b 100644
+index 7ec12d3..5000c08 100644
 --- a/src/style.rs
 +++ b/src/style.rs
 @@ -278,6 +278,21 @@ pub struct Style {
@@ -1775,17 +1805,17 @@ index 7ec12d3..63ec49b 100644
      pub background: Option<Fill>,
  
 +    /// Gaussian standard deviation of the scene behind this rectangle.
-+    #[cfg(any(target_os = "macos", target_os = "linux"))]
++    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 +    pub backdrop_blur: Option<Pixels>,
 +    /// Saturation of the sampled backdrop. One preserves its colors.
-+    #[cfg(any(target_os = "macos", target_os = "linux"))]
++    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 +    pub backdrop_blur_saturation: Option<f32>,
 +    /// Opacity of the filtered layer, independent of the element's dim.
-+    #[cfg(any(target_os = "macos", target_os = "linux"))]
++    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 +    pub backdrop_blur_opacity: Option<f32>,
 +
 +    /// Tint to use on the blur. The solid background provides the fallback.
-+    #[cfg(any(target_os = "macos", target_os = "linux"))]
++    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 +    pub backdrop_blur_tint: Option<Hsla>,
 +
 +
@@ -1797,7 +1827,7 @@ index 7ec12d3..63ec49b 100644
  
          let background_color = self.background.as_ref().and_then(Fill::color);
 -        if background_color.is_some_and(|color| !color.is_transparent()) {
-+        #[cfg(any(target_os = "macos", target_os = "linux"))]
++        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 +        let scrim_painted = self.backdrop_blur.is_some_and(|radius| {
 +            let tint = self.backdrop_blur_tint.and_then(|blurred| {
 +                let fallback = background_color.filter(|bg| bg.tag == BackgroundTag::Solid)?.solid;
@@ -1810,7 +1840,7 @@ index 7ec12d3..63ec49b 100644
 +            )
 +                && tint.is_some()
 +        });
-+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
++        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 +        let scrim_painted = false;
 +        if !scrim_painted && background_color.is_some_and(|color| !color.is_transparent()) {
              let mut border_color = match background_color {
@@ -1820,19 +1850,19 @@ index 7ec12d3..63ec49b 100644
              flex_shrink: 1.0,
              flex_basis: Length::Auto,
              background: None,
-+            #[cfg(any(target_os = "macos", target_os = "linux"))]
++            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 +            backdrop_blur: None,
-+            #[cfg(any(target_os = "macos", target_os = "linux"))]
++            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 +            backdrop_blur_saturation: None,
-+            #[cfg(any(target_os = "macos", target_os = "linux"))]
++            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 +            backdrop_blur_opacity: None,
-+            #[cfg(any(target_os = "macos", target_os = "linux"))]
++            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 +            backdrop_blur_tint: None,
              border_color: None,
              border_style: BorderStyle::default(),
              corner_radii: Corners::default(),
 diff --git a/src/styled.rs b/src/styled.rs
-index b9c7cc8..1a8f7b2 100644
+index b9c7cc8..da2baf5 100644
 --- a/src/styled.rs
 +++ b/src/styled.rs
 @@ -742,6 +742,14 @@ pub trait Styled: Sized {
@@ -1841,7 +1871,7 @@ index b9c7cc8..1a8f7b2 100644
  
 +    /// Blurs the GPU color behind this element's rectangle. The element's
 +    /// ordinary background is painted over it and also works as a fallback.
-+    #[cfg(any(target_os = "macos", target_os = "linux"))]
++    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 +    fn backdrop_blur(mut self, radius: crate::Pixels) -> Self {
 +        self.style().backdrop_blur = Some(radius);
 +        self
@@ -2659,7 +2689,7 @@ index 882e661..7fd896c 100644
      pub fn parent_node(&mut self) -> &mut accesskit::Node {
          self.nodes
 diff --git a/src/window.rs b/src/window.rs
-index 1e993e6..6f3e8c5 100644
+index 1e993e6..eb46a07 100644
 --- a/src/window.rs
 +++ b/src/window.rs
 @@ -13,8 +13,8 @@ use crate::{
@@ -2940,13 +2970,13 @@ index 1e993e6..6f3e8c5 100644
              current_view: self.current_view(),
              parent_node,
              element_id_stack: self.element_id_stack.clone(),
-@@ -5481,6 +5604,56 @@ impl Window {
+@@ -5481,6 +5604,60 @@ impl Window {
          )
      }
  
 +    /// Filters the scene already drawn behind these bounds, where the GPU
 +    /// render target supports sampling. Call during the paint phase.
-+    #[cfg(any(target_os = "macos", target_os = "linux"))]
++    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 +    pub fn paint_backdrop_blur(
 +        &mut self,
 +        bounds: Bounds<Pixels>,
@@ -2958,7 +2988,7 @@ index 1e993e6..6f3e8c5 100644
 +    }
 +
 +    /// Filters the backdrop inside a rounded rectangle and applies color saturation.
-+    #[cfg(any(target_os = "macos", target_os = "linux"))]
++    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 +    pub fn paint_filtered_backdrop(
 +        &mut self,
 +        bounds: Bounds<Pixels>,
@@ -2968,6 +2998,10 @@ index 1e993e6..6f3e8c5 100644
 +        progress: f32,
 +        tint: Option<crate::BackdropTint>,
 +    ) -> bool {
++        #[cfg(target_os = "windows")]
++        if !self.platform_window.can_blur_backdrop() {
++            return false;
++        }
 +        self.invalidator.debug_assert_paint();
 +        let opacity = self.element_opacity();
 +        let progress = progress.clamp(0., 1.) * opacity;
@@ -2997,7 +3031,7 @@ index 1e993e6..6f3e8c5 100644
      /// Paint one or more quads into the scene for the next frame at the current stacking context.
      /// Quads are colored rectangular regions with an optional background, border, and corner radius.
      /// see [`fill`], [`outline`], and [`quad`] to construct this type.
-@@ -5645,7 +5818,8 @@ impl Window {
+@@ -5645,7 +5822,8 @@ impl Window {
          let scale_factor = self.scale_factor();
          let height = style.thickness;
          let bounds = Bounds {
@@ -3007,7 +3041,7 @@ index 1e993e6..6f3e8c5 100644
              size: size(self.snap_stroke(width), self.snap_stroke(height)),
          };
          let opacity = self.element_opacity();
-@@ -5683,17 +5857,33 @@ impl Window {
+@@ -5683,17 +5861,33 @@ impl Window {
          let scale_factor = self.scale_factor();
          let glyph_origin = origin.scale(scale_factor);
  
@@ -3019,14 +3053,14 @@ index 1e993e6..6f3e8c5 100644
 -                / SUBPIXEL_VARIANTS_X as f32,
 -            round_half_toward_zero(glyph_origin.y.0 * SUBPIXEL_VARIANTS_Y as f32)
 -                / SUBPIXEL_VARIANTS_Y as f32,
+-        );
+-        let subpixel_variant = Point::new(
+-            (quantized_origin.x.fract() * SUBPIXEL_VARIANTS_X as f32) as u8,
+-            (quantized_origin.y.fract() * SUBPIXEL_VARIANTS_Y as f32) as u8,
 +            self.layout_precision.glyph_x_position(glyph_origin.x.0),
 +            self.layout_precision
 +                .glyph_y_position(glyph_origin.y.0, self.fractional_glyph_baselines),
          );
--        let subpixel_variant = Point::new(
--            (quantized_origin.x.fract() * SUBPIXEL_VARIANTS_X as f32) as u8,
--            (quantized_origin.y.fract() * SUBPIXEL_VARIANTS_Y as f32) as u8,
--        );
 -        let integer_origin = quantized_origin.map(|c| ScaledPixels(c.trunc()));
 +        let integer_origin = quantized_origin.map(|coordinate| {
 +            ScaledPixels(if self.layout_precision == LayoutPrecision::CssPixels {
@@ -3050,7 +3084,7 @@ index 1e993e6..6f3e8c5 100644
          let subpixel_rendering = self.should_use_subpixel_rendering(font_id, font_size);
          let dilation = self.text_system().glyph_dilation_for_color(color);
          let params = RenderGlyphParams {
-@@ -5703,6 +5893,7 @@ impl Window {
+@@ -5703,6 +5897,7 @@ impl Window {
              subpixel_variant,
              scale_factor,
              is_emoji: false,
@@ -3058,7 +3092,7 @@ index 1e993e6..6f3e8c5 100644
              subpixel_rendering,
              dilation,
          };
-@@ -5790,6 +5981,7 @@ impl Window {
+@@ -5790,6 +5985,7 @@ impl Window {
              subpixel_variant: Default::default(),
              scale_factor,
              is_emoji: true,
@@ -3066,7 +3100,7 @@ index 1e993e6..6f3e8c5 100644
              subpixel_rendering: false,
              dilation: 0,
          };
-@@ -6257,6 +6449,10 @@ impl Window {
+@@ -6257,6 +6453,10 @@ impl Window {
          self.layout_engine = Some(layout_engine);
      }
  
@@ -3077,7 +3111,7 @@ index 1e993e6..6f3e8c5 100644
      /// Obtain the bounds computed for the given LayoutId relative to the window. This method will usually be invoked by
      /// GPUI itself automatically in order to pass your element its `Bounds` automatically.
      ///
-@@ -6271,7 +6467,9 @@ impl Window {
+@@ -6271,7 +6471,9 @@ impl Window {
              .unwrap()
              .layout_bounds(layout_id, scale_factor)
              .map(Into::into);
@@ -3088,7 +3122,20 @@ index 1e993e6..6f3e8c5 100644
          bounds.origin += snapped_offset;
          bounds
      }
-@@ -8058,6 +8256,9 @@ impl Window {
+@@ -7962,6 +8164,12 @@ impl Window {
+         self.platform_window.gpu_specs()
+     }
+ 
++    /// Observes the Windows renderer's current backdrop eligibility and changes.
++    #[cfg(target_os = "windows")]
++    pub fn observe_backdrop_glass(&self, observer: crate::BackdropGlassObserver) {
++        self.platform_window.observe_backdrop_glass(observer);
++    }
++
+     /// Perform titlebar double-click action.
+     /// This is macOS specific.
+     pub fn titlebar_double_click(&self) {
+@@ -8058,6 +8266,9 @@ impl Window {
          action: accesskit::Action,
          listener: impl FnMut(Option<&accesskit::ActionData>, &mut Window, &mut App) + 'static,
      ) {
@@ -3098,7 +3145,7 @@ index 1e993e6..6f3e8c5 100644
          self.a11y
              .action_listeners
              .entry(node_id)
-@@ -8065,6 +8266,15 @@ impl Window {
+@@ -8065,6 +8276,15 @@ impl Window {
              .push((action, Box::new(listener)));
      }
  
@@ -3114,7 +3161,7 @@ index 1e993e6..6f3e8c5 100644
      #[cfg(not(target_family = "wasm"))]
      pub(crate) fn handle_a11y_action(&mut self, request: accesskit::ActionRequest, cx: &mut App) {
          // Take listeners out temporarily so the closures can borrow Window
-@@ -8853,10 +9063,19 @@ pub fn quad(
+@@ -8853,10 +9073,19 @@ pub fn quad(
      border_color: impl Into<Hsla>,
      border_style: BorderStyle,
  ) -> PaintQuad {
@@ -3136,7 +3183,7 @@ index 1e993e6..6f3e8c5 100644
          border_widths: border_widths.into(),
          border_color: border_color.into(),
          border_style,
-@@ -9788,6 +10007,7 @@ mod tests {
+@@ -9788,6 +10017,7 @@ mod tests {
              subpixel_variant: Point::default(),
              scale_factor: 2.0,
              is_emoji: false,
@@ -3144,7 +3191,7 @@ index 1e993e6..6f3e8c5 100644
              subpixel_rendering: false,
              dilation: 0,
          };
-@@ -12045,6 +12265,7 @@ mod tests {
+@@ -12045,6 +12275,7 @@ mod tests {
              subpixel_variant: Point::default(),
              scale_factor: initial_scale,
              is_emoji: false,
