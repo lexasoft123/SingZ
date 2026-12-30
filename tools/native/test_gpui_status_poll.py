@@ -15,6 +15,10 @@ import tempfile
 import wave
 
 
+# Windows scopes every output ID to its audio provider.
+ALTERNATE_OUTPUT = ("wasapi:" if os.name == "nt" else "") + "singz:fake-new-default"
+
+
 def encode(value):
     return str(value).encode().hex()
 
@@ -148,9 +152,9 @@ def run(binary, lanes):
         assert old["carryRequested"]
 
         client.command("test-default alternate")
-        client.command("output " + encode("singz:fake-new-default"))
+        client.command("output " + encode(ALTERNATE_OUTPUT))
         old = check_first_poll(client, "output swap", old, client.command("status"), failures)
-        assert old["outputUid"] == "singz:fake-new-default"
+        assert old["outputUid"] == ALTERNATE_OUTPUT
         client.command("play")
         client.command("test-output-loss")
         lost, _ = client.poll(old["pollCache"])

@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 import time
 
-from test_gpui_status_poll import encode, helper, write_stem
+from test_gpui_status_poll import ALTERNATE_OUTPUT, encode, helper, write_stem
 
 
 def await_status(client, predicate, command="status"):
@@ -85,7 +85,6 @@ def pipeline(client, first, second):
 
 
 def seek_across_output(binary, lanes):
-    alternate = "singz:fake-new-default"
     with helper(binary) as client:
         project = client.project(1, lanes)
         original = project["outputUid"]
@@ -93,8 +92,8 @@ def seek_across_output(binary, lanes):
         client.command("pause")
         client.command("test-default alternate")
         saw_pending = False
-        for target, output, rate in ((6, alternate, 44100), (2, original, 48000),
-                                     (6, alternate, 44100), (2, original, 48000)):
+        for target, output, rate in ((6, ALTERNATE_OUTPUT, 44100), (2, original, 48000),
+                                     (6, ALTERNATE_OUTPUT, 44100), (2, original, 48000)):
             before = client.command("status")
             seek, changed = pipeline(client, f"seek {target}", f"output {encode(output)}")
             saw_pending |= seek["seekCount"] == before["seekCount"]
@@ -111,7 +110,7 @@ def seek_across_output(binary, lanes):
         client.command("pause")
         client.command("test-default alternate")
         _, started = pipeline(client, "seek 6", "play")
-        assert started["outputUid"] == alternate and started["sampleRate"] == 44100
+        assert started["outputUid"] == ALTERNATE_OUTPUT and started["sampleRate"] == 44100
         heard = await_status(client, lambda s: s["countInHeard"] is not None)["countInHeard"]
         assert abs(heard["landingSeconds"] - 6) < 0.02, ("cross-rate count-in anchor", heard)
     print("PASS queued seek and count-in retain their position across a sample-rate change")
@@ -121,14 +120,13 @@ def bounds_across_output(binary, lanes):
     with helper(binary) as client:
         project = client.project(1, lanes)
         original = project["outputUid"]
-        alternate = "singz:fake-new-default"
         client.command("seek 1")
         await_status(client, lambda s: s["seekCount"] > 0)
         client.command("region 2 4 0")
         assert client.command("status")["regionStopArmed"]
         client.command("test-default alternate")
 
-        _, changed = pipeline(client, "seek 6", f"output {encode(alternate)}")
+        _, changed = pipeline(client, "seek 6", f"output {encode(ALTERNATE_OUTPUT)}")
         assert abs(changed["position"] - 6) < 0.02
         assert not changed["regionStopArmed"], "seek beyond selection inherited a stop"
 
