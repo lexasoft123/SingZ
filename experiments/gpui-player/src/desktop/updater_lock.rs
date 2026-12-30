@@ -66,7 +66,8 @@ mod tests {
         assert!(try_acquire(&path).unwrap().is_none(), "a second holder must be refused");
         assert!(acquire_wait(&path, Duration::from_millis(300)).is_err());
         drop(first);
-        assert!(try_acquire(&path).unwrap().is_some(), "released locks can be taken again");
+        // A child forked by a parallel test can keep the file open until it execs.
+        acquire_wait(&path, Duration::from_secs(10)).expect("released locks can be taken again");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

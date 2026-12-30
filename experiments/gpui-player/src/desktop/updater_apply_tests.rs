@@ -190,7 +190,10 @@ impl World {
     fn job(&self) -> Job {
         serde_json::from_slice(&fs::read(job_path(&self.dir)).unwrap()).unwrap()
     }
+    /// "Restart to update". A handoff refuses while an applier is running, so
+    /// wait until an earlier one's lock is really closed (see `applier_gone`).
     fn handoff(&self) -> Result<Job> {
+        self.applier_gone();
         handoff(&self.dir, &self.install, Path::new("bin/app"), OLD, self.layout)
     }
     fn launch(&self, plan: &Plan) -> Result<Box<dyn Proc>> {
@@ -327,6 +330,7 @@ impl World {
         assert!(!*self.recovery.lock().unwrap(), "{context}: the recovery entry was left registered");
         // Another start changes nothing.
         let lease = self.idle_lease();
+        self.applier_gone();
         assert_eq!(start(&self.dir, &self.install, &version, &self.recovery), Boot::Normal, "{context}");
         drop(lease);
         assert_eq!(fs::read_to_string(self.root.join("library/song.json")).unwrap(), "mine");
@@ -388,7 +392,9 @@ fn sim_app(dir: &Path, install: &Path, version: &str, new_app: NewApp, recovery:
         }
     }
 }
+/// A start with no applier running (see `applier_gone`).
 fn start_w(w: &World, version: &str) -> Boot {
+    w.applier_gone();
     start(&w.dir, &w.install, version, &w.recovery)
 }
 fn with_faults<T>(faults: Faults, run: impl FnOnce() -> T) -> (std::thread::Result<T>, Faults) {
@@ -519,6 +525,23 @@ fn an_instance_lease_still_open_in_a_forked_child_is_waited_for_not_mistaken_for
 
 #[cfg(unix)]
 #[test]
+fn an_applier_lock_still_open_in_a_forked_child_does_not_refuse_the_next_handoff() {
+    let w = world("fork-handoff", Opts::new(Layout::native(), NewApp::Healthy));
+    let path = apply_lock(&w.dir);
+    let (marker, spawner) = leave_open_in_a_forked_child(lock::try_acquire(&path).unwrap().unwrap(), &path);
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        fs::remove_file(&marker).unwrap();
+    });
+    w.apply().unwrap();
+    assert_eq!(w.version(), NEW);
+    release.join().unwrap();
+    spawner.join().unwrap();
+    w.done();
+}
+
+#[cfg(unix)]
+#[test]
 fn an_applier_lock_still_open_in_a_forked_child_does_not_leave_the_update_unsettled() {
     let w = world("fork-applier", Opts::new(Layout::TwoRename, NewApp::Healthy));
     let (recorded, faults) = with_faults(Faults::default(), || w.apply());
@@ -607,7 +630,7 @@ fn b2_a_restored_old_app_with_a_pending_journal_records_the_rollback() {
         state::update(&w.dir, |s| s.attempts = 1).unwrap();
         swap::converge(&job.plan, w.journal().new_id, false).unwrap(); // an unjournaled restore
         assert_eq!((w.version(), w.journal().phase), (OLD.to_string(), Phase::PendingConfirm));
-        let lease = lock::try_acquire(&instance_lock(&w.dir)).unwrap().unwrap();
+        let lease = w.idle_lease();
         assert_eq!(start_w(&w, OLD), Boot::Normal);
         drop(lease);
         let journal = w.journal();
@@ -751,7 +774,7 @@ fn a_fabricated_job_or_plan_is_never_acted_on() {
 #[test]
 fn the_swap_waits_for_the_running_app_and_postpones_when_it_stays() {
     let w = world("lease", Opts::new(Layout::native(), NewApp::Healthy));
-    let lease = lock::try_acquire(&instance_lock(&w.dir)).unwrap().unwrap();
+    let lease = w.idle_lease();
     let hooks = Hooks { app_exit_wait: Duration::from_millis(600), ..w.hooks() };
     let job = w.handoff().unwrap();
     assert!(drive(&job, &hooks).is_err());
@@ -772,9 +795,9 @@ fn m1_a_start_never_cleans_up_under_a_live_applier() {
     let w = world("m1", Opts::new(Layout::native(), NewApp::Healthy));
     let job = w.handoff().unwrap();
     fs::create_dir_all(job.plan.extract.join("payload")).unwrap();
-    let applier = lock::try_acquire(&apply_lock(&w.dir)).unwrap().unwrap();
-    let lease = lock::try_acquire(&instance_lock(&w.dir)).unwrap().unwrap();
-    assert_eq!(start_w(&w, OLD), Boot::Normal);
+    let applier = lock::acquire_wait(&apply_lock(&w.dir), Duration::from_secs(10)).unwrap();
+    let lease = w.idle_lease();
+    assert_eq!(start(&w.dir, &w.install, OLD, &w.recovery), Boot::Normal);
     assert!(job.plan.extract.join("payload").exists(), "a live applier's extraction was deleted");
     assert_eq!(w.journal().phase, Phase::Planned, "a live applier's journal was changed");
     drop((applier, lease));
@@ -785,7 +808,7 @@ fn m2_an_interrupted_download_is_recovered_at_the_next_start() {
     let w = world("m2", Opts::new(Layout::native(), NewApp::Healthy));
     state::save(&w.dir, &State { phase: Phase::Downloading, version: Some(NEW.into()), txn: 9, ..State::default() }).unwrap();
     fs::write(w.dir.join("update.download"), b"partial").unwrap();
-    let lease = lock::try_acquire(&instance_lock(&w.dir)).unwrap().unwrap();
+    let lease = w.idle_lease();
     assert_eq!(start_w(&w, OLD), Boot::Normal);
     drop(lease);
     assert!(w.journal().can_download(), "an interrupted download must not hold off checks forever");
@@ -804,7 +827,7 @@ fn a_second_unconfirmed_start_rolls_back_and_a_stuck_rollback_gives_up() {
     let job = w.handoff().unwrap();
     let (r, _) = with_faults(Faults { kill_at: Some(pending), ..Faults::default() }, || drive(&job, &w.hooks()));
     assert!(r.is_err());
-    let lease = lock::try_acquire(&instance_lock(&w.dir)).unwrap().unwrap();
+    let lease = w.idle_lease();
     assert_eq!(start_w(&w, NEW), Boot::FirstLaunch, "first start of the new version");
     assert!(matches!(start_w(&w, NEW), Boot::Delegate(_)), "second unconfirmed start");
     // If the delegated rollback keeps failing, a start stops handing it over.
@@ -846,7 +869,7 @@ fn r2_a_receipt_without_its_journal_update_is_never_rolled_back_later() {
         let w = world("r2", Opts::new(layout, NewApp::Healthy));
         let job = w.handoff().unwrap();
         assert!(with_faults(Faults { kill_at: Some(pending), ..Faults::default() }, || drive(&job, &w.hooks())).0.is_err());
-        let lease = lock::try_acquire(&instance_lock(&w.dir)).unwrap().unwrap();
+        let lease = w.idle_lease();
         assert_eq!(start_w(&w, NEW), Boot::FirstLaunch);
         let (r, faults) = with_faults(Faults { kill_at: Some(0), ..Faults::default() }, || state::confirm(&w.dir, NEW));
         assert!(r.is_err() && faults.hits == ["confirm-receipt"], "{:?}", faults.hits);
