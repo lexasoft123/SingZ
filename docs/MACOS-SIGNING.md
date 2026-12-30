@@ -395,7 +395,9 @@ then install it as `$runtime/singz-gpui-site`. The native release workflow runs
 both builds. A package intentionally built without downloads uses
 `--without-song-downloads` and a runtime with neither helper nor the notices.
 The WebKit helper requires macOS 14 or later. The bundle records the highest
-minimum macOS version required by any of its Mach-O files.
+minimum macOS version required by any of its Mach-O files, and the packager
+refuses a file that needs more than macOS 14. `build-gpui-native.py` and the two
+engine scripts set that deployment target; rebuild an older helper or engine.
 
 For local Developer ID packaging, use the wrapper's unlocked keychain with one
 provisioned Developer ID Application identity. Run from the checkout root

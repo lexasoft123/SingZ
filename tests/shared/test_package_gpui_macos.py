@@ -656,10 +656,17 @@ class AssemblyTests(unittest.TestCase):
 
     def test_minimum_os_is_maximum_of_actual_inspection_results(self):
         def inspect(path):
-            return [], [], {'architectures': ['fixture'], 'minimumMacOS': '15.2' if path.name == 'singz-gpui-audio' else '14.5'}
+            return [], [], {'architectures': ['fixture'], 'minimumMacOS': '13.2' if path.name == 'singz-gpui-audio' else '12.5'}
         self.assemble(inspector=inspect)
         with (self.output / 'Contents/Info.plist').open('rb') as stream:
-            self.assertEqual(plistlib.load(stream)['LSMinimumSystemVersion'], '15.2')
+            self.assertEqual(plistlib.load(stream)['LSMinimumSystemVersion'], '13.2')
+
+    def test_file_built_for_a_newer_macos_is_refused_by_name(self):
+        def inspect(path):
+            return [], [], {'architectures': ['fixture'], 'minimumMacOS': '14.0.1' if path.name == 'singz-gpui-audio' else '14.0'}
+        with self.assertRaisesRegex(package.PackageError, r'newer macOS than 14\.0: Contents/MacOS/singz-gpui-audio \(14\.0\.1\)$'):
+            self.assemble(inspector=inspect)
+        self.assertFalse(self.output.exists())
 
     def test_incompatible_helper_architecture_refused(self):
         def inspect(path):

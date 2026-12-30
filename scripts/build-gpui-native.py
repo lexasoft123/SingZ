@@ -22,6 +22,9 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 HELPERS = ('singz-gpui-audio', 'singz-analyze')
 RECEIPT = 'codec-runtime-manifest.json'
+# Without this the helpers need the macOS of the machine that built them. The
+# packager refuses anything newer (MACOS_MINIMUM in package-gpui-macos.py).
+MACOS_MINIMUM = '14.0'
 
 
 def posix_bash() -> str:
@@ -195,6 +198,10 @@ def build(output_dir: Path, *, codec_pack: Path | None = None, basic_only: bool 
                  '-DSINGZ_BUILD_HOST_TOOLS=ON', '-DSINGZ_BUILD_ELECTRON_CAPTURE=OFF',
                  '-DSINGZ_CORE_TESTS=OFF', '-DCMAKE_BUILD_TYPE=Release',
                  '-DSINGZ_SOURCE_HASH=<computed-under-build-lease>', *codec_args]
+    if target.startswith('darwin-'):
+        guarded = '-Werror=unguarded-availability'
+        configure += [f'-DCMAKE_OSX_DEPLOYMENT_TARGET={MACOS_MINIMUM}',
+                      f'-DCMAKE_CXX_FLAGS={guarded}', f'-DCMAKE_OBJCXX_FLAGS={guarded}']
     if target.startswith('win32-'):
         # Static CRT: the helpers must not import vcruntime140*/msvcp140.dll, which a
         # clean machine may lack. The FFmpeg DLLs are C and import only system DLLs.

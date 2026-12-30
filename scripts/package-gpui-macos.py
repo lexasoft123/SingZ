@@ -31,6 +31,8 @@ SAMPLES = tuple(f'{sound}-C{octave}.mp3' for sound in ('piano', 'electric', 'gui
 MAGICS = {bytes.fromhex(value) for value in ('feedface', 'cefaedfe', 'feedfacf', 'cffaedfe', 'cafebabe', 'bebafeca', 'cafebabf', 'bfbafeca')}
 BUNDLE_ID = 'com.lexasoft.singz.gpui.preview'
 APP_ICON = ROOT / 'build/icon.icns'
+# The site helper's named WebKit data stores need 14.0; nothing may need more.
+MACOS_MINIMUM = '14.0'
 FONT_LICENSES = ('Bricolage-OFL.txt', 'MartianMono-OFL.txt')
 DOWNLOADS = runpy.run_path(str(ROOT / 'scripts/gpui-downloads-payload.py'))
 
@@ -720,7 +722,12 @@ def assemble(runtime: Path, output: Path, *, version: str | None = None, engines
                 record = indexed.get('Contents/MacOS/ffmpeg/' + name)
                 if record is None or record['filetype'] != 'DYLIB' or not application_architectures.issubset(record['architectures']):
                     raise PackageError(f'Codec dylib is missing application architectures or not MH_DYLIB: {name}')
-        info['LSMinimumSystemVersion'] = max((record['minimumMacOS'] for record in dependencies), key=version_key)
+        minimum = max((record['minimumMacOS'] for record in dependencies), key=version_key)
+        if version_key(minimum) > version_key(MACOS_MINIMUM):
+            newer = ', '.join(f"{record['path']} ({record['minimumMacOS']})" for record in dependencies
+                              if version_key(record['minimumMacOS']) > version_key(MACOS_MINIMUM))
+            raise PackageError(f'Built for a newer macOS than {MACOS_MINIMUM}: {newer}')
+        info['LSMinimumSystemVersion'] = minimum
         with (bundle / 'Contents/Info.plist').open('wb') as stream:
             plistlib.dump(info, stream)
         build_info = native_build_info(build_info_file, macos / EXECUTABLES[0], 'macos', require_drive_config)

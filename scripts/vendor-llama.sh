@@ -59,10 +59,11 @@ COMMIT=$(git -C "$SRC" rev-parse HEAD)
 
 EXTRA=""
 case "$TARGET" in
-  darwin-arm64) EXTRA="-DCMAKE_OSX_ARCHITECTURES=arm64 -DGGML_METAL_EMBED_LIBRARY=ON" ;;
+  # The deployment target is fixed, or the engine needs the build machine's macOS.
+  darwin-arm64) EXTRA="-DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 -DGGML_METAL_EMBED_LIBRARY=ON" ;;
   # Intel Macs have no usable Metal path for this model; CPU only, and no
   # -march=native so the binary runs on every machine in the fleet.
-  darwin-x64) EXTRA="-DCMAKE_OSX_ARCHITECTURES=x86_64 -DGGML_NATIVE=OFF -DGGML_METAL=OFF" ;;
+  darwin-x64) EXTRA="-DCMAKE_OSX_ARCHITECTURES=x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 -DGGML_NATIVE=OFF -DGGML_METAL=OFF" ;;
   # Windows stays CPU too: the field laptops' GPUs predate Vulkan 1.2, which
   # is what llama.cpp's Vulkan backend requires (measured 2026-09-18 — the
   # Vulkan build refuses to start there), and a CUDA build would only serve

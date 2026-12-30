@@ -59,8 +59,9 @@ class ProducerTests(unittest.TestCase):
     def build(self, **kwargs):
         modules = {'gpui-codec-runtime.py': SimpleNamespace(),
                    'gpui_native_build_lock.py': SimpleNamespace(native_build_lock=self.lease)}
+        target = kwargs.pop('target', 'linux-x64')
         with patch.object(builder, 'ROOT', self.root), \
-             patch.object(builder, 'native_target', return_value='linux-x64'), \
+             patch.object(builder, 'native_target', return_value=target), \
              patch.object(builder, 'cmake_path', return_value='cmake'), \
              patch.object(builder, 'load_script', side_effect=lambda _name, filename: modules[filename]), \
              patch.object(builder, 'analyze_source_hash', side_effect=self.fingerprint), \
@@ -118,6 +119,12 @@ class ProducerTests(unittest.TestCase):
         self.assertEqual(self.commands, [])
         self.assertEqual(self.replies, [STAMP, STAMP])
         self.assertFalse(self.output.exists())
+
+    def test_mac_builds_do_not_need_the_macos_of_the_build_machine(self):
+        minimum = builder.MACOS_MINIMUM
+        for target in ('darwin-arm64', 'darwin-x64'):
+            self.assertIn(f'-DCMAKE_OSX_DEPLOYMENT_TARGET={minimum}', self.build(print_plan=True, target=target)['configure'])
+        self.assertNotIn('OSX_DEPLOYMENT_TARGET', ' '.join(self.build(print_plan=True)['configure']))
 
 
 @unittest.skipUnless(shutil.which('bash') and shutil.which('git'), 'canonical hash requires Bash and Git')

@@ -65,8 +65,9 @@ EXTRA=""
 case "$TARGET" in
   # EMBED_LIBRARY or the binary hunts for a default.metallib beside itself,
   # which a vendored copy does not have.
-  darwin-arm64) EXTRA="-DCMAKE_OSX_ARCHITECTURES=arm64 -DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON" ;;
-  darwin-x64) EXTRA="-DCMAKE_OSX_ARCHITECTURES=x86_64 -DGGML_NATIVE=OFF -DGGML_METAL=OFF" ;;
+  # The deployment target is fixed, or the engine needs the build machine's macOS.
+  darwin-arm64) EXTRA="-DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 -DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON" ;;
+  darwin-x64) EXTRA="-DCMAKE_OSX_ARCHITECTURES=x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 -DGGML_NATIVE=OFF -DGGML_METAL=OFF" ;;
   win32-*) EXTRA="-DGGML_NATIVE=OFF" ;;
   linux-x64) EXTRA="-DGGML_NATIVE=OFF" ;;
   # Same fleet-wide baseline ISA reasoning as vendor-llama.sh: no

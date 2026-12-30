@@ -58,7 +58,7 @@ python3 scripts/package-gpui-macos.py --runtime-dir experiments/gpui-player/targ
 
 The script produces the app, a DMG and a manifest. Stage the torrent and site helpers first, or pass
 `--without-song-downloads`. Codec libraries go in `Contents/MacOS/ffmpeg`, their data in `Contents/Resources`.
-The bundle declares the highest minimum macOS among its binaries.
+The bundle declares the highest minimum macOS among its binaries; the packager refuses more than 14.0.
 
 Developer ID signing, notarization and the download helpers are described in
 [macOS signing](../../../docs/MACOS-SIGNING.md). An ad-hoc signature is for local checks only.
