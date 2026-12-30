@@ -21,6 +21,8 @@ pub(super) struct SaveEdits {
     pub rate: Option<(f32, i32)>,
     pub carry: Option<carry_line::Desired>,
     pub tracks: VecDeque<TrackEdit>,
+    pub tracks_waited_for_editor: bool,
+    pub saving_editor_tracks: bool,
 }
 
 impl SaveEdits {
@@ -87,11 +89,20 @@ impl Player {
         if !self.has_queued_track_edits() {
             return None;
         }
+        let message = i18n::t("app.tracks.queuedNotApplied");
+        self.fail_editor_track_exit(&message);
         self.save_edits.tracks.clear();
-        Some(i18n::t("app.tracks.queuedNotApplied"))
+        self.save_edits.tracks_waited_for_editor = false;
+        Some(message)
     }
 
     pub(super) fn flush_save_edits(&mut self, cx: &mut Context<Self>) {
+        if !self.editor_track_context_valid() {
+            self.save_edits.tracks_waited_for_editor = false;
+            self.save_edits.saving_editor_tracks = false;
+        } else if self.lyrics_editor_open && self.has_queued_track_edits() {
+            self.save_edits.tracks_waited_for_editor = true;
+        }
         if !self.has_save_edits()
             || self.source_saving
             || self.source_publication_reading()
@@ -100,7 +111,7 @@ impl Player {
             return;
         }
         if !self.saving
-            && self.custom_tracks_blocked(cx)
+            && self.queued_tracks_invalid(cx)
             && let Some(message) = self.discard_queued_track_edits()
         {
             if let Some(notice) = &mut self.notice {
@@ -153,11 +164,23 @@ impl Player {
         } else if let Some(desired) = self.save_edits.carry.take() {
             self.change_carry(desired, cx);
         } else if !self.saving
+            && !self.lyrics_editor_open
             && !self.custom_track_commands_pending()
             && !self.custom_track_other_operations_pending()
             && let Some(edit) = self.save_edits.tracks.pop_front()
         {
             self.apply_track_edit(edit, cx);
         }
+    }
+
+    pub(super) fn editor_tracks_need_settling(&self) -> bool {
+        self.editor_track_context_valid()
+            && (self.save_edits.tracks_waited_for_editor
+                || (self.lyrics_editor_open && self.has_queued_track_edits()))
+    }
+
+    pub(super) fn editor_track_context_valid(&self) -> bool {
+        self.save_edits.epoch == self.native_epoch && self.backend.is_some() && self.project.is_some()
+            && !self.loading && (!self.tracks_audio_failed || self.publication_play_intent().is_some())
     }
 }

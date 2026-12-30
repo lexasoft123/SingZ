@@ -603,8 +603,9 @@ fn before_encode_test_gate(cancel: &dyn Fn() -> bool) -> Result<()> {
     };
     fs::write(gate.with_extension("ready"), b"before-native-encode")?;
     let deadline = Instant::now() + Duration::from_secs(10);
+    let hold_cancelled = std::env::var_os("SINGZ_GPUI_STEM_EXPORT_HOLD_CANCELLED").is_some();
     while gate.exists() {
-        ensure!(!cancel(), "Export cancelled");
+        ensure!(hold_cancelled || !cancel(), "Export cancelled");
         ensure!(Instant::now() < deadline, "Export UI test gate timed out");
         thread::sleep(Duration::from_millis(5));
     }

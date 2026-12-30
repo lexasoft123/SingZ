@@ -17,6 +17,7 @@ pub(super) struct PendingPublication {
     epoch: u64,
     serial: u64,
     publication: integration::Publication,
+    saved_target: Option<source_jobs::Target>,
     save_seq: u64,
     recover: bool,
     route: Option<String>,
@@ -58,6 +59,12 @@ impl Player {
 
     pub(super) fn source_publication_path(&self) -> Option<&std::path::Path> {
         Some(&self.source_publication.as_ref()?.publication.path)
+    }
+
+    pub(super) fn failed_publication_target(&self) -> Option<source_jobs::Target> {
+        let pending = self.source_publication.as_ref()?;
+        pending.failure.as_ref()?;
+        pending.saved_target.clone()
     }
 
     pub(super) fn deferred_publication_save_seq(&self) -> Option<u64> {
@@ -404,6 +411,7 @@ impl Player {
                 path: output.path.clone(),
                 metadata_hash: hash,
             },
+            saved_target: output.target.clone(),
             save_seq: self.source_save_seq,
             recover,
             route: None,

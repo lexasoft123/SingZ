@@ -14,6 +14,40 @@ pub(super) fn run(handle: AnyWindowHandle, view: Entity<Player>, root: PathBuf, 
     cx.spawn(async move |cx| {
         let result: anyhow::Result<()> = async {
             let case = std::fs::read_to_string(root.join("case"))?;
+            if case.starts_with("interrupted-") {
+                let attempt = if case == "interrupted-corrupt-media" {
+                    std::fs::read_to_string(root.join("attempt"))?.parse::<u8>()?
+                } else {
+                    0
+                };
+                let exhausted = case == "interrupted-exhausted" || attempt == 3;
+                let copy = root.join("prefs/source-work/999999-2-2");
+                let full = i18n::shown_path(&copy);
+                let short = diagnostics::short_path(&copy);
+                let message = i18n::tv("app.save.recoveryExhausted", &[("folder",
+                    if short == "999999-2-2" { full } else { short })]);
+                if attempt == 4 {
+                    let cache_lock = root.join("prefs/source-work/.cache.lock");
+                    until(handle, &view, cx, "Startup did not inspect the cache", |_| cache_lock.is_file()).await?;
+                    cx.background_executor().timer(Duration::from_millis(250)).await;
+                    handle.update(cx, |_, _, cx| {
+                        let p = view.read(cx);
+                        ensure!(p.native_epoch == 0 && p.notice.as_ref().is_none_or(|notice| !notice.contains(&message)),
+                            "Startup retried the exhausted copy");
+                        Ok::<_, anyhow::Error>(())
+                    })??;
+                    return save_case_result(&root, &serde_json::json!({"exhausted": false}));
+                }
+                until(handle, &view, cx, "Interrupted Save did not report its startup result", |p| {
+                    if exhausted {
+                        p.notice.as_ref().is_some_and(|notice| notice.contains(&message))
+                    } else {
+                        p.native_epoch > 0 && !p.loading && p.project.is_none()
+                            && p.notice.as_ref().is_none_or(|notice| !notice.contains(&message))
+                    }
+                }).await?;
+                return save_case_result(&root, &serde_json::json!({"exhausted":exhausted}));
+            }
             if case.starts_with("export")
                 || case.starts_with("first-save-")
                 || matches!(
@@ -81,8 +115,21 @@ pub(super) fn run(handle: AnyWindowHandle, view: Entity<Player>, root: PathBuf, 
             }
 
             handle.update(cx, |_, window, cx| -> anyhow::Result<()> {
-                if case == "add" {
+                if matches!(case.as_str(), "add" | "rename-draft") || case.starts_with("editor-tracks-") {
                     ui_custom_tracks::press(&view, window, cx, "add")?;
+                    if case == "rename-draft" {
+                        let slot = view.read(cx).project.as_ref().unwrap().custom_tracks()[0].slot;
+                        ui_custom_tracks::press(&view, window, cx, &format!("edit-{slot}"))?;
+                        let input = view.read(cx).track_name_input.clone();
+                        input.update(cx, |input, cx| input.replace_all("Draft through Add", window, cx));
+                        ensure!(view.read(cx).track_rename.is_some(), "Could not open rename during Save");
+                    } else if case.starts_with("editor-tracks-") {
+                        view.update(cx, |p, cx| {
+                            p.open_lyrics_editor_intent(cx);
+                            ensure!(p.lyrics_editor_open && p.has_queued_track_edits(), "Editor did not open over queued Add");
+                            Ok::<_, anyhow::Error>(())
+                        })?;
+                    }
                     return Ok(());
                 }
                 if case == "rename" {
@@ -138,6 +185,73 @@ pub(super) fn run(handle: AnyWindowHandle, view: Entity<Player>, root: PathBuf, 
                     Ok(())
                 })
             })??;
+            if case.starts_with("editor-tracks-quit") || case == "editor-tracks-close" {
+                handle.update(cx, |_, w, cx| {
+                    ui_training_run::draw(w, cx);
+                    let editor = view.read(cx).lyrics_editor.read(cx);
+                    let input = editor.input(editor.rows()[0].id)
+                        .ok_or_else(|| anyhow::anyhow!("Lyrics draft input is missing"))?;
+                    input.update(cx, |input, cx| input.replace_all("Unsaved lyrics at Quit", w, cx));
+                    Ok::<_, anyhow::Error>(())
+                })??;
+                handle.update(cx, |_, _, cx| view.update(cx, |p, cx| {
+                    ensure!(p.lyrics_editor.read(cx).dirty && p.saving && p.has_queued_track_edits(),
+                        "Quit fixture lacks the dirty lyrics or queued Add");
+                    let exit = if case == "editor-tracks-close" {
+                        desktop_actions::DesktopExit::Close(handle)
+                    } else {
+                        desktop_actions::DesktopExit::Quit
+                    };
+                    p.request_desktop_exit(exit, cx);
+                    ensure!(!p.lyrics_editor_open && p.exit_after_save.is_some(),
+                        "Quit waited for the user to close the lyrics editor");
+                    if case == "editor-tracks-quit-helper" {
+                        p.backend.as_ref().unwrap().fail_owned_audio(p.native_epoch)?;
+                    }
+                    Ok::<_, anyhow::Error>(())
+                }))??;
+                if case == "editor-tracks-quit-helper" {
+                    wait!(p, p.tracks_audio_failed);
+                }
+                save_case_result(&root, &initial)?;
+                drop(lease);
+                if case == "editor-tracks-quit-repeat" {
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    loop {
+                        let applied = handle.update(cx, |_, _, cx| view.update(cx, |p, cx| {
+                            p.poll_backend(cx);
+                            if !p.saving || !p.save_edits.saving_editor_tracks { return false; }
+                            p.notice = Some(Notice::error("Unrelated fixture error"));
+                            p.set_lane_mix(0, 62, false, false, cx);
+                            p.add_custom_tracks(vec![root.join("picked/After exit.wav")], cx);
+                            p.request_desktop_exit(desktop_actions::DesktopExit::Quit, cx);
+                            true
+                        }))?;
+                        if applied { break; }
+                        ensure!(Instant::now() < deadline, "Did not edit during the leaving Save");
+                        cx.background_executor().timer(Duration::from_millis(5)).await;
+                    }
+                }
+                if case == "editor-tracks-close" {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while handle.update(cx, |_, _, _| ()).is_ok() {
+                        ensure!(Instant::now() < deadline, "Close left the window open");
+                        cx.background_executor().timer(Duration::from_millis(20)).await;
+                    }
+                }
+                return Ok(());
+            }
+            if case == "editor-tracks-switch" {
+                handle.update(cx, |_, _, cx| view.update(cx, |p, cx| {
+                    p.notice = Some(Notice::error("Existing fixture error"));
+                    p.open_source(next.clone(), cx);
+                    ensure!(p.notice.as_ref().is_some_and(|notice| notice.is_error()
+                        && notice.contains("Existing fixture error")
+                        && notice.contains(&i18n::t("app.tracks.closeLyricsToOpen"))),
+                        "Incoming Open did not append its prompt to the existing error");
+                    Ok::<_, anyhow::Error>(())
+                }))??;
+            }
             match case.as_str() {
                 "tempo" | "switch" | "superseded" | "failure" | "automatic" => {
                     wait!(p, p.saving && p.tempo == 1.25)
@@ -152,7 +266,7 @@ pub(super) fn run(handle: AnyWindowHandle, view: Entity<Player>, root: PathBuf, 
                     p.saving
                         && p.project.as_ref().unwrap().custom_tracks()[0].label == "Late label"
                 ),
-                "add" | "remove" => {
+                "add" | "remove" | "rename-draft" | "editor-tracks-switch" => {
                     // Draw and poll with the FS lease held, so a replace dispatched
                     // before reanchoring would be observable in the native flight.
                     cx.background_executor()
@@ -197,6 +311,29 @@ pub(super) fn run(handle: AnyWindowHandle, view: Entity<Player>, root: PathBuf, 
             }
             drop(lease);
 
+            if case == "editor-tracks-switch" {
+                wait!(p, !p.saving);
+                handle.update(cx, |_, w, cx| {
+                    let p = view.read(cx);
+                    ensure!(p.lyrics_editor_open && p.has_queued_track_edits()
+                        && p.tracks_flight.tracks_pending.is_none() && p.notice.is_some()
+                        && p.project.as_ref().is_some_and(|song| song.dir == project),
+                        "The pending Add was dropped or applied before the lyrics editor closed");
+                    ui_training_run::draw(w, cx);
+                    w.dispatch_keystroke(Keystroke::parse("escape").unwrap(), cx);
+                    ui_training_run::draw(w, cx);
+                    w.dispatch_keystroke(Keystroke::parse("escape").unwrap(), cx);
+                    Ok::<_, anyhow::Error>(())
+                })??;
+                save_case_result(&root, &initial)?;
+                wait!(p, !p.loading && p.project.as_ref().is_some_and(|song| song.dir == next));
+                ensure!(read_project(&project)?["settings"]["custom"].as_array().is_some_and(|lanes| lanes.len() == 2),
+                    "Navigation lost the queued Add from the previous song");
+                ensure!(read_project(&next)?["settings"]["custom"].as_array().is_some_and(|lanes| lanes.len() == 1),
+                    "Navigation applied the queued Add to the new song");
+                return Ok(());
+            }
+
             if matches!(case.as_str(), "switch" | "superseded") {
                 wait!(
                     p,
@@ -229,12 +366,23 @@ pub(super) fn run(handle: AnyWindowHandle, view: Entity<Player>, root: PathBuf, 
                         && p.carry_flight.carry.is_none()
                         && p.edit_seq > p.saved_seq
                         && match case.as_str() {
-                            "add" => p.project.as_ref().unwrap().custom_tracks().len() == 2,
+                            "add" | "rename-draft" => p.project.as_ref().unwrap().custom_tracks().len() == 2,
                             "remove" | "failure" =>
                                 p.project.as_ref().unwrap().custom_tracks().is_empty(),
                             _ => true,
                         }
                 );
+            }
+            if case == "rename-draft" {
+                handle.update(cx, |_, w, cx| {
+                    let p = view.read(cx);
+                    ensure!(p.track_rename.is_some() && p.track_name_input.read(cx).value() == "Draft through Add",
+                        "Queued Add closed the surviving lane's rename field or lost the draft");
+                    ui_training_run::draw(w, cx);
+                    w.dispatch_keystroke(Keystroke::parse("enter").unwrap(), cx);
+                    Ok::<_, anyhow::Error>(())
+                })??;
+                wait!(p, p.track_rename.is_none() && p.project.as_ref().unwrap().custom_tracks()[0].label == "Draft through Add");
             }
             let raw = read_project(&project)?;
             if case == "failure" {
@@ -300,6 +448,8 @@ pub(super) fn run(handle: AnyWindowHandle, view: Entity<Player>, root: PathBuf, 
                                 .is_some_and(|lanes| lanes.len() == 2)
                         ),
                         "rename" => ensure!(settings["custom"][0]["label"] == "Late label"),
+                        "rename-draft" => ensure!(settings["custom"][0]["label"] == "Draft through Add"
+                            && settings["custom"].as_array().unwrap().len() == 2),
                         "remove" => ensure!(
                             settings["custom"]
                                 .as_array()
@@ -316,7 +466,8 @@ pub(super) fn run(handle: AnyWindowHandle, view: Entity<Player>, root: PathBuf, 
         match result {
             Ok(()) => {
                 if !std::fs::read_to_string(root.join("case"))
-                    .is_ok_and(|case| case.starts_with("export-quit") || case == "first-save-tracks-quit")
+                    .is_ok_and(|case| case.starts_with("export-quit") || case.starts_with("editor-tracks-quit")
+                        || matches!(case.as_str(), "first-save-tracks-quit" | "first-save-editor-quit-hanging" | "export-working-quit-timeout"))
                 {
                     let _ = cx.update(|cx| cx.quit());
                 }
@@ -382,7 +533,7 @@ async fn review_cases(
         );
         view.update(cx, |p, cx| {
             if working {
-                let target = if case.starts_with("first-save-tracks-") {
+                let target = if case.starts_with("first-save-tracks-") || case == "first-save-delete-rollback" {
                     None
                 } else {
                     let (_, fingerprint) = project_store::read(&project, "project.json")?;
@@ -437,6 +588,31 @@ async fn review_cases(
     }
     if case.starts_with("first-save-tracks-") {
         return first_save_tracks(handle, view, root, case, cx).await;
+    }
+    if case == "first-save-editor-quit-hanging" {
+        handle.update(cx, |_, _, cx| view.update(cx, |p, cx| {
+            p.open_lyrics_editor_intent(cx);
+            ensure!(p.lyrics_editor_open, "Could not open the editor for the exit fixture");
+            // Reproduce the exit ownership boundary with a real source writer.
+            p.lyrics_editor_open = false;
+            p.save_project(cx);
+            p.add_custom_tracks(vec![root.join("picked/Second harmony.wav")], cx);
+            p.lyrics_editor_open = true;
+            ensure!(p.source_saving && p.has_queued_track_edits(), "Save did not hold the queued Add");
+            Ok::<_, anyhow::Error>(())
+        }))??;
+        until(handle, view, cx, "Working Save did not reach the held writer", |p| {
+            p.source_saving && root.join("writer.ready").is_file()
+        }).await?;
+        save_case_result(root, &read_project(&external)?)?;
+        handle.update(cx, |_, _, cx| view.update(cx, |p, cx| {
+            p.metronome_flight.metronome_save_requested = true;
+            p.request_desktop_exit(desktop_actions::DesktopExit::Quit, cx);
+        }))?;
+        return Ok(());
+    }
+    if case == "first-save-delete-rollback" {
+        return first_save_delete_rollback(handle, view, root, cx).await;
     }
 
     let lease = project_publish::lock(opened)?;
@@ -751,7 +927,7 @@ async fn export_case(
         initial == read_project(project)?,
         "The project changed before the export retired"
     );
-    if case.starts_with("export-quit") {
+    if case.starts_with("export-quit") || case == "export-working-quit-timeout" {
         save_case_result(root, &initial)?;
         if case == "export-quit-editor" {
             handle.update(cx, |_, _, cx| {
@@ -770,6 +946,17 @@ async fn export_case(
                 p.request_desktop_exit(desktop_actions::DesktopExit::Quit, cx)
             })
         })?;
+        if case == "export-quit-slow-retirement" {
+            cx.background_executor().timer(Duration::from_millis(3300)).await;
+            handle.update(cx, |_, _, cx| {
+                let p = view.read(cx);
+                ensure!(p.exit_after_save.is_some() && p.stem_export_save_conflicts()
+                    && p.has_queued_project_save() && !p.save_in_flight(),
+                    "Quit abandoned its queued Save while the cancelled export still owned the inputs");
+                Ok::<_, anyhow::Error>(())
+            })??;
+            std::fs::remove_file(root.join("encode.gate"))?;
+        }
         // Python verifies the durable write after the actual process exit.
         return Ok(());
     }
@@ -1200,6 +1387,57 @@ async fn queue_first_save_tracks(
         );
         Ok(())
     })?
+}
+
+async fn first_save_delete_rollback(
+    handle: AnyWindowHandle,
+    view: &Entity<Player>,
+    root: &Path,
+    cx: &mut AsyncApp,
+) -> anyhow::Result<()> {
+    let working = root.join("working");
+    let library = root.join("library");
+    handle.update(cx, |_, _, cx| view.update(cx, |p, cx| {
+        p.source_publication_fault = Some(root.join("publication-fault.json"));
+        p.save_project(cx);
+    }))?;
+    std::fs::remove_file(root.join("writer.gate"))?;
+    std::fs::remove_file(root.join("reader.gate"))?;
+    until(handle, view, cx, "First Save did not fail its publication read", |p| {
+        p.source_publication_failure().is_some()
+    }).await?;
+    let receipt: Value = serde_json::from_slice(&std::fs::read(root.join("publication-fault.json"))?)?;
+    let published = PathBuf::from(receipt["publishedDir"].as_str()
+        .ok_or_else(|| anyhow::anyhow!("Missing published directory in the writer receipt"))?);
+    std::fs::rename(published.join("project.json.ui-test-held"), published.join("project.json"))?;
+    handle.update(cx, |_, _, cx| view.update(cx, |p, cx| {
+        p.screen = Screen::Library;
+        p.notice = None;
+        p.begin_project_delete(published.clone(), cx);
+    }))?;
+    until(handle, view, cx, "Published project could not be inspected for deletion", |p| {
+        p.delete_target.as_ref().is_some_and(|target| target.dir == published)
+    }).await?;
+    // The genuine Delete worker must refuse a tree that changed after inspection.
+    std::fs::write(published.join("changed-after-review.txt"), b"keep this project")?;
+    handle.update(cx, |_, _, cx| view.update(cx, |p, cx| p.confirm_project_delete(cx)))?;
+    until(handle, view, cx, "Failed Delete did not restore the working document", |p| {
+        !p.loading && p.delete_flight.delete.is_none() && p.source_working
+            && p.project.as_ref().is_some_and(|song| song.dir == working)
+    }).await?;
+    handle.update(cx, |_, _, cx| view.update(cx, |p, cx| {
+        p.set_lane_mix(0, 71, false, false, cx);
+        p.save_project(cx);
+    }))?;
+    until(handle, view, cx, "Retry Save did not settle", |p| {
+        !p.save_in_flight() && !p.source_working
+    }).await?;
+    let raw = read_project(&published)?;
+    ensure!(raw["settings"]["tracks"]["vocals"]["volume"] == 0.71
+        && std::fs::read(published.join("changed-after-review.txt"))? == b"keep this project"
+        && std::fs::read_dir(library)?.filter_map(Result::ok).filter(|entry| entry.path().is_dir()).count() == 3,
+        "Retry Save made a second folder instead of updating the published target");
+    save_case_result(root, &raw)
 }
 
 async fn first_save_tracks(

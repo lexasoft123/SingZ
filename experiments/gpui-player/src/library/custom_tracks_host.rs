@@ -179,6 +179,10 @@ impl Player {
     }
 
     pub(super) fn custom_tracks_blocked(&self, cx: &App) -> bool {
+        self.lyrics_editor_open || self.queued_tracks_invalid(cx)
+    }
+
+    pub(super) fn queued_tracks_invalid(&self, cx: &App) -> bool {
         self.backend.is_none()
             || self.project.is_none()
             || self.tracks_audio_failed
@@ -190,7 +194,6 @@ impl Player {
             || self.project_library_moving
             || self.delete_flight.delete.is_some()
             || self.project_delete.read(cx).is_open()
-            || self.lyrics_editor_open
             || !self.lyrics_sidebar_needs.is_empty()
     }
 
@@ -442,11 +445,10 @@ impl Player {
             } else {
                 backend.add_tracks(self.native_epoch, serial, candidate, paths)
             };
-            match request {
-                Ok(()) => {
-                    self.track_rename = None;
-                }
-                Err(error) => { self.tracks_flight.tracks_pending.cancel(); self.notice = Some(Notice::error(error.to_string())); },
+            if let Err(error) = request {
+                self.tracks_flight.tracks_pending.cancel();
+                self.fail_editor_track_exit(&error.to_string());
+                self.notice = Some(Notice::error(error.to_string()));
             }
         }
         cx.notify();
@@ -463,6 +465,12 @@ impl Player {
         }
         match result {
             Ok((mut project, status, peaks)) => {
+                if self.track_rename.as_ref().is_some_and(|(_, id)| {
+                    !project.lane_specs.iter().any(|lane| lane.id == *id)
+                }) {
+                    self.track_rename = None;
+                    self.track_focus_after_name = true;
+                }
                 let previous = self.duration;
                 self.lane_entered
                     .retain(|id, _| project.lane_specs.iter().any(|lane| &lane.id == id));
@@ -574,7 +582,10 @@ impl Player {
                 }
                 self.edit_seq += 1;
             }
-            Err(error) => self.notice = Some(Notice::error(format!("Could not change tracks: {error}"))),
+            Err(error) => {
+                self.fail_editor_track_exit(&error);
+                self.notice = Some(Notice::error(format!("Could not change tracks: {error}")));
+            }
         }
         cx.notify();
     }

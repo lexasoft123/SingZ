@@ -127,6 +127,7 @@ pub struct Output {
     pub publication_hash: Option<String>,
     pub path: PathBuf,
     pub working: bool,
+    /// The saved folder a working copy replaces, or the exact target just published by Save.
     pub target: Option<Target>,
 }
 pub enum Job {
@@ -544,6 +545,12 @@ fn cache_values() -> &'static Mutex<Vec<CopyValue>> {
 }
 const RETAINED: &str = ".singz-native-source-retained";
 const SAVE_INTERRUPTED: &str = ".singz-native-source-interrupted-save";
+const SAVE_REOPEN_MARKERS: [&str; 4] = [
+    SAVE_INTERRUPTED,
+    ".singz-native-source-interrupted-save-failed-1",
+    ".singz-native-source-interrupted-save-failed-2",
+    ".singz-native-source-interrupted-save-failed-3",
+];
 const SAVE_SNAPSHOT: &str = ".singz-native-source-save-snapshot";
 const SAVE_SNAPSHOT_LIMIT: u64 = 8 * 1024 * 1024;
 
@@ -715,7 +722,7 @@ pub(crate) fn discard_working_copy(path: &Path) {
         // A failed value read is uncertainty, so preserve rather than erase edits.
         let prior = cache_retention(path);
         let split = value.as_ref().is_some_and(|value| value.split) || prior.is_some_and(|(rank, _)| rank == 2);
-        let retained = path.join(RETAINED).exists() || value.as_ref().is_some_and(|value| value.retained || value.baseline.is_none()
+        let retained = interrupted_save_marker(path).is_some() || path.join(RETAINED).exists() || value.as_ref().is_some_and(|value| value.retained || value.baseline.is_none()
             || value.baseline.as_ref() != value_fingerprint(path).ok().as_ref());
         if retained { mark_retained(path, split); }
         let (_, lease) = leases.swap_remove(index);
@@ -757,7 +764,7 @@ pub(crate) fn retain_edited_working_copy(path: &Path) {
     }
 }
 
-fn retain_interrupted_save(path: &Path, target: Option<&Target>) -> Result<()> {
+pub(crate) fn retain_interrupted_save(path: &Path, target: Option<&Target>) -> Result<()> {
     retain_edited_working_copy(path);
     let bytes = serde_json::to_vec(&target)?;
     let marker = path.join(SAVE_INTERRUPTED);
@@ -770,9 +777,8 @@ fn retain_interrupted_save(path: &Path, target: Option<&Target>) -> Result<()> {
 }
 
 pub(crate) fn clear_interrupted_save(path: &Path) {
-    for member in [SAVE_INTERRUPTED, SAVE_SNAPSHOT] {
-        clear_interrupted_save_member(path, member);
-    }
+    accept_interrupted_save(path);
+    clear_interrupted_save_member(path, SAVE_SNAPSHOT);
 }
 
 fn clear_interrupted_save_member(path: &Path, member: &str) {
@@ -786,13 +792,51 @@ fn clear_interrupted_save_member(path: &Path, member: &str) {
 pub(crate) fn accept_interrupted_save(path: &Path) {
     // The loaded copy consumes the startup marker. The restore worker owns the
     // snapshot and leaves it behind if it could not commit the accepted edits.
-    clear_interrupted_save_member(path, SAVE_INTERRUPTED);
+    for member in SAVE_REOPEN_MARKERS {
+        clear_interrupted_save_member(path, member);
+    }
 }
 
-pub(crate) fn interrupted_save() -> Result<Option<Output>> {
-    let root = cache();
-    if !root.is_dir() { return Ok(None); }
-    let (root, _cache_lease) = lock_cache(&root)?;
+fn interrupted_save_marker(path: &Path) -> Option<(usize, std::fs::Metadata)> {
+    SAVE_REOPEN_MARKERS.iter().enumerate().rev().find_map(|(failures, name)| {
+        fs::symlink_metadata(path.join(name)).ok().filter(|meta| meta.is_file())
+            .map(|meta| (failures, meta))
+    })
+}
+
+pub(crate) fn fail_interrupted_save(path: &Path) -> bool {
+    let Some((failures, _)) = interrupted_save_marker(path) else { return false; };
+    let Some(next) = SAVE_REOPEN_MARKERS.get(failures + 1) else { return false; };
+    if let Err(error) = fs::rename(path.join(SAVE_REOPEN_MARKERS[failures]), path.join(next)) {
+        cache_skip("record interrupted Save reopen failure for", path, error);
+        return false;
+    }
+    if let Err(error) = crate::updater_swap::sync_dir(path) {
+        cache_skip("sync interrupted Save reopen failure for", path, error);
+    }
+    let exhausted = failures + 2 == SAVE_REOPEN_MARKERS.len();
+    if exhausted {
+        cache_event(
+            format!("Stopped reopening working copy {} after three failed starts; files retained", crate::diagnostics::short_path(path)),
+            crate::diagnostics::Level::Warn,
+        );
+    }
+    exhausted
+}
+
+pub(crate) enum InterruptedSave {
+    Reopen(Output),
+    Exhausted(PathBuf),
+    None,
+}
+
+pub(crate) fn interrupted_save() -> Result<InterruptedSave> {
+    interrupted_save_in(&cache())
+}
+
+fn interrupted_save_in(root: &Path) -> Result<InterruptedSave> {
+    if !root.is_dir() { return Ok(InterruptedSave::None); }
+    let (root, _cache_lease) = lock_cache(root)?;
     let mut candidates = Vec::new();
     for entry in fs::read_dir(root)? {
         let entry = entry?;
@@ -800,11 +844,10 @@ pub(crate) fn interrupted_save() -> Result<Option<Output>> {
             continue;
         }
         let path = entry.path();
-        let marker = path.join(SAVE_INTERRUPTED);
-        if let Ok(meta) = fs::symlink_metadata(&marker)
-            && meta.is_file() && meta.len() <= 16 * 1024
+        if let Some((failures, meta)) = interrupted_save_marker(&path)
+            && failures + 1 < SAVE_REOPEN_MARKERS.len() && meta.len() <= 16 * 1024
         {
-            candidates.push((meta.modified()?, path, marker));
+            candidates.push((meta.modified()?, path, SAVE_REOPEN_MARKERS[failures]));
         }
     }
     candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0));
@@ -813,20 +856,37 @@ pub(crate) fn interrupted_save() -> Result<Option<Output>> {
         if !fs::symlink_metadata(&active).is_ok_and(|meta| meta.is_file()) { continue; }
         let file = OpenOptions::new().read(true).write(true).open(active)?;
         let Ok(owner) = crate::file_lease::Lease::movable(file) else { continue; };
-        let result = fs::read(marker).context("Could not read the interrupted Save")
+        let result = fs::read(path.join(marker)).context("Could not read the interrupted Save")
             .and_then(|bytes| serde_json::from_slice::<Option<Target>>(&bytes).map_err(Into::into));
-        match result {
-            Ok(target) => {
-                if let Err(error) = restore_interrupted_snapshot(&path) {
-                    cache_skip("restore interrupted Save snapshot for", &path, error);
-                }
-                cache_leases().lock().unwrap_or_else(|e| e.into_inner()).push((path.clone(), owner));
-                return Ok(Some(Output { publication_hash: None, path, working: true, target }));
+        let prepared = result.and_then(|target| {
+            if let Err(error) = restore_interrupted_snapshot(&path) {
+                cache_skip("restore interrupted Save snapshot for", &path, error);
             }
-            Err(error) => cache_skip("read interrupted Save marker for", &path, error),
+            // Validate the copy on the filesystem lane. Native Open also
+            // starts playback and can fail for reasons unrelated to this copy.
+            crate::integration::read_project(&path)?;
+            Ok(target)
+        });
+        match prepared {
+            Ok(target) => {
+                cache_leases().lock().unwrap_or_else(|e| e.into_inner()).push((path.clone(), owner));
+                return Ok(InterruptedSave::Reopen(Output { publication_hash: None, path, working: true, target }));
+            }
+            Err(error) => {
+                let transient = error.chain().any(|cause| {
+                    cause.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                        use std::io::ErrorKind::*;
+                        !matches!(error.kind(), NotFound | PermissionDenied | InvalidData | InvalidInput | NotADirectory | IsADirectory)
+                    })
+                });
+                cache_skip("read interrupted Save copy for", &path, error);
+                if !transient && fail_interrupted_save(&path) {
+                    return Ok(InterruptedSave::Exhausted(path));
+                }
+            }
         }
     }
-    Ok(None)
+    Ok(InterruptedSave::None)
 }
 // A cancelled writer can retire after navigation. Release its former UI copy
 // only once the source service is idle, preserving all remaining UI references.
@@ -962,7 +1022,9 @@ fn prune_cache_at(root: &Path, now: std::time::SystemTime) -> Result<usize> {
             Ok(meta) => meta.modified().ok().and_then(|modified| now.duration_since(modified).ok()).is_some_and(|age| age >= CACHE_MAX_AGE),
             Err(error) => { cache_skip("inspect age of", &entry.path(), error); remaining += 1; continue; }
         };
-        if generated && ordinary && !legacy_alive && expired && !entry.path().join(".singz-native-source-retained").exists() {
+        if generated && !legacy_alive && expired && !entry.path().join(RETAINED).exists()
+            && interrupted_save_marker(&entry.path()).is_none()
+        {
             // Never follow a replaced/symlinked ownership marker.
             if fs::symlink_metadata(&marker).is_ok_and(|m| !m.is_file() || m.file_type().is_symlink()) {
                 remaining += 1;
@@ -1008,7 +1070,12 @@ fn reclaim_cache_limits(root: &Path, budget: u64, reserve: u64, entry_limit: usi
         if name.split('-').count() != 3 || !name.split('-').all(|part| !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit())) || !ordinary { continue; }
         let path = entry.path(); let active = path.join(".source-work-active");
         if !fs::symlink_metadata(&active).is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink()) { continue; }
-        let (rank, used) = cache_retention(&path).unwrap_or((0, 0));
+        let (mut rank, mut used) = cache_retention(&path).unwrap_or((0, 0));
+        if let Some((_, marker)) = interrupted_save_marker(&path) {
+            rank = 3;
+            used = marker.modified().ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(used, |age| age.as_nanos());
+        }
         candidates.push((rank, used, path));
     }
     candidates.sort();
@@ -1033,7 +1100,8 @@ fn reclaim_cache_limits(root: &Path, budget: u64, reserve: u64, entry_limit: usi
                     continue;
                 }
                 if let Some(title) = title {
-                    cache_event(format!("Evicted retained source cache “{title}”: {reason} ({})", if rank == 2 { "split output" } else { "edited copy" }), crate::diagnostics::Level::Info);
+                    let kind = match rank { 3 => "interrupted Save", 2 => "split output", _ => "edited copy" };
+                    cache_event(format!("Evicted retained source cache “{title}”: {reason} ({kind})"), crate::diagnostics::Level::Info);
                 }
                 size = size.saturating_sub(bytes);
                 entries = entries.saturating_sub(removed_entries);
@@ -1855,10 +1923,14 @@ fn publish_target(
     crate::project_publish::commit(&target.dir, &key, files, &target.fingerprint)?;
     drop(guard);
     Ok(Output {
-        publication_hash: Some(publication_hash),
-        path: target.dir,
+        publication_hash: Some(publication_hash.clone()),
+        path: target.dir.clone(),
         working: false,
-        target: None,
+        target: Some(Target {
+            dir: target.dir,
+            fingerprint: publication_hash,
+            lyrics_fingerprint: source_lyrics,
+        }),
     })
 }
 
@@ -2326,6 +2398,7 @@ fn execute_with_engine(
             let metadata = serde_json::to_vec_pretty(&raw)?;
             let publication_hash = crate::project_store::fingerprint(&metadata);
             fs::write(dir.join("project.json"), metadata)?;
+            let lyrics_fingerprint = crate::lyrics_store::identity(&dir)?;
             let (root, _) = staging.as_ref().context("Missing first Save staging lease")?;
             let name = raw["name"].as_str().unwrap_or("Song");
             let mut suffix = 1;
@@ -2356,10 +2429,10 @@ fn execute_with_engine(
             }
             pending.0.clear();
             return Ok(Output {
-                publication_hash: Some(publication_hash),
-                path: destination,
+                publication_hash: Some(publication_hash.clone()),
+                path: destination.clone(),
                 working: false,
-                target: None,
+                target: Some(Target { dir: destination, fingerprint: publication_hash, lyrics_fingerprint }),
             });
         }
         Job::RefreshLyrics { .. } => anyhow::bail!("Unexpected lyrics refresh dispatch"),
@@ -2557,6 +2630,47 @@ pub(crate) fn safe_name(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_save_stops_reopening_after_three_failed_starts_and_keeps_files() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("cache");
+        let broken = allocate_cache(&root).unwrap();
+        fs::write(broken.join("project.json"), b"unreadable project").unwrap();
+        retain_interrupted_save(&broken, None).unwrap();
+        discard_working_copy(&broken);
+
+        TEST_CACHE_EVENTS.with(|events| *events.borrow_mut() = Some(Vec::new()));
+        for attempts in 1..=2 {
+            assert!(matches!(interrupted_save_in(&root).unwrap(), InterruptedSave::None));
+            assert_eq!(interrupted_save_marker(&broken).unwrap().0, attempts);
+        }
+        assert!(matches!(interrupted_save_in(&root).unwrap(), InterruptedSave::Exhausted(path) if path == broken));
+        assert!(matches!(interrupted_save_in(&root).unwrap(), InterruptedSave::None));
+        let events = TEST_CACHE_EVENTS.with(|events| events.borrow_mut().take().unwrap());
+        assert_eq!(events.iter().filter(|line| line.contains("after three failed starts")).count(), 1);
+        assert_eq!(fs::read(broken.join("project.json")).unwrap(), b"unreadable project");
+    }
+
+    #[test]
+    fn interrupted_save_cache_is_retained_without_pressure_and_evicted_last() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("cache");
+        let interrupted = retained_fixture(&root, "Interrupted song", false);
+        retain_interrupted_save(&interrupted, None).unwrap();
+        fs::remove_file(interrupted.join(RETAINED)).unwrap(); // Also cover an old marker on its own.
+        let split = retained_fixture(&root, "Split song", true);
+        prune_cache_at(&root, std::time::SystemTime::now() + CACHE_MAX_AGE + Duration::from_secs(1)).unwrap();
+        assert!(interrupted.is_dir() && split.is_dir());
+        let capacity = cache_size(&interrupted).unwrap();
+        reclaim_cache(&root, capacity, 0).unwrap();
+        assert!(interrupted.is_dir() && !split.exists());
+        TEST_CACHE_EVENTS.with(|events| *events.borrow_mut() = Some(Vec::new()));
+        reclaim_cache(&root, 0, 0).unwrap();
+        assert!(!interrupted.exists());
+        let events = TEST_CACHE_EVENTS.with(|events| events.borrow_mut().take().unwrap());
+        assert!(events.iter().any(|line| line.contains("Evicted retained source cache “Interrupted song”")));
+    }
 
     #[test]
     fn save_cleanup_leases_only_when_an_abandoned_directory_exists() {

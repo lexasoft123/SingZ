@@ -209,7 +209,16 @@ pub fn selected_input<'a>(
 /// default), else what the picker shows. A list that is still empty keeps the saved choice.
 pub fn effective_input(options: &[InputOption], uid: &str, channel: usize, default_uid: Option<&str>) -> (String, u32) {
     let saved = (uid.to_owned(), channel as u32);
-    let valid = options.is_empty() || uid.is_empty() || options.iter().any(|option| option.uid == uid && option.channel == channel);
+    if uid.is_empty() {
+        // Settings can save channel 2 while following a stereo default device.
+        // Keep following the default if it changes to a mono device.
+        let missing_channel = default_uid.is_some_and(|default| {
+            options.iter().any(|option| option.uid == default)
+                && !options.iter().any(|option| option.uid == default && option.channel == channel)
+        });
+        return (String::new(), if missing_channel { 0 } else { saved.1 });
+    }
+    let valid = options.is_empty() || options.iter().any(|option| option.uid == uid && option.channel == channel);
     if valid {
         return saved;
     }
@@ -536,6 +545,17 @@ mod tests {
         assert_eq!(effective_input(&after, "usb", 0, None), ("usb".to_owned(), 0));
         // An empty list (nothing answered yet) never rewrites the saved choice.
         assert_eq!(effective_input(&[], "usb", 0, None), ("usb".to_owned(), 0));
+    }
+
+    #[test]
+    fn saved_default_channel_falls_back_to_first_channel_when_default_becomes_mono() {
+        let options = parse_inputs(&json!({"devices": [
+            {"uid": "interface", "label": "Stereo interface", "channels": 2},
+            {"uid": "built-in", "label": "Mono microphone", "channels": 1},
+        ]}));
+        assert_eq!(effective_input(&options, "", 1, Some("interface")), (String::new(), 1));
+        assert_eq!(effective_input(&options, "", 1, Some("built-in")), (String::new(), 0));
+        assert_eq!(effective_input(&options, "", 1, None), (String::new(), 1));
     }
 
     #[test]

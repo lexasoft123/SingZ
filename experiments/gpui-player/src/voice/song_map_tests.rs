@@ -372,6 +372,60 @@ fn writer_waits_for_a_short_lease_then_times_out_at_two_seconds() {
 }
 
 #[test]
+fn writer_retries_when_windows_temporarily_denies_sharing_the_lock_file() {
+    let f = Fixture::new();
+    let store = f.store();
+    let mut opens = 0;
+    let lease = store.lock_with(true, |path| {
+        opens += 1;
+        if opens == 1 {
+            return Err(std::io::Error::from_raw_os_error(32));
+        }
+        OpenOptions::new().read(true).write(true).create_new(true).open(path)
+    }).unwrap();
+    assert_eq!(opens, 2);
+    drop(lease);
+}
+
+#[test]
+fn stale_unpublished_first_save_does_not_claim_the_working_copys_owner() {
+    let f = Fixture::new();
+    let store = f.store();
+    let from = f.dir("Working");
+    let staged = f.dir("Staged");
+    let to = f.0.join("Saved");
+    let owner = store.resolve(&from).unwrap();
+    let pending = store.begin(&from, &staged, &to, Kind::FirstSave).unwrap();
+    store.change(|map| {
+        assert!(map.claimed_elsewhere(&owner, &from), "The live writer owns its pending publication");
+        map.pending[0].writer_pid = None;
+        assert!(!map.claimed_elsewhere(&owner, &from), "An abandoned reservation stole the original take ID");
+        Ok(((), true))
+    }).unwrap();
+    let retry = store.begin(&from, &staged, &f.0.join("Retry"), Kind::FirstSave).unwrap();
+    assert_eq!(retry.publication.as_ref().unwrap().id, owner);
+    drop(retry);
+    fs::create_dir(&to).unwrap();
+    let map = store.read(MAP).unwrap().unwrap();
+    assert!(matches!(map.pending[0].state(false).unwrap(), PublicationState::Unverified));
+    assert!(map.claimed_elsewhere(&owner, &from), "An unverified destination must retain its reservation");
+    #[cfg(unix)]
+    {
+        let file = f.0.join("Unavailable parent");
+        fs::write(&file, b"not a directory").unwrap();
+        let mut map = store.read(MAP).unwrap().unwrap();
+        map.pending[0].to = file.join("Destination");
+        assert!(map.pending[0].state(false).is_err());
+        assert!(map.claimed_elsewhere(&owner, &from), "An unreadable destination must retain its reservation");
+    }
+    fs::remove_dir(&to).unwrap();
+    fs::rename(staged, to).unwrap();
+    let map = store.read(MAP).unwrap().unwrap();
+    assert!(map.claimed_elsewhere(&owner, &from), "A published folder retains its take ID before reconciliation");
+    drop(pending);
+}
+
+#[test]
 fn damaged_map_is_archived_with_or_without_a_last_good_version() {
     for last_good in [false, true] {
         let f = Fixture::new();

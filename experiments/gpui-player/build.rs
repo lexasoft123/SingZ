@@ -95,6 +95,7 @@ fn main() {
     .unwrap();
     println!("cargo:rerun-if-changed=build_config.rs");
     let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../..");
+    embed_source_commit(&root);
     generate_detector_versions(&root);
     embed_analyzer_source_hash(&root);
     // `PROFILE` is "release" for release and for profiles inheriting it (qualify).
@@ -131,6 +132,44 @@ fn main() {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(destination, fs::Permissions::from_mode(0o600)).unwrap();
     }
+}
+
+fn embed_source_commit(root: &std::path::Path) {
+    let Ok(result) = std::process::Command::new("git")
+        .current_dir(root)
+        .args(["rev-parse", "--path-format=absolute", "--show-toplevel", "--absolute-git-dir", "--git-common-dir", "HEAD"])
+        .output()
+    else { return; };
+    if !result.status.success() { return; }
+    let Ok(paths) = std::str::from_utf8(&result.stdout) else { return; };
+    let mut lines = paths.lines();
+    let (Some(top), Some(git_dir), Some(common_dir), Some(commit)) =
+        (lines.next(), lines.next(), lines.next(), lines.next()) else { return; };
+    if root.canonicalize().ok() != std::path::Path::new(top).canonicalize().ok()
+        || !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return;
+    }
+    let head = PathBuf::from(git_dir).join("HEAD");
+    println!("cargo:rerun-if-changed={}", head.display());
+    if let Ok(value) = fs::read_to_string(&head)
+        && let Some(reference) = value.trim().strip_prefix("ref: ")
+    {
+        let common = PathBuf::from(common_dir);
+        let loose = common.join(reference);
+        let packed = common.join("packed-refs");
+        if loose.is_file() {
+            println!("cargo:rerun-if-changed={}", loose.display());
+        } else {
+            if packed.is_file() {
+                println!("cargo:rerun-if-changed={}", packed.display());
+            }
+            if let Some(parent) = loose.ancestors().skip(1).find(|path| path.is_dir()) {
+                println!("cargo:rerun-if-changed={}", parent.display());
+            }
+        }
+    }
+    println!("cargo:rustc-env=GPUI_SOURCE_COMMIT={commit}");
 }
 
 // Use the same established source fingerprint as the native helper producer.

@@ -73,6 +73,7 @@ pub struct Snapshot {
 pub struct Config {
     pub directory: PathBuf,
     pub version: String,
+    pub source_commit: Option<&'static str>,
     pub platform: String,
     pub arch: String,
 }
@@ -81,6 +82,7 @@ impl Config {
         Self {
             directory,
             version: version.into(),
+            source_commit: crate::native_build_info::SOURCE_COMMIT,
             platform: match std::env::consts::OS {
                 "macos" => "darwin",
                 "windows" => "win32",
@@ -807,7 +809,7 @@ impl Store {
     fn head(&self) -> String {
         format!(
             "SingZ {} — {}-{}\n",
-            self.config.version, self.config.platform, self.config.arch
+            system::version_label(&self.config), self.config.platform, self.config.arch
         )
     }
     fn start(&mut self) -> Result<()> {

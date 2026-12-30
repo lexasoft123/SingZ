@@ -106,7 +106,7 @@ with tempfile.TemporaryDirectory(prefix='singz-settings-relaunch-') as temporary
     for name in ('preferences', 'library', 'tmp', 'cache'):
         (root / name).mkdir()
     environment = {k: v for k, v in os.environ.items() if not k.startswith('SINGZ_')}
-    environment.update(SINGZ_MUTE='1', SINGZ_NO_SYNC='1', SINGZ_NO_SYSTEM_ENGINES='1', SINGZ_GPUI_TEST_NO_CAPTURE='1', SINGZ_GPUI_BACKGROUND='1',
+    environment.update(SINGZ_MUTE='1', SINGZ_NO_SYNC='1', SINGZ_NO_SYSTEM_ENGINES='1', SINGZ_LANG='en', SINGZ_GPUI_TEST_NO_CAPTURE='1', SINGZ_GPUI_BACKGROUND='1',
         SINGZ_GPUI_CONFIG_DIR=str(root / 'preferences'), SINGZ_GPUI_PROJECTS_ROOT=str(root / 'library'),
         SINGZ_PACK_DIR=str(root / 'missing-pack'), SINGZ_MODELS_DIR=str(root / 'missing-models'))
     (root / 'preferences' / 'release-highlights.json').write_text(json.dumps({'version': 1, 'releaseNotesSeen': json.loads((Path(__file__).resolve().parents[4] / 'package.json').read_text())['version']}))
@@ -153,7 +153,8 @@ with tempfile.TemporaryDirectory(prefix='singz-settings-relaunch-') as temporary
 
         # ---- missing: the unplugged device is reported, never replaced ---------------------
         assert missing['inputChannel'] == 6 and missing['input'] == 'singz:fake-duplex', ('a missing device was silently replaced', missing)
-        assert 'unavailable' in (missing['labels']['input'] or '').lower(), ('the missing input device is not reported as unavailable', missing['labels'])
+        # English settings.common.savedDeviceMissing, shared with Electron.
+        assert missing['labels']['input'] == 'Saved device (not connected)', ('the missing input device label changed', missing['labels'])
         assert missing['labels']['channel'] != choose['labels']['channel'], ('Settings still presents the vanished device\'s channel as selectable', missing['labels'])
         assert missing['audioJson'] == saved_after_choose.decode() == audio_json.read_text(), 'the missing-device run rewrote the singer\'s choice'
         (out / 'settings-relaunch.json').write_text(json.dumps({'saved': saved, 'labels': {k: v['labels'] for k, v in states.items()}, 'synthetic': True, 'hidden': True, 'muted': True}, indent=2))

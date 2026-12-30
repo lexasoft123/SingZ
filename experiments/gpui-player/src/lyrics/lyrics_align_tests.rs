@@ -1,6 +1,17 @@
 use super::*;
 
 #[test]
+fn precise_alignment_failure_presents_the_engine_reason_with_one_prefix() {
+    let packet = json!({"error": "fixture rejected a token"});
+    let error = precise_words(&packet).unwrap_err();
+    let key = "main.error.preciseAlignmentFailed";
+    assert_eq!(
+        runtime_failure(error, key).to_string(),
+        i18n::tv(key, &[("message", "fixture rejected a token".into())]),
+    );
+}
+
+#[test]
 fn speech_http_error_keeps_the_status_without_raw_transport_text() {
     let error = classify_speech_http_error(anyhow::anyhow!("speech transport failed"),
         "curl: (22) The requested URL returned error: 503\nsearch: synthetic-query");

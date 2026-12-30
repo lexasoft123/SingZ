@@ -168,7 +168,7 @@ impl Player {
             self.project.as_ref().map(|project| DeleteRestore {
                 active_dir: project.dir.clone(),
                 working: self.source_working,
-                target: self.source_target.clone(),
+                target: self.failed_publication_target().or_else(|| self.source_target.clone()),
                 resume: SourceResume {
                     restart_cycle:self.restart_cycle.snapshot(self.region_target().selection,false),
                     play_serial:self.transport_flight.native_play.serial(),

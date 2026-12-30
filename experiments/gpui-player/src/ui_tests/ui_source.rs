@@ -698,7 +698,49 @@ pub fn run(handle: AnyWindowHandle, view: Entity<Player>, out: PathBuf, cx: &mut
    anyhow::ensure!(ready,"Another song's split state blocked the export");Ok(())
   }))??;
   capture!("newer-open-rejects-old-split-1060.png");
-  std::fs::write(out.join("result.json"),serde_json::to_vec_pretty(&serde_json::json!({"phaseParity":true,"readinessDuringInference":true,"cancelUntilRetirement":true,"vocalFailureKeepsAcceptedStems":true,"vocalCancelKeepsAcceptedStems":true,"loadingCancelRestoresOriginal":true,"loadingErrorPreservesOriginal":true,"newerOpenRejectsLateHandoff":true,"hidden":true,"muted":true,"realModels":false}))?)?;
+  handle.update(cx,|_,w,cx|ui_custom_tracks::press(&view,w,cx,"export"))??;
+  let (export_session, original) = handle.update(cx,|_,_,cx| {
+   let p = view.read(cx);
+   (p.stem_export_session, p.project.as_ref().unwrap().dir.clone())
+  })?;
+  for fail in [false, true] {
+   std::fs::write(&gate,b"hold")?;
+   let _ = std::fs::remove_file(gate.with_extension("ready"));
+   handle.update(cx,|_,_,cx|view.update(cx,|p,cx|p.split_source(source_jobs::Mode::Stems,cx)))?;
+   wait!(|p:&Player|p.loading&&p.source_split_loading()&&gate.with_extension("ready").exists());
+   if fail {
+    let invalid = handle.update(cx,|_,_,cx|->anyhow::Result<PathBuf>{
+     let stems = view.read(cx).source_status.result.as_ref().unwrap().path.join("stems");
+     ["vocals.flac","vocals.wav"].into_iter().map(|name|stems.join(name)).find(|path|path.exists()).context("Candidate vocal lane missing")
+    })??;
+    std::fs::write(invalid,b"invalid candidate after validation")?;
+    std::fs::remove_file(&gate)?;
+    let deadline = Instant::now()+Duration::from_secs(25);
+    loop {
+     cx.background_executor().timer(Duration::from_millis(30)).await;
+     let settled = handle.update(cx,|_,_,cx| {
+      let p = view.read(cx);
+      !p.loading && !p.source_split_loading() && p.notice.is_some()
+     })?;
+     if settled { break; }
+     anyhow::ensure!(Instant::now()<deadline,"Failed split did not restore the song under the export card");
+    }
+   } else {
+    handle.update(cx,|_,_,cx|view.update(cx,|p,cx|p.cancel_source(cx)))?;
+    wait!(|p:&Player|!p.loading&&!p.source_split_loading());
+   }
+   handle.update(cx,|_,_,cx|view.update(cx,|p,cx|->anyhow::Result<()>{
+    anyhow::ensure!(p.stem_export_open && p.stem_export_session == export_session
+     && p.project.as_ref().is_some_and(|song|song.dir == original)
+     && p.stem_export_lanes == p.project.as_ref().unwrap().lane_specs,
+     "Split rollback closed or reset the export card (load failure: {fail})");
+    p.notice = None;
+    cx.notify();
+    Ok(())
+   }))??;
+   if !fail { std::fs::remove_file(&gate)?; }
+  }
+  std::fs::write(out.join("result.json"),serde_json::to_vec_pretty(&serde_json::json!({"phaseParity":true,"readinessDuringInference":true,"cancelUntilRetirement":true,"vocalFailureKeepsAcceptedStems":true,"vocalCancelKeepsAcceptedStems":true,"loadingCancelRestoresOriginal":true,"loadingErrorPreservesOriginal":true,"newerOpenRejectsLateHandoff":true,"exportSurvivesSplitRollback":true,"hidden":true,"muted":true,"realModels":false}))?)?;
   return Ok(());
  }
  press!("transport-split");

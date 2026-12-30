@@ -3,6 +3,7 @@ use super::*;
 
 const SAVE_EXIT_WAIT: Duration = Duration::from_secs(3);
 const SAVE_EXIT_CLEANUP_WAIT: Duration = Duration::from_secs(2);
+const EXPORT_EXIT_WAIT: Duration = SAVE_EXIT_WAIT.saturating_add(SAVE_EXIT_CLEANUP_WAIT);
 
 #[derive(Clone, Copy)]
 pub(super) struct SaveExit {
@@ -10,6 +11,7 @@ pub(super) struct SaveExit {
     deadline: Instant,
     cancelled_job: Option<u64>,
     waiting_for_export: bool,
+    editor_track_epoch: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -34,17 +36,28 @@ impl Player {
     pub(super) fn request_desktop_exit(&mut self, exit: DesktopExit, cx: &mut Context<Self>) {
         if let Some(queued) = &mut self.exit_after_save {
             if matches!(exit, DesktopExit::Quit) { queued.requested = exit; }
+            self.poll_exit_after_save(cx);
+            cx.notify();
             return;
         }
-        let waiting_for_export = self.stem_export_save_conflicts() && self.has_queued_project_save();
-        if self.save_in_flight() || waiting_for_export {
+        let saving_on_request = self.save_in_flight();
+        let waiting_for_editor_tracks = self.editor_tracks_need_settling();
+        let cancel_export = self.stem_export_save_conflicts() && self.has_queued_project_save();
+        let waiting_for_export = cancel_export && !saving_on_request && !waiting_for_editor_tracks;
+        if saving_on_request || waiting_for_export || waiting_for_editor_tracks {
             self.exit_after_save = Some(SaveExit {
                 requested: exit,
-                deadline: Instant::now() + SAVE_EXIT_WAIT,
+                deadline: Instant::now() + if waiting_for_export { EXPORT_EXIT_WAIT } else { SAVE_EXIT_WAIT },
                 cancelled_job: None,
                 waiting_for_export,
+                editor_track_epoch: waiting_for_editor_tracks.then_some(self.native_epoch),
             });
-            if waiting_for_export {
+            if waiting_for_editor_tracks {
+                self.save_edits.tracks_waited_for_editor = true;
+                self.metronome_flight.metronome_navigation = None;
+                self.close_lyrics_editor(cx);
+            }
+            if cancel_export {
                 self.detach_stem_export(cx);
             }
             cx.notify();
@@ -55,8 +68,32 @@ impl Player {
 
     pub(super) fn can_dispatch_save_on_exit(&self) -> bool {
         self.exit_after_save.is_none_or(|pending| {
-            pending.waiting_for_export && Instant::now() < pending.deadline
+            Instant::now() < pending.deadline
+                && (pending.editor_track_epoch == Some(self.native_epoch) || pending.waiting_for_export)
         })
+    }
+
+    pub(super) fn finishing_editor_tracks_on_exit(&self) -> bool {
+        self.exit_after_save.is_some_and(|pending| pending.editor_track_epoch == Some(self.native_epoch))
+    }
+
+    pub(super) fn fail_editor_track_exit(&mut self, reason: &str) {
+        if let Some(pending) = &mut self.exit_after_save
+            && let Some(epoch) = pending.editor_track_epoch.take()
+        {
+            diagnostics::event("projects", format!("Could not save queued track changes before exit: {reason}"),
+                diagnostics::Level::Warn);
+            if self.save_edits.epoch == epoch {
+                self.save_edits.tracks.clear();
+                self.save_edits.tracks_waited_for_editor = false;
+            }
+        }
+    }
+
+    pub(super) fn fail_leaving_save(&mut self, reason: &str) {
+        if self.finishing_editor_tracks_on_exit() && self.save_edits.saving_editor_tracks {
+            self.fail_editor_track_exit(reason);
+        }
     }
 
     pub(super) fn finishing_export_save_on_exit(&self) -> bool {
@@ -73,14 +110,51 @@ impl Player {
     pub(super) fn poll_exit_after_save(&mut self, cx: &mut Context<Self>) {
         let Some(mut pending) = self.exit_after_save else { return; };
         let now = Instant::now();
+        if let Some(epoch) = pending.editor_track_epoch {
+            let available = epoch == self.native_epoch && self.editor_track_context_valid();
+            let waiting = self.editor_tracks_need_settling()
+                || self.has_save_edits() || self.custom_track_commands_pending()
+                || self.has_queued_project_save() || self.save_in_flight();
+            if available && now < pending.deadline {
+                if waiting { return; }
+                if self.save_edits.saving_editor_tracks && self.edit_seq != self.saved_seq {
+                    // This Save accepted an older revision. Give the newer
+                    // edits the remaining time on the same exit deadline.
+                    self.metronome_flight.metronome_save_requested = true;
+                    return;
+                }
+            }
+            if !available {
+                self.fail_editor_track_exit("the project or its audio helper is no longer available");
+            } else if waiting {
+                self.fail_editor_track_exit("the Save exit deadline was reached");
+            } else if self.edit_seq != self.saved_seq {
+                self.fail_editor_track_exit("newer project edits remained unsaved");
+            }
+            pending.editor_track_epoch = None;
+            self.exit_after_save = Some(pending);
+        }
         if pending.waiting_for_export {
             if self.save_in_flight() {
                 // Once the queued Save is admitted, give it the normal exit budget.
                 pending.waiting_for_export = false;
                 pending.deadline = now + SAVE_EXIT_WAIT;
                 self.exit_after_save = Some(pending);
-            } else if self.has_queued_project_save() && now < pending.deadline {
+            } else if now < pending.deadline
+                && (self.has_queued_project_save() || self.stem_export_save_conflicts())
+            {
                 return;
+            } else if self.stem_export_save_conflicts() {
+                diagnostics::event("projects", "Export did not release its inputs before the queued Save exit deadline.",
+                    diagnostics::Level::Warn);
+                if self.source_working && let Some(project) = &self.project
+                    && let Err(error) = source_jobs::retain_interrupted_save(&project.dir, self.source_target.as_ref())
+                {
+                    diagnostics::failure("projects", diagnostics::Level::Warn, "Could not mark working copy for reopening", &error);
+                }
+                if let Some(export) = self.stem_export_service.take() {
+                    cx.background_spawn(async move { drop(export) }).detach();
+                }
             }
         }
         if let Some(job) = pending.cancelled_job {
@@ -116,6 +190,9 @@ impl Player {
             // A quit requested while the window is closing still quits the app.
             if matches!(exit, DesktopExit::Quit) { self.desktop_exit = Some(exit); }
             return;
+        }
+        if self.has_queued_project_save() {
+            diagnostics::event("projects", "Queued Save did not run before exit.", diagnostics::Level::Warn);
         }
         if self.save_edits.epoch == self.native_epoch && !self.save_edits.tracks.is_empty() {
             self.save_edits.tracks.clear();

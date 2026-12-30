@@ -259,6 +259,10 @@ fn identity(path: &Path) -> Option<RenameIdentity> {
 }
 
 impl Publication {
+    fn writer_alive(&self) -> bool {
+        self.writer_pid.is_some_and(crate::source_jobs::legacy_owner_alive)
+    }
+
     fn state(&self, writer_confirmed: bool) -> Result<PublicationState> {
         let Some(actual) = canonical_folder(&self.to)? else {
             return Ok(
@@ -378,7 +382,11 @@ impl Map {
     fn claimed_elsewhere(&self, id: &str, path: &Path) -> bool {
         self.folders.iter().any(|(folder, entry)| {
             folder != path && matches!(entry, Entry::Owner { id: owner } if owner == id)
-        }) || self.pending.iter().any(|p| p.to != path && p.id == id)
+        }) || self.pending.iter().any(|p| {
+            p.to != path && p.id == id
+                && (p.kind != Kind::FirstSave || p.writer_alive()
+                    || !matches!(p.state(false), Ok(PublicationState::Missing)))
+        })
     }
 
     fn mint_or_return(&mut self, path: &Path) -> Result<String> {
@@ -555,6 +563,15 @@ impl Store {
     }
 
     fn lock(&self) -> Result<crate::file_lease::Lease> {
+        self.lock_with(cfg!(windows), |path| OpenOptions::new()
+            .read(true).write(true).create(true).truncate(false).open(path))
+    }
+
+    fn lock_with(
+        &self,
+        windows: bool,
+        mut open: impl FnMut(&Path) -> std::io::Result<File>,
+    ) -> Result<crate::file_lease::Lease> {
         fs::create_dir_all(&self.0)?;
         let path = self.0.join(LOCK);
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -568,23 +585,19 @@ impl Store {
                 !fs::symlink_metadata(&path).is_ok_and(|meta| !meta.is_file()),
                 "Unsafe voice song map lock"
             );
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&path)?;
-            match crate::file_lease::Lease::acquire(file) {
-                Ok(lease) => return Ok(lease),
-                Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                    std::thread::sleep(
-                        deadline
-                            .saturating_duration_since(Instant::now())
-                            .min(Duration::from_millis(20)),
-                    );
-                }
+            match open(&path) {
+                Ok(file) => match crate::file_lease::Lease::acquire(file) {
+                    Ok(lease) => return Ok(lease),
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+                    Err(error) => return Err(error.into()),
+                },
+                // Windows can deny the open before we can acquire a range lock.
+                Err(error) if windows && error.raw_os_error() == Some(32) => {}
                 Err(error) => return Err(error.into()),
             }
+            std::thread::sleep(
+                deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(20)),
+            );
         }
     }
 
@@ -646,9 +659,7 @@ impl Store {
                     }
                 },
                 Ok(PublicationState::Missing)
-                    if !publication
-                        .writer_pid
-                        .is_some_and(crate::source_jobs::legacy_owner_alive) =>
+                    if !publication.writer_alive() =>
                 {
                     verified.insert(publication.token, PublicationState::Missing);
                 }

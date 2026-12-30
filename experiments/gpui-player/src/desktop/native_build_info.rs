@@ -2,6 +2,10 @@
 use sha2::{Digest, Sha256};
 use std::{fs::File, io::Read};
 
+// Packaging consumes a strict JSON schema. The startup log can use optional
+// source provenance without requiring a newer packager.
+pub(super) const SOURCE_COMMIT: Option<&str> = option_env!("GPUI_SOURCE_COMMIT");
+
 pub(super) fn print() -> anyhow::Result<()> {
     let mut file = File::open(std::env::current_exe()?)?;
     let mut hash = Sha256::new();

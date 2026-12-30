@@ -1891,6 +1891,13 @@ fn source_script(onnx: bool) -> Result<&'static str> {
         include_str!("../../../../scripts/mms_align.py")
     })
 }
+fn precise_words(raw: &Value) -> Result<&Vec<Value>> {
+    if let Some(error) = raw["error"].as_str() {
+        anyhow::bail!("{}", error.chars().take(1000).collect::<String>());
+    }
+    raw["words"].as_array().context("Precise aligner returned no words")
+}
+
 fn precise_ctc(
     input: &Inputs,
     scratch: &Scratch,
@@ -1938,15 +1945,7 @@ fn precise_ctc(
     let raw = last_json(&command(cmd, Duration::from_secs(1800), cancel, &|p| {
         report(progress, "transcribing", p)
     })?)?;
-    if let Some(error) = raw["error"].as_str() {
-        anyhow::bail!(
-            "Precise alignment failed: {}",
-            error.chars().take(1000).collect::<String>()
-        );
-    }
-    let words = raw["words"]
-        .as_array()
-        .context("Precise aligner returned no words")?;
+    let words = precise_words(&raw)?;
     ensure!(
         words.len() <= flat.len(),
         "Precise aligner returned too many words"

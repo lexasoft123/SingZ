@@ -1038,6 +1038,7 @@ struct Player {
     /// The file behind the song of this epoch, for Retry when its audio cannot start.
     source_open_retry: Option<(u64, std::path::PathBuf)>,
     source_pending: Option<(u64, bool, Option<source_jobs::Target>, Option<SourceResume>, std::path::PathBuf)>,
+    startup_reopen_path: Option<std::path::PathBuf>,
     log_panel: Entity<log_panel::LogPanel>,
     diagnostics:Option<diagnostics::Service>,
     diagnostics_revision:u64,
@@ -1311,7 +1312,7 @@ impl Player {
                         match result {Ok(())=>{this.lyrics_flight.lyrics_editor_pending.activate(this.native_epoch,serial,());this.lyrics_editor_save_revision=*revision;},Err(e)=>this.lyrics_editor.update(cx,|s,cx|s.saved(Some(e),cx))}
                     } else {this.lyrics_editor.update(cx,|s,cx|s.saved(Some("Open a project before saving lyrics.".into()),cx));}
                 }
-                lyrics_editor::Event::Close=>{this.lyrics_editor_open=false;this.focus_player=true;this.cancel_lyrics_alignment(cx);if let Some(backend)=&this.backend{backend.cancel_lyrics_preview();}},
+                lyrics_editor::Event::Close=>this.close_lyrics_editor(cx),
                 lyrics_editor::Event::Play=>{if !this.loading&&this.lyrics_editor_epoch==this.native_epoch{this.native_command(if this.playing{"pause"}else{"play-flat"}.into(),cx);}},
                 lyrics_editor::Event::Seek{position,play}=>{
                     if this.loading||this.lyrics_editor_epoch!=this.native_epoch{return;}
@@ -1838,12 +1839,13 @@ impl Player {
                 let interrupted = cx.background_spawn(async { source_jobs::interrupted_save() });
                 cx.spawn(async move |this, cx| {
                     match interrupted.await {
-                        Ok(Some(output)) => {
+                        Ok(source_jobs::InterruptedSave::Reopen(output)) => {
                             let path = output.path.clone();
                             if !this.update(cx, |this, cx| {
                                 if this.native_epoch != 0 || this.source_writer_busy() || this.desktop_shutdown_done {
                                     return false;
                                 }
+                                this.startup_reopen_path = Some(path.clone());
                                 this.open_source_output(output, None, cx);
                                 diagnostics::info("projects", "Reopening the working copy from an interrupted Save");
                                 true
@@ -1851,7 +1853,12 @@ impl Player {
                                 source_jobs::discard_working_copy(&path);
                             }
                         }
-                        Ok(None) => {}
+                        Ok(source_jobs::InterruptedSave::Exhausted(path)) => {
+                            let _ = this.update(cx, |this, cx| {
+                                this.show_interrupted_save_exhausted(&path, cx);
+                            });
+                        }
+                        Ok(source_jobs::InterruptedSave::None) => {}
                         Err(error) => diagnostics::failure("projects", diagnostics::Level::Warn,
                             "Could not reopen the working copy from an interrupted Save", &error),
                     }
@@ -2076,6 +2083,7 @@ impl Player {
             source_open_input: None,
             source_open_retry: None,
             source_pending: None,
+            startup_reopen_path: None,
             log_panel,
             diagnostics,diagnostics_revision:0,diagnostics_open_started:None,diagnostics_session:0,
             #[cfg(feature="ui-tests")]
@@ -2375,11 +2383,15 @@ impl Player {
                         ..Default::default()
                     });
                 }
-                Err(e) => self.notice = Some(Notice::error(if saving {
-                    i18n::tv("app.project.saveFailed", &[("error", e.to_string())])
-                } else {
-                    e.to_string()
-                })),
+                Err(error) => {
+                    let error = error.to_string();
+                    if saving {
+                        self.fail_leaving_save(&error);
+                        self.notice = Some(Notice::error(i18n::tv("app.project.saveFailed", &[("error", error)])));
+                    } else {
+                        self.notice = Some(Notice::error(error));
+                    }
+                }
             }
         }
         cx.notify();
@@ -2430,9 +2442,8 @@ impl Player {
             self.discard_deferred_source_open();
             // Reopening the retained original revokes the pending candidate's
             // native epoch. Its late Opened/Error cannot replace this rollback.
-            self.open_source_output(output, Some(resume), cx);
-            handoff.epoch = self.native_epoch;
             self.source_split_handoff = Some(handoff);
+            self.open_source_output(output, Some(resume), cx);
             cx.notify();
             return;
         }
@@ -2577,6 +2588,9 @@ impl Player {
     }
     fn discard_deferred_source_open(&mut self) {
         if let Some((output, _, _)) = self.deferred_source_open.take() {
+            if self.startup_reopen_path.as_ref() == Some(&output.path) {
+                self.startup_reopen_path = None;
+            }
             if output.working && self.project.as_ref().is_none_or(|project| project.dir != output.path) {
                 source_jobs::discard_working_copy(&output.path);
             }
@@ -2756,6 +2770,9 @@ impl Player {
                     backend.catalog();
                 }
             } else if let Some(error) = &snapshot.error {
+                if was_saving {
+                    self.fail_leaving_save(error);
+                }
                 if self.metronome_flight.metronome_save_waiting {
                     self.metronome_flight.metronome_save_waiting = false;
                     self.notice = Some(Notice::error(format!("Queued Save failed: {error}")));
@@ -2842,9 +2859,28 @@ impl Player {
             self.source_open_title = title;
             self.deferred_source_open = Some((output, resume, self.native_epoch));
         } else {
+            if self.startup_reopen_path.as_ref() == Some(&pending_path) {
+                self.startup_reopen_path = None;
+            }
             source_jobs::discard_failed_source_open(&pending_path, attempt, self.source_pending.as_ref().map(|(_, _, _, _, path)| path.as_path()), self.project.as_ref().map(|project| project.dir.as_path()));
         }
     }
+    fn show_interrupted_save_exhausted(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+        let short = diagnostics::short_path(path);
+        let folder = if path.file_name().is_some_and(|name| name == short.as_str()) {
+            i18n::shown_path(path)
+        } else {
+            short
+        };
+        let message = i18n::tv("app.save.recoveryExhausted", &[("folder", folder)]);
+        if let Some(notice) = &mut self.notice {
+            notice.append_line(&message);
+        } else {
+            self.notice = Some(Notice::error(message));
+        }
+        cx.notify();
+    }
+
     fn resume_project_audio(&mut self, resume: SourceResume, cx: &mut Context<Self>) {
         self.playhead.seek(resume.position.clamp(0., self.duration));
         #[cfg(feature="ui-tests")]
@@ -3228,6 +3264,17 @@ impl Player {
         source: bool,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.finishing_editor_tracks_on_exit() { return true; }
+        if self.lyrics_editor_open && self.has_queued_track_edits() {
+            let message = i18n::t("app.tracks.closeLyricsToOpen");
+            if let Some(notice) = &mut self.notice {
+                if !notice.contains(&message) {
+                    notice.append_line(&message);
+                }
+            } else {
+                self.notice = Some(Notice::information(message));
+            }
+        }
         if self.saving||self.source_saving {self.metronome_flight.metronome_save_waiting=true;}
         if self.metronome_flight.metronome.is_some()
             || self.metronome_flight.metronome_save_requested
@@ -3357,6 +3404,9 @@ impl Player {
                         source_jobs::discard_pending_working_copy(&pending_path, Some(&path), self.project.as_ref().map(|project| project.dir.as_path()));
                     }
                     self.native_epoch = epoch;
+                    if self.startup_reopen_path.as_ref() != Some(&path) {
+                        self.startup_reopen_path = None;
+                    }
                     self.diagnostics_open_started = Some((epoch, open_started));
                     diagnostics::open_step(epoch, "request queued", open_started);
                     self.playback_failure.clear_failed_open();
@@ -3722,6 +3772,7 @@ impl Player {
                 integration::Event::Opened(epoch, project, status, peaks)
                     if epoch == self.native_epoch =>
                 {
+                    self.startup_reopen_path = None;
                     self.helper_recovery_budget.reset(epoch);
                     self.source_open_retry = None;
                     let split_handoff = if self.source_split_handoff.as_ref().is_some_and(|handoff| handoff.epoch == epoch) {
@@ -4190,6 +4241,7 @@ impl Player {
                 }
                 integration::Event::SaveFailed(epoch, error) if epoch == self.native_epoch => {
                     self.saving = false;
+                    self.fail_leaving_save(&error);
                     self.notice = Some(Notice::error(if self.metronome_flight.metronome_save_waiting {
                         self.metronome_flight.metronome_save_waiting = false;
                         format!("Queued Save failed: {error}")
@@ -4263,7 +4315,16 @@ impl Player {
                     self.loaded_song = false;
                     self.stop_training(cx);
                     self.retain_source_edits();
-                    if let Some((_, _, _, _, path)) = self.source_pending.take() {
+                    let startup_reopen = self.startup_reopen_path.take();
+                    let mut exhausted = None;
+                    if let Some((pending_epoch, working, _, _, path)) = self.source_pending.take() {
+                        if startup_reopen.as_ref() == Some(&path) && pending_epoch == epoch && working
+                            && matches!(&severity, integration::Severity::OpenPlayback { kind: Some(kind), .. }
+                                if matches!(kind.code, "decode-failure" | "malformed-data" | "format-unreadable" | "unsupported-format"))
+                            && source_jobs::fail_interrupted_save(&path)
+                        {
+                            exhausted = Some(path.clone());
+                        }
                         source_jobs::discard_pending_working_copy(&path, None,
                             self.project.as_ref().filter(|_| self.source_writer_busy()).map(|project| project.dir.as_path()));
                     }
@@ -4301,6 +4362,9 @@ impl Player {
                         );
                     } else {
                         self.notice = Some(Notice::error(error));
+                    }
+                    if let Some(path) = exhausted {
+                        self.show_interrupted_save_exhausted(&path, cx);
                     }
                 }
                 _ => {}
@@ -4954,7 +5018,7 @@ impl Player {
     }
     fn open_lyrics_editor(&mut self, _window:&mut Window, cx:&mut Context<Self>){self.open_lyrics_editor_intent(cx);}
     fn open_lyrics_editor_intent(&mut self,cx:&mut Context<Self>){
-        if self.loading||self.source_blocks_player()||!self.audio_available()||self.project.is_none(){return;}
+        if self.finishing_editor_tracks_on_exit()||self.loading||self.source_blocks_player()||!self.audio_available()||self.project.is_none(){return;}
         if self.lyrics_flight.lyrics_sidebar.is_some(){self.cancel_sidebar_lyrics(cx);self.lyrics_sidebar_editor_after=true;cx.notify();return;}
         self.cancel_sidebar_lyrics(cx);self.cancel_lyrics_alignment(cx);self.lyrics_editor_generation+=1;
         self.lyrics_editor_epoch=self.native_epoch;
@@ -4979,6 +5043,13 @@ impl Player {
             }else if let Some(backend)=&self.backend {if let Err(e)=backend.lyrics_envelope(self.native_epoch,self.lyrics_editor_generation,project){self.lyrics_editor.update(cx,|s,cx|{s.error=Some(e.to_string());cx.notify();});}}
         }
         if let Some(backend)=&self.backend{backend.lyrics_capabilities();}
+        cx.notify();
+    }
+    fn close_lyrics_editor(&mut self, cx: &mut Context<Self>) {
+        self.lyrics_editor_open = false;
+        self.focus_player = true;
+        self.cancel_lyrics_alignment(cx);
+        if let Some(backend) = &self.backend { backend.cancel_lyrics_preview(); }
         cx.notify();
     }
     fn cancel_lyrics_alignment(&mut self,cx:&mut Context<Self>){
@@ -5149,6 +5220,19 @@ impl Player {
         if self.metronome_flight.metronome.is_some() {
             return;
         }
+        if self.editor_tracks_need_settling() {
+            let leaving = self.metronome_flight.metronome_navigation.is_some()
+                || self.finishing_editor_tracks_on_exit();
+            if self.lyrics_editor_open || self.has_save_edits() {
+                if leaving { return; }
+            } else {
+                self.save_edits.tracks_waited_for_editor = false;
+                if leaving && self.edit_seq != self.saved_seq {
+                    self.save_edits.saving_editor_tracks = true;
+                    self.metronome_flight.metronome_save_requested = true;
+                }
+            }
+        }
         if self.metronome_flight.metronome_save_requested {
             if self.stem_export_save_conflicts() {
                 return;
@@ -5203,6 +5287,16 @@ impl Player {
                 return;
             }
             self.metronome_flight.metronome_save_waiting = false;
+        }
+        if self.save_edits.epoch == self.native_epoch && self.save_edits.saving_editor_tracks {
+            if self.finishing_editor_tracks_on_exit() || self.save_in_flight() || self.has_queued_project_save() {
+                return;
+            }
+            self.save_edits.saving_editor_tracks = false;
+            if self.edit_seq != self.saved_seq {
+                // Keep the unsaved track edits available for a retry.
+                self.metronome_flight.metronome_navigation = None;
+            }
         }
         // A second correction may have been accepted during the previous Save.
         // Let the next poll dispatch its Save before releasing queued navigation.
@@ -5278,13 +5372,21 @@ impl Player {
                         },
                         cx,
                     ),
-                    Err(e) => self.notice = Some(Notice::error(i18n::tv("app.project.saveFailed", &[("error", e.to_string())]))),
+                    Err(error) => {
+                        let error = error.to_string();
+                        self.fail_leaving_save(&error);
+                        self.notice = Some(Notice::error(i18n::tv("app.project.saveFailed", &[("error", error)])));
+                    }
                 }
                 return;
             }
             match backend.save(self.native_epoch, seq, project, mix) {
                 Ok(()) => self.saving = true,
-                Err(error) => self.notice = Some(Notice::error(i18n::tv("app.project.saveFailed", &[("error", error.to_string())]))),
+                Err(error) => {
+                    let error = error.to_string();
+                    self.fail_leaving_save(&error);
+                    self.notice = Some(Notice::error(i18n::tv("app.project.saveFailed", &[("error", error)])));
+                }
             }
             cx.notify();
         }

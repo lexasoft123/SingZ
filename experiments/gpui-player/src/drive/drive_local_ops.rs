@@ -500,7 +500,7 @@ impl Store {
         let mut names = vec![project.to_owned()];
         // Newest first, so each step can only continue to an earlier rename.
         for (_, op) in renames {
-            if names.last() == Some(&op.destination) {
+            if names.last().is_some_and(|name| crate::project_publish::same_directory_spelling(name, &op.destination)) {
                 names.push(op.old_path);
             }
         }
@@ -1103,6 +1103,19 @@ mod tests {
         assert_eq!(fs::read(f.root.join("B/project.json")).unwrap(), newer);
         assert!(!f.root.join("A").exists());
         assert!(ledger.snapshot().unwrap().retire_ops.contains_key(&id));
+    }
+    #[test]
+    fn unsettled_rename_matches_the_filesystems_decomposed_cyrillic_name() {
+        let f = Fixture::new();
+        let p = f.prepare(Kind::Rename, "Мой полёт");
+        let old = p.operation.old_path.clone();
+        fs::rename(&old, &p.operation.destination).unwrap();
+        let local = directory_identity::read(&p.operation.destination).unwrap();
+        p.commit(&sync_dirty::Store::new(f.config.clone())).unwrap();
+        // Model the spelling returned by a decomposing filesystem on every test host.
+        let decomposed = f.root.join("Мои\u{306} поле\u{308}т");
+        assert_eq!(f.store.unsettled_names(&f.root, &decomposed, &local, "account-root-binding").unwrap(),
+            vec![decomposed, old]);
     }
     #[test]
     fn restart_restores_an_uncommitted_hidden_delete_without_granting_retirement() {

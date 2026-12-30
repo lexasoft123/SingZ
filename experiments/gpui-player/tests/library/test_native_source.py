@@ -51,7 +51,8 @@ with tempfile.TemporaryDirectory(prefix='singz-native-source-') as temp:
  encoded=sha(rendered);r=subprocess.run([str(helper),'--render-input',str(source),str(rendered)],capture_output=True,timeout=30);assert r.returncode!=0 and sha(rendered)==encoded,'Offline helper overwrote an existing destination'
  bad=root/'bad.wav';bad.write_bytes(b'not audio');r=subprocess.run([str(helper),'--render-input',str(bad),str(root/'bad-output.wav')],capture_output=True,timeout=30);assert r.returncode!=0 and not (root/'bad-output.wav').exists()
  env={k:v for k,v in os.environ.items() if not k.startswith('SINGZ_GPUI_') and k not in ['SINGZ_PACK_DIR','SINGZ_MODELS_DIR']}
- env.update(SINGZ_MUTE='1',SINGZ_GPUI_BACKGROUND='1',SINGZ_GPUI_TEST_NO_CAPTURE='1',SINGZ_GPUI_CONFIG_DIR=str(root/'prefs'),SINGZ_GPUI_PROJECTS_ROOT=str(root/'library'),SINGZ_GPUI_SOURCE_FILE=str(source),SINGZ_GPUI_SOURCE_TEST=str(out))
+ env.update(HOME=str(root/'home'),USERPROFILE=str(root/'home'),SINGZ_MUTE='1',SINGZ_NO_SYNC='1',SINGZ_GPUI_BACKGROUND='1',SINGZ_GPUI_TEST_NO_CAPTURE='1',SINGZ_GPUI_CONFIG_DIR=str(root/'prefs'),SINGZ_GPUI_PROJECTS_ROOT=str(root/'library'),SINGZ_GPUI_SOURCE_FILE=str(source),SINGZ_GPUI_SOURCE_TEST=str(out))
+ (root/'home').mkdir()
  if not args.real and not args.phase_parity:
   env.update(SINGZ_GPUI_SOURCE_SAVE_PREPARE_GATE=str(root/'first-save-writer'), SINGZ_GPUI_PUBLICATION_READ_GATE=str(root/'first-save-reader'))
  if args.save_exit:env['SINGZ_GPUI_SOURCE_SAVE_EXIT_TEST']=args.save_exit
@@ -309,7 +310,7 @@ else:
   print('PASS: update refusal and bounded desktop exit with first Save '+args.save_exit)
   sys.exit(0)
  if args.phase_parity:
-  assert all(result.get(key) is True for key in ('phaseParity','readinessDuringInference','cancelUntilRetirement','vocalFailureKeepsAcceptedStems','vocalCancelKeepsAcceptedStems','loadingCancelRestoresOriginal','loadingErrorPreservesOriginal','newerOpenRejectsLateHandoff','hidden','muted')),result
+  assert all(result.get(key) is True for key in ('phaseParity','readinessDuringInference','cancelUntilRetirement','vocalFailureKeepsAcceptedStems','vocalCancelKeepsAcceptedStems','loadingCancelRestoresOriginal','loadingErrorPreservesOriginal','newerOpenRejectsLateHandoff','exportSurvivesSplitRollback','hidden','muted')),result
   assert result.get('realModels') is False and sha(source)==original and not list((root/'library').glob('*/project.json'))
   owner=json.loads(control.with_suffix('.owner.json').read_text());pid=owner['pid']
   if sys.platform.startswith('linux'):

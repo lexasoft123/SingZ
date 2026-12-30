@@ -1,5 +1,20 @@
 use super::*;
 
+#[test]
+fn startup_line_names_the_build_commit_only_when_available() {
+    let fixture = Fixture::new();
+    let mut config = fixture.config();
+    config.source_commit = Some("e0fcab7401020304050607080910111213141516");
+    let mut store = Store::new(config);
+    let path = store.config.directory.join(&store.session.as_ref().unwrap().0);
+    assert_eq!(fs::read_to_string(path).unwrap().lines().next().unwrap(),
+        "SingZ 0.26.5 (e0fcab74) — darwin-arm64");
+    for source_commit in [None, Some(""), Some("not a commit")] {
+        store.config.source_commit = source_commit;
+        assert_eq!(store.head(), "SingZ 0.26.5 — darwin-arm64\n");
+    }
+}
+
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
@@ -16,6 +31,7 @@ impl Fixture {
         Config {
             directory: self.0.join("logs"),
             version: "0.26.5".into(),
+            source_commit: None,
             platform: "darwin".into(),
             arch: "arm64".into(),
         }

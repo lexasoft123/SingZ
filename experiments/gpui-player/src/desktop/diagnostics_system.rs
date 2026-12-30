@@ -4,7 +4,7 @@ use std::{path::Path, process::Command, thread};
 
 pub fn startup(sink: Sink, config: &Config, user_data: &Path, displays: &str) {
     let models = crate::model_catalog::Config::source();
-    sink.log("app", &format!("SingZ {} on {}-{} — native GPUI", config.version, config.platform, config.arch), Level::Info);
+    sink.log("app", &format!("SingZ {} on {}-{} — native GPUI", version_label(config), config.platform, config.arch), Level::Info);
     sink.log("app", &format!("userData: {} · models: {} · pack: {}",
         short_path(user_data), short_path(&models.models), short_path(&models.pack)), Level::Info);
     sink.log("hw", &format!("displays: {displays}"), Level::Info);
@@ -21,6 +21,16 @@ pub fn startup(sink: Sink, config: &Config, user_data: &Path, displays: &str) {
             sink.log("hw", &format!("gpu: {gpu}"), Level::Info);
         }
     });
+}
+
+pub(super) fn version_label(config: &Config) -> String {
+    let mut version = config.version.clone();
+    if let Some(commit) = config.source_commit.filter(|commit| {
+        matches!(commit.len(), 40 | 64) && commit.bytes().all(|byte| byte.is_ascii_hexdigit())
+    }) {
+        version.push_str(&format!(" ({})", &commit[..8]));
+    }
+    version
 }
 
 struct Host {
