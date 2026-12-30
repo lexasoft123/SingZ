@@ -1084,7 +1084,7 @@ graph document — the one copy nothing pins.
 `src/shared/graph-document.ts` and its generated twin carry the
 `safetyLimiter` node **type**, not its ceiling. One more warning for anyone
 grepping the number: `kMonitorLimiterCeiling`
-(`native/electron/audio_monitor_session.h:15`) is the same value in the
+(`tools/native/gpui-monitor/audio_monitor_session.h:15`) is the same value in the
 desktop input-monitor graph, which is a different graph and out of scope here.
 
 **The two-decode budget** — `kNativePlaybackMaximumConcurrentLaneDecodes = 2`,

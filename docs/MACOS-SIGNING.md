@@ -380,3 +380,64 @@ app inside is `accepted` — which is what a downloader's Gatekeeper actually
 evaluates, confirmed by the quarantined-mount test above. `dmg.sign` is
 `false` by default for a reason electron-builder states outright: signing it
 "will lead to unwanted errors in combination with notarization requirements".
+
+
+## Native GPUI package
+
+`scripts/package-gpui-macos.py` emits an app, an adjacent `.dmg`, and an
+app manifest. Run it with Python 3.11 or newer and the required `--runtime-dir`,
+`--engines-dir`, `--font-license-dir`, and `--output` arguments. The runtime
+must already be built; this script does not build or download dependencies.
+Stage the release `singz-gpui-torrent` and `torrent-notices/` with
+`scripts/build-gpui-torrent.py --output-dir "$runtime"`. Build the site helper
+from `native/torrent/gpui/site` with CMake Release and `SINGZ_SITE_TEST_HOOKS=OFF`,
+then install it as `$runtime/singz-gpui-site`. The native release workflow runs
+both builds. A package intentionally built without downloads uses
+`--without-song-downloads` and a runtime with neither helper nor the notices.
+The WebKit helper requires macOS 14 or later. The bundle records the highest
+minimum macOS version required by any of its Mach-O files, and the packager
+refuses a file that needs more than macOS 14. `build-gpui-native.py` and the two
+engine scripts set that deployment target; rebuild an older helper or engine.
+
+For local Developer ID packaging, use the wrapper's unlocked keychain with one
+provisioned Developer ID Application identity. Run from the checkout root
+with a fresh output path and the two native inference engines staged in
+`vendor/native-engines`.
+
+```sh
+mkdir -p dist
+scripts/with-apple-secrets.sh /usr/bin/env -u SINGZ_MAC_P12 -u SINGZ_MAC_P12_PASSWORD \
+  python3.13 scripts/package-gpui-macos.py --require-developer-id \
+  --runtime-dir experiments/gpui-player/target/release \
+  --engines-dir vendor/native-engines --font-license-dir experiments/gpui-player/assets \
+  --output 'dist/SingZ Preview.app'
+```
+
+This command uses the pre-provisioned identity and the wrapper's private API
+key file. It passes only the file path and public identifiers to
+`notarytool`. Keep shell tracing off. The two environment removals prevent
+the packager's separate CI p12 import path from putting a passphrase in a
+child command line. Missing signing or notary credentials fail the command.
+Use `--ad-hoc-sign` outside the wrapper for a local ad hoc DMG.
+
+The packager signs nested code before the outer bundle. Developer ID
+signatures use hardened runtime and secure timestamps. The torrent and
+site helpers also use hardened runtime in local ad hoc builds. Their signing
+identifiers end in `.torrent` and `.site` and both have empty entitlements.
+The audio helper and app retain their microphone entitlement.
+The app is notarized and stapled before constructing the image. The image
+is then signed, notarized and stapled. The manifest hashes the final stapled
+app bytes and reports `optionalFeatures.songDownloads`.
+
+For the Gatekeeper release gate, quarantine a copy of the completed dmg,
+mount it, and run the following with the mounted application path:
+
+```sh
+spctl -a -vv -t open --context context:primary-signature <mounted-app-path>
+```
+
+Also verify the app with `codesign --verify --deep --strict <mounted-app-path>`.
+Validate the staples with `xcrun stapler validate` on both the DMG and the
+mounted app. Inspect each downloads helper with `codesign -dv --verbose=4`,
+`codesign -d --xml --entitlements -` and `otool -L` to confirm its identifier,
+hardened runtime, empty entitlements and system-only dependencies.

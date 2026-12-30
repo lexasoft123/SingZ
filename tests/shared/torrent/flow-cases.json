@@ -1,0 +1,34 @@
+{
+  "songNames": [
+    {"name":"01 - FIRST WE TAKE MANHATTAN.MP3","path":"album/01 - FIRST WE TAKE MANHATTAN.MP3","title":"First, We Take Manhattan","matches":true},
+    {"name":"Группа крови.flac","path":"Кино/Группа крови.flac","title":"группа КРОВИ","matches":true},
+    {"name":"Beyoncé - Déjà Vu.mp3","path":"Beyoncé - Déjà Vu.mp3","title":"Deja vu","matches":true},
+    {"name":"Ｆｉｒｓｔ ①.wav","path":"Ｆｉｒｓｔ ①.wav","title":"first 1","matches":true},
+    {"name":"Other.mp3","path":"First We Take Manhattan/Other.mp3","title":"Manhattan","matches":false},
+    {"name":"Manhattanized.mp3","path":"Manhattanized.mp3","title":"Manhattan","matches":false},
+    {"name":"Song.wav","path":"Song.wav","title":"---","matches":false}
+  ],
+  "batches": {
+    "artist":"Beyoncé",
+    "title":"Déjà Vu",
+    "format":"mp3",
+    "query":"Beyoncé mp3",
+    "offsets":[0,50],
+    "pages":[
+      {"ids":[1,2,3,4,5,6,7,8,9,10,11],"nextOffset":50,"hasMore":true},
+      {"ids":[11,12],"nextOffset":100,"hasMore":false}
+    ],
+    "files":[
+      {"index":0,"name":"Deja Vu.FLAC","path":"album/Deja Vu.FLAC","size":3108},
+      {"index":1,"name":"Deja Vu.MP3","path":"album/Deja Vu.MP3","size":2908}
+    ],
+    "expectedChecked":[10,12],
+    "expectedInspections":["11","10","9","8","7","6","5","4","3","2","1","12"],
+    "expectedMatchOrder":["12","11","10","9","8","7","6","5","4","3","2","1"]
+  },
+  "flow": [
+    {"connected":false,"queued":false,"initial":"account","connectedView":"search","loggedOutView":"account"},
+    {"connected":true,"queued":false,"initial":"search","connectedView":"search","loggedOutView":"account"},
+    {"connected":true,"queued":true,"initial":"download","connectedView":"download","loggedOutView":"account"}
+  ]
+}

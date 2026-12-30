@@ -212,4 +212,6 @@ export const player: Translation<typeof en> = {
   "player.pitch.micBlocked": "마이크가 차단되어 있습니다  시스템 설정 확인",
   "player.pitch.micMatch": "내 노래와 일치한다",
   "player.track.untitled": "추적",
+
+
 }

@@ -44,6 +44,7 @@
 #include <deque>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #if defined(__APPLE__)
@@ -1380,17 +1381,8 @@ static int buildInfoCommand() {
   return 0;
 }
 
-int main(int argc, char** argv) {
+static int run(int argc, char** argv) {
  try {
-#if defined(_WIN32)
-  int wideCount=0;auto **wide=CommandLineToArgvW(GetCommandLineW(),&wideCount);
-  std::vector<std::string> utf8Arguments;std::vector<char*> arguments;
-  if (!wide) return 2;
-  for(int i=0;i<wideCount;++i){const auto u=std::filesystem::path(wide[i]).u8string();utf8Arguments.emplace_back(u.begin(),u.end());}
-  LocalFree(wide);
-  for(auto &arg:utf8Arguments)arguments.push_back(arg.data());
-  arguments.push_back(nullptr);argc=wideCount;argv=arguments.data();
-#endif
   if (argc < 2) {
     printLiveInputUsage(stderr);
     std::fprintf(stderr,
@@ -2640,3 +2632,24 @@ int main(int argc, char** argv) {
     std::fprintf(stderr,"%s: %s\n",e.code()==singz::FilePathFailure::TooLong?"path-too-long":"invalid-path",e.what());return 2;
   }
 }
+
+#if defined(_WIN32)
+int wmain(int argc, wchar_t** wide) {
+  std::vector<std::string> strings;
+  for (int i = 0; i < argc; ++i) {
+    const int count = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
+                                         wide[i], -1, nullptr, 0, nullptr, nullptr);
+    if (count <= 0) return 2;
+    std::string text(static_cast<size_t>(count), '\0');
+    if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide[i], -1,
+                             text.data(), count, nullptr, nullptr)) return 2;
+    text.pop_back();
+    strings.push_back(std::move(text));
+  }
+  std::vector<char*> args;
+  for (auto& text : strings) args.push_back(text.data());
+  return run(argc, args.data());
+}
+#else
+int main(int argc, char** argv) { return run(argc, argv); }
+#endif

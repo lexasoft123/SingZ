@@ -391,6 +391,15 @@ add_library(singz_native_playback_session STATIC EXCLUDE_FROM_ALL
   native/playback/lane_measure.h)
 add_library(SingZ::native_playback_session ALIAS
   singz_native_playback_session)
+
+# Offline training PCM construction; device ownership remains with the shared
+# audio service. No Electron/N-API or Rust DSP dependency.
+add_library(singz_training_renderer STATIC EXCLUDE_FROM_ALL
+  native/playback/training_phrase_renderer.cpp)
+target_compile_features(singz_training_renderer PUBLIC cxx_std_20)
+target_include_directories(singz_training_renderer PUBLIC "${SINGZ_REPO_ROOT}/native/playback")
+target_link_libraries(singz_training_renderer PUBLIC SingZ::zcore_media SingZ::zcore_legacy)
+set_target_properties(singz_training_renderer PROPERTIES POSITION_INDEPENDENT_CODE YES)
 target_compile_features(singz_native_playback_session PUBLIC cxx_std_20)
 target_include_directories(singz_native_playback_session PUBLIC
   "${SINGZ_REPO_ROOT}/native/playback")
@@ -605,6 +614,161 @@ add_dependencies(singz-audio-host singz_check_zcore_boundaries)
 target_link_libraries(singz-audio-host PRIVATE
   SingZ::native_build_options
   SingZ::zcore_device_fake)
+
+# Control/delivery glue reuses the audited common capture and monitor leaves.
+add_library(singz_gpui_voice STATIC EXCLUDE_FROM_ALL tools/native/gpui_voice.cpp
+  native/electron/take_writer.cpp)
+target_compile_features(singz_gpui_voice PUBLIC cxx_std_20)
+target_include_directories(singz_gpui_voice PUBLIC "${SINGZ_REPO_ROOT}/tools/native" PRIVATE "${SINGZ_REPO_ROOT}")
+target_link_libraries(singz_gpui_voice PUBLIC SingZ::native_playback_session
+  singz_voice_monitor_source singz_voice_monitor_client SingZ::zdsp_analysis)
+add_dependencies(singz_gpui_voice singz_check_service_master_realtime
+  singz_check_voice_monitor_source_realtime singz_check_voice_monitor_client_realtime)
+if(APPLE)
+  enable_language(OBJCXX)
+  target_sources(singz_gpui_voice PRIVATE tools/native/gpui-microphone-permission.mm)
+  set_source_files_properties(tools/native/gpui-microphone-permission.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+  target_link_libraries(singz_gpui_voice PUBLIC "-framework AVFoundation")
+endif()
+if(SINGZ_CORE_TESTS)
+  add_executable(gpui_voice_tests tools/native/gpui_voice_tests.cpp)
+  target_link_libraries(gpui_voice_tests PRIVATE singz_gpui_voice SingZ::zcore_device_fake)
+  add_test(NAME gpui_voice_tests COMMAND gpui_voice_tests)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    tools/native/gpui_voice.cpp tools/native/singz-gpui-audio.cpp)
+  file(READ "${SINGZ_REPO_ROOT}/tools/native/gpui_voice.cpp" _gpui_voice_source)
+  set(_gpui_voice_mutations generation)
+  if(APPLE)
+    list(APPEND _gpui_voice_mutations second_capture)
+  endif()
+  foreach(_voice_mutation IN LISTS _gpui_voice_mutations)
+    if(_voice_mutation STREQUAL "generation")
+      string(REPLACE "if(gen<=lastCapture_)return failure(\"stale-generation\",\"Capture generation must increase\");"
+        "/* negative control: stale capture generations accepted */" _voice_mutant "${_gpui_voice_source}")
+      set(_voice_assert "!ok(run(h.voice,\"capture-begin 101 646576696365 0\"))")
+    else()
+      string(REPLACE "monitor(service,capture)" "monitor(service,sharedVoiceMonitorCapture(factory))"
+        _voice_mutant "${_gpui_voice_source}")
+      set(_voice_assert "opens==1")
+    endif()
+    if(_voice_mutant STREQUAL _gpui_voice_source)
+      message(FATAL_ERROR "GPUI voice ${_voice_mutation} negative control needs updating")
+    endif()
+    set(_voice_mutant_file "${CMAKE_CURRENT_BINARY_DIR}/gpui-voice-${_voice_mutation}-negative.cpp")
+    file(WRITE "${_voice_mutant_file}" "${_voice_mutant}")
+    add_executable(gpui_voice_negative_${_voice_mutation}
+      tools/native/gpui_voice_tests.cpp "${_voice_mutant_file}" native/electron/take_writer.cpp)
+    target_include_directories(gpui_voice_negative_${_voice_mutation} PRIVATE
+      "${SINGZ_REPO_ROOT}/tools/native" "${SINGZ_REPO_ROOT}/native/playback" "${SINGZ_REPO_ROOT}")
+    target_link_libraries(gpui_voice_negative_${_voice_mutation} PRIVATE
+      SingZ::native_playback_session singz_voice_monitor_source singz_voice_monitor_client SingZ::zdsp_analysis)
+    if(APPLE)
+      target_sources(gpui_voice_negative_${_voice_mutation} PRIVATE tools/native/gpui-microphone-permission.mm)
+      target_link_libraries(gpui_voice_negative_${_voice_mutation} PRIVATE "-framework AVFoundation")
+    endif()
+    add_test(NAME gpui_voice_negative_${_voice_mutation} COMMAND "${Python3_EXECUTABLE}" -c
+      "import subprocess,sys; p=subprocess.run([r'$<TARGET_FILE:gpui_voice_negative_${_voice_mutation}>'],capture_output=True,text=True,timeout=10); print(p.stdout+p.stderr); sys.exit(0 if p.returncode!=0 and r'${_voice_assert}' in p.stderr else 1)")
+    add_dependencies(gpui_voice_tests gpui_voice_negative_${_voice_mutation})
+  endforeach()
+
+endif()
+
+# GPUI uses the same native playback session as desktop/mobile, out of process.
+add_library(singz_gpui_voice_files STATIC EXCLUDE_FROM_ALL tools/native/gpui_voice_files.cpp)
+target_include_directories(singz_gpui_voice_files SYSTEM PRIVATE "${SINGZ_REPO_ROOT}/third_party/loopz/vendor")
+target_include_directories(singz_gpui_voice_files PRIVATE "${SINGZ_REPO_ROOT}/native/electron")
+target_link_libraries(singz_gpui_voice_files PRIVATE singz_gpui_voice singz_take_conform)
+add_executable(singz-gpui-audio EXCLUDE_FROM_ALL tools/native/singz-gpui-audio.cpp)
+target_compile_features(singz-gpui-audio PRIVATE cxx_std_20)
+target_link_libraries(singz-gpui-audio PRIVATE
+  SingZ::native_playback_session SingZ::zcore_device_fake singz_training_renderer SingZ::zcore_legacy
+  SingZ::zcore_audio_export singz_gpui_voice singz_gpui_voice_files)
+if(APPLE)
+  target_link_options(singz-gpui-audio PRIVATE "LINKER:-sectcreate,__TEXT,__info_plist,${CMAKE_CURRENT_SOURCE_DIR}/tools/native/gpui-audio-info.plist")
+endif()
+if(SINGZ_CORE_TESTS)
+  foreach(_gpui_audio_test IN ITEMS status_poll transport_seams)
+    add_test(NAME gpui_${_gpui_audio_test} COMMAND "${Python3_EXECUTABLE}"
+      "${SINGZ_REPO_ROOT}/tools/native/test_gpui_${_gpui_audio_test}.py"
+      "$<TARGET_FILE:singz-gpui-audio>")
+    set_tests_properties(gpui_${_gpui_audio_test} PROPERTIES
+      ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1" TIMEOUT 30)
+  endforeach()
+  add_dependencies(gpui_voice_tests singz-gpui-audio)
+  file(READ "${SINGZ_REPO_ROOT}/tools/native/singz-gpui-audio.cpp" _gpui_audio_source)
+  string(REPLACE "service->playbackBackend(nullptr,service->providerId()),*service"
+    "service->playbackBackend(nullptr,service->providerId())"
+    _gpui_singleton_mutant "${_gpui_audio_source}")
+  if(_gpui_singleton_mutant STREQUAL _gpui_audio_source)
+    message(FATAL_ERROR "GPUI singleton negative control needs updating")
+  endif()
+  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/gpui-audio-singleton-negative.cpp" "${_gpui_singleton_mutant}")
+  add_executable(gpui_voice_singleton_negative EXCLUDE_FROM_ALL
+    "${CMAKE_CURRENT_BINARY_DIR}/gpui-audio-singleton-negative.cpp")
+  target_include_directories(gpui_voice_singleton_negative PRIVATE "${ZCORE_ROOT}" "${SINGZ_REPO_ROOT}/tools/native")
+  target_link_libraries(gpui_voice_singleton_negative PRIVATE singz_gpui_voice singz_gpui_voice_files
+    SingZ::native_playback_session SingZ::zcore_device_fake singz_training_renderer
+    SingZ::zcore_legacy SingZ::zcore_audio_export)
+  if(APPLE)
+    add_test(NAME gpui_voice_singleton_negative COMMAND "${Python3_EXECUTABLE}" -c
+      "import re,subprocess,sys; p=subprocess.run([r'${Python3_EXECUTABLE}',r'${SINGZ_REPO_ROOT}/experiments/gpui-player/tests/recording/test_native_voice_helper.py',r'$<TARGET_FILE:gpui_voice_singleton_negative>',r'${CMAKE_CURRENT_BINARY_DIR}/singleton-negative','--master-only'],capture_output=True,text=True,timeout=60); print(p.stdout+p.stderr); sys.exit(0 if p.returncode!=0 and re.search(r'^AssertionError: WP2 singleton: monitor must follow quarter master gain$',p.stderr,re.M) else 1)")
+    set_tests_properties(gpui_voice_singleton_negative PROPERTIES TIMEOUT 90)
+    add_test(NAME gpui_voice_file_contract COMMAND "${Python3_EXECUTABLE}"
+      "${SINGZ_REPO_ROOT}/experiments/gpui-player/tests/recording/test_native_voice_helper.py"
+      "$<TARGET_FILE:singz-gpui-audio>" "${CMAKE_CURRENT_BINARY_DIR}/voice-file-contract" --file-contract-only)
+    set_tests_properties(gpui_voice_file_contract PROPERTIES TIMEOUT 90)
+    find_program(_gpui_contract_python NAMES python3.13 python3.12 python3.11 python3)
+    find_program(_gpui_contract_cargo NAMES cargo HINTS "$ENV{HOME}/.rustup/toolchains/stable-aarch64-apple-darwin/bin")
+    if(_gpui_contract_python AND _gpui_contract_cargo)
+      execute_process(COMMAND "${_gpui_contract_python}" -c "import sys; sys.exit(0 if sys.version_info >= (3,11) else 1)" RESULT_VARIABLE _gpui_contract_python_ok)
+      if(_gpui_contract_python_ok EQUAL 0)
+        add_test(NAME gpui_voice_capture_contract COMMAND "${_gpui_contract_python}"
+          "${SINGZ_REPO_ROOT}/tools/native/test_gpui_voice_parser.py"
+          "${CMAKE_CURRENT_BINARY_DIR}/capture-contract/receipt/capture-stats-active-take.json"
+          "${CMAKE_CURRENT_BINARY_DIR}/capture-contract/parser"
+          --helper "$<TARGET_FILE:singz-gpui-audio>"
+          --cargo "${_gpui_contract_cargo}"
+          --offline --skip-offline-cache-miss
+          --target-dir "${CMAKE_CURRENT_BINARY_DIR}/capture-contract/cargo-target")
+        set_tests_properties(gpui_voice_capture_contract PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
+      endif()
+    endif()
+    if(_gpui_contract_cargo)
+      add_test(NAME gpui_voice_actor_real_helper COMMAND "${CMAKE_COMMAND}" -E env
+        "CARGO_BUILD_JOBS=4" "SINGZ_MUTE=1"
+        "SINGZ_WP3_NATIVE_AUDIO=$<TARGET_FILE:singz-gpui-audio>"
+        "${_gpui_contract_cargo}" test --locked
+        --manifest-path "${SINGZ_REPO_ROOT}/experiments/gpui-player/Cargo.toml"
+        --config profile.test.package.singz-gpui-player.opt-level=0
+        --bin singz-gpui-player
+        -- --ignored --exact integration::actor_tests::voice_actor_real_helper_runtime --nocapture)
+      set_tests_properties(gpui_voice_actor_real_helper PROPERTIES
+        TIMEOUT 900 FAIL_REGULAR_EXPRESSION "running 0 tests")
+    endif()
+    add_dependencies(gpui_voice_tests gpui_voice_singleton_negative)
+  endif()
+endif()
+# Platform provider headers are a private source-tree include, as for the
+# capture addon: gpui_audio_provider.h reads the Windows provider's identity.
+target_include_directories(singz-gpui-audio PRIVATE "${ZCORE_ROOT}")
+
+# Native GPUI helpers carry their selected codec libraries beside the helper
+# folder. Linux uses DT_RPATH deliberately: unlike DT_RUNPATH it also resolves
+# avformat's avcodec/avutil dependencies from this directory without requiring
+# LD_LIBRARY_PATH or changing the separately replaceable upstream libraries.
+if(SINGZ_ENABLE_FFMPEG_CODECS)
+  foreach(_singz_gpui_helper IN ITEMS singz-gpui-audio singz-analyze)
+    set_target_properties(${_singz_gpui_helper} PROPERTIES
+      BUILD_WITH_INSTALL_RPATH TRUE
+      INSTALL_RPATH_USE_LINK_PATH FALSE)
+    if(APPLE)
+      set_property(TARGET ${_singz_gpui_helper} APPEND PROPERTY INSTALL_RPATH "@loader_path/ffmpeg")
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID)
+      set_property(TARGET ${_singz_gpui_helper} APPEND PROPERTY INSTALL_RPATH "\$ORIGIN/ffmpeg")
+      target_link_options(${_singz_gpui_helper} PRIVATE "LINKER:--disable-new-dtags")
+    endif()
+  endforeach()
+endif()
 
 # ---- the host test suite (tests/native at the repo root) --------------------
 # The wav suites and flac_roundtrip synthesize their own audio, so ctest needs
@@ -1339,7 +1503,7 @@ if(SINGZ_CORE_TESTS)
       "import os,subprocess,sys; p=subprocess.run([r'$<TARGET_FILE:native_playback_stale_reanchor_negative>'],env=dict(os.environ,SINGZ_REANCHOR_REGRESSION_ONLY='1'),capture_output=True,text=True); print(p.stdout+p.stderr); sys.exit(1 if p.returncode != 0 and 'after.renderedProjectFrame==1584' in p.stderr else 0)")
   set_tests_properties(native_playback_stale_reanchor_negative PROPERTIES WILL_FAIL TRUE)
   if(APPLE)
-    string(REPLACE "config.maximumFrames=std::max(config.maximumFrames,sharedAudioService().retainedPlaybackCapacity(retainedRoute));"
+    string(REPLACE "config.maximumFrames=std::max(config.maximumFrames,impl_->service.retainedPlaybackCapacity(retainedRoute));"
       "/* negative control: keep the smaller graph capacity */" _capacity_mutant "${_reanchor_source}")
     if(_capacity_mutant STREQUAL _reanchor_source)
       message(FATAL_ERROR "Held capacity negative control needs updating")
@@ -1634,9 +1798,17 @@ if(SINGZ_CORE_TESTS AND SINGZ_BUILD_HOST_TOOLS)
     "${CMAKE_CURRENT_BINARY_DIR}/crepe-recording-test.wav")
 endif()
 
+if(BUILD_TESTING)
+  enable_testing()
+  add_executable(training_phrase_renderer_tests native/playback/training_phrase_renderer_tests.cpp)
+  target_link_libraries(training_phrase_renderer_tests PRIVATE singz_training_renderer)
+  add_test(NAME training_phrase_renderer_tests COMMAND training_phrase_renderer_tests
+    "${SINGZ_REPO_ROOT}/mobile/assets/training-sounds")
+endif()
+
 add_library(singz_take_conform STATIC native/playback/take_conform.cpp)
 target_compile_features(singz_take_conform PUBLIC cxx_std_20)
-target_link_libraries(singz_take_conform PUBLIC SingZ::file_path)
+target_link_libraries(singz_take_conform PUBLIC SingZ::file_path PRIVATE SingZ::zcore_resample)
 set_target_properties(singz_take_conform PROPERTIES POSITION_INDEPENDENT_CODE YES)
 target_include_directories(singz_take_conform SYSTEM PRIVATE "${SINGZ_REPO_ROOT}/third_party/native/signalsmith")
 if(SINGZ_CORE_TESTS)

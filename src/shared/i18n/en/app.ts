@@ -1,4 +1,9 @@
 /* English strings for the `app` namespace — see ../index.ts. */
+import type { nativeOffer } from './native-offer'
+
+// The native-offer keys live in ./native-offer (registered by the lazy offer
+// chunk). AppStrings adds their type, so every translation is still checked
+// against them; this eager object stays a plain literal for the native build.
 export const app = {
   'app.whatsNew.title': "What’s new",
   'app.whatsNew.fullNotes': "Full release notes",
@@ -164,3 +169,5 @@ export const app = {
   'app.project.copied': 'Copied into your library — {dir}. The original folder is untouched.',
   'app.project.renamed': 'Renamed — the project folder is now {dir}'
 }
+
+export type AppStrings = typeof app & typeof nativeOffer

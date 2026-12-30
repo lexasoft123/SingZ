@@ -149,7 +149,7 @@ export const library: Translation<typeof en> = {
   // {shown}/{total}: line counts
   'library.logPanel.linesTail': 'последние {shown} из {total} строк — в файле будут все',
   'library.logPanel.linesCount': '{n} строк',
-  'library.logPanel.copy': 'Копия',
+  'library.logPanel.copy': 'Копировать',
   'library.logPanel.copied': 'Готово ✓',
   'library.logPanel.saveToFile': 'Сохранить…',
   'library.logPanel.loading': 'Ждите…',
@@ -184,5 +184,6 @@ export const library: Translation<typeof en> = {
   'library.playbackErrorToast.couldNotStart': 'Ошибка воспроизведения: {message}',
 
   // ── audio/engine (the one status genuinely shown to the singer, as this toast) ──
-  'library.engine.songUnreadable': 'Эту песню не удалось перечитать с диска, так что играть нечего.'
+  'library.engine.songUnreadable': 'Эту песню не удалось перечитать с диска, так что играть нечего.',
+
 }

@@ -1,0 +1,337 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 58286d2..b53fe48 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -38,7 +38,11 @@ screen-capture = [
+     "gpui/screen-capture",
+     "scap",
+ ]
+-test-support = ["gpui/test-support"]
++test-support = [
++    "gpui/test-support",
++    "gpui_renderer_wgpu?/test-support",
++    "dep:image",
++]
+ wayland = [
+     "dep:accesskit_unix",
+     "gpui_renderer_wgpu",
+@@ -136,6 +140,11 @@ package = "gpui_util"
+ version = "=0.3.0"
+ package = "gpui_http_client"
+ 
++[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.image]
++version = "0.25"
++optional = true
++default-features = false
++
+ [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.libc]
+ version = "0.2"
+ 
+diff --git a/Cargo.toml.orig b/Cargo.toml.orig
+index d6735c2..6917425 100644
+--- a/Cargo.toml.orig
++++ b/Cargo.toml.orig
+@@ -16,7 +16,7 @@ doctest = false
+ 
+ [features]
+ default = ["wayland", "x11"]
+-test-support = ["gpui/test-support"]
++test-support = ["gpui/test-support", "gpui_renderer_wgpu?/test-support", "dep:image"]
+ wayland = [
+     "dep:accesskit_unix",
+     "gpui_renderer_wgpu",
+@@ -63,6 +63,7 @@ gpui.workspace = true
+ gpui_util.workspace = true
+ gpui_renderer_wgpu = { workspace = true, optional = true, features = ["font-kit"] }
+ http_client.workspace = true
++image = { workspace = true, optional = true }
+ libc.workspace = true
+ log.workspace = true
+ parking_lot.workspace = true
+diff --git a/OFFSCREEN_CAPTURE.md b/OFFSCREEN_CAPTURE.md
+new file mode 100644
+index 0000000..cfd9305
+--- /dev/null
++++ b/OFFSCREEN_CAPTURE.md
+@@ -0,0 +1,18 @@
++# Linux scene capture bridge
++
++The published `gpui_platform_linux` 0.3.0 archive is pinned by SingZ's
++`vendor-patches/vendor.lock`. Under `test-support`, X11 and Wayland windows
++delegate scene capture to their existing wgpu renderer. The feature makes the
++image return type available and forwards test support to the enabled renderer.
++Capture does not acquire or present the window surface. A released window
++renderer returns an error.
++
++X11 retains `WindowParams::show` through the creation-time map and draw calls.
++An initially hidden window stays unmapped and can render through offscreen
++capture. Opaque X11 client decorations need neither a compositor nor GTK
++transparent frame extents. Transparent windows still fall back to server
++decorations when client decorations with transparency are unsupported.
++
++The X11 crate tests require a private Xvfb display without a window manager or
++compositor. The Wayland crate test requires a private Wayland compositor with
++a seat. It captures before dispatching the first presentation.
+diff --git a/src/linux/offscreen_tests.rs b/src/linux/offscreen_tests.rs
+new file mode 100644
+index 0000000..cd17d14
+--- /dev/null
++++ b/src/linux/offscreen_tests.rs
+@@ -0,0 +1,121 @@
++use gpui::{
++    Bounds, EmptyView, Platform, PlatformWindow, Scene, WindowHandle, WindowId, WindowKind,
++    WindowParams, WindowingModes, point, px, size,
++};
++
++use super::LinuxPlatform;
++
++fn connect_platform(mode: WindowingModes) -> LinuxPlatform {
++    let platform = LinuxPlatform::new(mode);
++    // The platform is headless until run connects it to the native display.
++    // Connect without entering the event loop so Wayland cannot present a frame.
++    platform.connect_initially();
++    platform
++}
++
++fn open_capture_window(platform: &LinuxPlatform) -> anyhow::Result<Box<dyn PlatformWindow>> {
++    platform.open_window(
++        *WindowHandle::<EmptyView>::new(WindowId::from(1)),
++        WindowParams {
++            bounds: Bounds::new(point(px(0.), px(0.)), size(px(73.), px(41.))),
++            titlebar: None,
++            kind: WindowKind::Normal,
++            is_movable: true,
++            app_owns_titlebar_drag: false,
++            is_resizable: true,
++            is_minimizable: true,
++            focus: false,
++            show: false,
++            icon: None,
++            display_id: None,
++            app_id: None,
++            window_min_size: None,
++        },
++    )
++}
++
++#[cfg(feature = "x11")]
++mod x11 {
++    use super::*;
++    use gpui::{Decorations, WindowBackgroundAppearance, WindowDecorations};
++    use raw_window_handle::RawWindowHandle;
++    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, MapState};
++
++    fn x11_id(window: &dyn PlatformWindow) -> anyhow::Result<u32> {
++        let RawWindowHandle::Xcb(handle) = window.window_handle()?.as_raw() else {
++            anyhow::bail!("expected an XCB window on a private Xvfb display");
++        };
++        Ok(handle.window.get())
++    }
++
++    #[test]
++    #[ignore = "requires a private Xvfb display without a window manager"]
++    fn x11_hidden_capture_keeps_window_unmapped_and_focus_untouched() -> anyhow::Result<()> {
++        let platform = connect_platform(WindowingModes::X11);
++        let (xcb, _) = x11rb::connect(None)?;
++        let focus_before = xcb.get_input_focus()?.reply()?.focus;
++        let mut window = open_capture_window(&platform)?;
++        let id = x11_id(window.as_ref())?;
++
++        window.map_window()?;
++        let scene = Scene::default();
++        window.draw(&scene);
++        let image = window.render_to_image(&scene)?;
++
++        assert_eq!(image.dimensions(), (73, 41));
++        assert_eq!(
++            xcb.get_window_attributes(id)?.reply()?.map_state,
++            MapState::UNMAPPED
++        );
++        assert_eq!(xcb.get_input_focus()?.reply()?.focus, focus_before);
++        Ok(())
++    }
++
++    #[test]
++    #[ignore = "requires a private Xvfb display without a compositor"]
++    fn x11_opaque_client_chrome_and_transparent_fallback() -> anyhow::Result<()> {
++        let platform = connect_platform(WindowingModes::X11);
++        let (xcb, _) = x11rb::connect(None)?;
++        let window = open_capture_window(&platform)?;
++        let id = x11_id(window.as_ref())?;
++        let motif_hints = xcb.intern_atom(false, b"_MOTIF_WM_HINTS")?.reply()?.atom;
++        let native_chrome = || -> anyhow::Result<u32> {
++            let reply = xcb
++                .get_property(false, id, motif_hints, AtomEnum::ANY, 0, 5)?
++                .reply()?;
++            reply
++                .value32()
++                .and_then(|mut hints| hints.nth(2))
++                .ok_or_else(|| anyhow::anyhow!("missing Motif decorations hint"))
++        };
++
++        window.request_decorations(WindowDecorations::Client);
++        assert!(matches!(
++            window.window_decorations(),
++            Decorations::Client { .. }
++        ));
++        assert_eq!(native_chrome()?, 0);
++
++        window.set_background_appearance(WindowBackgroundAppearance::Transparent);
++        assert!(matches!(window.window_decorations(), Decorations::Server));
++        window.request_decorations(WindowDecorations::Client);
++        assert_eq!(native_chrome()?, 1);
++        Ok(())
++    }
++}
++
++#[cfg(feature = "wayland")]
++#[test]
++#[ignore = "requires a private native Wayland compositor with a seat"]
++fn wayland_capture_before_first_presentation() -> anyhow::Result<()> {
++    let platform = connect_platform(WindowingModes::WAYLAND);
++    let window = open_capture_window(&platform)?;
++    assert!(matches!(
++        window.window_handle()?.as_raw(),
++        raw_window_handle::RawWindowHandle::Wayland(_)
++    ));
++    let image = window.render_to_image(&Scene::default())?;
++    assert_eq!(image.dimensions(), (73, 41));
++    assert!(!window.is_active());
++    Ok(())
++}
+diff --git a/src/linux/platform.rs b/src/linux/platform.rs
+index f5d8bcc..a5408ae 100644
+--- a/src/linux/platform.rs
++++ b/src/linux/platform.rs
+@@ -41,6 +41,14 @@ use gpui::{
+ #[cfg(any(feature = "wayland", feature = "x11"))]
+ use gpui::{Pixels, Point, px};
+ 
++#[cfg(all(
++    test,
++    feature = "test-support",
++    any(feature = "x11", feature = "wayland")
++))]
++#[path = "offscreen_tests.rs"]
++mod offscreen_tests;
++
+ #[cfg(any(feature = "wayland", feature = "x11"))]
+ pub(crate) const SCROLL_LINES: f32 = 3.0;
+ 
+@@ -1374,6 +1382,8 @@ pub(super) fn cursor_style_to_icon_names(style: CursorStyle) -> &'static [&'stat
+     // https://github.com/chromium/chromium/blob/d3069cf9c973dc3627fa75f64085c6a86c8f41bf/ui/base/cursor/cursor_factory.cc#L113
+     match style {
+         CursorStyle::Arrow => &[DEFAULT_CURSOR_ICON_NAME],
++        CursorStyle::Progress => &["progress", "left_ptr_watch", "half-busy"],
++        CursorStyle::Wait => &["wait", "watch"],
+         CursorStyle::IBeam => &["text", "xterm"],
+         CursorStyle::Crosshair => &["crosshair", "cross"],
+         CursorStyle::ClosedHand => &["closedhand", "grabbing", "hand2"],
+diff --git a/src/linux/wayland/window.rs b/src/linux/wayland/window.rs
+index d3df641..ff2801d 100644
+--- a/src/linux/wayland/window.rs
++++ b/src/linux/wayland/window.rs
+@@ -2065,6 +2065,15 @@ impl PlatformWindow for WaylandWindow {
+         self.0.callbacks.borrow_mut().button_layout_changed = Some(callback);
+     }
+ 
++    #[cfg(feature = "test-support")]
++    fn render_to_image(&self, scene: &Scene) -> anyhow::Result<image::RgbaImage> {
++        self.borrow_mut()
++            .renderer
++            .as_mut()
++            .ok_or_else(|| anyhow::anyhow!("Window renderer is released"))?
++            .render_to_image(scene)
++    }
++
+     fn draw(&self, scene: &Scene) {
+         let mut state = self.borrow_mut();
+         let state = &mut *state;
+diff --git a/src/linux/wayland.rs b/src/linux/wayland.rs
+index cbc962b..1f757ca 100644
+--- a/src/linux/wayland.rs
++++ b/src/linux/wayland.rs
+@@ -18,6 +18,8 @@ use gpui::CursorStyle;
+ pub(super) fn to_shape(style: CursorStyle) -> Shape {
+     match style {
+         CursorStyle::Arrow => Shape::Default,
++        CursorStyle::Progress => Shape::Progress,
++        CursorStyle::Wait => Shape::Wait,
+         CursorStyle::IBeam => Shape::Text,
+         CursorStyle::Crosshair => Shape::Crosshair,
+         CursorStyle::ClosedHand => Shape::Grabbing,
+diff --git a/src/linux/x11/window.rs b/src/linux/x11/window.rs
+index f86d609..7caf573 100644
+--- a/src/linux/x11/window.rs
++++ b/src/linux/x11/window.rs
+@@ -278,6 +278,7 @@ pub struct X11WindowState {
+     maximized_vertical: bool,
+     maximized_horizontal: bool,
+     hidden: bool,
++    show_on_open: bool,
+     active: bool,
+     /// Owned by the client's `WindowRef`, which combines the mapped state with
+     /// `VisibilityNotify`; this is the last value it reported.
+@@ -852,6 +853,7 @@ impl X11WindowState {
+                 maximized_vertical: false,
+                 maximized_horizontal: false,
+                 hidden: false,
++                show_on_open: params.show,
+                 appearance,
+                 handle,
+                 background_appearance: WindowBackgroundAppearance::Opaque,
+@@ -1645,6 +1647,9 @@ impl PlatformWindow for X11Window {
+     }
+ 
+     fn map_window(&mut self) -> anyhow::Result<()> {
++        if !self.0.state.borrow().show_on_open {
++            return Ok(());
++        }
+         check_reply(
+             || "X11 MapWindow failed.",
+             self.0.xcb.map_window(self.0.x_window),
+@@ -1778,8 +1783,23 @@ impl PlatformWindow for X11Window {
+         self.0.callbacks.borrow_mut().button_layout_changed = Some(callback);
+     }
+ 
++    #[cfg(feature = "test-support")]
++    fn render_to_image(&self, scene: &Scene) -> anyhow::Result<image::RgbaImage> {
++        self.0
++            .state
++            .borrow_mut()
++            .renderer
++            .as_mut()
++            .ok_or_else(|| anyhow::anyhow!("Window renderer is released"))?
++            .render_to_image(scene)
++    }
++
+     fn draw(&self, scene: &Scene) {
+         let mut inner = self.0.state.borrow_mut();
++        // Initially hidden windows use the offscreen capture target only.
++        if !inner.show_on_open {
++            return;
++        }
+         let inner = &mut *inner;
+         let Some(renderer) = &mut inner.renderer else {
+             return;
+@@ -1872,8 +1892,10 @@ impl PlatformWindow for X11Window {
+     fn window_decorations(&self) -> gpui::Decorations {
+         let state = self.0.state.borrow();
+ 
+-        // Client window decorations require compositor support
+-        if !state.client_side_decorations_supported {
++        // Opaque client chrome needs neither transparent shadows nor GTK frame extents.
++        if !state.client_side_decorations_supported
++            && state.background_appearance != WindowBackgroundAppearance::Opaque
++        {
+             return Decorations::Server;
+         }
+ 
+@@ -1950,6 +1972,7 @@ impl PlatformWindow for X11Window {
+ 
+         if matches!(decorations, gpui::WindowDecorations::Client)
+             && !state.client_side_decorations_supported
++            && state.background_appearance != WindowBackgroundAppearance::Opaque
+         {
+             log::info!(
+                 "x11: no compositor present, falling back to server-side window decorations"

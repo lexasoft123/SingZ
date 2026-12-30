@@ -1,0 +1,59 @@
+{
+  "version": 1,
+  "takeId": "electron-take",
+  "songId": "song-fixture",
+  "songTitle": "夜に駆ける 🎵",
+  "songArtist": "Певица",
+  "createdAt": "2026-12-17T00:00:00.000Z",
+  "startPositionSec": 12,
+  "userOffsetSec": -0.125,
+  "durationSec": 1,
+  "sampleRate": 48000,
+  "channels": 1,
+  "inputLatencyFrames": 128,
+  "outputLatencyFrames": 256,
+  "graphLatencyFrames": 64,
+  "latencySource": "reported",
+  "input": {
+    "deviceName": "Микрофон 日本語",
+    "channelIndex": 0
+  },
+  "settings": [
+    {
+      "atSec": 0,
+      "tempo": 1,
+      "transposeSemitones": -2
+    }
+  ],
+  "anchors": [
+    {
+      "takeFrame": 0,
+      "projectFrame": 576000
+    },
+    {
+      "takeFrame": 48000,
+      "projectFrame": 624000
+    }
+  ],
+  "effects": [
+    {
+      "id": "pitch-follow",
+      "enabled": false,
+      "params": {
+        "manualOffsetSemitones": 2,
+        "preserveFormants": true
+      }
+    }
+  ],
+  "timelineApproximate": false,
+  "matchPercent": 97.5,
+  "monitoring": true,
+  "status": "complete",
+  "name": "Вокал 🎤",
+  "audio": {
+    "fileName": "electron-take.wav",
+    "format": "wav-pcm16",
+    "byteSize": 96044,
+    "checksum": null
+  }
+}

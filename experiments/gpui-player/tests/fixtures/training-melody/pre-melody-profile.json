@@ -1,0 +1,16 @@
+{
+  "formatVersion": 1,
+  "preferences": {
+    "formatVersion": 2,
+    "tonicPc": 0,
+    "keyMode": "major",
+    "exercise": "note",
+    "length": 2,
+    "range": { "lowMidi": 48, "highMidi": 72 },
+    "notation": "note-names",
+    "taskMode": "imitate",
+    "direction": "both",
+    "intervalSizes": [2, 3, 4, 5, 6, 7, 8],
+    "chordDegrees": [1, 2, 3, 4, 5, 6, 7]
+  }
+}

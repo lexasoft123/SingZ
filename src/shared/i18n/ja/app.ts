@@ -1,8 +1,8 @@
 /** 日本語 UI strings. Keep keys and placeholders in sync with English. */
-import type { app as en } from '../en/app'
+import type { AppStrings } from '../en/app'
 import type { Translation } from '../types'
 
-export const app: Translation<typeof en> = {
+export const app: Translation<AppStrings> = {
   "app.whatsNew.title": "新機能",
   "app.whatsNew.fullNotes": "完全リリースメモ",
   "app.whatsNew.done": "わかりました",
@@ -53,6 +53,15 @@ export const app: Translation<typeof en> = {
   "app.update.get": "V{version} を 入手する",
   "app.update.downloadingTitle": "背景で更新をダウンロードする",
   "app.update.downloading": "更新 {percent}%",
+
+  // ── native-app offer (C-44; off unless the build enables it) ──
+  "app.nativeOffer.betaTitle": "新しい SingZ（ベータ版）を試す",
+  "app.nativeOffer.stableTitle": "新しい SingZ が登場しました",
+  "app.nativeOffer.body": "新しいバージョンの SingZ（{version}）を利用できます。曲はそのままの場所に残り、オーディオとメトロノームの設定は初回起動時に引き継がれます。このバージョンを使い続けることもできます。",
+  "app.nativeOffer.open": "ダウンロードを開く",
+  "app.nativeOffer.dismiss": "今はしない",
+  "app.nativeOffer.chip": "新しい SingZ を入手",
+  "app.nativeOffer.chipTitle": "新しい SingZ を利用できます — ダウンロードを開きます",
   "app.save.tooltipProject": "このプロジェクトフォルダに文字や文字,設定を保存する",
   "app.save.tooltipLibrary": "プロジェクトライブラリに歌詞,文字,文字,設定を保存する",
   "app.save.saved": "保存 ✓",

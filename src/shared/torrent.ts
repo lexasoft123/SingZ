@@ -228,11 +228,11 @@ export const RUTRACKER_GATED_PATHS: readonly string[] = [
 export const RUTRACKER_EXPIRED_MESSAGE = 'Your RuTracker session has expired. Sign in again.'
 export const RUTRACKER_CHALLENGE_MESSAGE =
   'RuTracker is checking the browser. Open the check to continue.'
-const REDIRECTED = 'RuTracker redirected to another site.'
+export const REDIRECTED = 'RuTracker redirected to another site.'
 const UNFAMILIAR_SEARCH = 'RuTracker returned an unfamiliar search page. Try again later.'
-const PAGE_FOR_TORRENT = 'RuTracker returned a page instead of the torrent file. Try again later.'
+export const PAGE_FOR_TORRENT = 'RuTracker returned a page instead of the torrent file. Try again later.'
 const TOO_LARGE = 'RuTracker returned an unexpectedly large torrent file.'
-const UNREACHABLE = 'Could not reach RuTracker. Check your connection and try again.'
+export const UNREACHABLE = 'Could not reach RuTracker. Check your connection and try again.'
 
 /**
  * While the answer is not final a navigation script returns one of these two

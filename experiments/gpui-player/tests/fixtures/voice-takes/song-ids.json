@@ -1,0 +1,72 @@
+[
+  {
+    "path": "/Music/Song.wav",
+    "projectDir": null,
+    "songId": "song-6f40eb21096af15b"
+  },
+  {
+    "path": "/ignored",
+    "projectDir": "/Music/歌曲 🎵/",
+    "songId": "song-9171bb4e565efb64"
+  },
+  {
+    "path": "C:\\Users\\Singer\\Song.wav",
+    "projectDir": null,
+    "songId": "song-007516d26b592ff8"
+  },
+  {
+    "path": "c:/users/singer/song.wav",
+    "projectDir": null,
+    "songId": "song-007516d26b592ff8"
+  },
+  {
+    "path": "/unused",
+    "projectDir": "C:\\Music\\ÄBC\\",
+    "songId": "song-34ed36c5acea2dcf"
+  },
+  {
+    "path": "/unused",
+    "projectDir": "\\\\SERVER\\Share\\ПЕСНЯ 🎤\\",
+    "songId": "song-ad1e2be21c3b3cb8"
+  },
+  {
+    "path": "/unused",
+    "projectDir": "//server/Share/Песня 🎤/",
+    "songId": "song-ad1e2be21c3b3cb8"
+  },
+  {
+    "path": "/a//b///",
+    "projectDir": null,
+    "songId": "song-8164af4e958bbb4c"
+  },
+  {
+    "path": "/",
+    "projectDir": null,
+    "songId": "song-45bf4d3cb7db8296"
+  },
+  {
+    "path": "/ignored",
+    "projectDir": "",
+    "songId": "song-5d6098de759990ec"
+  },
+  {
+    "path": "/Music/İstanbul.wav",
+    "projectDir": null,
+    "songId": "song-9030827f50fa6e7d"
+  },
+  {
+    "path": "Z:\\İSTANBUL\\ΟΣ.wav",
+    "projectDir": null,
+    "songId": "song-b0738d564d0d6238"
+  },
+  {
+    "path": "/unused",
+    "projectDir": "/Case/Keep",
+    "songId": "song-c4565f4b25c770e9"
+  },
+  {
+    "path": "/unused",
+    "projectDir": "/case/keep",
+    "songId": "song-76f4794bedcc2829"
+  }
+]

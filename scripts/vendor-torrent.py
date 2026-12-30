@@ -29,10 +29,22 @@ def source(name):
  if hashlib.sha256(archive.read_bytes()).hexdigest()!=digest:raise RuntimeError('Checksum mismatch: '+name)
  destination=base/(name+'-'+digest[:12])
  if not destination.exists():
+  # Boost documentation exceeds MAX_PATH even in a short checkout. Use an
+  # extended local path for extraction without changing machine policy.
   temporary=base/(name+'.extract')
+  windows_local=sys.platform=='win32' and not str(temporary).startswith('\\')
+  if windows_local:
+   temporary=Path('\\\\?\\'+str(temporary))
   if temporary.exists():shutil.rmtree(temporary)
   temporary.mkdir()
-  with tarfile.open(archive) as tar:tar.extractall(temporary,filter='data')
+  def member_filter(member,directory):
+   member=tarfile.data_filter(member,directory)
+   # tarfile restores directory attributes after extraction and uses the
+   # member's name verbatim on that pass. Extended Windows paths require '\'.
+   if windows_local and member is not None:
+    member=member.replace(name=member.name.replace('/','\\'),deep=False)
+   return member
+  with tarfile.open(archive) as tar:tar.extractall(temporary,filter=member_filter)
   children=list(temporary.iterdir())
   if len(children)!=1:raise RuntimeError('Unexpected source archive layout')
   children[0].rename(destination);temporary.rmdir()
@@ -149,12 +161,23 @@ def windows_perl_environment(environment):
   return env
  raise RuntimeError('Native Windows Perl is required for the torrent SDK. Install Strawberry Perl or set PERL to a native Windows perl.exe; Git/MSYS and Cygwin Perl are not supported for VC-WIN64A.')
 
-def build(target,jobs):
+def sdk_variant(target, windows_static_crt):
+ if windows_static_crt and target!='win32-x64':
+  raise RuntimeError('--windows-static-crt requires win32-x64')
+ return target+'-static-crt' if windows_static_crt else target
+
+def static_msvc_args():
+ return ['-DCMAKE_POLICY_DEFAULT_CMP0091=NEW',
+         '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded',
+         '-DOPENSSL_MSVC_STATIC_RT=ON']
+
+def build(target,jobs,windows_static_crt=False):
+ variant=sdk_variant(target,windows_static_crt)
  host=platform.system()
  env=windows_perl_environment(msvc_environment(os.environ)) if host=='Windows' and target=='win32-x64' else os.environ.copy()
  lt=source('libtorrent');boost=source('boost');ssl=source('openssl');patch_certificates(lt)
- prefix=ROOT/'vendor'/'torrent'/target;prefix.mkdir(parents=True,exist_ok=True)
- builddir=ROOT/'.engines-src'/'torrent'/'build'/target;builddir.mkdir(parents=True,exist_ok=True)
+ prefix=ROOT/'vendor'/'torrent'/variant;prefix.mkdir(parents=True,exist_ok=True)
+ builddir=ROOT/'.engines-src'/'torrent'/'build'/variant;builddir.mkdir(parents=True,exist_ok=True)
  cmake=[];flags=[]
  if target.startswith('ios-'):
   sim='sim' in target;arch='x86_64' if target.endswith('x64') else 'arm64';sdk='iphonesimulator' if sim else 'iphoneos'
@@ -182,6 +205,7 @@ def build(target,jobs):
  if flags: env.update(CFLAGS=' '.join(flags),CXXFLAGS=' '.join(flags))
  if not (prefix/'lib/libcrypto.a').exists() and not (prefix/'lib/libcrypto.lib').exists():
   perl=env.get('PERL','perl') if host=='Windows' else 'perl'
+  # OpenSSL's VC-WIN64A configuration compiles the no-shared libraries with /MT.
   run([perl,ssl/'Configure',ssl_target,'no-shared','no-tests','no-module',*(['no-asm'] if host=='Windows' else []),'--prefix='+str(prefix),'--libdir=lib'],sslbuild,env)
   maker='nmake' if host=='Windows' else 'make'
   run([maker,*([] if host=='Windows' else ['-j'+str(jobs)])],sslbuild,env);run([maker,'install_sw'],sslbuild,env)
@@ -193,11 +217,13 @@ def build(target,jobs):
   'set_target_properties(Boost::headers PROPERTIES INTERFACE_INCLUDE_DIRECTORIES "'+boost.as_posix()+'" INTERFACE_COMPILE_DEFINITIONS "BOOST_ALL_NO_LIB")\nendif()\n')
  (config/'BoostConfigVersion.cmake').write_text('set(PACKAGE_VERSION "1.89.0")\nif(PACKAGE_FIND_VERSION VERSION_GREATER PACKAGE_VERSION)\nset(PACKAGE_VERSION_COMPATIBLE FALSE)\nelse()\nset(PACKAGE_VERSION_COMPATIBLE TRUE)\nendif()\n')
  cmake += ['-DBoost_DIR='+str(config),'-DOPENSSL_INCLUDE_DIR='+str(prefix/'include'),'-DOPENSSL_SSL_LIBRARY='+str(prefix/'lib/libssl.a'),'-DOPENSSL_CRYPTO_LIBRARY='+str(prefix/'lib/libcrypto.a')] if host!='Windows' else ['-DBoost_DIR='+str(config)]
+ if windows_static_crt:cmake+=static_msvc_args()
  ltdir=builddir/'libtorrent'
  run(['cmake','-S',lt,'-B',ltdir,'-DCMAKE_BUILD_TYPE=Release','-DCMAKE_INSTALL_PREFIX='+str(prefix),
   '-DCMAKE_PREFIX_PATH='+str(prefix),'-DOPENSSL_ROOT_DIR='+str(prefix),'-DOPENSSL_USE_STATIC_LIBS=ON',
   '-DCMAKE_POSITION_INDEPENDENT_CODE=ON','-DBUILD_SHARED_LIBS=OFF','-Dbuild_tests=OFF','-Dbuild_examples=OFF',
-  '-Dbuild_tools=OFF','-Dpython-bindings=OFF','-Dwebtorrent=OFF','-Dlogging=OFF','-Di2p=OFF',*cmake],env=env)
+  '-Dbuild_tools=OFF','-Dpython-bindings=OFF','-Dwebtorrent=OFF','-Dlogging=OFF','-Di2p=OFF',
+  *(['-Dstatic_runtime=ON'] if windows_static_crt else []),*cmake],env=env)
  run(['cmake','--build',ltdir,'--config','Release','--parallel',str(jobs)],env=env);run(['cmake','--install',ltdir,'--config','Release'],env=env)
  cmake += ['-DLibtorrentRasterbar_DIR='+str(prefix/'lib/cmake/LibtorrentRasterbar')]
  built_stamp=hashlib.sha256((ROOT/'native/torrent/torrent_engine.cpp').read_bytes()).hexdigest()
@@ -209,9 +235,17 @@ def build(target,jobs):
  notices=prefix/'notices';notices.mkdir(exist_ok=True)
  for name,src in [('libtorrent',lt/'LICENSE'),('boost',boost/'LICENSE_1_0.txt'),('openssl',ssl/'LICENSE.txt')]:shutil.copy2(src,notices/(name+'.txt'))
  shutil.copy2(ROOT/'third_party/torrent/README.md',notices/'mozilla-ca.txt')
- (prefix/'manifest.json').write_text(json.dumps({'target':target,'sources':SOURCES,'core':'C++ libtorrent 2.1.2','caSha256':CA_SHA256,'coreSourceStamp':built_stamp},indent=2)+'\n')
+ manifest={'target':target,'sources':SOURCES,'core':'C++ libtorrent 2.1.2',
+           'caSha256':CA_SHA256,'coreSourceStamp':built_stamp}
+ if windows_static_crt:manifest['msvcRuntime']='MultiThreaded'
+ (prefix/'manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
  print('Torrent SDK ready:',prefix,flush=True)
 if __name__=='__main__':
  parser=argparse.ArgumentParser()
  parser.add_argument('target',nargs='?',default=('darwin-' if sys.platform=='darwin' else 'win32-' if sys.platform=='win32' else 'linux-')+('arm64' if platform.machine() in ('arm64','aarch64') else 'x64'))
- parser.add_argument('--jobs',type=int,default=4);args=parser.parse_args();build(args.target,max(1,min(4,args.jobs)))
+ parser.add_argument('--jobs',type=int,default=4)
+ parser.add_argument('--windows-static-crt',action='store_true',help='Use a separate /MT SDK for the GPUI helper')
+ args=parser.parse_args()
+ if args.windows_static_crt and args.target!='win32-x64':
+  parser.error('--windows-static-crt requires win32-x64')
+ build(args.target,max(1,min(4,args.jobs)),args.windows_static_crt)

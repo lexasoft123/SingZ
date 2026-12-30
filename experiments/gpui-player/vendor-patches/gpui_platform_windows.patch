@@ -1,0 +1,825 @@
+diff --git a/BACKGROUND_RESIZE.md b/BACKGROUND_RESIZE.md
+new file mode 100644
+index 0000000..753a606
+--- /dev/null
++++ b/BACKGROUND_RESIZE.md
+@@ -0,0 +1,17 @@
++# Non-activating resize and client-drawn chrome
++
++Pinned published gpui_platform_windows 0.3.0, Cargo checksum
++`95287a8a84146797f782a341fabb59650cb433cb24c5b02711406c3a5b30b700`.
++
++`WindowsWindow::resize` preserves position, Z order and activation when
++calling `SetWindowPos`. Explicit activation is a separate operation.
++
++For transparent titlebars, `WM_NCCALCSIZE` gives the full restored frame to the
++client. Maximized windows with a sizing frame inset the client by the
++horizontal and vertical resize margins. When DPI changes, their outer rectangle
++extends past the new work area by the same margins. These maximized margins
++never enter the restored window's sizing and placement calculations.
++`WM_NCHITTEST` restores all eight
++resize zones for resizable, restored windows. Upstream's caption hit targets
++and button dispatch handle the controls inside the frame. Opaque titlebars
++continue through the native non-client path.
+diff --git a/src/direct_write.rs b/src/direct_write.rs
+index 9c55262..84eb3ac 100644
+--- a/src/direct_write.rs
++++ b/src/direct_write.rs
+@@ -71,12 +71,109 @@ pub(crate) fn system_font_rendering_params() -> &'static FontRenderingParams {
+ #[derive(Debug)]
+ struct FontInfo {
+     font_family_h: HSTRING,
++    alias_weight: Option<DWRITE_FONT_WEIGHT>,
+     font_face: IDWriteFontFace3,
+     features: IDWriteTypography,
+     fallbacks: Option<IDWriteFontFallback>,
+     font_collection: IDWriteFontCollection1,
+ }
+ 
++fn singz_alias_weight(family: &str) -> Option<DWRITE_FONT_WEIGHT> {
++    let (name, weight) = family.strip_prefix("SingZ ")?.rsplit_once(' ')?;
++    if name.is_empty() {
++        return None;
++    }
++    let weight = weight.parse::<i32>().ok()?;
++    (weight != DWRITE_FONT_WEIGHT_NORMAL.0 && (1..=999).contains(&weight))
++        .then_some(DWRITE_FONT_WEIGHT(weight))
++}
++
++/// Keep Windows aliases at their native weight for glyphs they cover. For
++/// actual fallback ranges, use the weight encoded in the SingZ family name
++/// without overriding the layout's attributes or splitting shaping clusters.
++#[implement(IDWriteFontFallback)]
++struct AliasWeightFallback {
++    delegate: IDWriteFontFallback,
++    locale: HSTRING,
++}
++
++fn mapped_family_name(font: &IDWriteFont, locale: &HSTRING) -> Option<String> {
++    let names = unsafe {
++        font.GetFontFamily()
++            .and_then(|family| family.GetFamilyNames())
++            .ok()?
++    };
++    get_name(names, locale).ok()
++}
++
++impl IDWriteFontFallback_Impl for AliasWeightFallback_Impl {
++    fn MapCharacters(
++        &self,
++        source: Ref<IDWriteTextAnalysisSource>,
++        position: u32,
++        length: u32,
++        collection: Ref<IDWriteFontCollection>,
++        family: &PCWSTR,
++        weight: DWRITE_FONT_WEIGHT,
++        style: DWRITE_FONT_STYLE,
++        stretch: DWRITE_FONT_STRETCH,
++        mapped_length: *mut u32,
++        mapped_font: OutRef<IDWriteFont>,
++        scale: *mut f32,
++    ) -> windows::core::Result<()> {
++        let map = |length, weight, mapped_length, font, scale| unsafe {
++            self.delegate.MapCharacters(
++                source.as_ref(),
++                position,
++                length,
++                collection.as_ref(),
++                *family,
++                weight,
++                style,
++                stretch,
++                mapped_length,
++                font,
++                scale,
++            )
++        };
++        let mut font = None;
++        map(length, weight, mapped_length, &mut font, scale)?;
++
++        // MapCharacters also returns covered primary text. Resolve at the native
++        // weight first and only remap a range that actually selected a fallback.
++        if !family.is_null()
++            && let Ok(family) = unsafe { family.to_string() }
++            && let Some(alias_weight) = singz_alias_weight(&family)
++            && alias_weight != weight
++            && let Some(chosen_family) = font
++                .as_ref()
++                .and_then(|font| mapped_family_name(font, &self.locale))
++            && !chosen_family.eq_ignore_ascii_case(&family)
++        {
++            let length = unsafe { *mapped_length };
++            let (mut remapped_length, mut remapped_font, mut remapped_scale) = (0, None, 1.0);
++            if map(
++                length,
++                alias_weight,
++                &mut remapped_length,
++                &mut remapped_font,
++                &mut remapped_scale,
++            )
++            .is_ok()
++                && remapped_length == length
++                && remapped_font
++                    .as_ref()
++                    .and_then(|font| mapped_family_name(font, &self.locale))
++                    .is_some_and(|name| !name.eq_ignore_ascii_case(&family))
++            {
++                font = remapped_font;
++                unsafe { *scale = remapped_scale };
++            }
++        }
++        mapped_font.write(font)
++    }
++}
++
+ pub(crate) struct DirectWriteTextSystem {
+     components: DirectWriteComponents,
+     state: RwLock<DirectWriteState>,
+@@ -447,6 +544,7 @@ impl DirectWriteState {
+                 });
+                 let font_info = FontInfo {
+                     font_family_h: font_family_h.clone(),
++                    alias_weight: singz_alias_weight(family.as_str()),
+                     font_face,
+                     features: direct_write_features,
+                     fallbacks,
+@@ -592,7 +690,22 @@ impl DirectWriteState {
+                         &components.locale,
+                     )?
+                     .cast()?;
+-                if let Some(ref fallbacks) = font_info.fallbacks {
++                if !text.is_ascii()
++                    && font_runs
++                        .iter()
++                        .any(|run| self.fonts[run.font_id.0].alias_weight.is_some())
++                {
++                    let fallbacks = match &font_info.fallbacks {
++                        Some(fallbacks) => fallbacks.clone(),
++                        None => components.factory.GetSystemFontFallback()?,
++                    };
++                    let fallback: IDWriteFontFallback = AliasWeightFallback {
++                        delegate: fallbacks,
++                        locale: components.locale.clone(),
++                    }
++                    .into();
++                    format.SetFontFallback(&fallback)?;
++                } else if let Some(ref fallbacks) = font_info.fallbacks {
+                     format.SetFontFallback(fallbacks)?;
+                 }
+                 if let Some(tab_interval) = tab_interval {
+@@ -1927,6 +2040,149 @@ mod tests {
+     use std::sync::Arc;
+     use windows::Win32::Graphics::DirectWrite::{DWRITE_FONT_STRETCH_NORMAL, DWRITE_TEXT_METRICS};
+ 
++    #[test]
++    #[ignore = "requires SINGZ_WINDOWS_WEIGHT_FONT_DIR with the shipped Windows fonts"]
++    fn singz_fallback_uses_alias_weight_without_changing_latin() -> Result<()> {
++        let font_dir = std::env::var_os("SINGZ_WINDOWS_WEIGHT_FONT_DIR")
++            .map(std::path::PathBuf::from)
++            .ok_or_else(|| anyhow::anyhow!("Missing shipped Windows font fixture directory"))?;
++        let fonts = DirectWriteTextSystem::new()?;
++        fonts.add_fonts(
++            ["Bricolage400.ttf", "Bricolage700.ttf"]
++                .map(|name| std::fs::read(font_dir.join(name)).map(std::borrow::Cow::Owned))
++                .into_iter()
++                .collect::<std::io::Result<_>>()?,
++        )?;
++
++        let mut fallback_weights = Vec::new();
++        for (alias, family) in [(400, "SingZ Display 400"), (700, "SingZ Display 700")] {
++            let font_id = fonts.font_id(&Font {
++                family: family.into(),
++                ..Default::default()
++            })?;
++            let face = fonts.state.read().fonts[font_id.0].font_face.clone();
++            assert_eq!(
++                unsafe { face.GetWeight().0 },
++                400,
++                "{family} is a Windows alias"
++            );
++            assert!(unsafe { face.HasCharacter('L' as u32) }.as_bool());
++            assert!(!unsafe { face.HasCharacter('Т' as u32) }.as_bool());
++            let layout = |text: &str| {
++                fonts.layout_line(
++                    text,
++                    px(24.),
++                    &[FontRun {
++                        font_id,
++                        len: text.len(),
++                    }],
++                )
++            };
++            let latin = layout("Lyrics");
++            let mixed = layout("Lyrics Текст");
++            assert_eq!(latin.runs.len(), 1);
++            assert_eq!(latin.runs[0].font_id, font_id);
++            assert_eq!(latin.runs[0].glyphs.len(), "Lyrics".len());
++            let signature = |line: &gpui::LineLayout| {
++                line.runs
++                    .iter()
++                    .flat_map(|run| run.glyphs.iter().map(move |glyph| (run.font_id, glyph)))
++                    .take_while(|(_, glyph)| glyph.index < "Lyrics".len())
++                    .map(|(face, glyph)| (face, glyph.id, glyph.position.x, glyph.index))
++                    .collect::<Vec<_>>()
++            };
++            assert_eq!(signature(&latin), signature(&mixed));
++            eprintln!(
++                "Latin {alias}: glyphs={:?}, width={:?}",
++                signature(&latin),
++                latin.width
++            );
++
++            let accented = "Ly\u{301}rics";
++            let accented_signature = |line: gpui::LineLayout| {
++                line.runs
++                    .into_iter()
++                    .flat_map(|run| {
++                        run.glyphs.into_iter().map(move |glyph| {
++                            (run.font_id, glyph.id, glyph.position.x, glyph.index)
++                        })
++                    })
++                    .take_while(|glyph| glyph.3 < accented.len())
++                    .collect::<Vec<_>>()
++            };
++            assert_eq!(
++                accented_signature(layout(accented)),
++                accented_signature(layout("Ly\u{301}rics Текст"))
++            );
++
++            let cyrillic = layout("Текст");
++            assert_eq!(cyrillic.runs.len(), 1);
++            assert_ne!(cyrillic.runs[0].font_id, font_id);
++            let fallback = fonts.state.read().fonts[cyrillic.runs[0].font_id.0]
++                .font_face
++                .clone();
++            let weight = unsafe { fallback.GetWeight().0 };
++            fallback_weights.push(weight);
++            eprintln!("Cyrillic {alias}: fallback weight={weight}");
++
++            let later_run = fonts.layout_line(
++                "Lyrics Текст",
++                px(24.),
++                &[
++                    FontRun {
++                        font_id,
++                        len: "Lyrics ".len(),
++                    },
++                    FontRun {
++                        font_id,
++                        len: "Текст".len(),
++                    },
++                ],
++            );
++            let later_face = later_run.runs.last().expect("Cyrillic run").font_id;
++            let later_weight = unsafe {
++                fonts.state.read().fonts[later_face.0]
++                    .font_face
++                    .GetWeight()
++                    .0
++            };
++            assert_eq!(later_weight, weight, "fallback in later run");
++
++            let stressed = layout("Те\u{301}кст");
++            assert!(!stressed.runs.is_empty());
++            assert!(
++                stressed
++                    .runs
++                    .iter()
++                    .all(|run| run.font_id == cyrillic.runs[0].font_id),
++                "the acute accent must stay with its Cyrillic base"
++            );
++
++            let emoji = "👩\u{200d}💻";
++            let emoji_layout = layout(emoji);
++            let emoji_with_cyrillic = layout("👩\u{200d}💻 Текст");
++            let emoji_signature = |line: gpui::LineLayout| {
++                line.runs
++                    .into_iter()
++                    .flat_map(|run| {
++                        run.glyphs
++                            .into_iter()
++                            .map(|glyph| (glyph.id, glyph.index, glyph.is_emoji))
++                    })
++                    .take_while(|glyph| glyph.1 < emoji.len())
++                    .collect::<Vec<_>>()
++            };
++            let standalone = emoji_signature(emoji_layout);
++            assert!(
++                standalone.iter().any(|glyph| glyph.2),
++                "emoji color run was lost"
++            );
++            assert_eq!(standalone, emoji_signature(emoji_with_cyrillic));
++        }
++        assert_eq!(fallback_weights, [400, 700]);
++        Ok(())
++    }
++
+     #[test]
+     fn tab_intervals_are_cached_by_font_and_size() -> Result<()> {
+         let fonts = DirectWriteTextSystem::new()?;
+diff --git a/src/events.rs b/src/events.rs
+index b28715e..5fb15fb 100644
+--- a/src/events.rs
++++ b/src/events.rs
+@@ -788,14 +788,10 @@ impl WindowsWindowInner {
+ 
+         unsafe {
+             let params = lparam.0 as *mut NCCALCSIZE_PARAMS;
+-            let saved_top = (*params).rgrc[0].top;
+-            let result = DefWindowProcW(handle, WM_NCCALCSIZE, wparam, lparam);
+-            (*params).rgrc[0].top = saved_top;
+-            if self.state.is_maximized() {
+-                let dpi = GetDpiForWindow(handle);
+-                (*params).rgrc[0].top += get_frame_thicknessx(dpi);
+-            }
+-            Some(result.0 as isize)
++            let maximized_dpi = (self.state.is_maximized() && has_resize_frame(handle))
++                .then(|| GetDpiForWindow(handle));
++            (*params).rgrc[0] = client_frame_rect((*params).rgrc[0], maximized_dpi);
++            Some(0)
+         }
+     }
+ 
+@@ -880,12 +876,15 @@ impl WindowsWindowInner {
+         wparam: WPARAM,
+         lparam: LPARAM,
+     ) -> Option<isize> {
+-        let new_dpi = wparam.loword() as f32;
++        let new_dpi = u32::from(wparam.loword());
+ 
+         let is_maximized = self.state.is_maximized();
+-        let new_scale_factor = new_dpi / USER_DEFAULT_SCREEN_DPI as f32;
++        let new_scale_factor = new_dpi as f32 / USER_DEFAULT_SCREEN_DPI as f32;
+         self.state.scale_factor.set(new_scale_factor);
+-        self.state.border_offset.update(handle).log_err();
++        self.state
++            .border_offset
++            .update(handle, self.hide_title_bar)
++            .log_err();
+ 
+         self.state
+             .direct_manipulation
+@@ -898,8 +897,14 @@ impl WindowsWindowInner {
+             monitor_info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+             if unsafe { GetMonitorInfoW(monitor, &mut monitor_info) }.as_bool() {
+                 let work_area = monitor_info.rcWork;
+-                let width = work_area.right - work_area.left;
+-                let height = work_area.bottom - work_area.top;
++                let window_area = if self.hide_title_bar && has_resize_frame(handle) {
++                    // WM_NCCALCSIZE takes these margins back out of the outer rect.
++                    maximized_client_frame_window_rect(work_area, new_dpi)
++                } else {
++                    work_area
++                };
++                let width = window_area.right - window_area.left;
++                let height = window_area.bottom - window_area.top;
+ 
+                 // Update the window size to match the new monitor work area
+                 // This will trigger WM_SIZE which will handle the size change
+@@ -907,8 +912,8 @@ impl WindowsWindowInner {
+                     SetWindowPos(
+                         handle,
+                         None,
+-                        work_area.left,
+-                        work_area.top,
++                        window_area.left,
++                        window_area.top,
+                         width,
+                         height,
+                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+@@ -919,7 +924,10 @@ impl WindowsWindowInner {
+ 
+                 // SetWindowPos may not send WM_SIZE for maximized windows in some cases,
+                 // so we manually update the size to ensure proper rendering
+-                let device_size = size(DevicePixels(width), DevicePixels(height));
++                let device_size = size(
++                    DevicePixels(work_area.right - work_area.left),
++                    DevicePixels(work_area.bottom - work_area.top),
++                );
+                 self.handle_size_change(device_size, new_scale_factor, true);
+             }
+         } else {
+@@ -1002,45 +1010,34 @@ impl WindowsWindowInner {
+             None
+         };
+ 
+-        if !self.hide_title_bar {
+-            // If the OS draws the title bar, we don't need to handle hit test messages.
++        if !self.hide_title_bar || self.state.is_maximized() || !has_resize_frame(handle) {
+             return drag_area;
+         }
+ 
+         let dpi = unsafe { GetDpiForWindow(handle) };
+-        // We do not use the OS title bar, so the default `DefWindowProcW` will only register a 1px edge for resizes
+-        // We need to calculate the frame thickness ourselves and do the hit test manually.
+-        let frame_y = get_frame_thicknessx(dpi);
+-        let frame_x = get_frame_thicknessy(dpi);
+         let mut cursor_point = POINT {
+             x: lparam.signed_loword().into(),
+             y: lparam.signed_hiword().into(),
+         };
+-
+-        unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
+-        if self.is_resizable
+-            && !self.state.is_maximized()
+-            && 0 <= cursor_point.y
+-            && cursor_point.y <= frame_y
+-        {
+-            // x-axis actually goes from -frame_x to 0
+-            return Some(if cursor_point.x <= 0 {
+-                HTTOPLEFT
+-            } else {
+-                let mut rect = Default::default();
+-                unsafe { GetWindowRect(handle, &mut rect) }.log_err();
+-                // right and bottom bounds of RECT are exclusive, thus `-1`
+-                let right = rect.right - rect.left - 1;
+-                // the bounds include the padding frames, so accommodate for both of them
+-                if right - 2 * frame_x <= cursor_point.x {
+-                    HTTOPRIGHT
+-                } else {
+-                    HTTOP
+-                }
+-            } as _);
++        let mut rect = RECT::default();
++        let geometry = unsafe {
++            ScreenToClient(handle, &mut cursor_point)
++                .ok()
++                .and_then(|()| GetClientRect(handle, &mut rect))
++        };
++        if geometry.log_err().is_none() {
++            return drag_area;
+         }
+ 
+-        drag_area
++        // Client-drawn chrome needs an explicit hit zone for every resize edge.
++        client_frame_hit_test(
++            cursor_point,
++            rect,
++            get_frame_thicknessx(dpi),
++            get_frame_thicknessy(dpi),
++        )
++        .map(|edge| edge as isize)
++        .or(drag_area)
+     }
+ 
+     fn handle_nc_mouse_move_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
+@@ -1180,7 +1177,7 @@ impl WindowsWindowInner {
+     }
+ 
+     fn handle_cursor_changed(&self, lparam: LPARAM) -> Option<isize> {
+-        let had_cursor = self.state.current_cursor.get().is_some();
++        let previous = self.state.current_cursor.get();
+ 
+         self.state.current_cursor.set(if lparam.0 == 0 {
+             None
+@@ -1188,7 +1185,13 @@ impl WindowsWindowInner {
+             Some(HCURSOR(lparam.0 as _))
+         });
+ 
+-        if had_cursor != self.state.current_cursor.get().is_some() {
++        // Windows asks for the cursor again only when the mouse moves, so a style that changes
++        // under a resting pointer has to be applied here. Any other cursor on screen (a resize
++        // border, a hidden cursor, another window's) is left alone.
++        let shows_previous = self.state.hovered.get()
++            && self.state.cursor_visible.load(Ordering::Relaxed)
++            && unsafe { GetCursor() }.0 == previous.map_or(std::ptr::null_mut(), |c| c.0);
++        if shows_previous || previous.is_some() != self.state.current_cursor.get().is_some() {
+             unsafe { SetCursor(self.state.current_cursor.get()) };
+         }
+ 
+@@ -1230,7 +1233,10 @@ impl WindowsWindowInner {
+     ) -> Option<isize> {
+         if wparam.0 != 0 {
+             self.state.click_state.system_update(wparam.0);
+-            self.state.border_offset.update(handle).log_err();
++            self.state
++                .border_offset
++                .update(handle, self.hide_title_bar)
++                .log_err();
+             // system settings may emit a window message which wants to take the refcell self.state, so drop it
+ 
+             self.system_settings().update(wparam.0);
+@@ -1833,6 +1839,55 @@ fn get_frame_thicknessy(dpi: u32) -> i32 {
+     resize_frame_thickness + padding_thickness
+ }
+ 
++fn has_resize_frame(hwnd: HWND) -> bool {
++    let style = WINDOW_STYLE(unsafe { get_window_long(hwnd, GWL_STYLE) } as u32);
++    style.contains(WS_THICKFRAME)
++}
++
++fn client_frame_rect(rect: RECT, maximized_dpi: Option<u32>) -> RECT {
++    // Client-drawn chrome owns the full restored frame. On maximize the
++    // invisible resize margins sit outside the monitor work area.
++    match maximized_dpi {
++        Some(dpi) => inset_frame(rect, get_frame_thicknessx(dpi), get_frame_thicknessy(dpi)),
++        None => rect,
++    }
++}
++
++fn maximized_client_frame_window_rect(work_area: RECT, dpi: u32) -> RECT {
++    inset_frame(
++        work_area,
++        -get_frame_thicknessx(dpi),
++        -get_frame_thicknessy(dpi),
++    )
++}
++
++fn inset_frame(rect: RECT, x: i32, y: i32) -> RECT {
++    RECT {
++        left: rect.left + x,
++        top: rect.top + y,
++        right: rect.right - x,
++        bottom: rect.bottom - y,
++    }
++}
++
++fn client_frame_hit_test(cursor: POINT, rect: RECT, frame_x: i32, frame_y: i32) -> Option<u32> {
++    let left = cursor.x < rect.left + frame_x;
++    let right = cursor.x >= rect.right - frame_x;
++    let top = cursor.y < rect.top + frame_y;
++    let bottom = cursor.y >= rect.bottom - frame_y;
++    match (left, right, top, bottom) {
++        (true, _, true, _) => Some(HTTOPLEFT),
++        (_, true, true, _) => Some(HTTOPRIGHT),
++        (true, _, _, true) => Some(HTBOTTOMLEFT),
++        (_, true, _, true) => Some(HTBOTTOMRIGHT),
++        (true, _, _, _) => Some(HTLEFT),
++        (_, true, _, _) => Some(HTRIGHT),
++        (_, _, true, _) => Some(HTTOP),
++        (_, _, _, true) => Some(HTBOTTOM),
++        _ => None,
++    }
++}
++
+ fn notify_frame_changed(handle: HWND) {
+     unsafe {
+         SetWindowPos(
+@@ -1855,3 +1910,80 @@ fn notify_frame_changed(handle: HWND) {
+         .log_err();
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::{client_frame_hit_test, client_frame_rect, maximized_client_frame_window_rect};
++    use windows::Win32::{
++        Foundation::{POINT, RECT},
++        UI::{
++            HiDpi::GetSystemMetricsForDpi,
++            WindowsAndMessaging::{
++                HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
++                HTTOPRIGHT, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CYSIZEFRAME,
++            },
++        },
++    };
++
++    #[test]
++    fn client_frame_rect_fills_window_or_maximized_work_area() {
++        let work_area = RECT {
++            left: -1920,
++            top: 40,
++            right: 0,
++            bottom: 1080,
++        };
++        let mut previous_frame_x = 0;
++        let mut previous_frame_y = 0;
++        for dpi in [96, 144, 192] {
++            let padding = unsafe { GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi) };
++            let frame_x = unsafe { GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) } + padding;
++            let frame_y = unsafe { GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) } + padding;
++            assert!(frame_x > previous_frame_x && frame_y > previous_frame_y);
++            previous_frame_x = frame_x;
++            previous_frame_y = frame_y;
++            let outer = RECT {
++                left: work_area.left - frame_x,
++                top: work_area.top - frame_y,
++                right: work_area.right + frame_x,
++                bottom: work_area.bottom + frame_y,
++            };
++            assert_eq!(client_frame_rect(outer, None), outer);
++            assert_eq!(client_frame_rect(outer, Some(dpi)), work_area);
++            assert_eq!(maximized_client_frame_window_rect(work_area, dpi), outer);
++        }
++    }
++
++    #[test]
++    fn client_frame_hit_tests_all_edges_and_corners() {
++        let client = RECT {
++            left: 0,
++            top: 0,
++            right: 100,
++            bottom: 70,
++        };
++        // Unequal margins detect accidentally swapped X and Y metrics.
++        let frame_x = 7;
++        let frame_y = 11;
++        for (x, y, expected) in [
++            (6, 10, Some(HTTOPLEFT)),
++            (50, 10, Some(HTTOP)),
++            (93, 10, Some(HTTOPRIGHT)),
++            (6, 35, Some(HTLEFT)),
++            (93, 35, Some(HTRIGHT)),
++            (6, 59, Some(HTBOTTOMLEFT)),
++            (50, 59, Some(HTBOTTOM)),
++            (93, 59, Some(HTBOTTOMRIGHT)),
++            (7, 11, None),
++            (92, 11, None),
++            (7, 58, None),
++            (92, 58, None),
++        ] {
++            assert_eq!(
++                client_frame_hit_test(POINT { x, y }, client, frame_x, frame_y),
++                expected,
++                "cursor ({x}, {y})"
++            );
++        }
++    }
++}
+diff --git a/src/keyboard.rs b/src/keyboard.rs
+index 1afc57e..9071065 100644
+--- a/src/keyboard.rs
++++ b/src/keyboard.rs
+@@ -150,13 +150,30 @@ pub(crate) fn get_keystroke_key(
+     scan_code: u32,
+     modifiers: &mut Modifiers,
+ ) -> Option<String> {
+-    if modifiers.shift && need_to_convert_to_shifted_key(vkey) {
+-        get_shifted_key(vkey, scan_code).inspect(|_| {
+-            modifiers.shift = false;
+-        })
++    let shifted = modifiers.shift && need_to_convert_to_shifted_key(vkey);
++    let mut key = if shifted {
++        get_shifted_key(vkey, scan_code)
+     } else {
+         get_key_from_vkey(vkey)
++    };
++    // SingZ: shortcuts follow the key's place when the layout gives it no ASCII
++    // character, as on macOS and Linux. The typed text stays in `key_char`.
++    if key.as_deref().is_some_and(|key| !key.is_ascii()) {
++        key = us_layout_key(vkey, shifted).or(key);
+     }
++    if shifted && key.is_some() {
++        modifiers.shift = false;
++    }
++    key
++}
++
++fn us_layout_key(vkey: VIRTUAL_KEY, shifted: bool) -> Option<String> {
++    if (0x41..=0x5a).contains(&vkey.0) {
++        return Some(char::from(vkey.0 as u8).to_ascii_lowercase().to_string());
++    }
++    ('!'..='~')
++        .map(String::from)
++        .find(|key| get_vkey_from_key_with_us_layout(key) == Some((vkey.0, shifted)))
+ }
+ 
+ fn get_key_from_vkey(vkey: VIRTUAL_KEY) -> Option<String> {
+@@ -316,9 +333,18 @@ const CANDIDATE_VKEYS: &[VIRTUAL_KEY] = &[
+ 
+ #[cfg(test)]
+ mod tests {
++    use super::{VK_3, VK_OEM_COMMA, VIRTUAL_KEY, us_layout_key};
+     use crate::WindowsKeyboardMapper;
+     use gpui::{Keystroke, Modifiers, PlatformKeyboardMapper};
+ 
++    #[test]
++    fn keys_without_ascii_text_keep_their_us_place() {
++        assert_eq!(us_layout_key(VK_OEM_COMMA, false).as_deref(), Some(","));
++        assert_eq!(us_layout_key(VK_OEM_COMMA, true).as_deref(), Some("<"));
++        assert_eq!(us_layout_key(VK_3, true).as_deref(), Some("#"));
++        assert_eq!(us_layout_key(VIRTUAL_KEY(0x52), false).as_deref(), Some("r"));
++    }
++
+     #[test]
+     fn test_keyboard_mapper() {
+         let mapper = WindowsKeyboardMapper::new();
+diff --git a/src/platform.rs b/src/platform.rs
+index e8cd2a7..78e2d0b 100644
+--- a/src/platform.rs
++++ b/src/platform.rs
+@@ -778,6 +778,11 @@ impl Platform for WindowsPlatform {
+         options: WindowParams,
+     ) -> Result<Box<dyn PlatformWindow>> {
+         let window = WindowsWindow::new(handle, options, self.generate_creation_info()?)?;
++        #[cfg(feature = "d3d11")]
++        window.state.renderer.borrow_mut().set_backdrop_executors(
++            self.background_executor.clone(),
++            self.foreground_executor.clone(),
++        );
+         let handle = window.get_raw_handle();
+         self.raw_window_handles.write().push(TrackedWindow {
+             handle: handle.into(),
+diff --git a/src/util.rs b/src/util.rs
+index 10e9034..1dd4406 100644
+--- a/src/util.rs
++++ b/src/util.rs
+@@ -99,7 +99,11 @@ pub(crate) fn load_cursor(style: CursorStyle) -> Option<HCURSOR> {
+     static SIZENWSE: OnceLock<SafeCursor> = OnceLock::new();
+     static SIZENESW: OnceLock<SafeCursor> = OnceLock::new();
+     static NO: OnceLock<SafeCursor> = OnceLock::new();
++    static APPSTARTING: OnceLock<SafeCursor> = OnceLock::new();
++    static WAIT: OnceLock<SafeCursor> = OnceLock::new();
+     let (lock, name) = match style {
++        CursorStyle::Progress => (&APPSTARTING, IDC_APPSTARTING),
++        CursorStyle::Wait => (&WAIT, IDC_WAIT),
+         CursorStyle::IBeam | CursorStyle::IBeamCursorForVerticalLayout => (&IBEAM, IDC_IBEAM),
+         CursorStyle::Crosshair => (&CROSS, IDC_CROSS),
+         CursorStyle::PointingHand | CursorStyle::DragLink => (&HAND, IDC_HAND),
+diff --git a/src/window.rs b/src/window.rs
+index 24677fa..d5923fd 100644
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -33,6 +33,10 @@ use crate::graphics::{GraphicsRenderer, GraphicsSession};
+ use crate::*;
+ use gpui::*;
+ 
++// Resizing must preserve position, Z order and focus for hidden and visible windows.
++const RESIZE_WINDOW_FLAGS: SET_WINDOW_POS_FLAGS =
++    SET_WINDOW_POS_FLAGS(SWP_NOMOVE.0 | SWP_NOZORDER.0 | SWP_NOACTIVATE.0);
++
+ pub(crate) struct WindowsWindow {
+     inner: Rc<WindowsWindowInner>,
+ }
+@@ -584,7 +588,7 @@ impl WindowsWindow {
+         if params.kind == WindowKind::PopUp {
+             hide_dwm_border(hwnd, windows_build_number);
+         }
+-        this.state.border_offset.update(hwnd)?;
++        this.state.border_offset.update(hwnd, hide_title_bar)?;
+         let placement =
+             retrieve_window_placement(hwnd, display, params.bounds, &this.state.border_offset)?;
+         if params.show {
+@@ -688,7 +692,7 @@ impl PlatformWindow for WindowsWindow {
+                         bounds.origin.y.0,
+                         rect.right - rect.left,
+                         rect.bottom - rect.top,
+-                        SWP_NOMOVE,
++                        RESIZE_WINDOW_FLAGS,
+                     )
+                     .context("unable to set window content size")
+                     .log_err();
+@@ -1085,6 +1089,16 @@ impl PlatformWindow for WindowsWindow {
+         self.inner.hwnd
+     }
+ 
++    #[cfg(feature = "d3d11")]
++    fn can_blur_backdrop(&self) -> bool {
++        self.state.renderer.borrow().can_blur_backdrop()
++    }
++
++    #[cfg(feature = "d3d11")]
++    fn observe_backdrop_glass(&self, observer: gpui::BackdropGlassObserver) {
++        self.state.renderer.borrow_mut().observe_backdrop_glass(observer);
++    }
++
+     fn gpu_specs(&self) -> Option<GpuSpecs> {
+         self.state.renderer.borrow().gpu_specs().log_err()
+     }
+@@ -1418,7 +1432,12 @@ pub(crate) struct WindowBorderOffset {
+ }
+ 
+ impl WindowBorderOffset {
+-    pub(crate) fn update(&self, hwnd: HWND) -> anyhow::Result<()> {
++    pub(crate) fn update(&self, hwnd: HWND, client_draws_frame: bool) -> anyhow::Result<()> {
++        if client_draws_frame {
++            // These offsets describe restored geometry. The client owns the
++            // restored frame, even if a maximized window has invisible margins.
++            return Ok(());
++        }
+         let window_rect = unsafe {
+             let mut rect = std::mem::zeroed();
+             GetWindowRect(hwnd, &mut rect)?;
+@@ -1752,10 +1771,31 @@ fn is_cloaked(hwnd: HWND) -> bool {
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::ClickState;
++    use super::{
++        ClickState, HWND, RESIZE_WINDOW_FLAGS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
++        WindowBorderOffset,
++    };
+     use gpui::{DevicePixels, MouseButton, point};
+     use std::time::Duration;
+ 
++    #[test]
++    fn programmatic_resize_preserves_position_z_order_and_activation() {
++        assert_eq!(
++            RESIZE_WINDOW_FLAGS,
++            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
++        );
++    }
++
++    #[test]
++    fn client_frame_restored_offsets_do_not_sample_the_current_window() {
++        let offsets = WindowBorderOffset::default();
++        // A missing HWND makes any attempt to sample Win32 geometry fail.
++        offsets.update(HWND::default(), true).unwrap();
++        assert_eq!(offsets.width_offset.get(), 0);
++        assert_eq!(offsets.height_offset.get(), 0);
++        assert!(offsets.update(HWND::default(), false).is_err());
++    }
++
+     #[test]
+     fn test_double_click_interval() {
+         let state = ClickState::new();

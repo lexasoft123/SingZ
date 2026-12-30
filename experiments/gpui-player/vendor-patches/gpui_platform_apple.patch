@@ -1,0 +1,2411 @@
+diff --git a/GRAIN_EXTENSION.md b/GRAIN_EXTENSION.md
+new file mode 100644
+index 0000000..6f2deae
+--- /dev/null
++++ b/GRAIN_EXTENSION.md
+@@ -0,0 +1,35 @@
++# Optional GPU scene grain and backdrop
++
++SingZ extends the published `gpui_platform_apple 0.3.0` Metal renderer with
++process-wide grain and ambient backdrop settings.
++
++```rust
++gpui_apple::configure_scene_backdrop(ambient_rgba, viewport_width, viewport_height)?;
++gpui_apple::configure_grain_effect(tile_rgba, tile_width, tile_height, 0.05)?;
++// Request a redraw. Later:
++gpui_apple::clear_grain_effect();
++gpui_apple::clear_scene_backdrop();
++```
++
++Both inputs are straight-alpha sRGB RGBA at device-pixel resolution. The grain
++tile repeats from the viewport origin. The backdrop covers the entire viewport.
++When using a backdrop, leave the scene background transparent and update the
++ambient raster after resizing or changing device scale. The renderer skips an
++outdated ambient raster while the host prepares one at the new size.
++
++Visible drawables, hidden captures and headless rendering share the composition
++path. The renderer draws the scene into a cached BGRA texture and then draws a
++fullscreen triangle into the final target. When ambient is active, it clears the
++UI texture to transparent, composites the premultiplied UI over the ambient
++raster and applies CSS overlay grain with source-over. The sampled textures are
++addressed by integer pixel index. Metal retains encoded resources until command
++buffer completion while the renderer can update its cache for the next frame.
++
++Pipeline, viewport target, backdrop and noise texture are cached. Changing the
++tile or backdrop generation only updates its own texture. With both effects off
++(including zero-opacity grain), the renderer draws directly into the final
++texture using the upstream clear and draw path. A previously compiled
++composition pipeline remains cached for the next enable.
++
++The same Metal functions are used in both runtime and build-time shader
++compilation. The Rust API requires no additional dependencies.
+diff --git a/PRESENT_OBSERVER.md b/PRESENT_OBSERVER.md
+new file mode 100644
+index 0000000..e72aff8
+--- /dev/null
++++ b/PRESENT_OBSERVER.md
+@@ -0,0 +1,33 @@
++# Metal present observer
++
++SingZ extends `gpui_platform_apple 0.3.0` with an optional process-wide drawable
++observer.
++
++```rust
++gpui_apple::set_present_observer(Some(Arc::new(|sample: gpui_apple::PresentSample| {
++    // Copy sample fields and return.
++})));
++gpui_apple::set_present_observer(None);
++```
++
++The renderer attaches a Metal presented handler before either
++`MTLCommandBuffer::presentDrawable` or the explicit transaction presentation.
++The disabled path costs one relaxed atomic load per drawable.
++
++Each sample carries the layer's drawable ID and host-clock times in seconds:
++submission, callback entry and `presentedTime`. `host_time()` exposes the same
++clock. Metal returns a zero presentation time for skipped drawables and may
++also return zero on displays where the timestamp is unavailable. The player
++labels a sustained all-zero run as callback timing. Use the timestamps and the
++drawable ID to assess sample order. Handler threads may run concurrently, and
++drawable IDs are scoped to a layer.
++
++Replacement and clear wait for active callbacks. An attached handler records its
++registration generation and can only call that generation's observer. Observers
++run on Metal's handler thread and must return promptly. They must not call the
++setter or wait on a thread that can call it.
++
++Offscreen capture submits Metal frames without presenting a drawable and
++produces no presentation samples. The observer doesn't expose the display
++link's target timestamp. Physical display timing needs an independent
++presentation measurement when Metal reports zeros.
+diff --git a/src/gpui_platform_apple.rs b/src/gpui_platform_apple.rs
+index 4ce5848..0625b20 100644
+--- a/src/gpui_platform_apple.rs
++++ b/src/gpui_platform_apple.rs
+@@ -7,9 +7,13 @@
+ 
+ mod dispatcher;
+ pub mod display_link;
++mod grain_effect;
+ pub mod keychain;
+ mod metal_atlas;
++#[cfg(target_os = "macos")]
++mod metal_backdrop;
+ pub mod metal_renderer;
++mod present_observer;
+ pub mod process_info;
+ 
+ #[cfg(feature = "font-kit")]
+@@ -20,6 +24,10 @@ mod text_system;
+ use objc2::MainThreadMarker;
+ 
+ pub use dispatcher::{AppleActivity, AppleDispatcher};
++pub use grain_effect::{
++    clear_grain_effect, clear_scene_backdrop, configure_grain_effect, configure_scene_backdrop,
++};
++pub use present_observer::{PresentObserver, PresentSample, host_time, set_present_observer};
+ #[cfg(feature = "font-kit")]
+ pub use text_system::AppleTextSystem;
+ 
+diff --git a/src/grain_effect.rs b/src/grain_effect.rs
+new file mode 100644
+index 0000000..1fcc913
+--- /dev/null
++++ b/src/grain_effect.rs
+@@ -0,0 +1,113 @@
++//! Opt-in process-local scene grain. The default is disabled.
++//!
++//! Configuration applies to every Apple renderer in this process. This small
++//! extension targets a single-window host; applications needing different
++//! materials per window should move this state to their window/renderer API.
++//! Tile pixels are straight-alpha sRGB RGBA, at device-pixel resolution. The
++//! tile repeats from the viewport origin without filtering or rescaling.
++use parking_lot::Mutex;
++use std::sync::{Arc, OnceLock};
++
++#[derive(Clone)]
++pub(crate) struct GrainEffect {
++    pub version: u64,
++    pub pixels: Arc<[u8]>,
++    pub width: u32,
++    pub height: u32,
++    pub opacity: f32,
++}
++
++#[derive(Default)]
++struct Configuration {
++    version: u64,
++    effect: Option<GrainEffect>,
++    backdrop: Option<SceneBackdrop>,
++}
++fn configuration() -> &'static Mutex<Configuration> {
++    static CONFIG: OnceLock<Mutex<Configuration>> = OnceLock::new();
++    CONFIG.get_or_init(|| Mutex::new(Configuration::default()))
++}
++
++/// Configure an overlay-blended repeating grain tile for the next redraw.
++/// Request a redraw after changing this setting.
++pub fn configure_grain_effect(
++    tile_rgba: Vec<u8>,
++    width: u32,
++    height: u32,
++    opacity: f32,
++) -> Result<(), String> {
++    let expected = (width as usize)
++        .checked_mul(height as usize)
++        .and_then(|n| n.checked_mul(4));
++    if width == 0 || height == 0 || expected != Some(tile_rgba.len()) {
++        return Err("Grain tile must contain width × height × 4 RGBA bytes".into());
++    }
++    if !opacity.is_finite() || !(0. ..=1.).contains(&opacity) {
++        return Err("Grain opacity must be finite and between zero and one".into());
++    }
++    let mut state = configuration().lock();
++    state.version = state.version.wrapping_add(1);
++    state.effect = Some(GrainEffect {
++        version: state.version,
++        pixels: tile_rgba.into(),
++        width,
++        height,
++        opacity,
++    });
++    Ok(())
++}
++
++/// Disable grain on the next redraw. Any configured scene backdrop remains enabled.
++pub fn clear_grain_effect() {
++    let mut state = configuration().lock();
++    state.version = state.version.wrapping_add(1);
++    state.effect = None;
++}
++
++/// A device-resolution straight-alpha RGBA backdrop, composed behind the
++/// quantized premultiplied UI surface before grain. Independent of grain state.
++#[derive(Clone)]
++pub(crate) struct SceneBackdrop {
++    pub version: u64,
++    pub pixels: Arc<[u8]>,
++    pub width: u32,
++    pub height: u32,
++}
++
++/// Configure a full-viewport ambient layer. Dimensions must match the physical
++/// viewport; no filtering, stretching or UI readback is performed. The host must
++/// omit its opaque background quad and request redraw after configuration.
++pub fn configure_scene_backdrop(rgba: Vec<u8>, width: u32, height: u32) -> Result<(), String> {
++    let expected = (width as usize)
++        .checked_mul(height as usize)
++        .and_then(|n| n.checked_mul(4));
++    if width == 0 || height == 0 || expected != Some(rgba.len()) {
++        return Err("Scene backdrop must contain width × height × 4 RGBA bytes".into());
++    }
++    let mut state = configuration().lock();
++    state.version = state.version.wrapping_add(1);
++    state.backdrop = Some(SceneBackdrop {
++        version: state.version,
++        pixels: rgba.into(),
++        width,
++        height,
++    });
++    Ok(())
++}
++
++/// Disable only the ambient layer; any configured grain remains enabled.
++pub fn clear_scene_backdrop() {
++    configuration().lock().backdrop = None;
++}
++
++pub(crate) fn current() -> (Option<GrainEffect>, Option<SceneBackdrop>) {
++    let state = configuration().lock();
++    (
++        state
++            .effect
++            .as_ref()
++            .filter(|effect| effect.opacity > 0.)
++            .cloned(),
++        state.backdrop.clone(),
++    )
++}
+diff --git a/src/metal_backdrop.rs b/src/metal_backdrop.rs
+new file mode 100644
+index 0000000..0d6dad7
+--- /dev/null
++++ b/src/metal_backdrop.rs
+@@ -0,0 +1,220 @@
++use dispatch2::{DispatchQueue, DispatchTime, MainThreadBound};
++use gpui::{BackdropBlur, BackdropTextureCache};
++use objc2::{MainThreadMarker, rc::Retained, runtime::ProtocolObject};
++use objc2_foundation::NSString;
++use objc2_metal::{
++    MTLBlendFactor, MTLCommandBuffer, MTLCommandEncoder, MTLDevice, MTLLibrary, MTLLoadAction,
++    MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
++    MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLScissorRect, MTLStorageMode,
++    MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
++};
++use std::{mem, ptr, sync::Arc};
++
++type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
++pub(crate) type ScratchTextures = [Texture; 2];
++type Pipeline = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
++type ScratchCache = BackdropTextureCache<Arc<MainThreadBound<ScratchTextures>>>;
++
++pub(crate) struct MetalBackdrop {
++    downsample: Pipeline,
++    gaussian: Pipeline,
++    upsample: Pipeline,
++    textures: ScratchCache,
++}
++
++impl MetalBackdrop {
++    pub(crate) fn new(
++        device: &ProtocolObject<dyn MTLDevice>,
++        library: &ProtocolObject<dyn MTLLibrary>,
++    ) -> Option<Self> {
++        let vertex = library.newFunctionWithName(&NSString::from_str("backdrop_vertex"))?;
++        let pipeline = |name: &str| {
++            let fragment = library.newFunctionWithName(&NSString::from_str(name))?;
++            let descriptor = MTLRenderPipelineDescriptor::new();
++            descriptor.setLabel(Some(&NSString::from_str(name)));
++            descriptor.setVertexFunction(Some(&vertex));
++            descriptor.setFragmentFunction(Some(&fragment));
++            // SAFETY: Attachment zero always exists.
++            let color = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
++            color.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
++            if name == "backdrop_upsample" {
++                descriptor.setDepthAttachmentPixelFormat(MTLPixelFormat::Depth32Float);
++                color.setBlendingEnabled(true);
++                color.setSourceRGBBlendFactor(MTLBlendFactor::BlendAlpha);
++                color.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusBlendAlpha);
++                color.setSourceAlphaBlendFactor(MTLBlendFactor::BlendAlpha);
++                color.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusBlendAlpha);
++            }
++            device
++                .newRenderPipelineStateWithDescriptor_error(&descriptor)
++                .ok()
++        };
++        Some(Self {
++            downsample: pipeline("backdrop_downsample")?,
++            gaussian: pipeline("backdrop_gaussian")?,
++            upsample: pipeline("backdrop_upsample")?,
++            textures: ScratchCache::default(),
++        })
++    }
++
++    pub(crate) fn idle(&self) {
++        if let Some(expire) = self.textures.begin_idle() {
++            let deadline = DispatchTime::try_from(ScratchCache::IDLE_TIMEOUT).unwrap();
++            let _ = DispatchQueue::main().after(deadline, expire);
++        }
++    }
++
++    pub(crate) fn prepare(
++        &self,
++        device: &ProtocolObject<dyn MTLDevice>,
++        target: &ProtocolObject<dyn MTLTexture>,
++        can_sample_scene: bool,
++    ) -> Option<ScratchTextures> {
++        if !can_sample_scene
++            || target.isFramebufferOnly()
++            || target.pixelFormat() != MTLPixelFormat::BGRA8Unorm
++        {
++            self.idle();
++            return None;
++        }
++        let edge = BackdropBlur::DOWNSAMPLE as usize;
++        let width = target.width().div_ceil(edge);
++        let height = target.height().div_ceil(edge);
++        let allocate = || {
++            let descriptor = MTLTextureDescriptor::new();
++            // SAFETY: These positive dimensions are bounded by the current render target.
++            unsafe {
++                descriptor.setWidth(width);
++                descriptor.setHeight(height);
++            }
++            descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
++            descriptor.setStorageMode(MTLStorageMode::Private);
++            descriptor.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
++            Some([
++                device.newTextureWithDescriptor(&descriptor)?,
++                device.newTextureWithDescriptor(&descriptor)?,
++            ])
++        };
++        if let Some(main) = MainThreadMarker::new() {
++            let cached = self.textures.acquire([width as u32, height as u32], || {
++                Some(Arc::new(MainThreadBound::new(allocate()?, main)))
++            })?;
++            Some(cached.get(main).clone())
++        } else {
++            // Headless renderer tests can run without an AppKit thread.
++            allocate()
++        }
++    }
++
++    pub(crate) fn encode(
++        &self,
++        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
++        target: &ProtocolObject<dyn MTLTexture>,
++        ambient: Option<&ProtocolObject<dyn MTLTexture>>,
++        scratch: &ScratchTextures,
++        blur: &BackdropBlur,
++        scissor: [u32; 4],
++    ) -> bool {
++        let [first, second] = scratch;
++        let region = blur.scratch_scissor(scissor, [first.width() as u32, first.height() as u32]);
++        let has_ambient = u32::from(ambient.is_some());
++        if !Self::pass(command_buffer, &self.downsample, first, region, |encoder| {
++            // SAFETY: Bindings and argument sizes match the Metal shader.
++            unsafe {
++                encoder.setFragmentTexture_atIndex(Some(target), 0);
++                encoder.setFragmentTexture_atIndex(Some(ambient.unwrap_or(target)), 1);
++                set_bytes(encoder, &has_ambient);
++            }
++        }) {
++            return false;
++        }
++
++        let sigma = blur.scratch_sigma();
++        for (input, output, direction) in [
++            (first, second, [1. / first.width() as f32, 0.]),
++            (second, first, [0., 1. / first.height() as f32]),
++        ] {
++            if !Self::pass(command_buffer, &self.gaussian, output, region, |encoder| {
++                let params = [direction[0], direction[1], sigma, 0.];
++                // SAFETY: The texture and float4 match the shader bindings.
++                unsafe {
++                    encoder.setFragmentTexture_atIndex(Some(input), 0);
++                    set_bytes(encoder, &params);
++                }
++            }) {
++                return false;
++            }
++        }
++        true
++    }
++
++    pub(crate) fn composite(
++        &self,
++        encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
++        target: &ProtocolObject<dyn MTLTexture>,
++        scratch: &ScratchTextures,
++        scissor: [u32; 4],
++        blur: &BackdropBlur,
++    ) {
++        let [x, y, width, height] = scissor.map(|v| v as usize);
++        encoder.setScissorRect(MTLScissorRect {
++            x,
++            y,
++            width,
++            height,
++        });
++        encoder.setRenderPipelineState(&self.upsample);
++        encoder.setBlendColorRed_green_blue_alpha(0., 0., 0., blur.composite_opacity());
++        // SAFETY: The bindings match the shader, which generates its three vertices.
++        unsafe {
++            encoder.setFragmentTexture_atIndex(Some(&scratch[0]), 0);
++            set_bytes(encoder, &blur.shader_params());
++            encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
++        }
++        encoder.setScissorRect(MTLScissorRect {
++            x: 0,
++            y: 0,
++            width: target.width(),
++            height: target.height(),
++        });
++    }
++
++    fn pass(
++        buffer: &ProtocolObject<dyn MTLCommandBuffer>,
++        pipeline: &ProtocolObject<dyn MTLRenderPipelineState>,
++        output: &ProtocolObject<dyn MTLTexture>,
++        [x, y, width, height]: [u32; 4],
++        bind: impl FnOnce(&ProtocolObject<dyn MTLRenderCommandEncoder>),
++    ) -> bool {
++        let pass = MTLRenderPassDescriptor::new();
++        // SAFETY: Attachment zero always exists.
++        let color = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
++        color.setTexture(Some(output));
++        color.setLoadAction(MTLLoadAction::DontCare);
++        color.setStoreAction(MTLStoreAction::Store);
++        let Some(encoder) = buffer.renderCommandEncoderWithDescriptor(&pass) else {
++            return false;
++        };
++        encoder.setRenderPipelineState(pipeline);
++        encoder.setScissorRect(MTLScissorRect {
++            x: x as usize, y: y as usize, width: width as usize, height: height as usize,
++        });
++        bind(&encoder);
++        // SAFETY: The vertex shader generates a triangle from these three vertex ids.
++        unsafe { encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3) };
++        encoder.endEncoding();
++        true
++    }
++}
++
++unsafe fn set_bytes<T>(encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>, value: &T) {
++    // SAFETY: The caller matches the input type and slot to the fragment shader;
++    // Metal copies these bytes before returning.
++    unsafe {
++        encoder.setFragmentBytes_length_atIndex(
++            ptr::NonNull::from(value).cast(),
++            mem::size_of::<T>(),
++            0,
++        )
++    };
++}
+diff --git a/src/metal_renderer.rs b/src/metal_renderer.rs
+index 72f4643..eac3319 100644
+--- a/src/metal_renderer.rs
++++ b/src/metal_renderer.rs
+@@ -1,4 +1,6 @@
+-use crate::metal_atlas::MetalAtlas;
++#[cfg(target_os = "macos")]
++use crate::metal_backdrop::{MetalBackdrop, ScratchTextures};
++use crate::{grain_effect, metal_atlas::MetalAtlas, present_observer};
+ use anyhow::{Context as _, Result};
+ use block2::RcBlock;
+ use gpui::{
+@@ -16,7 +18,9 @@ use objc2_core_video::{
+     CVPixelBufferGetWidthOfPlane, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVReturnSuccess,
+ };
+ use objc2_foundation::{NSRange, NSString};
+-#[cfg(any(test, feature = "bench-support"))]
++#[cfg(any(test, feature = "bench-support", feature = "test-support"))]
++use objc2_metal::MTLBlitCommandEncoder;
++#[cfg(any(test, feature = "bench-support", all(target_os = "macos", feature = "test-support")))]
+ use objc2_metal::MTLCommandBufferStatus;
+ #[cfg(target_os = "macos")]
+ use objc2_metal::MTLCopyAllDevices;
+@@ -24,13 +28,11 @@ use objc2_metal::{
+     MTLBlendFactor, MTLBlendOperation, MTLBuffer, MTLClearColor, MTLCommandBuffer,
+     MTLCommandEncoder, MTLCommandQueue, MTLCompareFunction, MTLCreateSystemDefaultDevice,
+     MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLDrawable, MTLGPUFamily,
+-    MTLLibrary, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder,
+-    MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState,
+-    MTLResourceOptions, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor,
+-    MTLTextureUsage, MTLViewport,
++    MTLLibrary, MTLLoadAction, MTLOrigin, MTLPixelFormat, MTLPrimitiveType, MTLRegion,
++    MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor,
++    MTLRenderPipelineState, MTLResourceOptions, MTLSize, MTLStorageMode, MTLStoreAction,
++    MTLTexture, MTLTextureDescriptor, MTLTextureUsage, MTLViewport,
+ };
+-#[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+-use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLRegion, MTLSize};
+ use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
+ use parking_lot::Mutex;
+ 
+@@ -140,6 +142,10 @@ pub struct MetalRenderer {
+     depth_write_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
+     depth_test_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
+     depth_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
++    scene_composition: Option<SceneComposition>,
++    #[cfg(target_os = "macos")]
++    backdrop: Option<MetalBackdrop>,
++    composition_pipeline: Option<Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
+     instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
+     sprite_atlas: Arc<MetalAtlas>,
+     core_video_texture_cache: CFRetained<CVMetalTextureCache>,
+@@ -257,19 +263,7 @@ impl MetalRenderer {
+         opaque: bool,
+         instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
+     ) -> Result<Self> {
+-        #[cfg(feature = "runtime_shaders")]
+-        let library = device
+-            .newLibraryWithSource_options_error(
+-                &NSString::from_str(SHADERS_SOURCE_FILE),
+-                Some(&objc2_metal::MTLCompileOptions::new()),
+-            )
+-            .context("building Metal library")?;
+-        #[cfg(not(feature = "runtime_shaders"))]
+-        let library = device
+-            .newLibraryWithData_error(&dispatch2::DispatchData::from_static_bytes(
+-                SHADERS_METALLIB,
+-            ))
+-            .context("loading Metal library")?;
++        let library = load_shader_library(&device)?;
+ 
+         // Shared memory can be used only if CPU and GPU share the same memory space.
+         // https://developer.apple.com/documentation/metal/setting-resource-storage-modes
+@@ -386,6 +380,9 @@ impl MetalRenderer {
+         // SAFETY: The successful create call transfers ownership of this non-null cache.
+         let core_video_texture_cache = unsafe { CFRetained::from_raw(cache) };
+ 
++        #[cfg(target_os = "macos")]
++        let backdrop = MetalBackdrop::new(&device, &library);
++
+         Ok(Self {
+             device,
+             layer,
+@@ -407,6 +404,10 @@ impl MetalRenderer {
+             depth_write_state,
+             depth_test_state,
+             depth_texture: None,
++            scene_composition: None,
++            #[cfg(target_os = "macos")]
++            backdrop,
++            composition_pipeline: None,
+             instance_buffer_pool,
+             sprite_atlas,
+             core_video_texture_cache,
+@@ -459,6 +460,20 @@ impl MetalRenderer {
+     }
+ 
+     pub fn draw(&mut self, scene: &Scene) {
++        #[cfg(target_os = "macos")]
++        if scene.backdrop_blurs.is_empty()
++            && let Some(backdrop) = &self.backdrop
++        {
++            backdrop.idle();
++        }
++        #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
++        if let Some(size) = scene.test_offscreen_size {
++            if let Err(error) = self.render_scene(scene, size) {
++                log::error!("failed to submit hidden test frame: {error:#}");
++            }
++            return;
++        }
++
+         let layer = match &self.layer {
+             Some(l) => l.clone(),
+             None => {
+@@ -490,7 +505,7 @@ impl MetalRenderer {
+             (texture.height() as i32).into(),
+         );
+ 
+-        let command_buffer = match self.render_frame(scene, &drawable.texture(), viewport_size) {
++        let command_buffer = match self.render_frame(scene, &texture, viewport_size) {
+             Ok(command_buffer) => command_buffer,
+             Err(error) => {
+                 log::error!("failed to render: {error:#}");
+@@ -498,6 +513,7 @@ impl MetalRenderer {
+             }
+         };
+ 
++        present_observer::attach(ProtocolObject::from_ref(&*drawable));
+         if self.presents_with_transaction {
+             command_buffer.commit();
+             command_buffer.waitUntilScheduled();
+@@ -514,12 +530,37 @@ impl MetalRenderer {
+         texture: &ProtocolObject<dyn MTLTexture>,
+         viewport_size: Size<DevicePixels>,
+     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
++        let scene_target = self.prepare_scene_composition(viewport_size)?;
++        let ambient = self
++            .scene_composition
++            .as_ref()
++            .and_then(|composition| composition.backdrop.as_ref())
++            .map(|texture| texture.texture.clone());
++
++        // The shipping drawable is framebuffer-only. Use the existing grain
++        // composition target; keep the plain dim when grain is inactive even
++        // on test targets that happen to be sampleable.
++        #[cfg(target_os = "macos")]
++        let scratch = self.backdrop.as_ref().and_then(|backdrop| {
++            let can_sample_scene = !scene.backdrop_blurs.is_empty()
++                && self.scene_composition.as_ref().is_some_and(|c| c.opacity > 0.);
++            backdrop.prepare(
++                &self.device,
++                scene_target.as_deref().unwrap_or(texture),
++                can_sample_scene,
++            )
++        });
++        #[cfg(target_os = "macos")]
++        let quads = scene.quads_for_backdrop(scratch.is_some());
++        #[cfg(not(target_os = "macos"))]
++        let quads = &scene.quads;
++
+         let mut writer = InstanceBufferWriter::new(
+             &self.device,
+             &self.instance_buffer_pool,
+             self.is_unified_memory,
+         )?;
+-        let instance_bindings = write_instances(scene, &mut writer).with_context(|| {
++        let instance_bindings = write_instances(scene, &quads, &mut writer).with_context(|| {
+             format!(
+                 "writing instance data: {} paths, {} shadows, {} quads, {} underlines, {} mono, {} poly, {} surfaces",
+                 scene.paths.len(),
+@@ -535,10 +576,18 @@ impl MetalRenderer {
+         let command_buffer = self.draw_primitives_to_texture(
+             scene,
+             &instance_bindings,
+-            texture,
++            scene_target.as_deref().unwrap_or(texture),
+             viewport_size,
++            ambient.as_deref(),
++            #[cfg(target_os = "macos")]
++            scratch.as_ref(),
+             &mut surface_textures,
+         )?;
++        if let Some(composition) = &self.scene_composition {
++            let pipeline = self.composition_pipeline.as_deref()
++                .context("missing scene composition pipeline")?;
++            composition.encode(pipeline, &command_buffer, texture)?;
++        }
+ 
+         let instance_buffer_pool = self.instance_buffer_pool.clone();
+         let atlas_frame = self.sprite_atlas.begin_frame();
+@@ -562,6 +611,84 @@ impl MetalRenderer {
+         Ok(command_buffer)
+     }
+ 
++    fn prepare_scene_composition(
++        &mut self,
++        viewport: Size<DevicePixels>,
++    ) -> Result<Option<Retained<ProtocolObject<dyn MTLTexture>>>> {
++        let (grain, backdrop) = grain_effect::current();
++        // Drawable sizes can change before the host rebuilds the ambient image.
++        // Keep rendering grain and UI during that interval without stretching.
++        let backdrop = backdrop.filter(|background| {
++            background.width == viewport.width.0 as u32
++                && background.height == viewport.height.0 as u32
++        });
++        if grain.is_none() && backdrop.is_none() {
++            self.scene_composition = None;
++            return Ok(None);
++        }
++
++        // Keep the pipeline after clear so a later toggle or resize does not
++        // synchronously recompile the shader library on the rendering thread.
++        if self.composition_pipeline.is_none() {
++            self.composition_pipeline = Some(composition_pipeline(&self.device)?);
++        }
++        let composition = match &mut self.scene_composition {
++            Some(composition) => composition,
++            cache @ None => cache.insert(SceneComposition {
++                scene: composition_target(&self.device, viewport)?,
++                grain: None,
++                backdrop: None,
++                opacity: 0.,
++            }),
++        };
++        if composition.scene.width() != viewport.width.0 as usize
++            || composition.scene.height() != viewport.height.0 as usize
++        {
++            composition.scene = composition_target(&self.device, viewport)?;
++        }
++        let storage = if cfg!(target_os = "ios") || self.is_apple_gpu {
++            MTLStorageMode::Shared
++        } else {
++            MTLStorageMode::Managed
++        };
++        if composition.grain.as_ref().map(|texture| texture.version)
++            != grain.as_ref().map(|effect| effect.version)
++        {
++            composition.grain = grain
++                .as_ref()
++                .map(|effect| {
++                    upload_composition_texture(
++                        &self.device,
++                        storage,
++                        effect.version,
++                        &effect.pixels,
++                        effect.width,
++                        effect.height,
++                    )
++                })
++                .transpose()?;
++        }
++        if composition.backdrop.as_ref().map(|texture| texture.version)
++            != backdrop.as_ref().map(|background| background.version)
++        {
++            composition.backdrop = backdrop
++                .as_ref()
++                .map(|background| {
++                    upload_composition_texture(
++                        &self.device,
++                        storage,
++                        background.version,
++                        &background.pixels,
++                        background.width,
++                        background.height,
++                    )
++                })
++                .transpose()?;
++        }
++        composition.opacity = grain.map_or(0., |effect| effect.opacity);
++        Ok(Some(composition.scene.clone()))
++    }
++
+     /// Renders the scene to a texture and returns the pixel data as an RGBA image.
+     /// This does not present the frame to screen - useful for visual testing
+     /// where we want to capture what would be rendered without displaying it.
+@@ -579,6 +706,8 @@ impl MetalRenderer {
+             (viewport_size.width.ceil() as i32).into(),
+             (viewport_size.height.ceil() as i32).into(),
+         );
++        #[cfg(target_os = "macos")]
++        let viewport_size = scene.test_offscreen_size.unwrap_or(viewport_size);
+         // Taking a drawable would cost the window one of its few drawables,
+         // so render into a texture we own.
+         self.render_offscreen(scene, viewport_size)
+@@ -696,6 +825,22 @@ impl MetalRenderer {
+ 
+             let command_buffer = self.render_frame(scene, &target_texture, size)?;
+ 
++            #[cfg(all(target_os = "macos", any(test, feature = "test-support")))]
++            if let Some(times) = scene.test_offscreen_gpu_times.as_ref().cloned() {
++                let completed = RcBlock::new(move |buffer: ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
++                    // SAFETY: Metal gives the completion block a live command buffer.
++                    let buffer = unsafe { buffer.as_ref() };
++                    let start = buffer.GPUStartTime();
++                    let end = buffer.GPUEndTime();
++                    let elapsed = (buffer.status() == MTLCommandBufferStatus::Completed
++                        && start.is_finite() && end.is_finite() && start > 0. && end > start)
++                        .then(|| (end - start) * 1000.);
++                    times.lock().unwrap().push(elapsed);
++                });
++                // SAFETY: Metal copies the block, which owns its thread-safe result sink.
++                unsafe { command_buffer.addCompletedHandler(RcBlock::as_ptr(&completed)); }
++            }
++
+             // Commit without waiting, mirroring presentation to a real window where
+             // the CPU doesn't block on the GPU.
+             command_buffer.commit();
+@@ -709,49 +854,74 @@ impl MetalRenderer {
+         instance_bindings: &InstanceBindings,
+         texture: &ProtocolObject<dyn MTLTexture>,
+         viewport_size: Size<DevicePixels>,
++        ambient: Option<&ProtocolObject<dyn MTLTexture>>,
++        #[cfg(target_os = "macos")] scratch: Option<&ScratchTextures>,
+         surface_textures: &mut Vec<CFRetained<CVMetalTexture>>,
+     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
+         let command_queue = self.command_queue.clone();
+         let command_buffer = command_queue
+             .commandBuffer()
+             .context("creating command buffer")?;
+-        let alpha = if self.opaque { 1. } else { 0. };
++        let alpha = if self.opaque && ambient.is_none() { 1. } else { 0. };
+         let depth_texture = self.depth_texture_matching(texture)?;
+ 
+-        let command_encoder = new_command_encoder_for_texture(
++        let quad_count = scene.quads.len();
++        #[cfg(target_os = "macos")]
++        let first_quad_boundary = scratch.as_ref().map_or(quad_count, |_| {
++            scene.backdrop_blurs[0].quad_boundary(scene)
++        });
++        #[cfg(not(target_os = "macos"))]
++        let first_quad_boundary = quad_count;
++        let mut command_encoder = new_command_encoder_for_texture(
+             &command_buffer,
+             texture,
+             &depth_texture,
+             viewport_size,
+-            MTLClearColor {
++            Some(MTLClearColor {
+                 red: 0.,
+                 green: 0.,
+                 blue: 0.,
+                 alpha,
+-            },
++            }),
+         )?;
+-        let depth_scale = quad_depth_scale(scene.quads.len());
+-        // SAFETY: Metal copies both values, which match every vertex shader's
+-        // `GlobalInputIndex_ViewportSize` and `GlobalInputIndex_DepthScale` arguments.
+-        unsafe {
+-            command_encoder.setVertexBytes_length_atIndex(
+-                ptr::NonNull::from(&viewport_size).cast(),
+-                mem::size_of_val(&viewport_size),
+-                GlobalInputIndex::ViewportSize as usize,
+-            );
+-            command_encoder.setVertexBytes_length_atIndex(
+-                ptr::NonNull::from(&depth_scale).cast(),
+-                mem::size_of_val(&depth_scale),
+-                GlobalInputIndex::DepthScale as usize,
+-            );
+-        }
+-
+-        self.draw_opaque_quads(scene.quads.len(), instance_bindings, &command_encoder);
+-        command_encoder.setDepthStencilState(Some(&self.depth_test_state));
++        let depth_scale = quad_depth_scale(quad_count);
++        self.begin_primitive_pass(
++            &command_encoder,
++            viewport_size,
++            depth_scale,
++            0..first_quad_boundary,
++            instance_bindings,
++        );
+ 
+         let mut quad_cursor: u32 = 0;
+         let mut path_tile_cursor = 0;
+         for batch in scene.batches() {
++            #[cfg(target_os = "macos")]
++            if let PrimitiveBatch::BackdropBlur(index) = batch {
++                let (Some(backdrop), Some(scratch)) = (&self.backdrop, scratch) else {
++                    continue;
++                };
++                let blur = &scene.backdrop_blurs[index];
++                let scissor = blur.scissor(texture.width() as u32, texture.height() as u32);
++                command_encoder.endEncoding();
++                let filtered = scissor.filter(|scissor| {
++                    backdrop.encode(&command_buffer, texture, ambient, scratch, blur, *scissor)
++                });
++                command_encoder = new_command_encoder_for_texture(
++                    &command_buffer, texture, &depth_texture, viewport_size, None,
++                )?;
++                if let Some(scissor) = filtered {
++                    backdrop.composite(&command_encoder, texture, scratch, scissor, blur);
++                }
++                let end = scene.backdrop_blurs.get(index + 1)
++                    .map_or(quad_count, |next| next.quad_boundary(scene));
++                self.begin_primitive_pass(
++                    &command_encoder, viewport_size, depth_scale,
++                    quad_cursor as usize..end, instance_bindings,
++                );
++                continue;
++            }
++
+             // Quad shaders assign each quad its own depth.
+             // In every other batch type, the depth is fixed to the position of the quad cursor.
+             let (znear, zfar) = if matches!(&batch, PrimitiveBatch::Quads(_)) {
+@@ -822,6 +992,8 @@ impl MetalRenderer {
+                     self.draw_native_views(range, instance_bindings, &command_encoder)
+                 }
+                 PrimitiveBatch::SubpixelSprites { .. } => unreachable!(),
++                #[cfg(target_os = "macos")]
++                PrimitiveBatch::BackdropBlur(_) => unreachable!(),
+             }
+         }
+ 
+@@ -830,6 +1002,31 @@ impl MetalRenderer {
+         Ok(command_buffer)
+     }
+ 
++    fn begin_primitive_pass(
++        &self,
++        encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
++        viewport_size: Size<DevicePixels>,
++        depth_scale: f32,
++        quads: Range<usize>,
++        instance_bindings: &InstanceBindings,
++    ) {
++        // SAFETY: Metal copies both values, which match the vertex shader inputs.
++        unsafe {
++            encoder.setVertexBytes_length_atIndex(
++                ptr::NonNull::from(&viewport_size).cast(),
++                mem::size_of_val(&viewport_size),
++                GlobalInputIndex::ViewportSize as usize,
++            );
++            encoder.setVertexBytes_length_atIndex(
++                ptr::NonNull::from(&depth_scale).cast(),
++                mem::size_of_val(&depth_scale),
++                GlobalInputIndex::DepthScale as usize,
++            );
++        }
++        self.draw_opaque_quads(quads, instance_bindings, encoder);
++        encoder.setDepthStencilState(Some(&self.depth_test_state));
++    }
++
+     fn depth_texture_matching(
+         &mut self,
+         target: &ProtocolObject<dyn MTLTexture>,
+@@ -865,14 +1062,15 @@ impl MetalRenderer {
+ 
+     fn draw_opaque_quads(
+         &self,
+-        quad_count: usize,
++        quads: Range<usize>,
+         instance_bindings: &InstanceBindings,
+         command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+     ) {
+-        if quad_count == 0 {
++        if quads.is_empty() {
+             return;
+         }
+-        let quad_count_value = quad_count as u32;
++        // The prepass shader walks this segment back to front.
++        let quad_count_value = quads.end as u32;
+ 
+         command_encoder.setRenderPipelineState(&self.opaque_quads_pipeline_state);
+         command_encoder.setDepthStencilState(Some(&self.depth_write_state));
+@@ -893,7 +1091,7 @@ impl MetalRenderer {
+                 MTLPrimitiveType::TriangleStrip,
+                 0,
+                 4,
+-                quad_count,
++                quads.len(),
+                 0,
+             );
+         }
+@@ -1285,12 +1483,159 @@ impl MetalRenderer {
+     }
+ }
+ 
++struct CompositionTexture {
++    version: u64,
++    texture: Retained<ProtocolObject<dyn MTLTexture>>,
++}
++
++struct SceneComposition {
++    scene: Retained<ProtocolObject<dyn MTLTexture>>,
++    grain: Option<CompositionTexture>,
++    backdrop: Option<CompositionTexture>,
++    opacity: f32,
++}
++
++impl SceneComposition {
++    fn encode(
++        &self,
++        pipeline: &ProtocolObject<dyn MTLRenderPipelineState>,
++        buffer: &ProtocolObject<dyn MTLCommandBuffer>,
++        destination: &ProtocolObject<dyn MTLTexture>,
++    ) -> Result<()> {
++        let pass = MTLRenderPassDescriptor::new();
++        // SAFETY: Attachment zero exists on every render pass descriptor.
++        let color = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
++        color.setTexture(Some(destination));
++        color.setLoadAction(MTLLoadAction::DontCare);
++        color.setStoreAction(MTLStoreAction::Store);
++        let encoder = buffer
++            .renderCommandEncoderWithDescriptor(&pass)
++            .context("creating scene composition encoder")?;
++        encoder.setRenderPipelineState(pipeline);
++
++        // At least one effect is enabled. Bind its texture in the unused slot,
++        // which the shader will not read when the corresponding effect is off.
++        let tile = self.grain.as_ref().or(self.backdrop.as_ref()).unwrap();
++        let ambient = self.backdrop.as_ref().unwrap_or(tile);
++        let has_backdrop = u32::from(self.backdrop.is_some());
++        // SAFETY: The texture slots and uniform types match the shader. The
++        // regular command buffer retains bound Metal resources through GPU
++        // completion, even if a resize or reconfigure replaces the cache.
++        // Metal copies both uniform values before returning.
++        unsafe {
++            encoder.setFragmentTexture_atIndex(Some(&self.scene), 0);
++            encoder.setFragmentTexture_atIndex(Some(&tile.texture), 1);
++            encoder.setFragmentTexture_atIndex(Some(&ambient.texture), 2);
++            encoder.setFragmentBytes_length_atIndex(
++                ptr::NonNull::from(&self.opacity).cast(),
++                mem::size_of_val(&self.opacity),
++                0,
++            );
++            encoder.setFragmentBytes_length_atIndex(
++                ptr::NonNull::from(&has_backdrop).cast(),
++                mem::size_of_val(&has_backdrop),
++                1,
++            );
++            encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
++        }
++        encoder.endEncoding();
++        Ok(())
++    }
++}
++
++fn composition_pipeline(
++    device: &ProtocolObject<dyn MTLDevice>,
++) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>> {
++    let library = load_shader_library(device)?;
++    let vertex = library
++        .newFunctionWithName(&NSString::from_str("grain_vertex"))
++        .context("locating grain vertex shader")?;
++    let fragment = library
++        .newFunctionWithName(&NSString::from_str("grain_fragment"))
++        .context("locating grain fragment shader")?;
++    let descriptor = MTLRenderPipelineDescriptor::new();
++    descriptor.setLabel(Some(&NSString::from_str("scene composition")));
++    descriptor.setVertexFunction(Some(&vertex));
++    descriptor.setFragmentFunction(Some(&fragment));
++    // SAFETY: Attachment zero exists on every pipeline descriptor.
++    let color = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
++    color.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
++    color.setBlendingEnabled(false);
++    device
++        .newRenderPipelineStateWithDescriptor_error(&descriptor)
++        .context("creating scene composition pipeline")
++}
++
++fn composition_target(
++    device: &ProtocolObject<dyn MTLDevice>,
++    viewport: Size<DevicePixels>,
++) -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
++    anyhow::ensure!(
++        viewport.width.0 > 0 && viewport.height.0 > 0,
++        "invalid scene composition size"
++    );
++    let descriptor = MTLTextureDescriptor::new();
++    // SAFETY: Both dimensions are positive and this is a 2D texture.
++    unsafe {
++        descriptor.setWidth(viewport.width.0 as usize);
++        descriptor.setHeight(viewport.height.0 as usize);
++    }
++    descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
++    descriptor.setStorageMode(MTLStorageMode::Private);
++    descriptor.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
++    device
++        .newTextureWithDescriptor(&descriptor)
++        .context("allocating scene composition target")
++}
++
++fn upload_composition_texture(
++    device: &ProtocolObject<dyn MTLDevice>,
++    storage: MTLStorageMode,
++    version: u64,
++    pixels: &[u8],
++    width: u32,
++    height: u32,
++) -> Result<CompositionTexture> {
++    let width = width as usize;
++    let height = height as usize;
++    let descriptor = MTLTextureDescriptor::new();
++    // SAFETY: Configuration validated positive dimensions for a 2D texture.
++    unsafe {
++        descriptor.setWidth(width);
++        descriptor.setHeight(height);
++    }
++    descriptor.setPixelFormat(MTLPixelFormat::RGBA8Unorm);
++    descriptor.setStorageMode(storage);
++    descriptor.setUsage(MTLTextureUsage::ShaderRead);
++    let texture = device
++        .newTextureWithDescriptor(&descriptor)
++        .context("allocating RGBA composition texture")?;
++    // SAFETY: Configuration validated width * height * 4 source bytes.
++    // The texture is CPU-accessible and the region covers exactly its base level.
++    unsafe {
++        texture.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
++            MTLRegion {
++                origin: MTLOrigin { x: 0, y: 0, z: 0 },
++                size: MTLSize {
++                    width,
++                    height,
++                    depth: 1,
++                },
++            },
++            0,
++            ptr::NonNull::from(pixels).cast(),
++            width * 4,
++        );
++    }
++    Ok(CompositionTexture { version, texture })
++}
++
+ fn new_command_encoder_for_texture(
+     command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+     texture: &ProtocolObject<dyn MTLTexture>,
+     depth_texture: &ProtocolObject<dyn MTLTexture>,
+     viewport_size: Size<DevicePixels>,
+-    clear_color: MTLClearColor,
++    clear_color: Option<MTLClearColor>,
+ ) -> Result<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>> {
+     let render_pass_descriptor = MTLRenderPassDescriptor::new();
+     // SAFETY: Index zero is within the render pass's color attachment array.
+@@ -1301,8 +1646,12 @@ fn new_command_encoder_for_texture(
+     };
+     color_attachment.setTexture(Some(texture));
+     color_attachment.setStoreAction(MTLStoreAction::Store);
+-    color_attachment.setLoadAction(MTLLoadAction::Clear);
+-    color_attachment.setClearColor(clear_color);
++    if let Some(clear_color) = clear_color {
++        color_attachment.setLoadAction(MTLLoadAction::Clear);
++        color_attachment.setClearColor(clear_color);
++    } else {
++        color_attachment.setLoadAction(MTLLoadAction::Load);
++    }
+ 
+     let depth_attachment = render_pass_descriptor.depthAttachment();
+     depth_attachment.setTexture(Some(depth_texture));
+@@ -1357,6 +1706,25 @@ fn read_texture_to_image(texture: &ProtocolObject<dyn MTLTexture>) -> Result<Rgb
+     RgbaImage::from_raw(width, height, pixels).context("creating RGBA image from pixel data")
+ }
+ 
++fn load_shader_library(
++    device: &ProtocolObject<dyn MTLDevice>,
++) -> Result<Retained<ProtocolObject<dyn MTLLibrary>>> {
++    #[cfg(feature = "runtime_shaders")]
++    let library = device
++        .newLibraryWithSource_options_error(
++            &NSString::from_str(SHADERS_SOURCE_FILE),
++            Some(&objc2_metal::MTLCompileOptions::new()),
++        )
++        .context("building Metal library")?;
++    #[cfg(not(feature = "runtime_shaders"))]
++    let library = device
++        .newLibraryWithData_error(&dispatch2::DispatchData::from_static_bytes(
++            SHADERS_METALLIB,
++        ))
++        .context("loading Metal library")?;
++    Ok(library)
++}
++
+ fn build_pipeline_state(
+     device: &ProtocolObject<dyn MTLDevice>,
+     library: &ProtocolObject<dyn MTLLibrary>,
+@@ -1425,7 +1793,11 @@ struct InstanceBindings {
+     native_views: InstanceBinding,
+ }
+ 
+-fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<InstanceBindings> {
++fn write_instances(
++    scene: &Scene,
++    quads: &[gpui::Quad],
++    writer: &mut InstanceBufferWriter,
++) -> Result<InstanceBindings> {
+     let mut path_paints = Vec::with_capacity(scene.paths.len());
+     let mut path_curves = Vec::new();
+     let mut path_tiles = Vec::new();
+@@ -1433,7 +1805,7 @@ fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<I
+         path.append_to(&mut path_paints, &mut path_curves, &mut path_tiles);
+     }
+     Ok(InstanceBindings {
+-        quads: writer.write(&scene.quads)?,
++        quads: writer.write(quads)?,
+         path_tiles: writer.write(&path_tiles)?,
+         path_curves: writer.write(&path_curves)?,
+         path_paints: writer.write(&path_paints)?,
+@@ -1752,9 +2124,241 @@ mod tests {
+         CVPixelBufferUnlockBaseAddress, kCVPixelBufferIOSurfacePropertiesKey,
+     };
+ 
++    static COMPOSITION_TEST: Mutex<()> = Mutex::new(());
++
++    #[cfg(target_os = "macos")]
++    #[test]
++    fn backdrop_blends_prefix_and_keeps_later_opaque_dialog_sharp() -> Result<()> {
++        let _serial = COMPOSITION_TEST.lock();
++        let mut renderer = MetalRenderer::new_headless(Default::default())?;
++        let viewport = size(DevicePixels(64), DevicePixels(32));
++        crate::clear_grain_effect();
++        crate::clear_scene_backdrop();
++        struct ClearGrain;
++        impl Drop for ClearGrain {
++            fn drop(&mut self) { crate::clear_grain_effect(); }
++        }
++        let _clear = ClearGrain;
++        let scene = |opacity: f32, card: bool| {
++            let mut scene = Scene::default();
++            let bounds = |x, y, w, h| Bounds {
++                origin: gpui::point(ScaledPixels(x), ScaledPixels(y)),
++                size: size(ScaledPixels(w), ScaledPixels(h)),
++            };
++            let full = bounds(0., 0., 64., 32.);
++            let clip = ContentMask { bounds: full };
++            let quad = |bounds, color| gpui::Quad {
++                bounds, content_mask: clip, background: gpui::rgba(color).into(),
++                ..Default::default()
++            };
++            let scrim = |bounds| gpui::Primitive::BackdropBlur(gpui::BackdropBlur {
++                order: 0, bounds, content_mask: clip, radius: ScaledPixels(8.),
++                corner_radii: Default::default(),
++                saturation: 1.,
++                opacity,
++                tint: Some(gpui::BackdropTint {
++                    fallback: gpui::rgba(0x080603d1).into(),
++                    blurred: gpui::rgb(0x080603).alpha(0.62).into(),
++                }),
++            });
++            scene.insert_primitive(quad(full, 0x000000ff));
++            scene.insert_primitive(quad(bounds(0., 0., 32., 32.), 0xff0000ff));
++            if opacity > 0. { scene.insert_primitive(scrim(full)); }
++            if card { scene.insert_primitive(quad(bounds(30., 10., 4., 12.), 0xffffffff)); }
++            if card && opacity > 0. { scene.insert_primitive(scrim(bounds(32., 0., 32., 8.))); }
++            scene.finish();
++            scene
++        };
++
++        let plain = renderer.render_scene_to_image(&scene(1., true), viewport)?;
++        // A sampleable offscreen screenshot alone must not enable the effect.
++        let fallback_red = plain.get_pixel(38, 16).0[0];
++        assert!((5..=8).contains(&fallback_red));
++        assert!((48..=54).contains(&plain.get_pixel(2, 16).0[0]));
++
++        // Enable the grain composition target without changing its color.
++        crate::configure_grain_effect(vec![0; 4], 1, 1, 1.).unwrap();
++        let with_dialog = renderer.render_scene_to_image(&scene(1., true), viewport)?;
++        let without_dialog = renderer.render_scene_to_image(&scene(1., false), viewport)?;
++        let faded = renderer.render_scene_to_image(&scene(0.86, false), viewport)?;
++        assert_eq!(with_dialog.get_pixel(32, 16).0, [255; 4]);
++        assert_eq!(with_dialog.get_pixel(38, 16), without_dialog.get_pixel(38, 16));
++        let active_red = with_dialog.get_pixel(38, 16).0[0];
++        let faded_red = faded.get_pixel(38, 16).0[0];
++        assert!(fallback_red < faded_red && faded_red < active_red, "{fallback_red} {faded_red} {active_red}");
++        assert!(with_dialog.get_pixel(34, 6).0[1] > without_dialog.get_pixel(34, 6).0[1]);
++        Ok(())
++    }
++
++    #[test]
++    fn scene_composition_matches_on_drawable_offscreen_and_headless_targets() -> Result<()> {
++        let _serial = COMPOSITION_TEST.lock();
++        use crate::{
++            clear_grain_effect, clear_scene_backdrop, configure_grain_effect,
++            configure_scene_backdrop,
++        };
++
++        struct ClearEffects;
++        impl Drop for ClearEffects {
++            fn drop(&mut self) {
++                clear_grain_effect();
++                clear_scene_backdrop();
++            }
++        }
++        let _clear = ClearEffects;
++
++        objc2::rc::autoreleasepool(|_| {
++            let viewport = size(DevicePixels(17), DevicePixels(11));
++            let bounds = Bounds {
++                origin: Point::default(),
++                size: size(ScaledPixels(7.), ScaledPixels(8.)),
++            };
++            let mut scene = Scene::default();
++            scene.insert_primitive(gpui::Quad {
++                bounds,
++                content_mask: ContentMask { bounds },
++                background: gpui::rgba(0x80402080).into(),
++                ..Default::default()
++            });
++            scene.finish();
++            let mut layer = MetalRenderer::new(Default::default(), false, false)?;
++            let mut headless = MetalRenderer::new_headless(Default::default())?;
++            layer.update_drawable_size(viewport);
++            layer.layer().unwrap().setFramebufferOnly(false);
++
++            let plain = layer.render_to_image(&scene)?;
++            assert!(layer.scene_composition.is_none());
++            assert!(layer.composition_pipeline.is_none());
++            assert_eq!(plain.get_pixel(8, 0).0, [0, 0, 0, 255]);
++
++            assert!(configure_grain_effect(vec![0; 7], 2, 1, 0.5).is_err());
++            assert!(configure_grain_effect(vec![0; 8], 2, 1, f32::NAN).is_err());
++            assert!(configure_scene_backdrop(vec![0; 4], 0, 1).is_err());
++            configure_grain_effect(vec![255; 4], 1, 1, 0.).unwrap();
++            assert_eq!(layer.render_to_image(&scene)?, plain);
++            assert!(layer.scene_composition.is_none());
++
++            let backdrop = [32, 96, 160, 255].repeat(17 * 11);
++            configure_scene_backdrop(backdrop, 17, 11).unwrap();
++            let ambient = layer.render_to_image(&scene)?;
++            assert_eq!(ambient.get_pixel(8, 0).0, [32, 96, 160, 255]);
++            // The quantized half-alpha UI is composited over the backdrop once.
++            for (actual, expected) in
++                ambient.get_pixel(1, 1).0.into_iter().zip([80, 80, 96, 255])
++            {
++                assert!(actual.abs_diff(expected) <= 1, "{}", actual);
++            }
++
++            configure_grain_effect(vec![255, 0, 255, 255, 0, 255, 0, 0], 2, 1, 0.5).unwrap();
++            let enabled = layer.render_to_image(&scene)?;
++            // 207.5 rounds to either adjacent UNORM value depending on GPU arithmetic.
++            let [red, green, blue, alpha] = enabled.get_pixel(8, 0).0;
++            assert_eq!([red, green, alpha], [48, 48, 255]);
++            assert!((207..=208).contains(&blue));
++            assert_eq!(enabled.get_pixel(9, 0).0, [32, 96, 160, 255]);
++            assert_eq!(enabled, headless.render_scene_to_image(&scene, viewport)?);
++
++            let drawable = layer
++                .layer()
++                .unwrap()
++                .nextDrawable()
++                .context("test drawable")?;
++            let texture = drawable.texture();
++            let buffer = layer.render_frame(&scene, &texture, viewport)?;
++            let readback = MTLTextureDescriptor::new();
++            unsafe {
++                readback.setWidth(17);
++                readback.setHeight(11);
++            }
++            readback.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
++            readback.setUsage(MTLTextureUsage::RenderTarget);
++            let uses_shared_storage = cfg!(target_os = "ios") || layer.is_apple_gpu;
++            readback.setStorageMode(if uses_shared_storage {
++                MTLStorageMode::Shared
++            } else {
++                MTLStorageMode::Managed
++            });
++            let readback = layer
++                .device
++                .newTextureWithDescriptor(&readback)
++                .context("readback texture")?;
++            let blit = buffer.blitCommandEncoder().context("readback encoder")?;
++            // SAFETY: Both textures match in size, format, sample count and storage accessibility.
++            unsafe { blit.copyFromTexture_toTexture(&texture, &readback) };
++            if !uses_shared_storage {
++                blit.synchronizeResource(ProtocolObject::from_ref(&*readback));
++            }
++            blit.endEncoding();
++            buffer.presentDrawable(ProtocolObject::from_ref(&*drawable));
++            buffer.commit();
++            buffer.waitUntilCompleted();
++            assert_eq!(buffer.status(), MTLCommandBufferStatus::Completed);
++            assert_eq!(read_texture_to_image(&readback)?, enabled);
++
++            // Encode an old frame but replace its cache before committing it.
++            // The command buffer must own its textures even across resize.
++            let in_flight = headless.render_frame(&scene, &readback, viewport)?;
++            let before = headless.scene_composition.as_ref().unwrap();
++            let old_scene = before.scene.clone();
++            let old_tile = before.grain.as_ref().unwrap().texture.clone();
++            let old_pipeline = headless.composition_pipeline.clone().unwrap();
++            let resized = size(DevicePixels(19), DevicePixels(13));
++            headless.prepare_scene_composition(resized)?;
++            let after = headless.scene_composition.as_ref().unwrap();
++            assert!(after.backdrop.is_none());
++            assert_ne!(Retained::as_ptr(&old_scene), Retained::as_ptr(&after.scene));
++            assert_eq!(
++                Retained::as_ptr(&old_tile),
++                Retained::as_ptr(&after.grain.as_ref().unwrap().texture)
++            );
++            assert_eq!(
++                Retained::as_ptr(&old_pipeline),
++                Retained::as_ptr(headless.composition_pipeline.as_ref().unwrap())
++            );
++            drop((old_scene, old_tile, old_pipeline));
++            if !uses_shared_storage {
++                let blit = in_flight
++                    .blitCommandEncoder()
++                    .context("queued readback encoder")?;
++                blit.synchronizeResource(ProtocolObject::from_ref(&*readback));
++                blit.endEncoding();
++            }
++            in_flight.commit();
++            in_flight.waitUntilCompleted();
++            assert_eq!(in_flight.status(), MTLCommandBufferStatus::Completed);
++            assert_eq!(read_texture_to_image(&readback)?, enabled);
++            let during_resize = headless.render_scene_to_image(&scene, resized)?;
++            assert_eq!(during_resize.get_pixel(8, 0).0, [0, 0, 0, 255]);
++            configure_scene_backdrop([16, 48, 128, 255].repeat(19 * 13), 19, 13).unwrap();
++            clear_grain_effect();
++            assert_eq!(
++                headless
++                    .render_scene_to_image(&scene, resized)?
++                    .get_pixel(8, 0)
++                    .0,
++                [16, 48, 128, 255]
++            );
++            clear_scene_backdrop();
++            let compiled = layer.composition_pipeline.clone().unwrap();
++            assert_eq!(layer.render_to_image(&scene)?, plain);
++            assert!(layer.scene_composition.is_none());
++            configure_grain_effect(vec![255; 4], 1, 1, 0.5).unwrap();
++            layer.render_to_image(&scene)?;
++            assert_eq!(
++                Retained::as_ptr(&compiled),
++                Retained::as_ptr(layer.composition_pipeline.as_ref().unwrap()),
++            );
++            clear_grain_effect();
++            assert_eq!(layer.render_to_image(&scene)?, plain);
++            assert!(layer.scene_composition.is_none());
++            Ok(())
++        })
++    }
++
+     #[cfg(feature = "bench-support")]
+     #[test]
+     fn headless_renderer_times_each_rendered_frame_on_the_gpu() -> Result<()> {
++        let _serial = COMPOSITION_TEST.lock();
+         use gpui::PlatformHeadlessRenderer as _;
+ 
+         let bounds = Bounds {
+@@ -1793,6 +2397,7 @@ mod tests {
+ 
+     #[test]
+     fn render_core_video_surface() {
++        let _serial = COMPOSITION_TEST.lock();
+         let surface_properties_key = unsafe { kCVPixelBufferIOSurfacePropertiesKey };
+         let attributes = CFDictionary::from_slices(
+             &[surface_properties_key],
+diff --git a/src/present_observer.rs b/src/present_observer.rs
+new file mode 100644
+index 0000000..bf7f881
+--- /dev/null
++++ b/src/present_observer.rs
+@@ -0,0 +1,331 @@
++//! Optional observer of presented drawables, for frame-rate measurement.
++//!
++//! With no observer installed the cost on the present path is one relaxed
++//! atomic load and no Metal handler is attached. With one installed, every
++//! drawable gets an `addPresentedHandler` block; the block runs on a system
++//! thread and only calls the observer, which must copy numbers and return.
++
++use objc2::runtime::ProtocolObject;
++use objc2_metal::MTLDrawable;
++use parking_lot::RwLock;
++use std::{
++    ptr::NonNull,
++    sync::{
++        Arc,
++        atomic::{AtomicBool, Ordering},
++    },
++};
++
++#[link(name = "QuartzCore", kind = "framework")]
++unsafe extern "C-unwind" {
++    /// Host time in seconds, the clock `MTLDrawable.presentedTime` uses.
++    fn CACurrentMediaTime() -> f64;
++}
++
++fn now() -> f64 {
++    // SAFETY: a pure clock read.
++    unsafe { CACurrentMediaTime() }
++}
++
++/// One presented (or skipped) drawable.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub struct PresentSample {
++    /// Host time (seconds, `CACurrentMediaTime` clock) the drawable reached the
++    /// display. `0.0` when the drawable was skipped and never shown.
++    pub presented_time: f64,
++    /// Host time (seconds, same clock) at which the present was queued.
++    pub commit_time: f64,
++    /// Host time (same clock) at which the handler ran: the callback arrives at
++    /// presentation. Some displays report `presented_time == 0` for every drawable;
++    /// this is the only timestamp then.
++    pub handler_time: f64,
++    /// Monotonic drawable id within its `CAMetalLayer`.
++    pub drawable_id: u64,
++}
++
++pub type PresentObserver = Arc<dyn Fn(PresentSample) + Send + Sync>;
++
++static ENABLED: AtomicBool = AtomicBool::new(false);
++struct Registration {
++    generation: u64,
++    observer: Option<PresentObserver>,
++}
++
++static REGISTRATION: RwLock<Registration> = RwLock::new(Registration {
++    generation: 0,
++    observer: None,
++});
++
++/// Installs or removes the process-wide observer, waiting for any callbacks in
++/// progress. A queued drawable never reports to an observer installed later.
++/// Observers must return promptly and must not call this setter or wait on a
++/// thread that can call it.
++pub fn set_present_observer(observer: Option<PresentObserver>) {
++    let previous = {
++        let mut registration = REGISTRATION.write();
++        registration.generation = registration.generation.wrapping_add(1);
++        let enabled = observer.is_some();
++        let previous = std::mem::replace(&mut registration.observer, observer);
++        ENABLED.store(enabled, Ordering::Relaxed);
++        previous
++    };
++    // User-owned captures can have arbitrary destructors.
++    drop(previous);
++}
++
++/// Current host time in seconds, on the clock `PresentSample` uses.
++pub fn host_time() -> f64 {
++    now()
++}
++
++#[inline]
++pub(crate) fn is_enabled() -> bool {
++    ENABLED.load(Ordering::Relaxed)
++}
++
++/// Attach the presented handler, if an observer is installed. Returns whether
++/// a handler was attached. Call before `present` / `presentDrawable`.
++pub(crate) fn attach(drawable: &ProtocolObject<dyn MTLDrawable>) -> bool {
++    if !is_enabled() {
++        return false;
++    }
++    let generation = {
++        let registration = REGISTRATION.read();
++        if registration.observer.is_none() {
++            return false;
++        }
++        registration.generation
++    };
++    let commit_time = host_time();
++    let block = block2::RcBlock::new(move |presented: NonNull<ProtocolObject<dyn MTLDrawable>>| {
++        // SAFETY: Metal passes a live drawable for the duration of the call.
++        let presented = unsafe { presented.as_ref() };
++        deliver(
++            generation,
++            PresentSample {
++                // `presentedTime` is bound only with objc2-metal's CoreFoundation feature,
++                // which this crate does not enable; call the selector directly.
++                presented_time: unsafe { objc2::msg_send![presented, presentedTime] },
++                commit_time,
++                handler_time: now(),
++                drawable_id: presented.drawableID() as u64,
++            },
++        );
++    });
++    // SAFETY: the block pointer is valid for the call; Metal copies the block.
++    unsafe { drawable.addPresentedHandler(block2::RcBlock::as_ptr(&block)) };
++    true
++}
++
++fn deliver(generation: u64, sample: PresentSample) {
++    // Keep the registration borrowed through invocation. Checking the generation
++    // and cloning an Arc would still let clear return before the callback starts.
++    let registration = REGISTRATION.read();
++    if registration.generation == generation
++        && let Some(observer) = &registration.observer
++    {
++        observer(sample);
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use objc2_core_foundation::CGSize;
++    use objc2_metal::{
++        MTLCommandBuffer, MTLCommandQueue, MTLCreateSystemDefaultDevice, MTLDevice, MTLPixelFormat,
++    };
++    use objc2_quartz_core::CAMetalLayer;
++    use std::sync::atomic::AtomicUsize;
++    static SERIAL: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
++
++    /// With no observer no handler is attached; with one, a presented drawable
++    /// delivers exactly one sample. Process-global observer: one test owns it.
++    #[test]
++    fn handler_attaches_only_with_an_observer_and_delivers_one_sample() {
++        let _serial = SERIAL.lock();
++        set_present_observer(None);
++        let device = MTLCreateSystemDefaultDevice().expect("a Metal device");
++        let queue = device.newCommandQueue().expect("command queue");
++        let layer = CAMetalLayer::new();
++        layer.setDevice(Some(&device));
++        layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
++        layer.setDrawableSize(CGSize {
++            width: 64.,
++            height: 64.,
++        });
++        let drawable = layer.nextDrawable().expect("drawable");
++        assert!(!is_enabled());
++        assert!(
++            !attach(ProtocolObject::from_ref(&*drawable)),
++            "no observer: no handler"
++        );
++
++        let count = Arc::new(AtomicUsize::new(0));
++        let (tx, rx) = std::sync::mpsc::channel();
++        let counter = count.clone();
++        set_present_observer(Some(Arc::new(move |sample| {
++            counter.fetch_add(1, Ordering::SeqCst);
++            let _ = tx.send(sample);
++        })));
++        assert!(
++            attach(ProtocolObject::from_ref(&*drawable)),
++            "observer installed: handler attached"
++        );
++        let buffer = queue.commandBuffer().expect("command buffer");
++        buffer.presentDrawable(ProtocolObject::from_ref(&*drawable));
++        buffer.commit();
++        let sample = rx.recv_timeout(std::time::Duration::from_secs(5));
++        set_present_observer(None);
++        let sample = sample.expect("presented handler never ran");
++        assert_eq!(count.load(Ordering::SeqCst), 1);
++        assert!(sample.commit_time > 0.0 && sample.handler_time >= sample.commit_time);
++        assert!(!is_enabled(), "removing the observer disables attaching");
++    }
++
++    #[test]
++    fn renderer_draw_delivers_ordered_samples_on_the_host_clock() -> anyhow::Result<()> {
++        let _serial = SERIAL.lock();
++        use crate::metal_renderer::MetalRenderer;
++        use gpui::{DevicePixels, Scene, size};
++        use std::{sync::mpsc, time::Duration};
++
++        struct ClearObserver;
++        impl Drop for ClearObserver {
++            fn drop(&mut self) {
++                set_present_observer(None);
++            }
++        }
++        let _clear = ClearObserver;
++
++        objc2::rc::autoreleasepool(|_| {
++            let mut renderer = MetalRenderer::new(Default::default(), false, false)?;
++            renderer.update_drawable_size(size(DevicePixels(64), DevicePixels(64)));
++            let (send, receive) = mpsc::channel();
++            set_present_observer(Some(Arc::new(move |sample| {
++                let _ = send.send(sample);
++            })));
++            let mut previous: Option<PresentSample> = None;
++            let mut presented_time = 0.;
++            for _ in 0..4 {
++                let before = host_time();
++                renderer.draw(&Scene::default());
++                let sample = receive.recv_timeout(Duration::from_secs(5))?;
++                let after = host_time();
++                assert!(before > 0. && before <= sample.commit_time);
++                assert!(sample.commit_time <= sample.handler_time && sample.handler_time <= after);
++                if let Some(previous) = previous {
++                    assert!(previous.drawable_id < sample.drawable_id);
++                    assert!(previous.handler_time <= sample.commit_time);
++                }
++                if sample.presented_time != 0. {
++                    assert!(sample.commit_time <= sample.presented_time);
++                    assert!(sample.presented_time <= sample.handler_time);
++                    assert!(presented_time <= sample.presented_time);
++                    presented_time = sample.presented_time;
++                }
++                previous = Some(sample);
++            }
++            set_present_observer(None);
++            renderer.draw(&Scene::default());
++            assert!(matches!(
++                receive.try_recv(),
++                Err(mpsc::TryRecvError::Disconnected)
++            ));
++            Ok(())
++        })
++    }
++
++    #[test]
++    fn clearing_waits_for_a_callback_and_fences_its_generation() {
++        let _serial = SERIAL.lock();
++        use std::{sync::mpsc, thread, time::Duration};
++        let (entered_tx, entered_rx) = mpsc::channel();
++        let (release_tx, release_rx) = mpsc::channel();
++        let release_rx = parking_lot::Mutex::new(release_rx);
++        let sample = PresentSample {
++            commit_time: 1.,
++            handler_time: 2.,
++            presented_time: 0.,
++            drawable_id: 1,
++        };
++        let hits = Arc::new(AtomicUsize::new(0));
++        let counter = hits.clone();
++        set_present_observer(Some(Arc::new(move |_| {
++            counter.fetch_add(1, Ordering::Relaxed);
++            entered_tx.send(()).unwrap();
++            release_rx
++                .lock()
++                .recv_timeout(Duration::from_secs(5))
++                .unwrap();
++        })));
++        let generation = REGISTRATION.read().generation;
++        let callback = thread::spawn(move || deliver(generation, sample));
++        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
++        // Deterministic check even if the clearer thread has not run yet.
++        let callback_holds_gate = REGISTRATION.try_write().is_none();
++        let (cleared_tx, cleared_rx) = mpsc::channel();
++        let clearer = thread::spawn(move || {
++            set_present_observer(None);
++            cleared_tx.send(()).unwrap();
++        });
++        let returned_early = cleared_rx.recv_timeout(Duration::from_millis(30)).is_ok();
++        release_tx.send(()).unwrap();
++        callback.join().unwrap();
++        clearer.join().unwrap();
++        assert!(callback_holds_gate);
++        assert!(!returned_early);
++        deliver(generation, sample);
++        assert_eq!(hits.load(Ordering::Relaxed), 1);
++    }
++
++    #[test]
++    fn a_drawable_queued_under_an_old_observer_never_reaches_the_next_one() {
++        let _serial = SERIAL.lock();
++        let device = MTLCreateSystemDefaultDevice().expect("a Metal device");
++        let queue = device.newCommandQueue().expect("command queue");
++        let layer = CAMetalLayer::new();
++        layer.setDevice(Some(&device));
++        layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
++        layer.setDrawableSize(CGSize {
++            width: 64.,
++            height: 64.,
++        });
++        let old_hits = Arc::new(AtomicUsize::new(0));
++        let new_hits = Arc::new(AtomicUsize::new(0));
++        let counter = old_hits.clone();
++        set_present_observer(Some(Arc::new(move |_| {
++            counter.fetch_add(1, Ordering::SeqCst);
++        })));
++        let stale = layer.nextDrawable().expect("drawable");
++        assert!(attach(ProtocolObject::from_ref(&*stale)));
++        // stop, then start a new capture, before the stale drawable is presented
++        set_present_observer(None);
++        let counter = new_hits.clone();
++        set_present_observer(Some(Arc::new(move |_| {
++            counter.fetch_add(1, Ordering::SeqCst);
++        })));
++        let buffer = queue.commandBuffer().expect("command buffer");
++        buffer.presentDrawable(ProtocolObject::from_ref(&*stale));
++        buffer.commit();
++        std::thread::sleep(std::time::Duration::from_millis(500));
++        // A fresh drawable under the new observer does deliver (negative control).
++        let fresh = layer.nextDrawable().expect("drawable");
++        assert!(attach(ProtocolObject::from_ref(&*fresh)));
++        let buffer = queue.commandBuffer().expect("command buffer");
++        buffer.presentDrawable(ProtocolObject::from_ref(&*fresh));
++        buffer.commit();
++        std::thread::sleep(std::time::Duration::from_millis(500));
++        set_present_observer(None);
++        assert_eq!(
++            old_hits.load(Ordering::SeqCst),
++            0,
++            "old observer was removed"
++        );
++        assert_eq!(
++            new_hits.load(Ordering::SeqCst),
++            1,
++            "only the drawable attached under the new observer is delivered"
++        );
++    }
++}
+diff --git a/src/shaders.metal b/src/shaders.metal
+index 0575768..14e8c9a 100644
+--- a/src/shaders.metal
++++ b/src/shaders.metal
+@@ -1352,3 +1352,120 @@ bool has_border(Edges_ScaledPixels border_widths) {
+ bool is_shaped(Quad quad) {
+   return has_rounded_corners(quad.corner_radii) || has_border(quad.border_widths);
+ }
++
++// Optional process-local scene postprocess. Neither scene pixels nor noise
++// are resampled: input.position addresses their exact device-pixel centres.
++struct GrainVertexOutput { float4 position [[position]]; };
++vertex GrainVertexOutput grain_vertex(uint id [[vertex_id]]) {
++  const float2 vertices[3] = {float2(-1.0,-1.0),float2(3.0,-1.0),float2(-1.0,3.0)};
++  return {float4(vertices[id],0.0,1.0)};
++}
++fragment float4 grain_fragment(float4 position [[position]],
++    texture2d<float, access::read> scene [[texture(0)]],
++    texture2d<float, access::read> tile [[texture(1)]],
++    texture2d<float, access::read> ambient [[texture(2)]],
++    constant float &opacity [[buffer(0)]],
++    constant uint &has_backdrop [[buffer(1)]]) {
++  uint2 pixel=uint2(position.xy);
++  float4 destination=scene.read(pixel);
++  if (has_backdrop != 0) {
++    // scene is already premultiplied RGBA8; ambient upload is straight RGBA.
++    // Quantization happens in the UI target, before this source-over step.
++    float4 background=ambient.read(pixel);
++    destination=float4(destination.rgb + background.rgb*background.a*(1.0-destination.a),
++        destination.a + background.a*(1.0-destination.a));
++  }
++  if (opacity == 0.0) return destination;
++  float4 source=tile.read(pixel % uint2(tile.get_width(),tile.get_height()));
++  float source_alpha=source.a*opacity;
++  float3 backdrop=destination.a>0.0 ? destination.rgb/destination.a : float3(0.0);
++  float3 multiply=2.0*backdrop*source.rgb;
++  float3 screen=1.0-2.0*(1.0-backdrop)*(1.0-source.rgb);
++  float3 blend=select(multiply,screen,backdrop>0.5);
++  // W3C blend+source-over in premultiplied destination storage. The host's
++  // opaque scene reduces this to mix(backdrop,overlay,.05*noiseAlpha).
++  float3 output=(1.0-source_alpha)*destination.rgb + source_alpha*
++      ((1.0-destination.a)*source.rgb+destination.a*blend);
++  float alpha=source_alpha+destination.a*(1.0-source_alpha);
++  return float4(output,alpha);
++}
++
++// A full-screen triangle with top-left-origin normalized texture coordinates.
++struct BackdropVertex {
++  float4 position [[position]];
++  float2 uv;
++};
++
++vertex BackdropVertex backdrop_vertex(uint id [[vertex_id]]) {
++  const float2 uv[3] = {float2(0,0), float2(2,0), float2(0,2)};
++  return {float4(uv[id] * float2(2,-2) + float2(-1,1), 0, 1), uv[id]};
++}
++
++constexpr sampler backdrop_sampler(filter::linear, address::clamp_to_edge);
++
++fragment float4 backdrop_downsample(BackdropVertex in [[stage_in]],
++    texture2d<float> scene [[texture(0)]], texture2d<float> ambient [[texture(1)]],
++    constant uint &has_ambient [[buffer(0)]]) {
++  const float2 pixel = 1.0 / float2(scene.get_width(), scene.get_height());
++  float4 result = 0.0;
++  // Four bilinear reads average the 4x4 source footprint.
++  for (int y = -1; y <= 1; y += 2) {
++    for (int x = -1; x <= 1; x += 2) {
++      const float2 uv = in.uv + float2(x,y) * pixel;
++      const float4 foreground = scene.sample(backdrop_sampler, uv);
++      float4 value = foreground;
++      if (has_ambient != 0) {
++        const float4 background = ambient.sample(backdrop_sampler, uv);
++        value += float4(background.rgb * background.a, background.a) * (1.0 - foreground.a);
++      }
++      result += value;
++    }
++  }
++  return result * 0.25;
++}
++
++fragment float4 backdrop_gaussian(BackdropVertex in [[stage_in]],
++    texture2d<float> source [[texture(0)]], constant float4 &params [[buffer(0)]]) {
++  const float sigma = params.z;
++  const int count = min(24, int(ceil(sigma * 3.0)));
++  const float decay = exp(-0.5 / (sigma * sigma));
++  const float increment = decay * decay;
++  float weight = decay;
++  float ratio = decay * increment;
++  float4 result = source.sample(backdrop_sampler, in.uv);
++  float normalization = 1.0;
++  // Combine two neighboring Gaussian taps into one bilinear read on each side.
++  for (int tap = 1; tap <= count; tap += 2) {
++    const float next = weight * ratio;
++    const float paired = (tap == count) ? 0.0 : next;
++    const float combined = weight + paired;
++    const float2 delta = params.xy * (float(tap) + paired / combined);
++    result += combined * (source.sample(backdrop_sampler, in.uv - delta)
++                        + source.sample(backdrop_sampler, in.uv + delta));
++    normalization += 2.0 * combined;
++    ratio *= increment;
++    weight = next * ratio;
++    ratio *= increment;
++  }
++  return result / normalization;
++}
++
++fragment float4 backdrop_upsample(BackdropVertex in [[stage_in]],
++    texture2d<float> source [[texture(0)]],
++    constant float4 *params [[buffer(0)]]) {
++  const float4 bounds = params[0];
++  const float4 radii = params[1];
++  const float2 mid = (bounds.xy + bounds.zw) * 0.5;
++  const float2 position = in.position.xy;
++  const float radius = position.y < mid.y
++    ? (position.x < mid.x ? radii.x : radii.y)
++    : (position.x < mid.x ? radii.z : radii.w);
++  const float2 edge = min(position - bounds.xy, bounds.zw - position);
++  if (length(max(float2(radius) - edge, float2(0.0))) > radius) {
++    discard_fragment();
++  }
++  float4 color = source.sample(backdrop_sampler, in.uv);
++  const float luminance = dot(color.rgb, float3(0.213, 0.715, 0.072));
++  color.rgb = clamp(mix(float3(luminance), color.rgb, params[2].y), 0.0, color.a);
++  return color;
++}
+diff --git a/src/text_system.rs b/src/text_system.rs
+index 6df45cc..1e7e8fe 100644
+--- a/src/text_system.rs
++++ b/src/text_system.rs
+@@ -3,6 +3,7 @@ use core_foundation::{
+     array::{CFArray, CFArrayRef},
+     attributed_string::CFMutableAttributedString,
+     base::{CFRange, CFType, TCFType},
++    dictionary::CFDictionary,
+     number::CFNumber,
+     string::CFString,
+ };
+@@ -10,7 +11,7 @@ use core_graphics::{
+     base::{CGFloat, CGGlyph, kCGImageAlphaPremultipliedLast},
+     color_space::CGColorSpace,
+     context::{CGContext, CGTextDrawingMode},
+-    geometry::CGPoint,
++    geometry::{CGPoint, CGSize},
+ };
+ use core_text::{
+     font::CTFont,
+@@ -59,6 +60,61 @@ use crate::open_type::apply_features_and_fallbacks;
+ #[allow(non_upper_case_globals)]
+ const kCGImageAlphaOnly: u32 = 7;
+ 
++/// Match Skia's color bitmap policy: request a device-sized CTFont, disable
++/// CoreText's extra tracking, and leave the CGContext scale at one. At small
++/// logical sizes CoreText chooses an oversized bitmap strike before applying
++/// the context transform, so logical-size fonts cannot be scaled up faithfully.
++fn css_device_font(font: &CTFont, logical_size: f32, scale: f32) -> CTFont {
++    let attrs = CFDictionary::from_CFType_pairs(&[
++        (
++            CFString::new("NSCTFontUnscaledTrackingAttribute"),
++            CFNumber::from(0_i32).as_CFType(),
++        ),
++        (
++            CFString::new("NSCTFontOpticalSizeAttribute"),
++            CFNumber::from(logical_size as f64).as_CFType(),
++        ),
++    ]);
++    let descriptor = core_text::font_descriptor::new_from_attributes(&attrs);
++    unsafe {
++        let generated = &*font.as_concrete_TypeRef().cast::<objc2_core_text::CTFont>();
++        let descriptor = &*descriptor
++            .as_concrete_TypeRef()
++            .cast::<objc2_core_text::CTFontDescriptor>();
++        let copy = generated.copy_with_attributes(
++            (logical_size * scale) as f64,
++            std::ptr::null(),
++            Some(descriptor),
++        );
++        CTFont::wrap_under_create_rule(
++            objc2_core_foundation::CFRetained::into_raw(copy)
++                .as_ptr()
++                .cast(),
++        )
++    }
++}
++
++/// HarfBuzz uses the OpenType advance, not CoreText's bitmap-strike advance.
++/// Apple Color Emoji has static hmtx metrics, so reading those preserves one-em
++/// advances even at DPR 1, where CT's smallest bitmap strike is oversized.
++fn css_emoji_advance(font: &CTFont, glyph: CGGlyph, logical_size: f32) -> Option<f64> {
++    let hhea = font.get_font_table(u32::from_be_bytes(*b"hhea"))?;
++    let hmtx = font.get_font_table(u32::from_be_bytes(*b"hmtx"))?;
++    let head = font.get_font_table(u32::from_be_bytes(*b"head"))?;
++    let read_u16 = |data: &[u8], offset: usize| -> Option<u16> {
++        Some(u16::from_be_bytes(
++            data.get(offset..offset + 2)?.try_into().ok()?,
++        ))
++    };
++    let count = read_u16(hhea.bytes(), 34)? as usize;
++    let units = read_u16(head.bytes(), 18)?;
++    if count == 0 || units == 0 {
++        return None;
++    }
++    let advance = read_u16(hmtx.bytes(), (glyph as usize).min(count - 1) * 4)?;
++    Some(advance as f64 * logical_size as f64 / units as f64)
++}
++
+ /// Apple text system using CoreText for font shaping.
+ pub struct AppleTextSystem(RwLock<AppleTextSystemState>);
+ 
+@@ -229,6 +285,18 @@ impl PlatformTextSystem for AppleTextSystem {
+         self.0.write().layout_line(text, font_size, font_runs)
+     }
+ 
++    fn layout_line_with_css_scale(
++        &self,
++        text: &str,
++        font_size: Pixels,
++        font_runs: &[FontRun],
++        css_scale: Option<f32>,
++    ) -> LineLayout {
++        self.0
++            .write()
++            .layout_line_with_css_scale(text, font_size, font_runs, css_scale)
++    }
++
+     fn recommended_rendering_mode(
+         &self,
+         _font_id: FontId,
+@@ -440,6 +508,26 @@ impl AppleTextSystemState {
+ 
+     fn raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
+         let font = &self.fonts[params.font_id.0];
++        if params.is_emoji && params.css_rasterization {
++            let font = css_device_font(
++                &font.native_font(),
++                f32::from(params.font_size),
++                params.scale_factor,
++            );
++            let bounds = font.get_bounding_rects_for_glyphs(
++                core_text::font_descriptor::kCTFontOrientationHorizontal,
++                &[params.glyph_id.0 as CGGlyph],
++            );
++            let left = bounds.origin.x.floor() as i32;
++            let top = (-bounds.origin.y - bounds.size.height).floor() as i32;
++            let right = (bounds.origin.x + bounds.size.width).ceil() as i32;
++            let bottom = (-bounds.origin.y).ceil() as i32;
++            return Ok(Bounds::new(
++                point(DevicePixels(left), DevicePixels(top)),
++                size(DevicePixels(right - left), DevicePixels(bottom - top)),
++            )
++            .dilate(DevicePixels(1)));
++        }
+         let scale = Transform2F::from_scale(params.scale_factor);
+         let bounds: Bounds<DevicePixels> = bounds_from_rect_i(font.raster_bounds(
+             params.glyph_id.0,
+@@ -501,13 +589,16 @@ impl AppleTextSystemState {
+             // makes drawing text consistent with the font-kit's raster_bounds.
+             cx.translate(
+                 -glyph_bounds.origin.x.0 as CGFloat,
+-                (glyph_bounds.origin.y.0 + glyph_bounds.size.height.0) as CGFloat,
+-            );
+-            cx.scale(
+-                params.scale_factor as CGFloat,
+-                params.scale_factor as CGFloat,
++                // Quartz is Y-up. Use the enlarged bitmap height so its extra
++                // antialiasing row stays below a downward fractional baseline.
++                // Variant zero has the original height and remains unchanged.
++                (glyph_bounds.origin.y.0 + bitmap_size.height.0) as CGFloat,
+             );
++            let css_emoji = params.is_emoji && params.css_rasterization;
++            let drawing_scale = if css_emoji { 1. } else { params.scale_factor };
++            cx.scale(drawing_scale as CGFloat, drawing_scale as CGFloat);
+ 
++            // The core's scoped Apple Y phases use the same quarters as X.
+             let subpixel_shift = params
+                 .subpixel_variant
+                 .map(|v| v as f32 / SUBPIXEL_VARIANTS_X as f32);
+@@ -519,24 +610,37 @@ impl AppleTextSystemState {
+             cx.set_allows_font_subpixel_quantization(false);
+             cx.set_should_subpixel_quantize_fonts(false);
+ 
+-            if cfg!(target_os = "macos") && params.dilation > 0 {
++            if cfg!(target_os = "macos") && !params.css_rasterization && params.dilation > 0 {
+                 let luminance = params.dilation as f64 * 0.25;
+                 cx.set_should_smooth_fonts(true);
+                 cx.set_gray_fill_color(luminance, 1.0);
+             } else {
++                if params.css_rasterization && !params.is_emoji {
++                    cx.set_allows_font_smoothing(false);
++                    cx.set_should_smooth_fonts(false);
++                }
+                 cx.set_gray_fill_color(0.0, 1.0);
+             }
+-            self.fonts[params.font_id.0]
+-                .native_font()
+-                .clone_with_font_size(f32::from(params.font_size) as CGFloat)
+-                .draw_glyphs(
+-                    &[params.glyph_id.0 as CGGlyph],
+-                    &[CGPoint::new(
+-                        (subpixel_shift.x / params.scale_factor) as CGFloat,
+-                        (subpixel_shift.y / params.scale_factor) as CGFloat,
+-                    )],
+-                    cx,
+-                );
++            let native_font = self.fonts[params.font_id.0].native_font();
++            let drawing_font = if css_emoji {
++                css_device_font(
++                    &native_font,
++                    f32::from(params.font_size),
++                    params.scale_factor,
++                )
++            } else {
++                native_font.clone_with_font_size(f32::from(params.font_size) as CGFloat)
++            };
++            drawing_font.draw_glyphs(
++                &[params.glyph_id.0 as CGGlyph],
++                &[CGPoint::new(
++                    (subpixel_shift.x / drawing_scale) as CGFloat,
++                    // A positive device Y phase moves down on screen, the
++                    // opposite direction from the Quartz text coordinate.
++                    (-subpixel_shift.y / drawing_scale) as CGFloat,
++                )],
++                cx,
++            );
+ 
+             if params.is_emoji {
+                 // Convert from RGBA with premultiplied alpha to BGRA with straight alpha.
+@@ -564,7 +668,22 @@ impl AppleTextSystemState {
+         font
+     }
+ 
+-    fn layout_line(&mut self, text: &str, font_size: Pixels, font_runs: &[FontRun]) -> LineLayout {
++    fn layout_line(
++        &mut self,
++        text: &str,
++        font_size: Pixels,
++        font_runs: &[FontRun],
++    ) -> LineLayout {
++        self.layout_line_with_css_scale(text, font_size, font_runs, None)
++    }
++
++    fn layout_line_with_css_scale(
++        &mut self,
++        text: &str,
++        font_size: Pixels,
++        font_runs: &[FontRun],
++        css_scale: Option<f32>,
++    ) -> LineLayout {
+         // Construct the attributed string, converting UTF8 ranges to UTF16 ranges.
+         let mut string = CFMutableAttributedString::new();
+         let mut max_ascent = 0.0f32;
+@@ -663,6 +782,62 @@ impl AppleTextSystemState {
+         // Retrieve the glyphs from the shaped line, converting UTF16 offsets to UTF8 offsets.
+         let line = CTLine::new_with_attributed_string(string.as_concrete_TypeRef());
+         let glyph_runs = line.glyph_runs();
++        // CoreText lays out small color emoji with native tracking and bitmap
++        // strike metrics. Replace only those advances with device-font metrics;
++        // keep the primary font's optical size, glyph IDs and UTF-16 mapping.
++        // Corrections are keyed by visual X, so subsequent runs (including
++        // right-to-left text) shift by the width changes to their visual left.
++        let mut emoji_widths = Vec::new();
++        if let Some(scale) = css_scale {
++            for run in glyph_runs.clone().into_iter() {
++                let attrs = run.attributes().unwrap();
++                let font = unsafe {
++                    attrs
++                        .get(kCTFontAttributeName)
++                        .downcast::<CTFont>()
++                        .unwrap()
++                };
++                let id = self.id_for_native_font(font.clone());
++                if !self.is_emoji(id) || run.glyph_count() == 0 {
++                    continue;
++                }
++                let glyphs = run.glyphs();
++                let device_font = css_device_font(&font, f32::from(font_size), scale);
++                let mut advances = vec![CGSize::new(0., 0.); glyphs.len()];
++                unsafe {
++                    device_font.get_advances_for_glyphs(
++                        core_text::font_descriptor::kCTFontOrientationHorizontal,
++                        glyphs.as_ptr(),
++                        advances.as_mut_ptr(),
++                        glyphs.len() as isize,
++                    );
++                }
++                let left = run
++                    .positions()
++                    .iter()
++                    .map(|p| p.x)
++                    .fold(f64::INFINITY, f64::min);
++                let old_width = run.get_typographic_bounds().width;
++                let new_width = glyphs
++                    .iter()
++                    .zip(&advances)
++                    .map(|(&glyph, advance)| {
++                        css_emoji_advance(&font, glyph, f32::from(font_size))
++                            .unwrap_or(advance.width / scale as f64)
++                    })
++                    .sum::<f64>();
++                if old_width > 0. {
++                    emoji_widths.push((left, old_width, new_width));
++                }
++            }
++        }
++        let shift_at = |x: f64| -> f64 {
++            emoji_widths
++                .iter()
++                .filter(|(left, old, _)| left + old <= x + 0.000001)
++                .map(|(_, old, new)| new - old)
++                .sum()
++        };
+         let mut runs = <Vec<ShapedRun>>::with_capacity(glyph_runs.len() as usize);
+         let mut ix_converter = StringIndexConverter::new(text);
+         for run in glyph_runs.into_iter() {
+@@ -674,6 +849,15 @@ impl AppleTextSystemState {
+                     .unwrap()
+             };
+             let font_id = self.id_for_native_font(font);
++            let positions = run.positions();
++            let emoji_width = if !emoji_widths.is_empty() && self.is_emoji(font_id) {
++                let left = positions.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
++                emoji_widths
++                    .iter()
++                    .find(|(run_left, _, _)| *run_left == left)
++            } else {
++                None
++            };
+ 
+             let glyphs = match runs.last_mut() {
+                 Some(run) if run.font_id == font_id => &mut run.glyphs,
+@@ -690,7 +874,7 @@ impl AppleTextSystemState {
+             for ((&glyph_id, position), &glyph_utf16_ix) in run
+                 .glyphs()
+                 .iter()
+-                .zip(run.positions().iter())
++                .zip(positions.iter())
+                 .zip(run.string_indices().iter())
+             {
+                 let glyph_utf16_ix = usize::try_from(glyph_utf16_ix).unwrap();
+@@ -701,7 +885,15 @@ impl AppleTextSystemState {
+                 ix_converter.advance_to_utf16_ix(glyph_utf16_ix);
+                 glyphs.push(ShapedGlyph {
+                     id: GlyphId(glyph_id as u32),
+-                    position: point(position.x as f32, position.y as f32).map(px),
++                    position: point(
++                        if let Some((left, old, new)) = emoji_width {
++                            (left + shift_at(*left) + (position.x - left) * new / old) as f32
++                        } else {
++                            (position.x + shift_at(position.x)) as f32
++                        },
++                        position.y as f32,
++                    )
++                    .map(px),
+                     index: ix_converter.utf8_ix,
+                     is_emoji: self.is_emoji(font_id),
+                 });
+@@ -711,7 +903,12 @@ impl AppleTextSystemState {
+         LineLayout {
+             runs,
+             font_size,
+-            width: typographic_bounds.width.into(),
++            width: (typographic_bounds.width
++                + emoji_widths
++                    .iter()
++                    .map(|(_, old, new)| new - old)
++                    .sum::<f64>())
++            .into(),
+             ascent: max_ascent.into(),
+             descent: max_descent.into(),
+             len: text.len(),
+@@ -868,14 +1065,32 @@ mod lenient_font_attributes {
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::MAX_SIZED_FONTS;
++    use super::{CGGlyph, MAX_SIZED_FONTS, css_device_font};
+     use crate::AppleTextSystem;
+     use core_foundation::base::TCFType;
+     use gpui::{
+-        FontFallbacks, FontFeatures, FontId, FontRun, GlyphId, PlatformTextSystem, font, px,
++        FontFallbacks, FontFeatures, FontId, FontRun, GlyphId, LineLayout, PlatformTextSystem,
++        RenderGlyphParams, font, point, px,
+     };
+     use std::sync::Arc;
+ 
++    #[test]
++    fn css_color_emoji_advance_is_one_em_at_both_device_scales() {
++        let fonts = AppleTextSystem::new();
++        let id = fonts.font_id(&font("Helvetica")).unwrap();
++        let runs = [FontRun {
++            len: "📁".len(),
++            font_id: id,
++        }];
++        let legacy = fonts.layout_line("📁", px(12.5), &runs);
++        for scale in [1., 2.] {
++            let css = fonts.layout_line_with_css_scale("📁", px(12.5), &runs, Some(scale));
++            assert_eq!(css.width, px(12.5));
++            assert!(css.runs.iter().flat_map(|r| &r.glyphs).any(|g| g.is_emoji));
++        }
++        assert_eq!(fonts.layout_line("📁", px(12.5), &runs).width, legacy.width);
++    }
++
+     #[test]
+     fn color_glyph_support_is_detected_from_tables() {
+         let fonts = AppleTextSystem::new();
+@@ -897,6 +1112,167 @@ mod tests {
+         assert!(state.is_emoji(color_id));
+     }
+ 
++    #[test]
++    fn css_monochrome_phases_shift_down_in_device_pixel_quarters() {
++        let fonts = AppleTextSystem::new();
++        let id = fonts.font_id(&font("Helvetica")).unwrap();
++        let glyph_id = fonts.glyph_for_char(id, 'Q').unwrap();
++        for scale_factor in [1., 2.] {
++            let mut params = RenderGlyphParams {
++                font_id: id,
++                glyph_id,
++                font_size: px(17.),
++                subpixel_variant: point(0, 0),
++                scale_factor,
++                is_emoji: false,
++                css_rasterization: true,
++                subpixel_rendering: false,
++                dilation: 0,
++            };
++            let bounds = fonts.glyph_raster_bounds(&params).unwrap();
++            let mut centers = Vec::new();
++            for y in 0..4 {
++                params.subpixel_variant.y = y;
++                let (size, bytes) = fonts.rasterize_glyph(&params, bounds).unwrap();
++                assert_eq!(size.height.0, bounds.size.height.0 + i32::from(y > 0));
++                let (weighted_y, mass) = bytes.iter().enumerate().fold(
++                    (0., 0.),
++                    |(weighted_y, mass), (i, &alpha)| {
++                        let row = (i / size.width.0 as usize) as f64;
++                        (weighted_y + row * f64::from(alpha), mass + f64::from(alpha))
++                    },
++                );
++                assert!(mass > 0.);
++                centers.push(weighted_y / mass);
++                // Even if a caller supplies a legacy dilation key, CSS masks stay unsmoothed.
++                params.dilation = 4;
++                assert_eq!(
++                    fonts.rasterize_glyph(&params, bounds).unwrap(),
++                    (size, bytes)
++                );
++                params.dilation = 0;
++            }
++            for (phase, center) in centers.iter().enumerate() {
++                let shift = center - centers[0];
++                assert!((shift - phase as f64 / 4.).abs() < 0.12, "{centers:?}");
++            }
++        }
++    }
++
++    #[test]
++    fn css_emoji_device_font_rasterizes_padded_color_masks() {
++        let fonts = AppleTextSystem::new();
++        let id = fonts.font_id(&font("Helvetica")).unwrap();
++        let runs = [FontRun {
++            len: "📁".len(),
++            font_id: id,
++        }];
++        let mut previous_width = 0;
++        for scale_factor in [1., 2.] {
++            let layout =
++                fonts.layout_line_with_css_scale("📁", px(12.5), &runs, Some(scale_factor));
++            let run = &layout.runs[0];
++            let mut params = RenderGlyphParams {
++                font_id: run.font_id,
++                glyph_id: run.glyphs[0].id,
++                font_size: px(12.5),
++                subpixel_variant: point(0, 0),
++                scale_factor,
++                is_emoji: true,
++                css_rasterization: true,
++                subpixel_rendering: false,
++                dilation: 0,
++            };
++            let bounds = fonts.glyph_raster_bounds(&params).unwrap();
++            let (size, bytes) = fonts.rasterize_glyph(&params, bounds).unwrap();
++            assert!(size.width.0 > previous_width);
++            // The font can choose a bitmap strike wider than one em at small
++            // sizes. The raster must enclose the device-size CoreText rect.
++            let state = fonts.0.read();
++            let native = state.fonts[run.font_id.0].native_font();
++            let device_font = css_device_font(&native, 12.5, scale_factor);
++            let rect = device_font.get_bounding_rects_for_glyphs(
++                core_text::font_descriptor::kCTFontOrientationHorizontal,
++                &[params.glyph_id.0 as CGGlyph],
++            );
++            assert_eq!(bounds.origin.x.0, rect.origin.x.floor() as i32 - 1);
++            assert_eq!(
++                bounds.origin.y.0,
++                (-rect.origin.y - rect.size.height).floor() as i32 - 1
++            );
++            assert_eq!(
++                bounds.origin.x.0 + size.width.0,
++                (rect.origin.x + rect.size.width).ceil() as i32 + 1
++            );
++            assert_eq!(
++                bounds.origin.y.0 + size.height.0,
++                (-rect.origin.y).ceil() as i32 + 1
++            );
++            drop(state);
++            previous_width = size.width.0;
++            let width = size.width.0 as usize;
++            let height = size.height.0 as usize;
++            let mut colored = false;
++            for (i, pixel) in bytes.chunks_exact(4).enumerate() {
++                if pixel[3] != 0 {
++                    let (x, y) = (i % width, i / width);
++                    assert!(x > 0 && x < width - 1 && y > 0 && y < height - 1);
++                    colored |= pixel[0] != pixel[1] || pixel[1] != pixel[2];
++                }
++            }
++            assert!(colored);
++            params.css_rasterization = false;
++            let legacy_bounds = fonts.glyph_raster_bounds(&params).unwrap();
++            // At 1x the legacy transform is also the identity. At 2x the
++            // device-sized font must select and draw the device bitmap itself.
++            if scale_factor == 2. {
++                let (_, legacy_bytes) = fonts.rasterize_glyph(&params, legacy_bounds).unwrap();
++                assert!(bytes != legacy_bytes, "CSS 2x mask used the legacy raster");
++            }
++        }
++    }
++
++    #[test]
++    fn css_emoji_width_shifts_mixed_visual_runs_at_both_scales() {
++        let fonts = AppleTextSystem::new();
++        let id = fonts.font_id(&font("Helvetica")).unwrap();
++        // Cover left-to-right text and a right-to-left line whose logical last
++        // character is visually before the emoji.
++        for text in ["A📁B", "א📁ב"] {
++            let runs = [FontRun {
++                len: text.len(),
++                font_id: id,
++            }];
++            let legacy = fonts.layout_line(text, px(12.5), &runs);
++            let visual_glyphs = |layout: &LineLayout| {
++                let mut glyphs: Vec<_> = layout
++                    .runs
++                    .iter()
++                    .flat_map(|run| &run.glyphs)
++                    .map(|glyph| (f32::from(glyph.position.x), glyph.index, glyph.is_emoji))
++                    .collect();
++                glyphs.sort_by(|a, b| a.0.total_cmp(&b.0));
++                glyphs
++            };
++            let before = visual_glyphs(&legacy);
++            assert_eq!(before.len(), 3);
++            assert!(before[1].2);
++            for scale in [1., 2.] {
++                let css = fonts.layout_line_with_css_scale(text, px(12.5), &runs, Some(scale));
++                let after = visual_glyphs(&css);
++                assert_eq!(before.len(), after.len());
++                for (before, after) in before.iter().zip(&after) {
++                    assert_eq!((before.1, before.2), (after.1, after.2));
++                }
++                let delta = f32::from(css.width - legacy.width);
++                assert!(delta.abs() > 0.1);
++                assert!((after[0].0 - before[0].0).abs() < 0.001);
++                assert!((after[1].0 - before[1].0).abs() < 0.001);
++                assert!((after[2].0 - before[2].0 - delta).abs() < 0.001);
++            }
++        }
++    }
++
+     #[test]
+     fn test_reload_family_with_features_and_fallbacks() {
+         let fonts = AppleTextSystem::new();

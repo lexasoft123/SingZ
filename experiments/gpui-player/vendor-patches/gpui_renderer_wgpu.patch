@@ -1,0 +1,1956 @@
+diff --git a/OFFSCREEN_CAPTURE.md b/OFFSCREEN_CAPTURE.md
+new file mode 100644
+index 0000000..d6b155b
+--- /dev/null
++++ b/OFFSCREEN_CAPTURE.md
+@@ -0,0 +1,13 @@
++# Non-presenting window capture
++
++The published `gpui_renderer_wgpu` 0.3.0 archive is pinned by SingZ's
++`vendor-patches/vendor.lock`. Under `test-support`, native window capture
++renders the scene into a temporary texture with the window's existing device,
++atlas, target format and alpha pipelines. It does not acquire the surface.
++Released renderers, device loss and GPU error generations are reported.
++
++Window and headless rendering share the published bounded, fallible readback
++with padded-row copies and mapping timeouts. Both BGRA8 formats are converted
++to RGBA byte order. The crate's Linux capture tests exercise odd pitches, the
++two BGRA formats and error handling. The published direct Naga test dependency
++already supports the shader tests.
+diff --git a/src/backdrop.wgsl b/src/backdrop.wgsl
+new file mode 100644
+index 0000000..43ad736
+--- /dev/null
++++ b/src/backdrop.wgsl
+@@ -0,0 +1,88 @@
++struct BackdropVertex {
++    @builtin(position) position: vec4f,
++    @location(0) uv: vec2f,
++}
++
++@group(0) @binding(0) var source: texture_2d<f32>;
++@group(0) @binding(1) var linear_clamp: sampler;
++struct FilterParams {
++    bounds: vec4f,
++    radii: vec4f,
++    settings: vec4f,
++}
++@group(1) @binding(0) var<uniform> params: FilterParams;
++
++@vertex
++fn vs_backdrop(@builtin(vertex_index) id: u32) -> BackdropVertex {
++    let uv = array(vec2f(0, 0), vec2f(2, 0), vec2f(0, 2))[id];
++    return BackdropVertex(vec4f(uv * vec2f(2, -2) + vec2f(-1, 1), 0, 1), uv);
++}
++
++fn sample_source(uv: vec2f) -> vec4f {
++    return textureSampleLevel(source, linear_clamp, uv, 0.);
++}
++
++@fragment
++fn fs_downsample(in: BackdropVertex) -> @location(0) vec4f {
++    let pixel = 1. / vec2f(textureDimensions(source));
++    return 0.25 * (
++        sample_source(in.uv + vec2f(-1, -1) * pixel) +
++        sample_source(in.uv + vec2f( 1, -1) * pixel) +
++        sample_source(in.uv + vec2f(-1,  1) * pixel) +
++        sample_source(in.uv + vec2f( 1,  1) * pixel)
++    );
++}
++
++fn gaussian(uv: vec2f, axis: vec2f) -> vec4f {
++    let direction = axis / vec2f(textureDimensions(source));
++    let sigma = params.settings.x;
++    let count = min(24, i32(ceil(sigma * 3.)));
++    let decay = exp(-0.5 / (sigma * sigma));
++    let increment = decay * decay;
++    var weight = decay;
++    var ratio = decay * increment;
++    var result = sample_source(uv);
++    var normalization = 1.;
++    // Pair each two neighboring taps in one bilinear sample on each side.
++    for (var tap = 1; tap <= count; tap += 2) {
++        let next = weight * ratio;
++        let paired = select(next, 0., tap == count);
++        let combined = weight + paired;
++        let delta = direction * (f32(tap) + paired / combined);
++        result += combined * (sample_source(uv - delta) + sample_source(uv + delta));
++        normalization += 2. * combined;
++        ratio *= increment;
++        weight = next * ratio;
++        ratio *= increment;
++    }
++    return result / normalization;
++}
++
++@fragment
++fn fs_horizontal(in: BackdropVertex) -> @location(0) vec4f {
++    return gaussian(in.uv, vec2f(1, 0));
++}
++
++@fragment
++fn fs_vertical(in: BackdropVertex) -> @location(0) vec4f {
++    return gaussian(in.uv, vec2f(0, 1));
++}
++
++@fragment
++fn fs_upsample(in: BackdropVertex) -> @location(0) vec4f {
++    let midpoint = (params.bounds.xy + params.bounds.zw) * 0.5;
++    let position = in.position.xy;
++    let radius = select(
++        select(params.radii.w, params.radii.z, position.x < midpoint.x),
++        select(params.radii.y, params.radii.x, position.x < midpoint.x),
++        position.y < midpoint.y,
++    );
++    let edge = min(position - params.bounds.xy, params.bounds.zw - position);
++    if length(max(vec2f(radius) - edge, vec2f(0.0))) > radius {
++        discard;
++    }
++    let color = sample_source(in.uv);
++    let luminance = dot(color.rgb, vec3f(0.213, 0.715, 0.072));
++    return vec4f(clamp(mix(vec3f(luminance), color.rgb, params.settings.y),
++        vec3f(0.0), vec3f(color.a)), color.a);
++}
+diff --git a/src/cosmic_text_system.rs b/src/cosmic_text_system.rs
+index cbd6475..f10e211 100644
+--- a/src/cosmic_text_system.rs
++++ b/src/cosmic_text_system.rs
+@@ -21,6 +21,9 @@ use swash::{
+ };
+ use unicode_segmentation::UnicodeSegmentation;
+ 
++#[cfg(target_os = "linux")]
++use swash::text::{Category, Codepoint, Script};
++
+ pub struct CosmicTextSystem(RwLock<CosmicTextSystemState>);
+ 
+ #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+@@ -59,6 +62,8 @@ struct CosmicTextSystemState {
+     font_ids_by_family_cache: FxHashMap<FontKey, SmallVec<[FontId; 4]>>,
+     system_font_fallback: String,
+     missing_glyph_sink: Option<Arc<dyn MissingGlyphSink>>,
++    #[cfg(target_os = "linux")]
++    alias_fallback: AliasFallbackCache,
+ }
+ 
+ struct LoadedFont {
+@@ -141,6 +146,8 @@ impl CosmicTextSystem {
+             font_ids_by_family_cache: FxHashMap::default(),
+             system_font_fallback: system_font_fallback.to_string(),
+             missing_glyph_sink: None,
++            #[cfg(target_os = "linux")]
++            alias_fallback: AliasFallbackCache::default(),
+         }))
+     }
+ 
+@@ -160,6 +167,8 @@ impl CosmicTextSystem {
+             font_ids_by_family_cache: FxHashMap::default(),
+             system_font_fallback: system_font_fallback.to_string(),
+             missing_glyph_sink: None,
++            #[cfg(target_os = "linux")]
++            alias_fallback: AliasFallbackCache::default(),
+         }))
+     }
+ }
+@@ -328,6 +337,10 @@ impl CosmicTextSystemState {
+     #[profiling::function]
+     fn add_fonts(&mut self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
+         self.font_ids_by_family_cache.clear();
++        #[cfg(target_os = "linux")]
++        {
++            self.alias_fallback = AliasFallbackCache::default();
++        }
+         let db = self.font_system.db_mut();
+         for bytes in fonts {
+             db.load_font_source(cosmic_text::fontdb::Source::Binary(Arc::new(bytes)));
+@@ -728,6 +741,18 @@ impl CosmicTextSystemState {
+                     None => &primary_attrs,
+                     Some(ix) => &fallback_attrs[ix],
+                 };
++                #[cfg(target_os = "linux")]
++                if span.slot.is_none()
++                    && let Some(request) = AliasFallbackRequest::new(
++                        &properties.primary_family_name, properties.style,
++                    )
++                    && !text[span.start..span.end].is_ascii()
++                {
++                    self.add_alias_fallback_spans(
++                        text, span.start..span.end, span.font_id, attrs, request, &mut attrs_list,
++                    );
++                    continue;
++                }
+                 attrs_list.add_span(span.start..span.end, attrs);
+             }
+             offs = run_end;
+@@ -1020,6 +1045,327 @@ fn find_best_match(
+     Ok(best_index)
+ }
+ 
++#[cfg(target_os = "linux")]
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
++struct AliasFallbackRequest {
++    weight: u16,
++    style: Style,
++    monospace: bool,
++}
++
++#[cfg(target_os = "linux")]
++impl AliasFallbackRequest {
++    fn new(family: &str, style: Style) -> Option<Self> {
++        let (name, weight) = family.strip_prefix("SingZ ")?.rsplit_once(' ')?;
++        let weight = weight.parse().ok()?;
++        (!name.is_empty() && (1..=999).contains(&weight)).then_some(Self {
++            weight,
++            style,
++            monospace: name == "Mono",
++        })
++    }
++}
++
++#[cfg(target_os = "linux")]
++#[derive(Default)]
++struct AliasFallbackCache {
++    candidates: FxHashMap<AliasFallbackRequest, Arc<[cosmic_text::fontdb::ID]>>,
++    selections: FxHashMap<AliasFallbackRequest, FxHashMap<Box<str>, Option<FontId>>>,
++    selection_count: usize,
++}
++
++#[cfg(target_os = "linux")]
++impl AliasFallbackCache {
++    const MAX_SELECTIONS: usize = 4096;
++    const MAX_GRAPHEME_BYTES: usize = 32;
++
++    fn remember(&mut self, request: AliasFallbackRequest, grapheme: &str, choice: Option<FontId>) {
++        if self.selection_count == Self::MAX_SELECTIONS {
++            self.selections.clear();
++            self.selection_count = 0;
++        }
++        let replaced = self.selections.entry(request).or_default().insert(grapheme.into(), choice);
++        self.selection_count += usize::from(replaced.is_none());
++    }
++}
++
++/// The CSS Fonts weight search order, including the 400–500 exception.
++#[cfg(target_os = "linux")]
++fn css_weight_order(requested: u16, face: u16) -> (u8, u16) {
++    let tier = match requested {
++        400..=500 if (requested..=500).contains(&face) => 0,
++        400..=500 if face < requested => 1,
++        400..=500 => 2,
++        ..=399 if face <= requested => 0,
++        ..=399 => 1,
++        _ if face >= requested => 0,
++        _ => 1,
++    };
++    (tier, requested.abs_diff(face))
++}
++
++#[cfg(target_os = "linux")]
++fn alias_fallback_candidates(
++    db: &cosmic_text::fontdb::Database,
++    request: AliasFallbackRequest,
++) -> Arc<[cosmic_text::fontdb::ID]> {
++    use cosmic_text::fontdb::Family;
++
++    let sans = [
++        db.family_name(&Family::SansSerif),
++        "Noto Sans", "DejaVu Sans", "Liberation Sans", "FreeSans",
++    ];
++    let mono = [
++        db.family_name(&Family::Monospace),
++        "Noto Sans Mono", "DejaVu Sans Mono", "Liberation Mono", "FreeMono",
++    ];
++    let mut ranked = Vec::new();
++    for face in db.faces() {
++        let Some((family, _)) = face.families.first() else {
++            continue;
++        };
++        let style_rank = match (request.style, face.style) {
++            (requested, actual) if requested == actual => 0,
++            (Style::Italic, Style::Oblique) | (Style::Oblique, Style::Italic) => 1,
++            (_, Style::Normal) => 2,
++            _ => continue,
++        };
++        if family.starts_with("SingZ ") || (face.monospaced && !request.monospace) {
++            continue;
++        }
++        let preferred = if face.monospaced { &mono } else { &sans };
++        let family_position = preferred.iter().position(|name| family == name);
++        let family_tier = match family_position {
++            Some(_) => 0,
++            None if face.monospaced || family.split_whitespace().any(|part| part.eq_ignore_ascii_case("sans")) => 1,
++            None => 2,
++        };
++        ranked.push((
++            request.monospace && !face.monospaced,
++            style_rank,
++            family_tier,
++            css_weight_order(request.weight, face.weight.0),
++            family_position,
++            face.stretch != Stretch::Normal,
++            family,
++            &face.post_script_name,
++            face.id,
++        ));
++    }
++    ranked.sort_unstable();
++    let mut families = gpui_util::collections::FxHashSet::default();
++    ranked.retain(|entry| families.insert(entry.6));
++
++    // Reserve room for proportional fallback when the mono candidates do
++    // not cover the text. Unused places stay available to the mono families.
++    let proportional = ranked.iter().filter(|entry| entry.0);
++    let reserved = proportional.clone().take(3).count();
++    ranked.iter()
++        .filter(|entry| !entry.0)
++        .take(MAX_ALIAS_FACE_PROBES - reserved)
++        .chain(proportional)
++        .take(MAX_ALIAS_FACE_PROBES)
++        .map(|entry| entry.8)
++        .collect()
++}
++
++// Inspect at most one face from each of these families on the layout thread.
++// Leave lower-ranked choices to cosmic-text's fallback.
++#[cfg(target_os = "linux")]
++const MAX_ALIAS_FACE_PROBES: usize = 12;
++
++#[cfg(target_os = "linux")]
++fn alias_common_symbol(ch: char) -> bool {
++    ch.script() == Script::Common
++        && matches!(
++            ch.category(),
++            Category::CurrencySymbol | Category::ModifierSymbol | Category::MathSymbol | Category::OtherSymbol
++        )
++        && !matches!(ch, '\u{2e80}'..='\u{33ff}' | '\u{fe30}'..='\u{fe4f}' | '\u{ff00}'..='\u{ffef}')
++}
++
++#[cfg(target_os = "linux")]
++fn alias_fallback_grapheme(grapheme: &str) -> bool {
++    grapheme.len() <= AliasFallbackCache::MAX_GRAPHEME_BYTES
++        && grapheme.chars().next().is_some_and(|ch| {
++            (matches!(
++                ch.script(),
++                Script::Latin | Script::Greek | Script::Cyrillic | Script::Armenian | Script::Georgian
++            ) || alias_common_symbol(ch))
++                && !grapheme.chars().any(|ch| {
++                    ch.is_emoji() || matches!(ch, '\u{200c}' | '\u{200d}' | '\u{fe0e}' | '\u{fe0f}')
++                })
++        })
++}
++
++#[cfg(target_os = "linux")]
++fn alias_grapheme_is_covered(grapheme: &str, covers: impl Fn(char) -> bool) -> bool {
++    if grapheme.chars().all(&covers) {
++        return true;
++    }
++    // Mirror the nominal-glyph decisions of HarfRust for simple-script
++    // clusters. Decompose and order marks, then prefer compositions the
++    // face covers. An uncomposed mark can block a later composition with
++    // the same combining class. Leave the input bytes for HarfRust to shape.
++    let mut parts: SmallVec<[char; 8]> = grapheme.chars().flat_map(char::decompose).collect();
++    let mut mark_start = 0;
++    for index in 0..parts.len() {
++        if parts[index].combining_class() == 0 {
++            parts[mark_start..index].sort_by_key(|ch| ch.combining_class());
++            mark_start = index + 1;
++        }
++    }
++    parts[mark_start..].sort_by_key(|ch| ch.combining_class());
++
++    let Some((&first, rest)) = parts.split_first() else {
++        return true;
++    };
++    let mut starter = first;
++    let mut blocking_class = None;
++    for &ch in rest {
++        let class = ch.combining_class();
++        let mark = matches!(ch.category(), Category::SpacingMark | Category::EnclosingMark | Category::NonspacingMark);
++        if mark
++            && blocking_class.is_none_or(|previous| previous < class)
++            && let Some(composed) = char::compose(starter, ch).filter(|&composed| covers(composed))
++        {
++            starter = composed;
++            continue;
++        }
++        if class == 0 {
++            if !covers(starter) {
++                return false;
++            }
++            starter = ch;
++            blocking_class = None;
++        } else {
++            if !covers(ch) {
++                return false;
++            }
++            blocking_class = Some(class);
++        }
++    }
++    covers(starter)
++}
++
++#[cfg(target_os = "linux")]
++fn first_loadable_alias_face<T, Id: Copy>(
++    candidates: &[Id],
++    mut probe: impl FnMut(Id) -> Option<T>,
++) -> Option<T> {
++    candidates.iter().copied().take(MAX_ALIAS_FACE_PROBES).find_map(&mut probe)
++}
++
++#[cfg(target_os = "linux")]
++impl CosmicTextSystemState {
++    fn alias_fallback_for(
++        &mut self,
++        request: AliasFallbackRequest,
++        grapheme: &str,
++    ) -> Option<FontId> {
++        if let Some(cached) = self.alias_fallback.selections.get(&request).and_then(|by_text| by_text.get(grapheme)) {
++            return *cached;
++        }
++        let candidates = Arc::clone(self.alias_fallback.candidates.entry(request)
++            .or_insert_with(|| alias_fallback_candidates(self.font_system.db(), request)));
++        let choice = first_loadable_alias_face(&candidates, |id| {
++            if self.alias_face_covers(id, grapheme) {
++                self.font_id_for_cosmic_id(id).ok()
++            } else {
++                None
++            }
++        });
++        self.alias_fallback.remember(request, grapheme, choice);
++        choice
++    }
++
++    fn alias_face_covers(&self, id: cosmic_text::fontdb::ID, grapheme: &str) -> bool {
++        use cosmic_text::fontdb::Family;
++
++        let db = self.font_system.db();
++        let Some(face) = db.face(id) else { return false; };
++        let preferred = [
++            db.family_name(&Family::SansSerif), db.family_name(&Family::Monospace),
++            "Noto Sans", "DejaVu Sans", "Liberation Sans", "FreeSans",
++            "Noto Sans Mono", "DejaVu Sans Mono", "Liberation Mono", "FreeMono",
++        ];
++        // For unrecognized families, OS/2 PANOSE type 2 identifies text
++        // faces. Keep handwritten, decorative and symbol fonts out.
++        db.with_face_data(id, |data, index| {
++            let std::result::Result::Ok(font) = ttf_parser::Face::parse(data, index) else { return false; };
++            let is_text = preferred.contains(&face.families[0].0.as_str()) ||
++                font.raw_face().table(ttf_parser::Tag::from_bytes(b"OS/2"))
++                    .and_then(|table| table.get(32)) == Some(&2);
++            is_text && alias_grapheme_is_covered(grapheme, |ch| {
++                font.glyph_index(ch).is_some_and(|glyph| glyph.0 != 0)
++            })
++        }).unwrap_or(false)
++    }
++
++    fn add_alias_fallback_spans(
++        &mut self,
++        text: &str,
++        range: Range<usize>,
++        primary: FontId,
++        primary_attrs: &Attrs<'_>,
++        request: AliasFallbackRequest,
++        attrs: &mut AttrsList,
++    ) {
++        let mut start = range.start;
++        let mut selected = None;
++        let mut preceding_fallback: Option<FontId> = None;
++        for (index, grapheme) in text[range.clone()].grapheme_indices(true) {
++            let replacement = if alias_fallback_grapheme(grapheme)
++                && !alias_grapheme_is_covered(grapheme, |ch| charmap_covers(&self.loaded_fonts, primary, ch))
++            {
++                let current = preceding_fallback.filter(|&id| {
++                    grapheme.chars().next().is_some_and(alias_common_symbol)
++                        && alias_grapheme_is_covered(grapheme, |ch| charmap_covers(&self.loaded_fonts, id, ch))
++                });
++                current.or_else(|| self.alias_fallback_for(request, grapheme))
++            } else {
++                None
++            };
++            // A covered space keeps its original advance. A following symbol
++            // can still share the preceding word's fallback face.
++            if replacement.is_some() || !grapheme.chars().all(char::is_whitespace) {
++                preceding_fallback = replacement;
++            }
++            let index = range.start + index;
++            if replacement != selected {
++                self.add_alias_span(attrs, primary_attrs, start..index, selected);
++                start = index;
++                selected = replacement;
++            }
++        }
++        self.add_alias_span(attrs, primary_attrs, start..range.end, selected);
++    }
++
++    fn add_alias_span(
++        &self,
++        attrs: &mut AttrsList,
++        primary: &Attrs<'_>,
++        range: Range<usize>,
++        replacement: Option<FontId>,
++    ) {
++        if range.is_empty() {
++            return;
++        }
++        if let Some(id) = replacement
++            && let Some(face) = self.font_system.db().face(self.loaded_font(id).font.id())
++        {
++            attrs.add_span(range, &primary.clone()
++                .metadata(id.0)
++                .family(Family::Name(&face.families[0].0))
++                .stretch(face.stretch)
++                .style(face.style)
++                .weight(face.weight));
++        } else {
++            attrs.add_span(range, primary);
++        }
++    }
++}
++
+ /// one contiguous slice of a `FontRun` that maps to a single slot. `slot` is
+ /// `None` for the primary font and `Some(ix)` for `fallback_chain[ix]`.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+@@ -1207,6 +1553,235 @@ mod tests {
+         time::{Duration, Instant},
+     };
+ 
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn alias_fallback_uses_css_weight_order_and_keeps_complex_scripts_with_cosmic() {
++        let rank = |requested, weights: &[u16]| {
++            weights.iter().copied().min_by_key(|face| css_weight_order(requested, *face))
++        };
++        assert_eq!(rank(350, &[300, 360]), Some(300));
++        assert_eq!(rank(425, &[400, 460, 550]), Some(460));
++        assert_eq!(rank(500, &[400, 550, 700]), Some(400));
++        assert_eq!(rank(650, &[600, 700]), Some(700));
++        assert_eq!(rank(780, &[700, 800]), Some(800));
++        assert!(AliasFallbackRequest::new("SingZ Mono 500", Style::Normal).unwrap().monospace);
++        assert!(alias_fallback_grapheme("й"));
++        for grapheme in ["👩‍👧", "☀️", "日", "ن", "ש", "ก", "कि"] {
++            assert!(!alias_fallback_grapheme(grapheme), "{grapheme}");
++        }
++    }
++
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn alias_fallback_preserves_composable_clusters() {
++        for (nfd, composed) in [("a\u{30a}", 'å'), ("c\u{327}", 'ç'), ("A\u{302}", 'Â'),
++            ("и\u{306}", 'й'), ("е\u{308}", 'ё')] {
++            assert!(alias_grapheme_is_covered(nfd, |ch| ch == composed), "{nfd}");
++        }
++        assert!(!alias_grapheme_is_covered("a\u{30a}\u{308}", |ch| ch == 'å'));
++    }
++
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn alias_fallback_includes_common_symbols_without_hijacking_presentation() {
++        for symbol in ["№", "→", "♭"] {
++            assert!(alias_fallback_grapheme(symbol), "{symbol}");
++        }
++        for other in ["。", "〄", "日", "→\u{fe0f}", "👩‍👧", "ن", "श"] {
++            assert!(!alias_fallback_grapheme(other), "{other}");
++        }
++    }
++
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn alias_fallback_bounds_cached_graphemes_and_face_probes() {
++        let request = AliasFallbackRequest::new("SingZ Display 500", Style::Normal).unwrap();
++        let other_request = AliasFallbackRequest::new("SingZ Mono 700", Style::Normal).unwrap();
++        let mut cache = AliasFallbackCache::default();
++        for index in 0..AliasFallbackCache::MAX_SELECTIONS {
++            cache.remember(request, &index.to_string(), None);
++        }
++        cache.remember(other_request, "№", Some(FontId(1)));
++        assert_eq!(cache.selection_count, 1);
++        assert!(cache.selections.get(&request).is_none());
++        assert_eq!(cache.selections[&other_request]["№"], Some(FontId(1)));
++        assert!(!alias_fallback_grapheme(&format!("a{}", "\u{301}".repeat(64))));
++
++        let mut probes = 0;
++        let candidates: Vec<_> = (0..100).collect();
++        let choice = first_loadable_alias_face::<(), _>(&candidates, |_| {
++            probes += 1;
++            None
++        });
++        assert!(choice.is_none());
++        assert_eq!(probes, MAX_ALIAS_FACE_PROBES);
++    }
++
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn alias_fallback_continues_after_a_covering_face_fails_to_load() {
++        let mut attempted = Vec::new();
++        let choice = first_loadable_alias_face(&[1, 2, 3], |id| {
++            attempted.push(id);
++            if id == 1 { None } else { Some(id) }
++        });
++        assert_eq!(attempted, [1, 2]);
++        assert_eq!(choice, Some(2));
++    }
++
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn alias_coverage_preserves_partially_composed_and_decomposed_letters() {
++        assert!(alias_grapheme_is_covered("ć", |ch| matches!(ch, 'c' | '\u{301}')));
++        assert!(!alias_grapheme_is_covered("ć", |ch| ch == 'c'));
++        for form in ["ấ", "a\u{302}\u{301}", "â\u{301}"] {
++            assert!(alias_grapheme_is_covered(form, |ch| matches!(ch, 'â' | '\u{301}')), "{form}");
++            assert!(!alias_grapheme_is_covered(form, |ch| ch == 'â'), "{form}");
++        }
++        // A retained mark of the same class must block later composition.
++        assert!(!alias_grapheme_is_covered("a\u{301}\u{302}", |ch| matches!(ch, 'â' | '\u{301}')));
++        // Order marks before checking whether the lower-class mark blocks.
++        assert!(alias_grapheme_is_covered("s\u{307}\u{323}", |ch| matches!(ch, 'ṣ' | '\u{307}')));
++    }
++
++    #[cfg(target_os = "linux")]
++    fn alias_fixture_face(
++        db: &mut cosmic_text::fontdb::Database,
++        data: &'static [u8],
++        family: &str,
++        weight: u16,
++        monospace: bool,
++    ) -> cosmic_text::fontdb::ID {
++        use cosmic_text::fontdb::{Language, Source};
++
++        let id = db.load_font_source(Source::Binary(Arc::new(data)))[0];
++        let mut face = db.face(id).unwrap().clone();
++        db.remove_face(id);
++        face.families = vec![(family.into(), Language::English_UnitedStates)];
++        face.post_script_name = format!("{family}-{weight}");
++        face.weight = Weight(weight);
++        face.style = Style::Normal;
++        face.monospaced = monospace;
++        db.push_face_info(face)
++    }
++
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn alias_fallback_probes_distinct_families_and_reserves_proportional_places() {
++        let mut db = cosmic_text::fontdb::Database::new();
++        for weight in 480..520 {
++            alias_fixture_face(&mut db, LILEX, "Noto Sans", weight, false);
++        }
++        let georgian = alias_fixture_face(&mut db, LILEX, "Noto Sans Georgian", 400, false);
++        let request = AliasFallbackRequest::new("SingZ Display 500", Style::Normal).unwrap();
++        let candidates = alias_fallback_candidates(&db, request);
++        assert_eq!(candidates.len(), 2);
++        assert_eq!(db.face(candidates[0]).unwrap().weight, Weight(500));
++        assert_eq!(first_loadable_alias_face(&candidates, |id| (id == georgian).then_some(id)), Some(georgian));
++
++        for index in 0..16 {
++            alias_fixture_face(&mut db, LILEX, &format!("Mono Test {index}"), 500, true);
++        }
++        alias_fixture_face(&mut db, LILEX, "FreeSans", 400, false);
++        let request = AliasFallbackRequest::new("SingZ Mono 500", Style::Normal).unwrap();
++        let candidates = alias_fallback_candidates(&db, request);
++        assert_eq!(candidates.len(), MAX_ALIAS_FACE_PROBES);
++        assert!(candidates[..9].iter().all(|&id| db.face(id).unwrap().monospaced));
++        assert_eq!(candidates[9..].iter().filter(|&&id| !db.face(id).unwrap().monospaced).count(), 3);
++        assert!(candidates.contains(&georgian));
++    }
++
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn alias_symbol_inherits_across_space_but_not_across_covered_or_cjk_text() -> Result<()> {
++        let system = CosmicTextSystem::new_without_system_fonts("SingZ Display 650");
++        {
++            let mut state = system.0.write();
++            let db = state.font_system.db_mut();
++            let primary = include_bytes!("../../gpui/test_fonts/GpuiTestColor.ttf");
++            alias_fixture_face(db, primary, "SingZ Display 650", 650, false);
++            alias_fixture_face(db, LILEX, "Noto Sans", 700, false);
++            alias_fixture_face(db, LILEX, "DejaVu Sans", 700, false);
++        }
++        let primary = system.font_id(&gpui::font("SingZ Display 650"))?;
++        let word_face = system.font_id(&gpui::font("Noto Sans"))?;
++        let symbol_face = system.font_id(&gpui::font("DejaVu Sans"))?;
++        let request = AliasFallbackRequest::new("SingZ Display 650", Style::Normal).unwrap();
++        {
++            let mut state = system.0.write();
++            state.alias_fallback.remember(request, "Я", Some(word_face));
++            state.alias_fallback.remember(request, "№", Some(symbol_face));
++        }
++        for (text, expected) in [("Я №", word_face), ("ЯA№", symbol_face), ("Я日№", symbol_face)] {
++            let index = text.find('№').unwrap();
++            let layout = system.layout_line(text, gpui::px(16.), &[FontRun { font_id: primary, len: text.len() }]);
++            let run = layout.runs.iter().find(|run| run.glyphs.iter().any(|glyph| glyph.index == index));
++            assert_eq!(run.map(|run| run.font_id), Some(expected), "{text}");
++        }
++        Ok(())
++    }
++
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn adding_fonts_invalidates_alias_candidates_and_cached_misses() -> Result<()> {
++        let system = CosmicTextSystem::new_without_system_fonts("Lilex");
++        let request = AliasFallbackRequest::new("SingZ Mono 500", Style::Normal).unwrap();
++        {
++            let mut state = system.0.write();
++            state.font_system.db_mut().set_monospace_family("Lilex");
++            assert!(state.alias_fallback_for(request, "Я").is_none());
++        }
++        system.add_fonts(vec![Cow::Borrowed(LILEX)])?;
++        let mut state = system.0.write();
++        assert!(state.alias_fallback.candidates.is_empty());
++        assert_eq!(state.alias_fallback.selection_count, 0);
++        assert!(state.alias_fallback_for(request, "Я").is_some());
++        Ok(())
++    }
++
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn alias_fallback_replaces_only_uncovered_glyphs_with_the_requested_sans_weight() -> Result<()> {
++        let system = CosmicTextSystem::new_without_system_fonts("SingZ Display 650");
++        {
++            let mut state = system.0.write();
++            let db = state.font_system.db_mut();
++            let primary = include_bytes!("../../gpui/test_fonts/GpuiTestColor.ttf");
++            alias_fixture_face(db, primary, "SingZ Display 650", 650, false);
++            alias_fixture_face(db, primary, "SingZ Mono 650", 650, true);
++            alias_fixture_face(db, LILEX, "Noto Sans", 400, false);
++            alias_fixture_face(db, LILEX, "DejaVu Sans", 700, false);
++            alias_fixture_face(db, LILEX, "Noto Sans Mono", 400, true);
++            alias_fixture_face(db, LILEX, "DejaVu Sans Mono", 700, true);
++            alias_fixture_face(db, LILEX, "Exact-weight Decoy", 650, false);
++        }
++
++        let primary = system.font_id(&gpui::font("SingZ Display 650"))?;
++        let size = gpui::px(16.);
++        let latin = system.layout_line("A", size, &[FontRun { font_id: primary, len: 1 }]);
++        let text = "AЯ№и\u{306}е\u{308}";
++        let mixed = system.layout_line(text, size, &[FontRun { font_id: primary, len: text.len() }]);
++        assert_eq!(mixed.runs[0].font_id, primary);
++        assert_eq!(mixed.runs[0].glyphs[0].id, latin.runs[0].glyphs[0].id);
++        assert_eq!(mixed.runs[0].glyphs[0].position, latin.runs[0].glyphs[0].position);
++        assert_eq!(mixed.runs.len(), 2);
++        let fallback = &mixed.runs[1];
++        assert_eq!(fallback.glyphs.len(), 4);
++        assert!(fallback.glyphs.iter().all(|glyph| glyph.id != GlyphId(0)));
++        assert_eq!(system.font_weight_and_style(fallback.font_id)?, (gpui::FontWeight(700.), gpui::FontStyle::Normal));
++        let mono = system.font_id(&gpui::font("SingZ Mono 650"))?;
++        let text = "Я№";
++        let mono_layout = system.layout_line(text, size, &[FontRun { font_id: mono, len: text.len() }]);
++        assert_eq!(mono_layout.runs.len(), 1);
++        let id = mono_layout.runs[0].font_id;
++        assert_eq!(system.font_weight_and_style(id)?, (gpui::FontWeight(700.), gpui::FontStyle::Normal));
++        let state = system.0.read();
++        let face = state.font_system.db().face(state.loaded_font(id).font.id()).unwrap();
++        assert_eq!(face.families[0].0, "DejaVu Sans Mono");
++        assert!(face.monospaced);
++        Ok(())
++    }
++
+     #[test]
+     fn all_font_names_tracks_available_families() -> Result<()> {
+         let text_system = gpui::TextSystem::new(Arc::new(
+@@ -1283,6 +1858,7 @@ mod tests {
+                 is_emoji: true,
+                 subpixel_rendering: false,
+                 dilation: 0,
++                css_rasterization: false,
+             })
+         };
+         assert!(!bounds(1)?.is_zero());
+diff --git a/src/gpui_renderer_wgpu.rs b/src/gpui_renderer_wgpu.rs
+index 29a79af..0838cb4 100644
+--- a/src/gpui_renderer_wgpu.rs
++++ b/src/gpui_renderer_wgpu.rs
+@@ -1,6 +1,8 @@
+ mod cosmic_text_system;
+ mod wgpu_atlas;
+ mod wgpu_context;
++#[cfg(any(target_os = "linux", target_os = "macos"))]
++mod wgpu_backdrop;
+ mod wgpu_renderer;
+ 
+ pub use cosmic_text_system::*;
+diff --git a/src/wgpu_backdrop.rs b/src/wgpu_backdrop.rs
+new file mode 100644
+index 0000000..e5fab55
+--- /dev/null
++++ b/src/wgpu_backdrop.rs
+@@ -0,0 +1,371 @@
++use gpui::{BackdropBlur, BackdropTextureCache};
++use std::sync::Arc;
++use wgpu::{TextureFormat, TextureUsages, util::DeviceExt};
++
++const SCRATCH_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
++const SAMPLEABLE_OUTPUT_USAGE: TextureUsages =
++    TextureUsages::RENDER_ATTACHMENT.union(TextureUsages::TEXTURE_BINDING);
++pub(crate) const SHADER: &str = include_str!("backdrop.wgsl");
++
++// Keep this independent of the app so a Linux field rollback also disables
++// requesting swapchain sampling and creating filter resources.
++const LINUX_BACKDROP_BLUR: bool = true;
++
++pub(crate) fn supports_target(
++    adapter: &wgpu::AdapterInfo,
++    format: TextureFormat,
++    usage: TextureUsages,
++) -> bool {
++    target_is_sampleable(adapter.backend, adapter.device_type, format, usage)
++}
++
++fn target_is_sampleable(
++    backend: wgpu::Backend,
++    device_type: wgpu::DeviceType,
++    format: TextureFormat,
++    usage: TextureUsages,
++) -> bool {
++    (!cfg!(target_os = "linux") || LINUX_BACKDROP_BLUR)
++        && backend != wgpu::Backend::Gl
++        && device_type != wgpu::DeviceType::Cpu
++        && usage.contains(TextureUsages::TEXTURE_BINDING)
++        && matches!(
++            format,
++            TextureFormat::Rgba8Unorm
++                | TextureFormat::Bgra8Unorm
++                | TextureFormat::Rgba8UnormSrgb
++                | TextureFormat::Bgra8UnormSrgb
++        )
++}
++
++pub(crate) struct WgpuBackdrop {
++    sampler: wgpu::Sampler,
++    texture_layout: wgpu::BindGroupLayout,
++    params_layout: wgpu::BindGroupLayout,
++    downsample: wgpu::RenderPipeline,
++    horizontal: wgpu::RenderPipeline,
++    vertical: wgpu::RenderPipeline,
++    upsample: wgpu::RenderPipeline,
++    cache: BackdropTextureCache<Arc<Scratch>>,
++}
++
++struct Scratch {
++    size: [u32; 2],
++    views: [wgpu::TextureView; 2],
++    groups: [wgpu::BindGroup; 2],
++}
++
++pub(crate) struct BackdropFrame {
++    scratch: Arc<Scratch>,
++    target: wgpu::BindGroup,
++}
++
++impl WgpuBackdrop {
++    pub(crate) fn new(device: &wgpu::Device, target: TextureFormat, depth: TextureFormat) -> Self {
++        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
++            label: Some("backdrop blur"),
++            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
++        });
++        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
++            label: Some("backdrop blur linear clamp"),
++            mag_filter: wgpu::FilterMode::Linear,
++            min_filter: wgpu::FilterMode::Linear,
++            ..Default::default()
++        });
++        let texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
++            label: Some("backdrop texture"),
++            entries: &[
++                wgpu::BindGroupLayoutEntry {
++                    binding: 0,
++                    visibility: wgpu::ShaderStages::FRAGMENT,
++                    ty: wgpu::BindingType::Texture {
++                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
++                        view_dimension: wgpu::TextureViewDimension::D2,
++                        multisampled: false,
++                    },
++                    count: None,
++                },
++                wgpu::BindGroupLayoutEntry {
++                    binding: 1,
++                    visibility: wgpu::ShaderStages::FRAGMENT,
++                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
++                    count: None,
++                },
++            ],
++        });
++        let params_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
++            label: Some("backdrop Gaussian parameters"),
++            entries: &[wgpu::BindGroupLayoutEntry {
++                binding: 0,
++                visibility: wgpu::ShaderStages::FRAGMENT,
++                ty: wgpu::BindingType::Buffer {
++                    ty: wgpu::BufferBindingType::Uniform,
++                    has_dynamic_offset: false,
++                    min_binding_size: wgpu::BufferSize::new(48),
++                },
++                count: None,
++            }],
++        });
++        let texture_only = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
++            label: Some("backdrop texture pass"),
++            bind_group_layouts: &[Some(&texture_layout)],
++            immediate_size: 0,
++        });
++        let with_params = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
++            label: Some("backdrop Gaussian pass"),
++            bind_group_layouts: &[Some(&texture_layout), Some(&params_layout)],
++            immediate_size: 0,
++        });
++        let pipeline = |entry, format, layout, depth_stencil| {
++            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
++                label: Some(entry),
++                layout: Some(layout),
++                vertex: wgpu::VertexState {
++                    module: &shader,
++                    entry_point: Some("vs_backdrop"),
++                    compilation_options: Default::default(),
++                    buffers: &[],
++                },
++                fragment: Some(wgpu::FragmentState {
++                    module: &shader,
++                    entry_point: Some(entry),
++                    compilation_options: Default::default(),
++                    targets: &[Some(wgpu::ColorTargetState {
++                        format,
++                        blend: (entry == "fs_upsample").then(|| {
++                            let mix = wgpu::BlendComponent {
++                                src_factor: wgpu::BlendFactor::Constant,
++                                dst_factor: wgpu::BlendFactor::OneMinusConstant,
++                                operation: wgpu::BlendOperation::Add,
++                            };
++                            wgpu::BlendState {
++                                color: mix,
++                                alpha: mix,
++                            }
++                        }),
++                        write_mask: wgpu::ColorWrites::ALL,
++                    })],
++                }),
++                primitive: Default::default(),
++                depth_stencil,
++                multisample: Default::default(),
++                multiview_mask: None,
++                cache: None,
++            })
++        };
++        let downsample = pipeline("fs_downsample", SCRATCH_FORMAT, &texture_only, None);
++        let horizontal = pipeline("fs_horizontal", SCRATCH_FORMAT, &with_params, None);
++        let vertical = pipeline("fs_vertical", SCRATCH_FORMAT, &with_params, None);
++        let upsample = pipeline(
++            "fs_upsample",
++            target,
++            &with_params,
++            Some(wgpu::DepthStencilState {
++                format: depth,
++                depth_write_enabled: Some(false),
++                depth_compare: Some(wgpu::CompareFunction::Always),
++                stencil: Default::default(),
++                bias: Default::default(),
++            }),
++        );
++        Self {
++            sampler,
++            texture_layout,
++            params_layout,
++            downsample,
++            horizontal,
++            vertical,
++            upsample,
++            cache: Default::default(),
++        }
++    }
++
++    pub(crate) fn idle(&self) {
++        if let Some(expire) = self.cache.begin_idle() {
++            // Dropping the texture handles is thread-safe. Submitted work
++            // retains references until the queue finishes using them.
++            let _ = std::thread::Builder::new()
++                .name("backdrop-texture-expiry".into())
++                .spawn(move || {
++                    std::thread::sleep(BackdropTextureCache::<Arc<Scratch>>::IDLE_TIMEOUT);
++                    expire();
++                });
++        }
++    }
++
++    pub(crate) fn prepare(
++        &self,
++        device: &wgpu::Device,
++        target: &wgpu::TextureView,
++        active: bool,
++    ) -> Option<BackdropFrame> {
++        let image = target.texture();
++        if !active || !image.usage().contains(SAMPLEABLE_OUTPUT_USAGE) {
++            self.idle();
++            return None;
++        }
++        let edge = BackdropBlur::DOWNSAMPLE;
++        let width = image.width().div_ceil(edge);
++        let height = image.height().div_ceil(edge);
++        let scratch = self.cache.acquire([width, height], || {
++            let views = [(); 2].map(|_| {
++                device
++                    .create_texture(&wgpu::TextureDescriptor {
++                        label: Some("quarter-size backdrop scratch"),
++                        size: wgpu::Extent3d {
++                            width,
++                            height,
++                            depth_or_array_layers: 1,
++                        },
++                        mip_level_count: 1,
++                        sample_count: 1,
++                        dimension: wgpu::TextureDimension::D2,
++                        format: SCRATCH_FORMAT,
++                        usage: SAMPLEABLE_OUTPUT_USAGE,
++                        view_formats: &[],
++                        texture_binding_view_dimension: None,
++                    })
++                    .create_view(&wgpu::TextureViewDescriptor::default())
++            });
++            let groups = views
++                .each_ref()
++                .map(|view| self.texture_group(device, view));
++            Some(Arc::new(Scratch { size: [width, height], views, groups }))
++        })?;
++        Some(BackdropFrame {
++            scratch,
++            target: self.texture_group(device, target),
++        })
++    }
++
++    pub(crate) fn encode(
++        &self,
++        device: &wgpu::Device,
++        encoder: &mut wgpu::CommandEncoder,
++        frame: &BackdropFrame,
++        blur: &BackdropBlur,
++        scissor: [u32; 4],
++    ) -> wgpu::BindGroup {
++        let radius = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
++            label: Some("backdrop sigma"),
++            contents: bytemuck::bytes_of(&blur.shader_params()),
++            usage: wgpu::BufferUsages::UNIFORM,
++        });
++        let params = device.create_bind_group(&wgpu::BindGroupDescriptor {
++            label: Some("backdrop sigma"),
++            layout: &self.params_layout,
++            entries: &[wgpu::BindGroupEntry {
++                binding: 0,
++                resource: radius.as_entire_binding(),
++            }],
++        });
++        let [x, y, width, height] = blur.scratch_scissor(scissor, frame.scratch.size);
++        let [first, second] = &frame.scratch.views;
++        let [first_group, second_group] = &frame.scratch.groups;
++        for (pipeline, input, output, uniform) in [
++            (&self.downsample, &frame.target, first, None),
++            (&self.horizontal, first_group, second, Some(&params)),
++            (&self.vertical, second_group, first, Some(&params)),
++        ] {
++            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
++                label: Some("backdrop filter"),
++                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
++                    view: output,
++                    resolve_target: None,
++                    depth_slice: None,
++                    ops: wgpu::Operations {
++                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
++                        store: wgpu::StoreOp::Store,
++                    },
++                })],
++                ..Default::default()
++            });
++            pass.set_scissor_rect(x, y, width, height);
++            pass.set_pipeline(pipeline);
++            pass.set_bind_group(0, input, &[]);
++            if let Some(uniform) = uniform {
++                pass.set_bind_group(1, uniform, &[]);
++            }
++            pass.draw(0..3, 0..1);
++        }
++        params
++    }
++
++    pub(crate) fn composite(
++        &self,
++        pass: &mut wgpu::RenderPass<'_>,
++        frame: &BackdropFrame,
++        scissor: [u32; 4],
++        target_size: [u32; 2],
++        opacity: f32,
++        params: &wgpu::BindGroup,
++    ) {
++        let [x, y, width, height] = scissor;
++        pass.set_scissor_rect(x, y, width, height);
++        pass.set_pipeline(&self.upsample);
++        let opacity = f64::from(opacity);
++        pass.set_blend_constant(wgpu::Color {
++            r: opacity,
++            g: opacity,
++            b: opacity,
++            a: opacity,
++        });
++        pass.set_bind_group(0, &frame.scratch.groups[0], &[]);
++        pass.set_bind_group(1, params, &[]);
++        pass.draw(0..3, 0..1);
++        pass.set_scissor_rect(0, 0, target_size[0], target_size[1]);
++    }
++
++    fn texture_group(&self, device: &wgpu::Device, view: &wgpu::TextureView) -> wgpu::BindGroup {
++        device.create_bind_group(&wgpu::BindGroupDescriptor {
++            label: Some("backdrop source texture"),
++            layout: &self.texture_layout,
++            entries: &[
++                wgpu::BindGroupEntry {
++                    binding: 0,
++                    resource: wgpu::BindingResource::TextureView(view),
++                },
++                wgpu::BindGroupEntry {
++                    binding: 1,
++                    resource: wgpu::BindingResource::Sampler(&self.sampler),
++                },
++            ],
++        })
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use wgpu::{Backend, DeviceType};
++
++    #[test]
++    fn only_a_sampleable_hardware_target_enables_the_blur() {
++        let format = TextureFormat::Bgra8Unorm;
++        let sampled = SAMPLEABLE_OUTPUT_USAGE;
++        let integrated = DeviceType::IntegratedGpu;
++        let expected = !cfg!(target_os = "linux") || LINUX_BACKDROP_BLUR;
++        assert_eq!(
++            target_is_sampleable(Backend::Vulkan, integrated, format, sampled),
++            expected
++        );
++        assert!(!target_is_sampleable(
++            Backend::Gl,
++            integrated,
++            format,
++            sampled
++        ));
++        assert!(!target_is_sampleable(
++            Backend::Vulkan,
++            DeviceType::Cpu,
++            format,
++            sampled
++        ));
++        assert!(!target_is_sampleable(
++            Backend::Vulkan,
++            integrated,
++            format,
++            TextureUsages::RENDER_ATTACHMENT,
++        ));
++    }
++}
+diff --git a/src/wgpu_context.rs b/src/wgpu_context.rs
+index a8642f8..1db4be2 100644
+--- a/src/wgpu_context.rs
++++ b/src/wgpu_context.rs
+@@ -34,6 +34,16 @@ pub struct DeviceErrorState {
+ }
+ 
+ impl DeviceErrorState {
++    #[cfg(all(test, target_os = "linux", feature = "test-support"))]
++    pub(crate) fn for_capture_test(lost: bool, error: Option<&str>) -> Arc<Self> {
++        let state = Arc::new(Self::default());
++        state.lost.store(lost, Ordering::Relaxed);
++        if let Some(error) = error {
++            state.record(error.to_owned());
++        }
++        state
++    }
++
+     fn install(device: &wgpu::Device) -> Arc<Self> {
+         let errors = Arc::new(Self::default());
+         device.set_device_lost_callback({
+diff --git a/src/wgpu_renderer.rs b/src/wgpu_renderer.rs
+index b25f2f4..d74ac5b 100644
+--- a/src/wgpu_renderer.rs
++++ b/src/wgpu_renderer.rs
+@@ -1,3 +1,5 @@
++#[cfg(any(target_os = "linux", target_os = "macos"))]
++use crate::wgpu_backdrop::{WgpuBackdrop, supports_target};
+ use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
+ use anyhow::{Context as _, Result};
+ use bytemuck::{Pod, Zeroable};
+@@ -225,6 +227,8 @@ struct WgpuRendererCore {
+     transient_attachments: bool,
+     adapter_info: wgpu::AdapterInfo,
+     depth_texture: Option<DepthTexture>,
++    #[cfg(any(target_os = "linux", target_os = "macos"))]
++    backdrop: Option<WgpuBackdrop>,
+     /// Read by the headless renderer to create its render target.
+     #[cfg(all(
+         not(target_family = "wasm"),
+@@ -272,6 +276,30 @@ pub struct WgpuRenderer {
+ }
+ 
+ impl WgpuRenderer {
++    /// Renders the window's scene with its current device, pipelines and atlas
++    /// into a temporary texture, without acquiring or presenting the surface.
++    #[cfg(all(not(target_family = "wasm"), feature = "test-support"))]
++    pub fn render_to_image(&mut self, scene: &Scene) -> anyhow::Result<image::RgbaImage> {
++        anyhow::ensure!(!self.device_lost(), "GPU device lost before scene capture");
++        let size = Size {
++            width: DevicePixels(i32::try_from(self.surface_config.width)?),
++            height: DevicePixels(i32::try_from(self.surface_config.height)?),
++        };
++        let core = self.core_mut().context("Renderer is released")?;
++        let target = OffscreenRenderTarget::new(core, size, "window_capture_target")?;
++        // The core's pipelines already encode the surface's alpha mode.
++        core.render_frame(scene, &target.view, size, wgpu::Color::TRANSPARENT, None)?;
++        let image = target.read_image(core);
++        anyhow::ensure!(!self.device_lost(), "GPU device lost during scene capture");
++        if let Some(error) = self
++            .device_errors
++            .observe_error(&mut self.observed_error_generation)
++        {
++            anyhow::bail!("GPU error during scene capture: {error}");
++        }
++        image
++    }
++
+     fn core(&self) -> Option<&WgpuRendererCore> {
+         match &self.state {
+             RendererState::Ready { core, .. } | RendererState::Unconfigured { core } => Some(core),
+@@ -467,8 +495,16 @@ impl WgpuRenderer {
+             );
+         }
+ 
++        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
++        #[cfg(any(target_os = "linux", target_os = "macos"))]
++        let usage = if supports_target(&adapter.get_info(), surface_format, surface_caps.usages)
++        {
++            usage | wgpu::TextureUsages::TEXTURE_BINDING
++        } else {
++            usage
++        };
+         let surface_config = wgpu::SurfaceConfiguration {
+-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
++            usage,
+             format: surface_format,
+             color_space: wgpu::SurfaceColorSpace::Auto,
+             width: clamped_width.max(1),
+@@ -1088,6 +1124,12 @@ impl WgpuRenderer {
+     }
+ 
+     pub fn draw(&mut self, scene: &Scene) -> bool {
++        #[cfg(any(target_os = "linux", target_os = "macos"))]
++        if scene.backdrop_blurs.is_empty()
++            && let Some(backdrop) = self.core().and_then(|core| core.backdrop.as_ref())
++        {
++            backdrop.idle();
++        }
+         #[cfg(target_family = "wasm")]
+         if self.device_lost() {
+             if matches!(self.state, RendererState::Ready { .. }) {
+@@ -1277,6 +1319,7 @@ impl WgpuRendererCore {
+         });
+         let max_texture_size = device.limits().max_texture_dimension_2d;
+ 
++        let adapter_info = context.adapter.get_info();
+         Self {
+             resources: WgpuResources {
+                 device,
+@@ -1299,8 +1342,10 @@ impl WgpuRendererCore {
+             is_bgr: false,
+             dual_source_blending,
+             transient_attachments: context.supports_transient_attachments(),
+-            adapter_info: context.adapter.get_info(),
++            adapter_info,
+             depth_texture: None,
++            #[cfg(any(target_os = "linux", target_os = "macos"))]
++            backdrop: None,
+             #[cfg(all(
+                 not(target_family = "wasm"),
+                 any(test, feature = "bench-support", feature = "test-support")
+@@ -1382,9 +1427,26 @@ impl WgpuRendererCore {
+         clear_color: wgpu::Color,
+         mut queries: Option<&mut (dyn FrameQueries + 'static)>,
+     ) -> Result<()> {
++        #[cfg(any(target_os = "linux", target_os = "macos"))]
++        let filtered = {
++            let image = frame_view.texture();
++            let requested = !scene.backdrop_blurs.is_empty()
++                && supports_target(&self.adapter_info, image.format(), image.usage());
++            if requested && self.backdrop.is_none() {
++                let pipelines = WgpuBackdrop::new(&self.resources().device, image.format(), DEPTH_FORMAT);
++                self.backdrop = Some(pipelines);
++            }
++            self.backdrop.as_ref().and_then(|backdrop| {
++                backdrop.prepare(&self.resources().device, frame_view, requested)
++            })
++        };
++        #[cfg(any(target_os = "linux", target_os = "macos"))]
++        let quads = scene.quads_for_backdrop(filtered.is_some());
++        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
++        let quads = &scene.quads;
+         let mut instance_offset = 0;
+         let instance_bindings = self
+-            .write_instances(scene, &mut instance_offset)
++            .write_instances(scene, &quads, &mut instance_offset)
+             .with_context(|| {
+                 format!(
+                     "scene too large: {} paths, {} shadows, {} quads, {} underlines, {} monochrome sprites, {} subpixel sprites, {} polychrome sprites",
+@@ -1431,17 +1493,43 @@ impl WgpuRendererCore {
+                     label: Some("main_encoder"),
+                 });
+ 
+-        {
++        let viewport_width = size.width.0 as f32;
++        let viewport_height = size.height.0 as f32;
++        let quad_count = scene.quads.len();
++        let mut quad_cursor = 0;
++        let mut path_tile_cursor = 0;
++        let mut batches = scene.batches();
++
++        #[cfg(any(target_os = "linux", target_os = "macos"))]
++        let mut next_blur = 0;
++        #[cfg(any(target_os = "linux", target_os = "macos"))]
++        let mut resume_scissor = None;
++        #[allow(unused_mut)]
++        let mut load_color = wgpu::LoadOp::Clear(clear_color);
++        loop {
++            #[cfg(any(target_os = "linux", target_os = "macos"))]
++            let quad_end = if filtered.is_some() {
++                scene.backdrop_blurs.get(next_blur).map_or(quad_count, |blur| blur.quad_boundary(scene))
++            } else {
++                quad_count
++            };
++            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
++            let quad_end = quad_count;
++            let mut pass_queries = if matches!(load_color, wgpu::LoadOp::Clear(_)) {
++                queries.take()
++            } else {
++                None
++            };
+             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                 label: Some("main_pass"),
+-                timestamp_writes: queries
++                timestamp_writes: pass_queries
+                     .as_deref_mut()
+                     .and_then(|queries| queries.timestamp_writes()),
+                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                     view: frame_view,
+                     resolve_target: None,
+                     ops: wgpu::Operations {
+-                        load: wgpu::LoadOp::Clear(clear_color),
++                        load: load_color,
+                         store: wgpu::StoreOp::Store,
+                     },
+                     depth_slice: None,
+@@ -1456,29 +1544,46 @@ impl WgpuRendererCore {
+                 }),
+                 ..Default::default()
+             });
+-            if let Some(queries) = queries.as_deref_mut() {
++            if let Some(queries) = pass_queries.as_deref_mut() {
+                 queries.pass_began(&mut pass);
+             }
++            #[cfg(any(target_os = "linux", target_os = "macos"))]
++            if let (Some(backdrop), Some(frame), Some((scissor, params))) =
++                (&self.backdrop, &filtered, resume_scissor.as_ref())
++            {
++                backdrop.composite(
++                    &mut pass, frame, *scissor, [size.width.0 as u32, size.height.0 as u32],
++                    scene.backdrop_blurs[next_blur - 1].composite_opacity(), params,
++                );
++            }
+             pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
+ 
++            // The opaque shader walks backwards from the last quad. Keep later
++            // segments from occluding pixels that this segment needs to sample.
+             self.draw_instances(
+                 &instance_bindings.quads,
+                 &self.resources().pipelines.opaque_quads,
+-                instance_range(0..scene.quads.len()),
++                instance_range(quad_count - quad_end..quad_count - quad_cursor),
+                 &mut pass,
+             );
+ 
+-            let viewport_width = size.width.0 as f32;
+-            let viewport_height = size.height.0 as f32;
+-            let mut quad_cursor: u32 = 0;
+-            let mut path_tile_cursor = 0;
+-            for batch in scene.batches() {
++            #[cfg(any(target_os = "linux", target_os = "macos"))]
++            let mut boundary = None;
++            for batch in batches.by_ref() {
++                #[cfg(any(target_os = "linux", target_os = "macos"))]
++                if let PrimitiveBatch::BackdropBlur(index) = batch {
++                    if filtered.is_some() {
++                        boundary = Some(index);
++                        break;
++                    }
++                    continue;
++                }
+                 // Quad shaders assign each quad its own depth.
+                 // In every other batch type, the depth is fixed to the position of the quad cursor.
+                 let (minimum_depth, maximum_depth) = if matches!(&batch, PrimitiveBatch::Quads(_)) {
+                     (0.0, 1.0)
+                 } else {
+-                    let depth = quad_depth(quad_cursor, depth_scale);
++                    let depth = quad_depth(quad_cursor as u32, depth_scale);
+                     (depth, depth)
+                 };
+                 pass.set_viewport(
+@@ -1492,7 +1597,7 @@ impl WgpuRendererCore {
+ 
+                 match batch {
+                     PrimitiveBatch::Quads(range) => {
+-                        quad_cursor += range.len() as u32;
++                        quad_cursor += range.len();
+                         self.draw_instances(
+                             &instance_bindings.quads,
+                             &self.resources().pipelines.quads,
+@@ -1562,11 +1667,29 @@ impl WgpuRendererCore {
+                     PrimitiveBatch::Surfaces(_surfaces) => {}
+                     // Native views are only composited by the Metal renderer.
+                     PrimitiveBatch::NativeViews(_) => {}
++                    #[cfg(any(target_os = "linux", target_os = "macos"))]
++                    PrimitiveBatch::BackdropBlur(_) => unreachable!(),
+                 }
+             }
+-            if let Some(queries) = queries {
++            if let Some(queries) = pass_queries {
+                 queries.pass_ending(&mut pass);
+             }
++            drop(pass);
++
++            #[cfg(any(target_os = "linux", target_os = "macos"))]
++            if let (Some(backdrop), Some(frame), Some(index)) =
++                (&self.backdrop, &filtered, boundary)
++            {
++                let blur = &scene.backdrop_blurs[index];
++                resume_scissor = blur.scissor(size.width.0 as u32, size.height.0 as u32).map(|scissor| {
++                    let params = backdrop.encode(&self.resources().device, &mut encoder, frame, blur, scissor);
++                    (scissor, params)
++                });
++                next_blur = index + 1;
++                load_color = wgpu::LoadOp::Load;
++                continue;
++            }
++            break;
+         }
+ 
+         self.resources()
+@@ -1614,13 +1737,14 @@ impl WgpuRendererCore {
+     fn write_instances(
+         &mut self,
+         scene: &Scene,
++        quads: &[gpui::Quad],
+         instance_offset: &mut u64,
+     ) -> Result<InstanceBindings> {
+         Ok(InstanceBindings {
+             quads: self.write_instance_binding(
+                 "quads_bind_group",
+                 instance_offset,
+-                &scene.quads,
++                quads,
+             )?,
+             shadows: self.write_instance_binding(
+                 "shadows_bind_group",
+@@ -2271,7 +2395,7 @@ impl WgpuRenderer {
+     not(target_family = "wasm"),
+     any(test, feature = "bench-support", feature = "test-support")
+ ))]
+-struct HeadlessRenderTarget {
++struct OffscreenRenderTarget {
+     texture: wgpu::Texture,
+     view: wgpu::TextureView,
+ }
+@@ -2280,7 +2404,161 @@ struct HeadlessRenderTarget {
+     not(target_family = "wasm"),
+     any(test, feature = "bench-support", feature = "test-support")
+ ))]
+-impl HeadlessRenderTarget {
++impl OffscreenRenderTarget {
++    fn new(core: &WgpuRendererCore, size: Size<DevicePixels>, label: &str) -> anyhow::Result<Self> {
++        anyhow::ensure!(
++            size.width.0 > 0 && size.height.0 > 0,
++            "invalid offscreen render target size: {size:?}"
++        );
++        anyhow::ensure!(
++            size.width.0 as u32 <= core.max_texture_size
++                && size.height.0 as u32 <= core.max_texture_size,
++            "offscreen render target size {size:?} exceeds maximum texture dimension {}",
++            core.max_texture_size
++        );
++        anyhow::ensure!(
++            matches!(
++                core.target_format,
++                wgpu::TextureFormat::Rgba8Unorm
++                    | wgpu::TextureFormat::Rgba8UnormSrgb
++                    | wgpu::TextureFormat::Bgra8Unorm
++                    | wgpu::TextureFormat::Bgra8UnormSrgb
++            ),
++            "unsupported RGBA readback format: {:?}",
++            core.target_format
++        );
++        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
++        #[cfg(any(target_os = "linux", target_os = "macos"))]
++        let usage = usage | wgpu::TextureUsages::TEXTURE_BINDING;
++        let texture = core
++            .resources
++            .device
++            .create_texture(&wgpu::TextureDescriptor {
++                label: Some(label),
++                size: wgpu::Extent3d {
++                    width: size.width.0 as u32,
++                    height: size.height.0 as u32,
++                    depth_or_array_layers: 1,
++                },
++                mip_level_count: 1,
++                sample_count: 1,
++                dimension: wgpu::TextureDimension::D2,
++                format: core.target_format,
++                usage,
++                view_formats: &[],
++                texture_binding_view_dimension: None,
++            });
++        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
++        Ok(Self { texture, view })
++    }
++
++    /// Copies the rendered pixels to a tightly packed RGBA image.
++    fn read_image(&self, core: &WgpuRendererCore) -> anyhow::Result<image::RgbaImage> {
++        let width = self.texture.width();
++        let height = self.texture.height();
++        let bytes_per_row = width
++            .checked_mul(4)
++            .ok_or_else(|| anyhow::anyhow!("Offscreen render target row size overflowed"))?;
++        let padded_bytes_per_row = bytes_per_row
++            .checked_next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
++            .ok_or_else(|| anyhow::anyhow!("Offscreen padded row size overflowed"))?;
++        let buffer_size = u64::from(padded_bytes_per_row)
++            .checked_mul(u64::from(height))
++            .ok_or_else(|| anyhow::anyhow!("Offscreen readback buffer size overflowed"))?;
++        anyhow::ensure!(
++            buffer_size <= core.resources.device.limits().max_buffer_size,
++            "Offscreen readback buffer size {buffer_size} exceeds maximum buffer size {}",
++            core.resources.device.limits().max_buffer_size
++        );
++        let readback_buffer = core
++            .resources
++            .device
++            .create_buffer(&wgpu::BufferDescriptor {
++                label: Some("offscreen_readback_buffer"),
++                size: buffer_size,
++                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
++                mapped_at_creation: false,
++            });
++        let mut encoder =
++            core.resources
++                .device
++                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
++                    label: Some("offscreen_readback_encoder"),
++                });
++        encoder.copy_texture_to_buffer(
++            wgpu::TexelCopyTextureInfo {
++                texture: &self.texture,
++                mip_level: 0,
++                origin: wgpu::Origin3d::ZERO,
++                aspect: wgpu::TextureAspect::All,
++            },
++            wgpu::TexelCopyBufferInfo {
++                buffer: &readback_buffer,
++                layout: wgpu::TexelCopyBufferLayout {
++                    offset: 0,
++                    bytes_per_row: Some(padded_bytes_per_row),
++                    rows_per_image: Some(height),
++                },
++            },
++            wgpu::Extent3d {
++                width,
++                height,
++                depth_or_array_layers: 1,
++            },
++        );
++        let submission = core
++            .resources
++            .queue
++            .submit(std::iter::once(encoder.finish()))
++            .context("offscreen readback submission did not start")?;
++        let (sender, receiver) = std::sync::mpsc::channel();
++        readback_buffer
++            .slice(..)
++            .map_async(wgpu::MapMode::Read, move |result| {
++                if sender.send(result).is_err() {
++                    log::error!("Offscreen readback receiver was dropped before mapping completed");
++                }
++            });
++        core.resources
++            .device
++            .poll(wgpu::PollType::Wait {
++                submission_index: Some(submission),
++                timeout: Some(std::time::Duration::from_secs(30)),
++            })
++            .map_err(|error| anyhow::anyhow!("Failed to wait for offscreen rendering: {error}"))?;
++        receiver
++            .recv_timeout(std::time::Duration::from_secs(30))
++            .map_err(|error| {
++                anyhow::anyhow!("Failed to receive offscreen mapping result: {error}")
++            })?
++            .map_err(|error| anyhow::anyhow!("Failed to map offscreen readback buffer: {error}"))?;
++
++        let mapped_data = readback_buffer.slice(..).get_mapped_range()?;
++        let pixel_capacity = usize::try_from(u64::from(bytes_per_row) * u64::from(height))
++            .map_err(|_| anyhow::anyhow!("Offscreen image size exceeds addressable memory"))?;
++        let mut pixels = Vec::with_capacity(pixel_capacity);
++        for row in mapped_data
++            .chunks_exact(padded_bytes_per_row as usize)
++            .take(height as usize)
++        {
++            pixels.extend_from_slice(&row[..bytes_per_row as usize]);
++        }
++        drop(mapped_data);
++        readback_buffer.unmap();
++
++        if matches!(
++            self.texture.format(),
++            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
++        ) {
++            for pixel in pixels.chunks_exact_mut(4) {
++                pixel.swap(0, 2);
++            }
++        }
++
++        image::RgbaImage::from_raw(width, height, pixels)
++            .ok_or_else(|| anyhow::anyhow!("Failed to create image from offscreen pixel data"))
++    }
++
+     fn size(&self) -> Size<DevicePixels> {
+         Size {
+             width: DevicePixels(self.texture.width() as i32),
+@@ -2296,7 +2574,7 @@ impl HeadlessRenderTarget {
+ pub struct WgpuHeadlessRenderer {
+     context: WgpuContext,
+     core: WgpuRendererCore,
+-    render_target: Option<HeadlessRenderTarget>,
++    render_target: Option<OffscreenRenderTarget>,
+     observed_error_generation: u64,
+     /// `None` when the device supports neither timestamp nor pipeline statistics queries.
+     #[cfg(feature = "bench-support")]
+@@ -2546,16 +2824,6 @@ impl WgpuHeadlessRenderer {
+     }
+ 
+     fn ensure_render_target(&mut self, size: Size<DevicePixels>) -> anyhow::Result<()> {
+-        anyhow::ensure!(
+-            size.width.0 > 0 && size.height.0 > 0,
+-            "invalid headless render target size: {size:?}"
+-        );
+-        anyhow::ensure!(
+-            size.width.0 as u32 <= self.core.max_texture_size
+-                && size.height.0 as u32 <= self.core.max_texture_size,
+-            "headless render target size {size:?} exceeds maximum texture dimension {}",
+-            self.core.max_texture_size
+-        );
+         if self
+             .render_target
+             .as_ref()
+@@ -2564,27 +2832,11 @@ impl WgpuHeadlessRenderer {
+             return Ok(());
+         }
+ 
+-        let texture = self
+-            .core
+-            .resources
+-            .device
+-            .create_texture(&wgpu::TextureDescriptor {
+-                label: Some("headless_render_target"),
+-                size: wgpu::Extent3d {
+-                    width: size.width.0 as u32,
+-                    height: size.height.0 as u32,
+-                    depth_or_array_layers: 1,
+-                },
+-                mip_level_count: 1,
+-                sample_count: 1,
+-                dimension: wgpu::TextureDimension::D2,
+-                format: self.core.target_format,
+-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+-                view_formats: &[],
+-                texture_binding_view_dimension: None,
+-            });
+-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+-        self.render_target = Some(HeadlessRenderTarget { texture, view });
++        self.render_target = Some(OffscreenRenderTarget::new(
++            &self.core,
++            size,
++            "headless_render_target",
++        )?);
+         Ok(())
+     }
+ 
+@@ -2646,116 +2898,14 @@ impl WgpuHeadlessRenderer {
+         Ok(())
+     }
+ 
+-    /// Copies the current render target back to the CPU. Dimensions come from the
+-    /// target texture itself, so the copy can never disagree with what was rendered.
+     fn read_image(&mut self) -> anyhow::Result<image::RgbaImage> {
+         let target = self
+             .render_target
+             .as_ref()
+             .ok_or_else(|| anyhow::anyhow!("Headless render target was not created"))?;
+-        let width = target.texture.width();
+-        let height = target.texture.height();
+-        let bytes_per_row = width
+-            .checked_mul(4)
+-            .ok_or_else(|| anyhow::anyhow!("Headless render target row size overflowed"))?;
+-        let padded_bytes_per_row = bytes_per_row
+-            .checked_next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+-            .ok_or_else(|| anyhow::anyhow!("Headless padded row size overflowed"))?;
+-        let buffer_size = u64::from(padded_bytes_per_row)
+-            .checked_mul(u64::from(height))
+-            .ok_or_else(|| anyhow::anyhow!("Headless readback buffer size overflowed"))?;
+-        anyhow::ensure!(
+-            buffer_size <= self.core.resources.device.limits().max_buffer_size,
+-            "Headless readback buffer size {buffer_size} exceeds maximum buffer size {}",
+-            self.core.resources.device.limits().max_buffer_size
+-        );
+-        let readback_buffer = self
+-            .core
+-            .resources
+-            .device
+-            .create_buffer(&wgpu::BufferDescriptor {
+-                label: Some("headless_readback_buffer"),
+-                size: buffer_size,
+-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+-                mapped_at_creation: false,
+-            });
+-        let mut encoder =
+-            self.core
+-                .resources
+-                .device
+-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+-                    label: Some("headless_readback_encoder"),
+-                });
+-        encoder.copy_texture_to_buffer(
+-            wgpu::TexelCopyTextureInfo {
+-                texture: &target.texture,
+-                mip_level: 0,
+-                origin: wgpu::Origin3d::ZERO,
+-                aspect: wgpu::TextureAspect::All,
+-            },
+-            wgpu::TexelCopyBufferInfo {
+-                buffer: &readback_buffer,
+-                layout: wgpu::TexelCopyBufferLayout {
+-                    offset: 0,
+-                    bytes_per_row: Some(padded_bytes_per_row),
+-                    rows_per_image: Some(height),
+-                },
+-            },
+-            wgpu::Extent3d {
+-                width,
+-                height,
+-                depth_or_array_layers: 1,
+-            },
+-        );
+-        let submission = self
+-            .core
+-            .resources
+-            .queue
+-            .submit(std::iter::once(encoder.finish()))
+-            .context("headless readback submission did not start")?;
+-        let (sender, receiver) = std::sync::mpsc::channel();
+-        readback_buffer
+-            .slice(..)
+-            .map_async(wgpu::MapMode::Read, move |result| {
+-                if sender.send(result).is_err() {
+-                    log::error!("Headless readback receiver was dropped before mapping completed");
+-                }
+-            });
+-        self.core
+-            .resources
+-            .device
+-            .poll(wgpu::PollType::Wait {
+-                submission_index: Some(submission),
+-                timeout: Some(std::time::Duration::from_secs(30)),
+-            })
+-            .map_err(|error| anyhow::anyhow!("Failed to wait for headless rendering: {error}"))?;
+-        receiver
+-            .recv_timeout(std::time::Duration::from_secs(30))
+-            .map_err(|error| anyhow::anyhow!("Failed to receive headless mapping result: {error}"))?
+-            .map_err(|error| anyhow::anyhow!("Failed to map headless readback buffer: {error}"))?;
++        let image = target.read_image(&self.core);
+         self.check_gpu_errors()?;
+-
+-        let mapped_data = readback_buffer.slice(..).get_mapped_range()?;
+-        let pixel_capacity = usize::try_from(u64::from(bytes_per_row) * u64::from(height))
+-            .map_err(|_| anyhow::anyhow!("Headless image size exceeds addressable memory"))?;
+-        let mut pixels = Vec::with_capacity(pixel_capacity);
+-        for row in mapped_data
+-            .chunks_exact(padded_bytes_per_row as usize)
+-            .take(height as usize)
+-        {
+-            pixels.extend_from_slice(&row[..bytes_per_row as usize]);
+-        }
+-        drop(mapped_data);
+-        readback_buffer.unmap();
+-
+-        if self.core.target_format == wgpu::TextureFormat::Bgra8Unorm {
+-            for pixel in pixels.chunks_exact_mut(4) {
+-                pixel.swap(0, 2);
+-            }
+-        }
+-
+-        image::RgbaImage::from_raw(width, height, pixels)
+-            .ok_or_else(|| anyhow::anyhow!("Failed to create image from headless pixel data"))
++        image
+     }
+ }
+ 
+@@ -2925,6 +3075,97 @@ mod tests {
+     #[cfg(target_os = "linux")]
+     const BLACK: [u8; 4] = [0, 0, 0, 255];
+ 
++    #[cfg(all(target_os = "linux", feature = "test-support"))]
++    fn offscreen_window_renderer(format: wgpu::TextureFormat) -> anyhow::Result<WgpuRenderer> {
++        let (context, _) = WgpuContext::new_headless()?;
++        let atlas = Arc::new(WgpuAtlas::from_context(&context));
++        let transparent_alpha_mode = wgpu::CompositeAlphaMode::PreMultiplied;
++        let opaque_alpha_mode = wgpu::CompositeAlphaMode::Opaque;
++        let core = WgpuRendererCore::new(&context, atlas.clone(), format, transparent_alpha_mode);
++        let max_texture_size = core.max_texture_size;
++        let device_errors = context.errors().clone();
++        let observed_error_generation = device_errors.current_generation();
++        Ok(WgpuRenderer {
++            context: None,
++            compositor_gpu: None,
++            state: RendererState::Unconfigured { core },
++            surface_config: wgpu::SurfaceConfiguration {
++                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
++                format,
++                color_space: wgpu::SurfaceColorSpace::Auto,
++                width: 13,
++                height: 7,
++                present_mode: wgpu::PresentMode::Fifo,
++                desired_maximum_frame_latency: 2,
++                alpha_mode: transparent_alpha_mode,
++                view_formats: vec![],
++            },
++            atlas,
++            transparent_alpha_mode,
++            opaque_alpha_mode,
++            max_texture_size,
++            is_bgr: false,
++            failed_frame_count: 0,
++            device_errors,
++            observed_error_generation,
++            last_surface_error: None,
++            needs_redraw: false,
++        })
++    }
++
++    #[cfg(all(target_os = "linux", feature = "test-support"))]
++    #[test]
++    fn offscreen_window_capture_strips_odd_stride_and_swizzles_bgra() -> anyhow::Result<()> {
++        let mut scene = Scene::default();
++        scene.insert_primitive(solid_quad(2.0, 1.0, 4.0, 2.0, gpui::red()));
++        scene.insert_primitive(solid_quad(7.0, 4.0, 4.0, 2.0, gpui::blue()));
++        scene.finish();
++
++        for format in [
++            wgpu::TextureFormat::Bgra8UnormSrgb,
++            wgpu::TextureFormat::Bgra8Unorm,
++            wgpu::TextureFormat::Rgba8Unorm,
++        ] {
++            let image = offscreen_window_renderer(format)?.render_to_image(&scene)?;
++            assert_eq!(image.dimensions(), (13, 7));
++            assert_pixel(&image, 3, 2, RED);
++            assert_pixel(&image, 8, 5, BLUE);
++            assert_pixel(&image, 12, 6, [0; 4]);
++        }
++        Ok(())
++    }
++
++    #[cfg(all(target_os = "linux", feature = "test-support"))]
++    #[test]
++    fn offscreen_window_capture_rejects_released_renderer() -> anyhow::Result<()> {
++        let mut renderer = offscreen_window_renderer(wgpu::TextureFormat::Rgba8Unorm)?;
++        renderer.destroy();
++        let error = renderer.render_to_image(&Scene::default()).unwrap_err();
++        assert_eq!(error.to_string(), "Renderer is released");
++        Ok(())
++    }
++
++    #[cfg(all(target_os = "linux", feature = "test-support"))]
++    #[test]
++    fn offscreen_window_capture_checks_device_loss_and_error_generations() -> anyhow::Result<()> {
++        let mut renderer = offscreen_window_renderer(wgpu::TextureFormat::Rgba8Unorm)?;
++        let scene = Scene::default();
++        renderer.observed_error_generation = 0;
++        renderer.device_errors = DeviceErrorState::for_capture_test(true, None);
++        assert_eq!(
++            renderer.render_to_image(&scene).unwrap_err().to_string(),
++            "GPU device lost before scene capture"
++        );
++
++        renderer.device_errors = DeviceErrorState::for_capture_test(false, Some("GPU test error"));
++        assert_eq!(
++            renderer.render_to_image(&scene).unwrap_err().to_string(),
++            "GPU error during scene capture: GPU test error"
++        );
++        renderer.render_to_image(&scene)?;
++        Ok(())
++    }
++
+     #[cfg(target_os = "linux")]
+     #[test]
+     fn headless_renderer_draws_quads_with_distinct_colors() -> anyhow::Result<()> {
+@@ -3118,6 +3359,53 @@ mod tests {
+         );
+     }
+ 
++    #[cfg(any(target_os = "linux", target_os = "macos"))]
++    #[test]
++    fn backdrop_wgsl_is_valid_without_optional_features() {
++        validate_wgsl(crate::wgpu_backdrop::SHADER, naga::valid::Capabilities::empty());
++    }
++
++
++    #[cfg(any(target_os = "linux", target_os = "macos"))]
++    #[test]
++    #[ignore = "requires a hardware GPU adapter"]
++    fn offscreen_backdrop_blurs_the_prefix_when_target_can_be_sampled() -> anyhow::Result<()> {
++        use gpui::PlatformHeadlessRenderer;
++        let mut renderer = WgpuHeadlessRenderer::new()?;
++        assert!(renderer.core.backdrop.is_none(), "pipelines allocated before the first scrim");
++        let size = gpui::size(DevicePixels(64), DevicePixels(32));
++        let rectangle = |x, width| Bounds {
++            origin: gpui::point(ScaledPixels(x), ScaledPixels(0.)),
++            size: gpui::size(ScaledPixels(width), ScaledPixels(32.)),
++        };
++        let bounds = rectangle(0., 64.);
++        let content_mask = gpui::ContentMask { bounds };
++        let quad = |bounds, color| gpui::Quad {
++            bounds, content_mask, background: gpui::rgba(color).into(),
++            ..Default::default()
++        };
++        let mut scene = Scene::default();
++        scene.insert_primitive(quad(bounds, 0x000000ff));
++        scene.insert_primitive(quad(rectangle(0., 32.), 0xff0000ff));
++        scene.insert_primitive(gpui::Primitive::BackdropBlur(gpui::BackdropBlur {
++            order: 0, bounds, content_mask, radius: ScaledPixels(8.),
++            corner_radii: Default::default(),
++            saturation: 1.,
++            opacity: 1.,
++            tint: None,
++        }));
++        scene.insert_primitive(quad(bounds, 0x00000040));
++        scene.insert_primitive(quad(rectangle(30., 4.), 0xffffffff));
++        scene.finish();
++        let image = renderer.render_scene_to_image(&scene, size)?;
++        anyhow::ensure!(renderer.core.backdrop.is_some(), "no hardware backdrop pipeline");
++        assert_eq!(image.get_pixel(32, 16).0, [255; 4]);
++        let [red, green, blue, _] = image.get_pixel(38, 16).0;
++        assert!(red > 15, "prefix was not blurred: {red}");
++        assert_eq!([green, blue], [0, 0], "later white quad leaked into the prefix");
++        Ok(())
++    }
++
+     fn validate_wgsl(source: &str, capabilities: naga::valid::Capabilities) {
+         let module = naga::front::wgsl::parse_str(source).expect("shader should parse");
+         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), capabilities)

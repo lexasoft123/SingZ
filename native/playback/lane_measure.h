@@ -90,6 +90,12 @@ struct LaneMeasure {
 [[nodiscard]] LaneMeasure measureLane(LaneMeasureRequest request,
                                       const DecodeCancellation& cancel) noexcept;
 
+// Apply the same drawing and envelope policies to an admitted non-streaming
+// format. The caller owns the bounded decode and its lifetime.
+[[nodiscard]] LaneMeasure measureDecodedLane(const DecodedAudio& audio,
+                                             const LaneMeasurePolicy& policy,
+                                             const DecodeCancellation& cancel);
+
 // Every lane, with at most two scans in flight (one worker plus the caller),
 // results in request order. Empty and single-lane batches run on the caller.
 // If the worker cannot be created, the caller drains the shared queue instead

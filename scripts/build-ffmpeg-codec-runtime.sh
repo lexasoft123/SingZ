@@ -45,7 +45,12 @@ if [ ! -f "$ARCHIVE" ]; then
   mv "$partial" "$ARCHIVE"
   trap - EXIT
 fi
-actual="$(shasum -a 256 "$ARCHIVE" | awk '{print $1}')"
+# MSYS2 (win32-x64) ships sha256sum but not shasum.
+if command -v sha256sum >/dev/null 2>&1; then
+  actual="$(sha256sum "$ARCHIVE" | awk '{print $1}')"
+else
+  actual="$(shasum -a 256 "$ARCHIVE" | awk '{print $1}')"
+fi
 if [ "$actual" != "$SOURCE_SHA256" ]; then
   echo "FFmpeg source checksum mismatch: $actual" >&2
   exit 2
@@ -106,6 +111,11 @@ fi
 # compiler launcher, driver and frontend. Serialize even without ccache until
 # an independently measured launcher proves a larger edge count remains <= 8.
 COMPILE_JOBS=1
+# The win32-x64 build compiles with cl.exe, never clang, so the clang process
+# ceiling does not apply; the ordinary four-compile-edge limit does.
+if [ "$TARGET" = win32-x64 ]; then
+  COMPILE_JOBS=$(( JOBS < 4 ? JOBS : 4 ))
+fi
 ccache_state=disabled
 [ -z "$CCACHE" ] || ccache_state=enabled
 echo "FFmpeg native compile edges: $COMPILE_JOBS (requested $JOBS; ccache $ccache_state)"
@@ -228,6 +238,8 @@ case "$TARGET/$(uname -s)/$(uname -m)" in
     proof_fixtures="$ROOT/tests/fixtures/codecs/data"
     proof_build="$WORK/proof-build"
     rm -rf "$proof_build"
+    # macOS /bin/bash is 3.2, where "${empty[@]}" under `set -u` is an unbound
+    # variable; every possibly-empty array below expands as ${a[@]+"${a[@]}"}.
     proof_launcher_args=()
     if [ -n "$CCACHE" ]; then
       proof_launcher_args=(
@@ -246,7 +258,7 @@ case "$TARGET/$(uname -s)/$(uname -m)" in
       -DSINGZ_FFMPEG_AVFORMAT_LIBRARY="$STAGE/lib/libavformat.$AVFORMAT_MAJOR.dylib" \
       -DSINGZ_FFMPEG_AVUTIL_LIBRARY="$STAGE/lib/libavutil.$AVUTIL_MAJOR.dylib" \
       -DSINGZ_FFMPEG_SWRESAMPLE_LIBRARY="$STAGE/lib/libswresample.$SWRESAMPLE_MAJOR.dylib" \
-      -DCMAKE_BUILD_TYPE=Release "${proof_launcher_args[@]}"
+      -DCMAKE_BUILD_TYPE=Release ${proof_launcher_args[@]+"${proof_launcher_args[@]}"}
     cmake --build "$proof_build" --target codec_provisioning_tests --parallel "$COMPILE_JOBS"
     node "$ROOT/scripts/prove-ffmpeg-codec-runtime.mjs" \
       --target "$TARGET" --stage "$STAGE" \
@@ -263,7 +275,7 @@ if [ "$MODE" = --prove-existing ] && [ ${#fixture_args[@]} -gt 0 ] && \
     --target "$TARGET" --receipt "$RECEIPT"
 else
   node "$ROOT/scripts/finalize-ffmpeg-codec-runtime.mjs" \
-    "$TARGET" "$STAGE" "${fixture_args[@]}"
+    "$TARGET" "$STAGE" ${fixture_args[@]+"${fixture_args[@]}"}
 fi
 node "$ROOT/scripts/verify-ffmpeg-codec-pack.mjs" \
-  --target "$TARGET" "${verify_args[@]}"
+  --target "$TARGET" ${verify_args[@]+"${verify_args[@]}"}

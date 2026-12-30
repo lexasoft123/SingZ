@@ -78,7 +78,8 @@ struct Accumulators {
 
 // One block of frames into the envelope and the whole-lane RMS. The fine
 // peaks are folded separately, because their two regimes read differently.
-void accumulateBlock(const std::vector<std::vector<float>>& planes,
+template<class Planes>
+void accumulateBlock(const Planes& planes,
                      uint32_t channels, uint64_t at, size_t got,
                      EnvelopeCursor& cursor, Accumulators& acc) noexcept {
   for (size_t frame = 0; frame < got; ++frame) {
@@ -260,6 +261,50 @@ LaneMeasure measureLane(LaneMeasureRequest request,
     out.peaks.clear();
     return out;
   }
+}
+
+LaneMeasure measureDecodedLane(const DecodedAudio& audio,
+                               const LaneMeasurePolicy& policy,
+                               const DecodeCancellation& cancel) {
+  LaneMeasure out;
+  out.sampleRate = audio.sampleRate();
+  out.channels = audio.channelCount();
+  out.frameCount = audio.frameCount();
+  if (!out.sampleRate || !out.channels || !out.frameCount) return out;
+
+  out.durationSeconds = static_cast<double>(out.frameCount) / out.sampleRate;
+  const uint32_t buckets = laneMeasurePeakBuckets(out.durationSeconds, policy);
+  out.peaks.assign(buckets, 0.0F);
+  const FinePartition partition{out.frameCount, buckets,
+                                static_cast<double>(out.frameCount) / buckets};
+  const auto peakChannels = std::min<uint32_t>(2, out.channels);
+  for (uint32_t bucket = 0; bucket < buckets; ++bucket) {
+    if (cancel.isRequested()) {
+      out.status = DecodedAudioStatus::Cancelled;
+      return out;
+    }
+    const uint64_t end = std::min(partition.end(bucket), out.frameCount);
+    for (uint32_t channel = 0; channel < peakChannels; ++channel) {
+      const auto* samples = audio.channelData(channel);
+      for (uint64_t frame = partition.start(bucket); frame < end; ++frame)
+        foldPeak(out.peaks[bucket], samples[frame]);
+    }
+  }
+  EnvelopeCursor cursor(out.frameCount);
+  Accumulators acc;
+  std::vector<const float*> planes(out.channels);
+  for (uint64_t at = 0; at < out.frameCount; at += kBlockFrames) {
+    if (cancel.isRequested()) {
+      out.status = DecodedAudioStatus::Cancelled;
+      return out;
+    }
+    for (uint32_t channel = 0; channel < out.channels; ++channel)
+      planes[channel] = audio.channelData(channel) + at;
+    const auto count = static_cast<size_t>(std::min<uint64_t>(out.frameCount - at, kBlockFrames));
+    accumulateBlock(planes, out.channels, at, count, cursor, acc);
+  }
+  finish(out, acc);
+  return out;
 }
 
 std::vector<LaneMeasure> measureLanes(std::vector<LaneMeasureRequest> requests,

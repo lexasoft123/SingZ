@@ -5,6 +5,7 @@
  * are the edges of each tier — the parts a loose pattern would wave through.
  * A strong GPU judged weak only loses a look, so every doubtful name is weak.
  */
+import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { judgeGlass, withdrawnGlass, type GpuAdapter } from '../../src/main/glass'
 
@@ -26,6 +27,22 @@ const activate = (adapters: GpuAdapter[], index: number): GpuAdapter[] =>
   adapters.map((a, i) => ({ ...a, active: i === index }))
 
 describe('glass on Windows', () => {
+  it('uses the same strong adapter table in Electron and the native Windows renderer', () => {
+    const electron = readFileSync(new URL('../../src/main/glass.ts', import.meta.url), 'utf8')
+    const nativePatch = readFileSync(new URL('../../experiments/gpui-player/vendor-patches/gpui_renderer_d3d11.patch', import.meta.url), 'utf8')
+    const nativePolicy = nativePatch.split('+++ b/src/glass_policy.rs\n')[1].split('\ndiff --git ')[0]
+      .split('\n').filter(line => line.startsWith('+')).map(line => line.slice(1)).join('\n')
+    const electronTable = electron.split('const STRONG:')[1].split('\n]\n')[0]
+    const nativeTable = nativePolicy.split('const STRONG_MODELS:')[1].split('\n];\n')[0]
+    const electronModels = [...electronTable.matchAll(/vendorId: (0x[\da-f]+), name: \/((?:\\.|[^/])+)\/([a-z]*)/g)]
+      .map(([, vendor, pattern, flags]) => [vendor, pattern, flags])
+    const nativeModels = [...nativeTable.matchAll(/\(\s*(0x[\da-f]+),\s*r"([^"]+)"\s*,?\s*\)/g)]
+      .map(([, vendor, pattern]) => [vendor, pattern, 'i'])
+    expect(electronModels.length).toBeGreaterThan(0)
+    expect(electronModels).toHaveLength([...electronTable.matchAll(/\{\s*vendorId:\s*0x/g)].length)
+    expect(nativeModels).toEqual(electronModels)
+  })
+
   it.each([
     [NVIDIA, 'NVIDIA GeForce RTX 3070'],
     [NVIDIA, 'NVIDIA GeForce RTX 4060 Ti'],

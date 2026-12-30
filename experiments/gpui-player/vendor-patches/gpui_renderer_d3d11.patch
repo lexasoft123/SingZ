@@ -1,0 +1,1650 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 6fe5ff7..f42c5c6 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -85,6 +85,9 @@ default-features = false
+ [target.'cfg(target_os = "windows")'.dependencies.parking_lot]
+ version = "0.12.1"
+ 
++[target.'cfg(target_os = "windows")'.dependencies.regex]
++version = "1"
++
+ [target.'cfg(target_os = "windows")'.dependencies.windows]
+ version = "0.62"
+ features = [
+diff --git a/Cargo.toml.orig b/Cargo.toml.orig
+index 6588b77..cc2ce9c 100644
+--- a/Cargo.toml.orig
++++ b/Cargo.toml.orig
+@@ -26,6 +26,7 @@ image = { workspace = true, optional = true }
+ itertools.workspace = true
+ log.workspace = true
+ parking_lot.workspace = true
++regex = "1"
+ windows = { workspace = true, features = [
+     "Win32_Graphics_Direct3D",
+     "Win32_Graphics_Direct3D11",
+diff --git a/build.rs b/build.rs
+index 39447c4..2775355 100644
+--- a/build.rs
++++ b/build.rs
+@@ -19,8 +19,39 @@ const SHADER_MODULES: [&str; 8] = [
+ /// Pairs of (entry point suffix, compiled file suffix).
+ const SHADER_STAGES: [(&str, &str); 2] = [("vertex", "vs"), ("fragment", "ps")];
+ 
+-fn shader_object_name(module: &str, file_suffix: &str) -> String {
+-    format!("{module}_{file_suffix}.cso")
++fn shaders() -> impl Iterator<Item = (String, String, &'static str)> {
++    SHADER_MODULES
++        .into_iter()
++        .flat_map(|module| {
++            SHADER_STAGES.into_iter().map(move |(entry, stage)| {
++                (
++                    format!("{module}_{entry}"),
++                    format!("{module}_{stage}.cso"),
++                    stage,
++                )
++            })
++        })
++        .chain(
++            [
++                ("backdrop_vertex", "backdrop_vs.cso", "vs"),
++                (
++                    "backdrop_downsample_fragment",
++                    "backdrop_downsample_ps.cso",
++                    "ps",
++                ),
++                (
++                    "backdrop_gaussian_fragment",
++                    "backdrop_gaussian_ps.cso",
++                    "ps",
++                ),
++                (
++                    "backdrop_composite_fragment",
++                    "backdrop_composite_ps.cso",
++                    "ps",
++                ),
++            ]
++            .map(|(entry, file, stage)| (entry.into(), file.into(), stage)),
++        )
+ }
+ 
+ /// Builds that target Windows embed precompiled HLSL shaders.
+@@ -63,17 +94,14 @@ fn main() {
+ 
+ fn copy_precompiled_shaders(shaders_dir: &Path, out_dir: &Path) {
+     println!("cargo:rerun-if-changed={}", shaders_dir.display());
+-    for module in SHADER_MODULES {
+-        for (_, file_suffix) in SHADER_STAGES {
+-            let name = shader_object_name(module, file_suffix);
+-            let source = shaders_dir.join(&name);
+-            fs::copy(&source, out_dir.join(&name)).unwrap_or_else(|e| {
+-                panic!(
+-                    "Failed to copy {} from GPUI_SHADERS_DIR: {e}",
+-                    source.display()
+-                )
+-            });
+-        }
++    for (_, name, _) in shaders() {
++        let source = shaders_dir.join(&name);
++        fs::copy(&source, out_dir.join(&name)).unwrap_or_else(|e| {
++            panic!(
++                "Failed to copy {} from GPUI_SHADERS_DIR: {e}",
++                source.display()
++            )
++        });
+     }
+ }
+ 
+@@ -81,12 +109,9 @@ fn copy_precompiled_shaders(shaders_dir: &Path, out_dir: &Path) {
+ /// The resulting binary cannot create a D3D11 renderer.
+ #[cfg(not(windows))]
+ fn write_placeholder_shaders(out_dir: &Path) {
+-    for module in SHADER_MODULES {
+-        for (_, file_suffix) in SHADER_STAGES {
+-            let path = out_dir.join(shader_object_name(module, file_suffix));
+-            fs::write(&path, [])
+-                .unwrap_or_else(|e| panic!("Failed to write {}: {e}", path.display()));
+-        }
++    for (_, name, _) in shaders() {
++        let path = out_dir.join(name);
++        fs::write(&path, []).unwrap_or_else(|e| panic!("Failed to write {}: {e}", path.display()));
+     }
+ }
+ 
+@@ -108,31 +133,28 @@ mod shader_compilation {
+             &["/O3"]
+         };
+ 
+-        for module in super::SHADER_MODULES {
+-            for (entry_point_suffix, file_suffix) in super::SHADER_STAGES {
+-                let entry_point = format!("{module}_{entry_point_suffix}");
+-                let profile = format!("{file_suffix}_4_1");
+-                let output_path = out_dir.join(super::shader_object_name(module, file_suffix));
+-                let output = Command::new(&fxc_path)
+-                    .args(["/nologo", "/T", &profile, "/E", &entry_point, "/Fo"])
+-                    .arg(&output_path)
+-                    .args(optimization_flags)
+-                    .arg(&shader_path)
+-                    .output();
+-
+-                match output {
+-                    Ok(result) if result.status.success() => {}
+-                    Ok(result) => {
+-                        println!(
+-                            "cargo::error=Shader compilation failed for {entry_point}:\n{}",
+-                            String::from_utf8_lossy(&result.stderr)
+-                        );
+-                        process::exit(1);
+-                    }
+-                    Err(e) => {
+-                        println!("cargo::error=Failed to run fxc for {entry_point}: {e}");
+-                        process::exit(1);
+-                    }
++        for (entry_point, name, stage) in super::shaders() {
++            let profile = format!("{stage}_4_1");
++            let output_path = out_dir.join(name);
++            let output = Command::new(&fxc_path)
++                .args(["/nologo", "/T", &profile, "/E", &entry_point, "/Fo"])
++                .arg(&output_path)
++                .args(optimization_flags)
++                .arg(&shader_path)
++                .output();
++
++            match output {
++                Ok(result) if result.status.success() => {}
++                Ok(result) => {
++                    println!(
++                        "cargo::error=Shader compilation failed for {entry_point}:\n{}",
++                        String::from_utf8_lossy(&result.stderr)
++                    );
++                    process::exit(1);
++                }
++                Err(e) => {
++                    println!("cargo::error=Failed to run fxc for {entry_point}: {e}");
++                    process::exit(1);
+                 }
+             }
+         }
+diff --git a/src/backdrop.rs b/src/backdrop.rs
+new file mode 100644
+index 0000000..578c467
+--- /dev/null
++++ b/src/backdrop.rs
+@@ -0,0 +1,249 @@
++use std::sync::Arc;
++
++use anyhow::Result;
++use gpui::{BackdropBlur, BackdropTextureCache};
++use windows::Win32::{
++    Foundation::RECT,
++    Graphics::{
++        Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
++        Direct3D11::{
++            D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_BLEND_FACTOR,
++            D3D11_BLEND_DESC, D3D11_BLEND_INV_BLEND_FACTOR, D3D11_BLEND_OP_ADD,
++            D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_CULL_NONE, D3D11_FILL_SOLID, D3D11_RASTERIZER_DESC,
++            D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT, ID3D11BlendState,
++            ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader,
++            ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState,
++            ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
++        },
++        Dxgi::Common::DXGI_SAMPLE_DESC,
++    },
++};
++
++use crate::directx_renderer::{
++    RENDER_TARGET_FORMAT, create_constant_buffer, create_fragment_shader, create_vertex_shader,
++    update_buffer,
++};
++
++pub(crate) type BackdropCache = BackdropTextureCache<Arc<BackdropTextures>>;
++
++pub(crate) struct BackdropTextures {
++    source: ID3D11ShaderResourceView,
++    scratch: [Scratch; 2],
++    scratch_size: [u32; 2],
++}
++
++pub(crate) struct BackdropPipeline {
++    vertex: ID3D11VertexShader,
++    downsample: ID3D11PixelShader,
++    gaussian: ID3D11PixelShader,
++    composite: ID3D11PixelShader,
++    params: ID3D11Buffer,
++    scissor: ID3D11RasterizerState,
++    fade: ID3D11BlendState,
++}
++
++struct Scratch {
++    target: ID3D11RenderTargetView,
++    source: ID3D11ShaderResourceView,
++}
++
++impl Scratch {
++    fn new(device: &ID3D11Device, [width, height]: [u32; 2]) -> Result<Self> {
++        let desc = D3D11_TEXTURE2D_DESC {
++            Width: width,
++            Height: height,
++            MipLevels: 1,
++            ArraySize: 1,
++            Format: RENDER_TARGET_FORMAT,
++            SampleDesc: DXGI_SAMPLE_DESC {
++                Count: 1,
++                Quality: 0,
++            },
++            Usage: D3D11_USAGE_DEFAULT,
++            BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
++            ..Default::default()
++        };
++        let mut texture = None;
++        let mut target = None;
++        let mut source = None;
++        unsafe {
++            device.CreateTexture2D(&desc, None, Some(&mut texture))?;
++            let texture = texture.unwrap();
++            device.CreateRenderTargetView(&texture, None, Some(&mut target))?;
++            device.CreateShaderResourceView(&texture, None, Some(&mut source))?;
++        }
++        Ok(Self {
++            target: target.unwrap(),
++            source: source.unwrap(),
++        })
++    }
++}
++
++impl BackdropTextures {
++    pub(crate) fn new(
++        device: &ID3D11Device,
++        target: &ID3D11Texture2D,
++        [width, height]: [u32; 2],
++    ) -> Result<Self> {
++        let edge = BackdropBlur::DOWNSAMPLE;
++        let scratch_size = [width.div_ceil(edge), height.div_ceil(edge)];
++        let mut source = None;
++        unsafe { device.CreateShaderResourceView(target, None, Some(&mut source))? };
++        Ok(Self {
++            source: source.unwrap(),
++            scratch: [
++                Scratch::new(device, scratch_size)?,
++                Scratch::new(device, scratch_size)?,
++            ],
++            scratch_size,
++        })
++    }
++}
++
++impl BackdropPipeline {
++    pub(crate) fn new(device: &ID3D11Device) -> Result<Self> {
++        let mut scissor = None;
++        let mut fade = None;
++        let mut blend = D3D11_BLEND_DESC::default();
++        let rt = &mut blend.RenderTarget[0];
++        rt.BlendEnable = true.into();
++        rt.SrcBlend = D3D11_BLEND_BLEND_FACTOR;
++        rt.DestBlend = D3D11_BLEND_INV_BLEND_FACTOR;
++        rt.BlendOp = D3D11_BLEND_OP_ADD;
++        rt.SrcBlendAlpha = D3D11_BLEND_BLEND_FACTOR;
++        rt.DestBlendAlpha = D3D11_BLEND_INV_BLEND_FACTOR;
++        rt.BlendOpAlpha = D3D11_BLEND_OP_ADD;
++        rt.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
++        unsafe {
++            device.CreateRasterizerState(
++                &D3D11_RASTERIZER_DESC {
++                    FillMode: D3D11_FILL_SOLID,
++                    CullMode: D3D11_CULL_NONE,
++                    DepthClipEnable: true.into(),
++                    ScissorEnable: true.into(),
++                    ..Default::default()
++                },
++                Some(&mut scissor),
++            )?;
++            device.CreateBlendState(&blend, Some(&mut fade))?;
++        }
++        Ok(Self {
++            vertex: create_vertex_shader(
++                device,
++                include_bytes!(concat!(env!("OUT_DIR"), "/backdrop_vs.cso")),
++            )?,
++            downsample: create_fragment_shader(
++                device,
++                include_bytes!(concat!(env!("OUT_DIR"), "/backdrop_downsample_ps.cso")),
++            )?,
++            gaussian: create_fragment_shader(
++                device,
++                include_bytes!(concat!(env!("OUT_DIR"), "/backdrop_gaussian_ps.cso")),
++            )?,
++            composite: create_fragment_shader(
++                device,
++                include_bytes!(concat!(env!("OUT_DIR"), "/backdrop_composite_ps.cso")),
++            )?,
++            params: create_constant_buffer::<[f32; 12]>(device)?.unwrap(),
++            scissor: scissor.unwrap(),
++            fade: fade.unwrap(),
++        })
++    }
++
++    pub(crate) fn draw(
++        &self,
++        textures: &BackdropTextures,
++        context: &ID3D11DeviceContext,
++        frame_target: &ID3D11RenderTargetView,
++        sampler: &ID3D11SamplerState,
++        size: [u32; 2],
++        blur: &BackdropBlur,
++    ) -> Result<()> {
++        let [width, height] = size;
++        let Some(output) = blur.scissor(width, height) else {
++            return Ok(());
++        };
++        let saved_rasterizer = unsafe { context.RSGetState().ok() };
++        let scratch_rect = blur.scratch_scissor(output, textures.scratch_size);
++        unsafe {
++            context.RSSetState(&self.scissor);
++            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++            context.VSSetShader(&self.vertex, None);
++            context.PSSetConstantBuffers(2, Some(&[Some(self.params.clone())]));
++            context.PSSetSamplers(1, Some(&[Some(sampler.clone())]));
++            context.OMSetDepthStencilState(None, 0);
++            context.OMSetBlendState(None, None, u32::MAX);
++        }
++        let result = (|| {
++            let [first, second] = &textures.scratch;
++            let mut params = [0.; 12];
++            params[0] = 1. / width as f32;
++            params[1] = 1. / height as f32;
++            update_buffer(context, &self.params, &[params])?;
++            set_viewport(context, textures.scratch_size, scratch_rect);
++            pass(context, &self.downsample, &textures.source, &first.target);
++
++            let [small_width, small_height] = textures.scratch_size;
++            params[0] = 1. / small_width as f32;
++            params[1] = 0.;
++            params[2] = blur.scratch_sigma();
++            update_buffer(context, &self.params, &[params])?;
++            pass(context, &self.gaussian, &first.source, &second.target);
++
++            params[0] = 0.;
++            params[1] = 1. / small_height as f32;
++            update_buffer(context, &self.params, &[params])?;
++            pass(context, &self.gaussian, &second.source, &first.target);
++
++            update_buffer(context, &self.params, &[blur.shader_params()])?;
++            set_viewport(context, size, output);
++            unsafe {
++                context.OMSetBlendState(&self.fade, Some(&[blur.composite_opacity(); 4]), u32::MAX);
++            }
++            pass(context, &self.composite, &first.source, frame_target);
++            Ok(())
++        })();
++        unsafe {
++            context.PSSetConstantBuffers(2, Some(&[None]));
++            context.PSSetSamplers(1, Some(&[None]));
++            context.VSSetShader(None, None);
++            context.PSSetShader(None, None);
++            context.OMSetBlendState(None, None, u32::MAX);
++            context.RSSetState(saved_rasterizer.as_ref());
++        }
++        result
++    }
++}
++
++fn set_viewport(context: &ID3D11DeviceContext, size: [u32; 2], [x, y, w, h]: [u32; 4]) {
++    unsafe {
++        context.RSSetViewports(Some(&[D3D11_VIEWPORT {
++            Width: size[0] as f32,
++            Height: size[1] as f32,
++            MaxDepth: 1.,
++            ..Default::default()
++        }]));
++        context.RSSetScissorRects(Some(&[RECT {
++            left: x as i32,
++            top: y as i32,
++            right: (x + w) as i32,
++            bottom: (y + h) as i32,
++        }]));
++    }
++}
++
++fn pass(
++    context: &ID3D11DeviceContext,
++    shader: &ID3D11PixelShader,
++    source: &ID3D11ShaderResourceView,
++    target: &ID3D11RenderTargetView,
++) {
++    unsafe {
++        // Unbind the previous output by replacing it before sampling it.
++        context.OMSetRenderTargets(Some(&[Some(target.clone())]), None);
++        context.PSSetShaderResources(4, Some(&[Some(source.clone())]));
++        context.PSSetShader(shader, None);
++        context.Draw(3, 0);
++        context.PSSetShaderResources(4, Some(&[None]));
++    }
++}
+diff --git a/src/directx_devices.rs b/src/directx_devices.rs
+index b198e88..e27eeae 100644
+--- a/src/directx_devices.rs
++++ b/src/directx_devices.rs
+@@ -14,7 +14,7 @@ use windows::Win32::{
+             D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
+         },
+         Dxgi::{
+-            CreateDXGIFactory2, DXGI_CREATE_FACTORY_DEBUG, DXGI_CREATE_FACTORY_FLAGS,
++            CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_DEBUG, DXGI_CREATE_FACTORY_FLAGS,
+             IDXGIAdapter1, IDXGIFactory6,
+         },
+     },
+@@ -37,6 +37,8 @@ pub(crate) fn try_to_recover_from_device_lost<T>(mut f: impl FnMut() -> Result<T
+ 
+ #[derive(Clone)]
+ pub(crate) struct DirectXDevices {
++    pub(crate) glass: std::sync::Arc<crate::glass_policy::GlassVerdict>,
++    glass_override: Option<String>,
+     pub(crate) adapter: IDXGIAdapter1,
+     pub(crate) dxgi_factory: IDXGIFactory6,
+     pub(crate) device: ID3D11Device,
+@@ -45,6 +47,17 @@ pub(crate) struct DirectXDevices {
+ 
+ impl DirectXDevices {
+     pub(crate) fn new() -> Result<Self> {
++        Self::create(None, std::env::var("SINGZ_GLASS").ok())
++    }
++
++    pub(crate) fn recreate(&self) -> Result<Self> {
++        Self::create(Some(&self.glass), self.glass_override.clone())
++    }
++
++    fn create(
++        previous: Option<&crate::glass_policy::GlassVerdict>,
++        glass_override: Option<String>,
++    ) -> Result<Self> {
+         let debug_layer_available = check_debug_layer_available();
+         let dxgi_factory =
+             get_dxgi_factory(debug_layer_available).context("Creating DXGI factory")?;
+@@ -63,7 +76,21 @@ impl DirectXDevices {
+             _ => unreachable!(),
+         }
+ 
++        let desc = unsafe { adapter.GetDesc1() }.ok();
++        let name = desc.as_ref().map(|desc| String::from_utf16_lossy(&desc.Description));
++        let active = desc.as_ref().zip(name.as_deref()).map(|(desc, name)| crate::glass_policy::Adapter {
++            vendor_id: desc.VendorId,
++            description: name.trim_end_matches('\0'),
++            software: (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0,
++        });
++        let glass = match previous {
++            Some(previous) => crate::glass_policy::recover(previous, active, glass_override.as_deref()),
++            None => crate::glass_policy::judge(active, glass_override.as_deref()),
++        };
++
+         Ok(Self {
++            glass: std::sync::Arc::new(glass),
++            glass_override,
+             adapter,
+             dxgi_factory,
+             device,
+diff --git a/src/directx_renderer.rs b/src/directx_renderer.rs
+index 56c05c8..94d5268 100644
+--- a/src/directx_renderer.rs
++++ b/src/directx_renderer.rs
+@@ -55,7 +55,7 @@ use windows::{
+                 },
+                 DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_PRESENT, DXGI_SCALING_NONE, DXGI_SCALING_STRETCH,
+                 DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+-                DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIDevice, IDXGIFactory6,
++                DXGI_USAGE_RENDER_TARGET_OUTPUT, DXGI_USAGE_SHADER_INPUT, IDXGIAdapter1, IDXGIDevice, IDXGIFactory6,
+                 IDXGISwapChain1,
+             },
+         },
+@@ -64,11 +64,12 @@ use windows::{
+ };
+ 
+ use crate::FontRenderingParams;
++use crate::backdrop::{BackdropCache, BackdropPipeline, BackdropTextures};
+ use crate::directx_atlas::DirectXAtlas;
+ use crate::directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
+ use crate::directx_renderer::shader_resources::{ShaderModule, ShaderStage, shader_bytes};
+ 
+-const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
++pub(crate) const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
+ const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
+ 
+ /// Renders GPUI scenes into a window using Direct3D 11.
+@@ -77,6 +78,13 @@ pub struct D3D11Renderer {
+     atlas: Arc<DirectXAtlas>,
+     devices: Option<DirectXRendererDevices>,
+     resources: Option<DirectXResources>,
++    backdrop: Option<BackdropCache>,
++    backdrop_pipeline: Option<BackdropPipeline>,
++    backdrop_executors: Option<(gpui::BackgroundExecutor, gpui::ForegroundExecutor)>,
++    backdrop_idle: Option<gpui::Task<()>>,
++    #[cfg(test)]
++    backdrop_pipeline_creations: u32,
++    glass_observer: Option<gpui::BackdropGlassObserver>,
+     globals: DirectXGlobalElements,
+     pipelines: DirectXRenderPipelines,
+     direct_composition: Option<DirectComposition>,
+@@ -97,6 +105,7 @@ pub struct D3D11Renderer {
+ #[derive(Clone)]
+ pub(crate) struct DirectXRendererDevices {
+     pub(crate) adapter: IDXGIAdapter1,
++    glass: Arc<crate::glass_policy::GlassVerdict>,
+     pub(crate) dxgi_factory: IDXGIFactory6,
+     pub(crate) device: ID3D11Device,
+     pub(crate) device_context: ID3D11DeviceContext,
+@@ -107,7 +116,9 @@ pub(crate) struct DirectXRendererDevices {
+ 
+ struct DirectXResources {
+     // Direct3D rendering objects
+-    swap_chain: IDXGISwapChain1,
++    swap_chain: Option<IDXGISwapChain1>,
++    sampleable: bool,
++    backdrop_failed: bool,
+     render_target: Option<ID3D11Texture2D>,
+     render_target_view: Option<ID3D11RenderTargetView>,
+     depth_stencil_texture: ID3D11Texture2D,
+@@ -167,6 +178,8 @@ impl DirectXRendererDevices {
+             dxgi_factory,
+             device,
+             device_context,
++            glass,
++            ..
+         } = directx_devices;
+         let dxgi_device = if disable_direct_composition {
+             None
+@@ -178,6 +191,7 @@ impl DirectXRendererDevices {
+ 
+         Ok(Self {
+             adapter: adapter.clone(),
++            glass: glass.clone(),
+             dxgi_factory: dxgi_factory.clone(),
+             device: device.clone(),
+             device_context: device_context.clone(),
+@@ -217,7 +231,7 @@ impl D3D11Renderer {
+             let composition = DirectComposition::new(devices.dxgi_device.as_ref().unwrap(), hwnd)
+                 .context("Creating DirectComposition")?;
+             composition
+-                .set_swap_chain(&resources.swap_chain)
++                .set_swap_chain(resources.swap_chain.as_ref().unwrap())
+                 .context("Setting swap chain for DirectComposition")?;
+             Some(composition)
+         };
+@@ -227,6 +241,13 @@ impl D3D11Renderer {
+             atlas,
+             devices: Some(devices),
+             resources: Some(resources),
++            backdrop: None,
++            backdrop_pipeline: None,
++            backdrop_executors: None,
++            backdrop_idle: None,
++            #[cfg(test)]
++            backdrop_pipeline_creations: 0,
++            glass_observer: None,
+             globals,
+             pipelines,
+             direct_composition,
+@@ -315,6 +336,8 @@ impl D3D11Renderer {
+                 .as_ref()
+                 .expect("resources missing")
+                 .swap_chain
++                .as_ref()
++                .context("missing swap chain")?
+                 .Present(0, DXGI_PRESENT(0))
+         };
+         result.ok().context("Presenting swap chain failed")
+@@ -338,6 +361,9 @@ impl D3D11Renderer {
+                     .log_err();
+             }
+ 
++            self.backdrop_idle.take();
++            self.backdrop.take();
++            self.backdrop_pipeline.take();
+             self.resources.take();
+             if let Some(devices) = &self.devices {
+                 devices.device_context.OMSetRenderTargets(None, None);
+@@ -373,7 +399,7 @@ impl D3D11Renderer {
+         } else {
+             let composition =
+                 DirectComposition::new(devices.dxgi_device.as_ref().unwrap(), self.hwnd)?;
+-            composition.set_swap_chain(&resources.swap_chain)?;
++            composition.set_swap_chain(resources.swap_chain.as_ref().unwrap())?;
+             Some(composition)
+         };
+ 
+@@ -392,6 +418,7 @@ impl D3D11Renderer {
+         self.pipelines = pipelines;
+         self.direct_composition = direct_composition;
+         self.skip_draws = true;
++        self.report_backdrop_glass();
+         Ok(())
+     }
+ 
+@@ -428,7 +455,9 @@ impl D3D11Renderer {
+             },
+             depth_scale,
+         )?;
+-        self.upload_scene_buffers(scene)?;
++        let filter = self.prepare_backdrop(scene);
++        let quads = scene.quads_for_backdrop(filter.is_some());
++        self.upload_scene_buffers(scene, &quads)?;
+ 
+         let annotation = self
+             .devices
+@@ -436,15 +465,17 @@ impl D3D11Renderer {
+             .and_then(|devices| devices.annotation.clone())
+             .filter(|annotation| unsafe { annotation.GetStatus().as_bool() });
+ 
+-        if !scene.quads.is_empty() {
+-            let _annotation = annotation.as_ref().map(|annotation| {
+-                Annotation::new(
+-                    annotation,
+-                    HSTRING::from(format!("opaque quads ({})", scene.quads.len())),
+-                )
+-            });
+-            self.draw_opaque_quads(scene.quads.len())?;
++        let quad_count = scene.quads.len();
++        let first_quad_boundary = filter.as_ref().map_or(quad_count, |_| {
++            scene.backdrop_blurs[0].quad_boundary(scene)
++        });
++        let _annotation = annotation.as_ref().filter(|_| first_quad_boundary != 0).map(|annotation| {
++            Annotation::new(annotation, HSTRING::from(format!("opaque quads ({first_quad_boundary})")))
++        });
++        if first_quad_boundary != 0 {
++            self.draw_opaque_quads(0..first_quad_boundary)?;
+         }
++        drop(_annotation);
+ 
+         let mut quad_cursor: u32 = 0;
+         let mut path_tile_cursor = 0;
+@@ -453,6 +484,16 @@ impl D3D11Renderer {
+                 .as_ref()
+                 .map(|annotation| Annotation::new(annotation, HSTRING::from(batch.label())));
+ 
++            if let PrimitiveBatch::BackdropBlur(index) = batch {
++                if let Some(filter) = &filter {
++                    self.draw_backdrop(filter, &scene.backdrop_blurs[index])?;
++                    let end = scene.backdrop_blurs.get(index + 1)
++                        .map_or(quad_count, |next| next.quad_boundary(scene));
++                    self.draw_opaque_quads(quad_cursor as usize..end)?;
++                }
++                continue;
++            }
++
+             // Quad shaders assign each quad its own depth.
+             // In every other batch type, the depth is fixed to the position of the quad cursor.
+             if matches!(&batch, PrimitiveBatch::Quads(_)) {
+@@ -489,6 +530,7 @@ impl D3D11Renderer {
+                 PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
+                 // Native views are only composited on macOS.
+                 PrimitiveBatch::NativeViews(_) => Ok(()),
++                PrimitiveBatch::BackdropBlur(_) => unreachable!(),
+             }
+             .with_context(|| {
+                 format!(
+@@ -509,6 +551,116 @@ impl D3D11Renderer {
+         Ok(())
+     }
+ 
++    /// Whether the active adapter and current frame target permit backdrop blur.
++    pub fn can_blur_backdrop(&self) -> bool {
++        self.devices.as_ref().is_some_and(|devices| devices.glass.enabled)
++            && self.resources.as_ref().is_some_and(|resources| {
++                resources.sampleable && !resources.backdrop_failed
++            })
++    }
++
++    /// Sends the current verdict and later changes caused by target or device recovery.
++    pub fn observe_backdrop_glass(&mut self, observer: gpui::BackdropGlassObserver) {
++        self.glass_observer = Some(observer);
++        self.report_backdrop_glass();
++    }
++
++    fn report_backdrop_glass(&mut self) {
++        let enabled = self.can_blur_backdrop();
++        let reason = match (&self.devices, &self.resources) {
++            (Some(devices), Some(resources)) if devices.glass.enabled && !enabled => {
++                if resources.backdrop_failed {
++                    "could not prepare Direct3D backdrop resources"
++                } else {
++                    "Direct3D swapchain does not support sampling"
++                }
++            }
++            (Some(devices), Some(_)) => devices.glass.reason.as_str(),
++            _ => "no active GPU reported",
++        };
++        if let Some(observer) = &mut self.glass_observer {
++            observer(enabled, reason);
++        }
++    }
++
++    /// Schedules the idle timer off-thread and releases D3D11 resources on the foreground thread.
++    pub fn set_backdrop_executors(
++        &mut self,
++        background: gpui::BackgroundExecutor,
++        foreground: gpui::ForegroundExecutor,
++    ) {
++        self.backdrop_executors = Some((background, foreground));
++    }
++
++    fn prepare_backdrop(&mut self, scene: &Scene) -> Option<Arc<BackdropTextures>> {
++        if scene.backdrop_blurs.is_empty() {
++            if let Some((background, foreground)) = &self.backdrop_executors
++                && let Some(expire) = self.backdrop.as_ref().and_then(BackdropCache::begin_idle)
++                && let Some(devices) = self.devices.as_ref()
++            {
++                let timer = background.timer(BackdropCache::IDLE_TIMEOUT);
++                let context = devices.device_context.clone();
++                self.backdrop_idle = Some(foreground.spawn(async move {
++                    timer.await;
++                    expire();
++                    // D3D11 defers destruction. Submit the release even if the window stays idle.
++                    unsafe { context.Flush() };
++                }));
++            }
++            return None;
++        }
++        if !self.can_blur_backdrop() {
++            return None;
++        }
++        self.backdrop_idle.take();
++        let resources = self.resources.as_mut()?;
++        let devices = self.devices.as_ref()?;
++        let target = resources.render_target.as_ref()?;
++        let size = [self.width, self.height];
++        let filter = (|| {
++            if self.backdrop_pipeline.is_none() {
++                self.backdrop_pipeline = Some(BackdropPipeline::new(&devices.device)
++                    .context("creating Direct3D backdrop pipeline")?);
++                #[cfg(test)]
++                { self.backdrop_pipeline_creations += 1; }
++            }
++            let lease = self.backdrop.get_or_insert_with(BackdropCache::default);
++            lease.acquire(size, || BackdropTextures::new(&devices.device, target, size)
++                .context("creating Direct3D backdrop textures")
++                .log_err()
++                .map(Arc::new))
++                .context("acquiring Direct3D backdrop textures")
++        })().log_err();
++        // A failed effect falls back to the normal dim until the target is rebuilt.
++        if filter.is_none() {
++            resources.backdrop_failed = true;
++            self.report_backdrop_glass();
++        }
++        filter
++    }
++
++    fn draw_backdrop(&self, textures: &BackdropTextures, blur: &gpui::BackdropBlur) -> Result<()> {
++        let context = &self.devices.as_ref().context("devices missing")?.device_context;
++        let resources = self.resources.as_ref().context("resources missing")?;
++        let pipeline = self.backdrop_pipeline.as_ref().context("missing backdrop pipeline")?;
++        let result = pipeline.draw(
++            textures,
++            context,
++            resources.render_target_view.as_ref().context("missing render target view")?,
++            self.globals.sampler.as_ref().context("missing sampler")?,
++            [self.width, self.height],
++            blur,
++        );
++        unsafe {
++            context.OMSetRenderTargets(
++                Some(slice::from_ref(&resources.render_target_view)),
++                resources.depth_stencil_view.as_ref(),
++            );
++        }
++        self.set_viewport_depth_range(0., 1.)?;
++        result
++    }
++
+     /// Render `scene` to an offscreen CPU image **without presenting** so
+     /// the window need never be shown or visible (the macOS headless path
+     /// goes through MetalRenderer; this is the Windows analogue). Draws into
+@@ -604,7 +756,7 @@ impl D3D11Renderer {
+         Ok(())
+     }
+ 
+-    fn draw_opaque_quads(&self, quad_count: usize) -> Result<()> {
++    fn draw_opaque_quads(&self, range: Range<usize>) -> Result<()> {
+         let devices = self.devices.as_ref().context("devices missing")?;
+         self.pipelines.opaque_quad_pipeline.draw(
+             &devices.device_context,
+@@ -613,7 +765,7 @@ impl D3D11Renderer {
+                 .batch_params_buffer
+                 .as_ref()
+                 .context("batch params buffer missing")?,
+-            quad_count as u32,
++            range.start as u32..range.end as u32,
+         )
+     }
+ 
+@@ -635,12 +787,19 @@ impl D3D11Renderer {
+         self.width = width;
+         self.height = height;
+ 
++        // The idle callback runs on this thread. Cancel it before releasing the
++        // backdrop source view, which references the old swapchain buffer.
++        self.backdrop_idle.take();
++        let release_backdrop = self.backdrop.take().is_some();
+         // Clear the render target before resizing
+         let devices = self.devices.as_ref().context("devices missing")?;
+         unsafe { devices.device_context.OMSetRenderTargets(None, None) };
+         let resources = self.resources.as_mut().context("resources missing")?;
+         resources.render_target.take();
+         resources.render_target_view.take();
++        if release_backdrop {
++            unsafe { devices.device_context.Flush() };
++        }
+ 
+         // Resizing the swap chain requires a call to the underlying DXGI adapter, which can return the device removed error.
+         // The app might have moved to a monitor that's attached to a different graphics device.
+@@ -649,6 +808,8 @@ impl D3D11Renderer {
+         unsafe {
+             resources
+                 .swap_chain
++                .as_ref()
++                .context("missing swap chain")?
+                 .ResizeBuffers(
+                     BUFFER_COUNT as u32,
+                     width,
+@@ -659,6 +820,7 @@ impl D3D11Renderer {
+                 .context("Failed to resize swap chain")?;
+         }
+ 
++        let retrying_backdrop = resources.backdrop_failed;
+         resources.recreate_resources(devices, width, height)?;
+ 
+         unsafe {
+@@ -668,10 +830,13 @@ impl D3D11Renderer {
+             );
+         }
+ 
++        if retrying_backdrop {
++            self.report_backdrop_glass();
++        }
+         Ok(())
+     }
+ 
+-    fn upload_scene_buffers(&mut self, scene: &Scene) -> Result<()> {
++    fn upload_scene_buffers(&mut self, scene: &Scene, quads: &[Quad]) -> Result<()> {
+         let devices = self.devices.as_ref().context("devices missing")?;
+ 
+         if !scene.shadows.is_empty() {
+@@ -682,11 +847,11 @@ impl D3D11Renderer {
+             )?;
+         }
+ 
+-        if !scene.quads.is_empty() {
++        if !quads.is_empty() {
+             self.pipelines.quad_pipeline.update_buffer(
+                 &devices.device,
+                 &devices.device_context,
+-                &scene.quads,
++                quads,
+             )?;
+         }
+ 
+@@ -956,15 +1121,23 @@ impl DirectXResources {
+         hwnd: HWND,
+         disable_direct_composition: bool,
+     ) -> Result<Self> {
+-        let swap_chain = if disable_direct_composition {
+-            create_swap_chain(&devices.dxgi_factory, &devices.device, hwnd, width, height)?
++        let create_chain = |sampleable| {
++            if disable_direct_composition {
++                create_swap_chain(&devices.dxgi_factory, &devices.device, hwnd, width, height, sampleable)
++            } else {
++                create_swap_chain_for_composition(&devices.dxgi_factory, &devices.device, width, height, sampleable)
++            }
++        };
++        let (swap_chain, sampleable) = if devices.glass.enabled {
++            match create_chain(true) {
++                Ok(chain) => (chain, true),
++                Err(error) => {
++                    log::warn!("Direct3D swapchain does not support sampling: {error:#}");
++                    (create_chain(false)?, false)
++                }
++            }
+         } else {
+-            create_swap_chain_for_composition(
+-                &devices.dxgi_factory,
+-                &devices.device,
+-                width,
+-                height,
+-            )?
++            (create_chain(false)?, false)
+         };
+ 
+         let (
+@@ -977,7 +1150,9 @@ impl DirectXResources {
+         set_rasterizer_state(&devices.device, &devices.device_context)?;
+ 
+         Ok(Self {
+-            swap_chain,
++            swap_chain: Some(swap_chain),
++            sampleable,
++            backdrop_failed: false,
+             render_target: Some(render_target),
+             render_target_view,
+             depth_stencil_texture,
+@@ -999,7 +1174,10 @@ impl DirectXResources {
+             depth_stencil_texture,
+             depth_stencil_view,
+             viewport,
+-        ) = create_resources(devices, &self.swap_chain, width, height)?;
++        ) = create_resources(
++            devices, self.swap_chain.as_ref().context("missing swap chain")?, width, height,
++        )?;
++        self.backdrop_failed = false;
+         self.render_target = Some(render_target);
+         self.render_target_view = render_target_view;
+         self.depth_stencil_texture = depth_stencil_texture;
+@@ -1350,15 +1528,16 @@ impl OpaqueQuadPipeline {
+         device_context: &ID3D11DeviceContext,
+         quad_pipeline: &PipelineState<Quad>,
+         batch_params_buffer: &ID3D11Buffer,
+-        quad_count: u32,
++        range: Range<u32>,
+     ) -> Result<()> {
+-        if quad_count == 0 {
++        if range.is_empty() {
+             return Ok(());
+         }
+-        quad_pipeline.ensure_range(0, quad_count)?;
++        let quad_count = range.end - range.start;
++        quad_pipeline.ensure_range(range.start, quad_count)?;
+         // Drawing front to back lets the depth test skip pixels that a later
+         // quad already covers.
+-        update_batch_start(device_context, batch_params_buffer, quad_count - 1)?;
++        update_batch_start(device_context, batch_params_buffer, range.end - 1)?;
+         set_pipeline_state(
+             device_context,
+             slice::from_ref(&quad_pipeline.instances.view),
+@@ -1392,6 +1571,7 @@ fn create_swap_chain_for_composition(
+     device: &ID3D11Device,
+     width: u32,
+     height: u32,
++    sampleable: bool,
+ ) -> Result<IDXGISwapChain1> {
+     let desc = DXGI_SWAP_CHAIN_DESC1 {
+         Width: width,
+@@ -1402,7 +1582,11 @@ fn create_swap_chain_for_composition(
+             Count: 1,
+             Quality: 0,
+         },
+-        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
++        BufferUsage: if sampleable {
++            DXGI_USAGE_RENDER_TARGET_OUTPUT | DXGI_USAGE_SHADER_INPUT
++        } else {
++            DXGI_USAGE_RENDER_TARGET_OUTPUT
++        },
+         BufferCount: BUFFER_COUNT as u32,
+         // Composition SwapChains only support the DXGI_SCALING_STRETCH Scaling.
+         Scaling: DXGI_SCALING_STRETCH,
+@@ -1419,6 +1603,7 @@ fn create_swap_chain(
+     hwnd: HWND,
+     width: u32,
+     height: u32,
++    sampleable: bool,
+ ) -> Result<IDXGISwapChain1> {
+     use windows::Win32::Graphics::Dxgi::DXGI_MWA_NO_ALT_ENTER;
+ 
+@@ -1431,7 +1616,11 @@ fn create_swap_chain(
+             Count: 1,
+             Quality: 0,
+         },
+-        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
++        BufferUsage: if sampleable {
++            DXGI_USAGE_RENDER_TARGET_OUTPUT | DXGI_USAGE_SHADER_INPUT
++        } else {
++            DXGI_USAGE_RENDER_TARGET_OUTPUT
++        },
+         BufferCount: BUFFER_COUNT as u32,
+         Scaling: DXGI_SCALING_NONE,
+         SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+@@ -1637,7 +1826,7 @@ fn create_blend_state_for_subpixel_rendering(device: &ID3D11Device) -> Result<ID
+ }
+ 
+ #[inline]
+-fn create_vertex_shader(device: &ID3D11Device, bytes: &[u8]) -> Result<ID3D11VertexShader> {
++pub(crate) fn create_vertex_shader(device: &ID3D11Device, bytes: &[u8]) -> Result<ID3D11VertexShader> {
+     unsafe {
+         let mut shader = None;
+         device.CreateVertexShader(bytes, None, Some(&mut shader))?;
+@@ -1646,7 +1835,7 @@ fn create_vertex_shader(device: &ID3D11Device, bytes: &[u8]) -> Result<ID3D11Ver
+ }
+ 
+ #[inline]
+-fn create_fragment_shader(device: &ID3D11Device, bytes: &[u8]) -> Result<ID3D11PixelShader> {
++pub(crate) fn create_fragment_shader(device: &ID3D11Device, bytes: &[u8]) -> Result<ID3D11PixelShader> {
+     unsafe {
+         let mut shader = None;
+         device.CreatePixelShader(bytes, None, Some(&mut shader))?;
+@@ -1655,7 +1844,7 @@ fn create_fragment_shader(device: &ID3D11Device, bytes: &[u8]) -> Result<ID3D11P
+ }
+ 
+ #[inline]
+-fn create_constant_buffer<T>(device: &ID3D11Device) -> Result<Option<ID3D11Buffer>> {
++pub(crate) fn create_constant_buffer<T>(device: &ID3D11Device) -> Result<Option<ID3D11Buffer>> {
+     const { assert!(std::mem::size_of::<T>() != 0 && std::mem::size_of::<T>().is_multiple_of(16)) };
+     let desc = D3D11_BUFFER_DESC {
+         ByteWidth: std::mem::size_of::<T>() as u32,
+@@ -1705,7 +1894,7 @@ fn create_buffer_view(
+ }
+ 
+ #[inline]
+-fn update_buffer<T>(
++pub(crate) fn update_buffer<T>(
+     device_context: &ID3D11DeviceContext,
+     buffer: &ID3D11Buffer,
+     data: &[T],
+@@ -1833,3 +2022,244 @@ pub(crate) mod shader_resources {
+         Ok(bytes)
+     }
+ }
++
++#[cfg(all(test, feature = "test-support"))]
++mod backdrop_tests {
++    use super::*;
++    use gpui::{
++        BackdropBlur, BackdropTint, Bounds, ContentMask, Primitive, ScaledPixels, point, rgb, size,
++    };
++    use windows::Win32::{
++        Foundation::HMODULE,
++        Graphics::{
++            Direct3D::D3D_DRIVER_TYPE_WARP,
++            Direct3D11::{
++                D3D11_BIND_RENDER_TARGET, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
++                D3D11CreateDevice,
++            },
++        },
++    };
++
++    const WIDTH: u32 = 96;
++    const HEIGHT: u32 = 64;
++
++    fn renderer(sampleable: bool) -> Result<D3D11Renderer> {
++        let mut device = None;
++        let mut context = None;
++        unsafe {
++            D3D11CreateDevice(
++                None,
++                D3D_DRIVER_TYPE_WARP,
++                HMODULE::default(),
++                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
++                None,
++                D3D11_SDK_VERSION,
++                Some(&mut device),
++                None,
++                Some(&mut context),
++            )?;
++        }
++        let device = device.unwrap();
++        let device_context = context.unwrap();
++        let dxgi_device: IDXGIDevice = device.cast()?;
++        let adapter: IDXGIAdapter1 = unsafe { dxgi_device.GetAdapter()?.cast()? };
++        let dxgi_factory: IDXGIFactory6 = unsafe { adapter.GetParent()? };
++        let depth = create_depth_stencil_texture_and_view(&device, WIDTH, HEIGHT)?;
++        let mut render_target = None;
++        let mut render_target_view = None;
++        let binding = if sampleable {
++            D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE
++        } else {
++            D3D11_BIND_RENDER_TARGET
++        };
++        unsafe {
++            device.CreateTexture2D(
++                &D3D11_TEXTURE2D_DESC {
++                    Width: WIDTH,
++                    Height: HEIGHT,
++                    MipLevels: 1,
++                    ArraySize: 1,
++                    Format: RENDER_TARGET_FORMAT,
++                    SampleDesc: DXGI_SAMPLE_DESC {
++                        Count: 1,
++                        Quality: 0,
++                    },
++                    Usage: D3D11_USAGE_DEFAULT,
++                    BindFlags: binding.0 as u32,
++                    ..Default::default()
++                },
++                None,
++                Some(&mut render_target),
++            )?;
++            device.CreateRenderTargetView(
++                render_target.as_ref().unwrap(),
++                None,
++                Some(&mut render_target_view),
++            )?;
++        }
++        let viewport = set_viewport(&device_context, WIDTH as f32, HEIGHT as f32);
++        set_rasterizer_state(&device, &device_context)?;
++        let resources = DirectXResources {
++            swap_chain: None,
++            sampleable,
++            backdrop_failed: false,
++            render_target,
++            render_target_view,
++            depth_stencil_texture: depth.0,
++            depth_stencil_view: depth.1,
++            viewport,
++        };
++        Ok(D3D11Renderer {
++            hwnd: HWND::default(),
++            atlas: Arc::new(DirectXAtlas::new(&device, &device_context)),
++            globals: DirectXGlobalElements::new(&device)?,
++            pipelines: DirectXRenderPipelines::new(&device)?,
++            devices: Some(DirectXRendererDevices {
++                adapter,
++                glass: Arc::new(crate::glass_policy::GlassVerdict::new(sampleable, "WARP test target")),
++                dxgi_factory,
++                device,
++                device_context,
++                device_context1: None,
++                dxgi_device: None,
++                annotation: None,
++            }),
++            resources: Some(resources),
++            backdrop: None,
++            backdrop_pipeline: None,
++            backdrop_executors: None,
++            backdrop_idle: None,
++            #[cfg(test)]
++            backdrop_pipeline_creations: 0,
++            glass_observer: None,
++            direct_composition: None,
++            font_rendering_params: FontRenderingParams {
++                gamma_ratios: [1.; 4],
++                grayscale_enhanced_contrast: 0.,
++                subpixel_enhanced_contrast: 0.,
++                is_bgr: false,
++            },
++            invalidate_devices: Arc::default(),
++            width: WIDTH,
++            height: HEIGHT,
++            skip_draws: false,
++        })
++    }
++
++    fn backdrop_scene() -> Scene {
++        let bounds = |x, width| Bounds {
++            origin: point(ScaledPixels(x), ScaledPixels(0.)),
++            size: size(ScaledPixels(width), ScaledPixels(HEIGHT as f32)),
++        };
++        let bounds_of_window = bounds(0., WIDTH as f32);
++        let mask = ContentMask {
++            bounds: bounds_of_window,
++        };
++        let quad = |x, width, color| Quad {
++            bounds: bounds(x, width),
++            content_mask: mask.clone(),
++            background: rgb(color).into(),
++            ..Default::default()
++        };
++        let mut scene = Scene::default();
++        scene.insert_primitive(quad(0., 48., 0xffffff));
++        scene.insert_primitive(quad(48., 48., 0x000000));
++        scene.insert_primitive(Primitive::BackdropBlur(BackdropBlur {
++            order: 0,
++            bounds: bounds_of_window,
++            content_mask: mask.clone(),
++            radius: ScaledPixels(12.),
++            corner_radii: Default::default(),
++            saturation: 1.,
++            opacity: 1.,
++            tint: Some(BackdropTint {
++                fallback: rgb(0).alpha(0xd1 as f32 / 255.).into(),
++                blurred: rgb(0).alpha(0.62).into(),
++            }),
++        }));
++        scene.insert_primitive(quad(56., 40., 0xff0000));
++        scene.finish();
++        scene
++    }
++
++    #[test]
++    fn warp_filters_prefix_and_keeps_later_opaque_dialog_sharp() -> Result<()> {
++        // Force the sampleable test texture to exercise the GPU path on WARP.
++        // The shipping adapter policy keeps real software compositing solid.
++        let mut renderer = renderer(true)?;
++        let image =
++            renderer.render_to_image(&backdrop_scene(), WindowBackgroundAppearance::Opaque)?;
++        let pixel = |x| image.get_pixel(x, HEIGHT / 2).0;
++        assert!(pixel(48)[0] >= 15, "prefix did not blur: {:?}", pixel(48));
++        assert!(pixel(47)[0] < pixel(10)[0], "prefix edge stayed sharp");
++        assert_eq!(
++            pixel(54)[0],
++            pixel(54)[1],
++            "the later quad leaked into the prefix"
++        );
++        assert_eq!(pixel(56), [255, 0, 0, 255], "foreground edge was filtered");
++        assert_eq!(pixel(62), [255, 0, 0, 255]);
++        assert!(renderer.backdrop.is_some());
++        Ok(())
++    }
++
++    #[test]
++    fn backdrop_expires_after_closing_without_another_frame() -> Result<()> {
++        let mut renderer = renderer(true)?;
++        let dispatcher = Arc::new(gpui::TestDispatcher::new(0));
++        renderer.set_backdrop_executors(
++            gpui::BackgroundExecutor::new(dispatcher.clone()),
++            gpui::ForegroundExecutor::new(dispatcher.clone()),
++        );
++        let scene = backdrop_scene();
++        let size = [WIDTH, HEIGHT];
++        let appearance = WindowBackgroundAppearance::Opaque;
++        renderer.render(&scene, appearance)?;
++        let lease = renderer.backdrop.as_ref().unwrap();
++        let resources = lease
++            .acquire(size, || panic!("duplicate allocation"))
++            .unwrap();
++        let old = Arc::downgrade(&resources);
++        drop(resources);
++
++        renderer.render(&Scene::default(), appearance)?;
++        dispatcher.run_until_parked();
++        dispatcher.advance_clock(BackdropCache::IDLE_TIMEOUT);
++        dispatcher.run_until_parked();
++        assert_eq!(
++            old.strong_count(),
++            0,
++            "backdrop resources survived an idle window"
++        );
++        assert_eq!(renderer.backdrop_pipeline_creations, 1);
++        renderer.render(&scene, appearance)?;
++        let reopened = renderer.backdrop.as_ref().unwrap()
++            .acquire(size, || panic!("the reopen did not create scratch textures"))
++            .unwrap();
++        assert!(!old.ptr_eq(&Arc::downgrade(&reopened)));
++        assert_eq!(renderer.backdrop_pipeline_creations, 1, "the reopen recreated shader objects");
++        Ok(())
++    }
++
++    #[test]
++    fn weak_adapter_allocates_no_backdrop_resources_even_with_a_sampleable_target() -> Result<()> {
++        let mut renderer = renderer(true)?;
++        renderer.devices.as_mut().unwrap().glass = Arc::new(crate::glass_policy::judge(
++            Some(crate::glass_policy::Adapter {
++                vendor_id: 0x10de,
++                description: "NVIDIA GeForce GT 750M",
++                software: false,
++            }),
++            None,
++        ));
++        let image =
++            renderer.render_to_image(&backdrop_scene(), WindowBackgroundAppearance::Opaque)?;
++        assert_eq!(image.get_pixel(10, HEIGHT / 2).0, [46, 46, 46, 255]);
++        assert_eq!(image.get_pixel(48, HEIGHT / 2).0, [0, 0, 0, 255]);
++        assert_eq!(image.get_pixel(56, HEIGHT / 2).0, [255, 0, 0, 255]);
++        assert!(renderer.backdrop.is_none());
++        assert!(renderer.backdrop_pipeline.is_none());
++        assert_eq!(renderer.backdrop_pipeline_creations, 0);
++        Ok(())
++    }
++}
+diff --git a/src/glass_policy.rs b/src/glass_policy.rs
+new file mode 100644
+index 0000000..dc59440
+--- /dev/null
++++ b/src/glass_policy.rs
+@@ -0,0 +1,261 @@
++use regex::Regex;
++use std::sync::LazyLock;
++
++pub(crate) struct Adapter<'a> {
++    pub vendor_id: u32,
++    pub description: &'a str,
++    pub software: bool,
++}
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub(crate) struct GlassVerdict {
++    pub enabled: bool,
++    pub reason: String,
++    withdrawn: bool,
++}
++
++impl GlassVerdict {
++    pub(crate) fn new(enabled: bool, reason: impl Into<String>) -> Self {
++        Self {
++            enabled,
++            reason: reason.into(),
++            withdrawn: false,
++        }
++    }
++}
++
++pub(crate) fn judge(adapter: Option<Adapter<'_>>, override_value: Option<&str>) -> GlassVerdict {
++    match override_value
++        .map(str::trim)
++        .map(str::to_ascii_lowercase)
++        .as_deref()
++    {
++        Some("1" | "on") => return GlassVerdict::new(true, "forced on by SINGZ_GLASS"),
++        Some("0" | "off") => return GlassVerdict::new(false, "forced off by SINGZ_GLASS"),
++        _ => {}
++    }
++    let Some(adapter) = adapter else {
++        return GlassVerdict::new(false, "no active GPU reported");
++    };
++    if adapter.software {
++        return GlassVerdict::new(false, "compositing is disabled_software");
++    }
++    let description = adapter.description.trim();
++    let enabled = strong(adapter.vendor_id, description);
++    let name = if description.is_empty() {
++        format!("vendor 0x{:x}", adapter.vendor_id)
++    } else {
++        description.to_owned()
++    };
++    let reason = if enabled {
++        format!("{name} composites")
++    } else {
++        format!("{name} composites, and is not a GPU this trusts with blur")
++    };
++    GlassVerdict::new(enabled, reason)
++}
++
++pub(crate) fn recover(
++    previous: &GlassVerdict,
++    adapter: Option<Adapter<'_>>,
++    override_value: Option<&str>,
++) -> GlassVerdict {
++    if previous.withdrawn {
++        return previous.clone();
++    }
++    if previous.enabled && adapter.as_ref().is_some_and(|adapter| adapter.software) {
++        return GlassVerdict {
++            enabled: false,
++            reason: "compositing fell back to disabled_software".into(),
++            withdrawn: true,
++        };
++    }
++    judge(adapter, override_value)
++}
++
++// Keep these ECMAScript expressions in sync with STRONG in src/main/glass.ts.
++const STRONG_MODELS: [(u32, &str); 3] = [
++    (0x10de, r"\bRTX|\bGTX\s*1(?:0[5-8]|6[56])\d\b|\bTITAN\b"),
++    (
++        0x1002,
++        r"\bRadeon(?:\(TM\))?\s+(?:RX\s*(?!5[45]0X?\b|640\b)\d{3,4}|Pro\s+W?\d{4})",
++    ),
++    (0x8086, r"\bArc(?:\(TM\))?\s+(?:Pro\s+)?[AB]\d{2,3}"),
++];
++
++fn model_regex(pattern: &str) -> Regex {
++    // JavaScript uses ASCII digits and word boundaries in these expressions.
++    let pattern = pattern.replace(r"\d", "[0-9]").replace(r"\b", r"(?-u:\b)");
++    Regex::new(&format!("(?i){pattern}")).unwrap()
++}
++
++fn strong(vendor_id: u32, name: &str) -> bool {
++    static NVIDIA: LazyLock<Regex> = LazyLock::new(|| model_regex(STRONG_MODELS[0].1));
++    static AMD: LazyLock<(Regex, Regex)> = LazyLock::new(|| {
++        // Rust regex has no lookahead. Check the original exclusion at the start
++        // of the captured RX model. Radeon Pro has no RX model capture.
++        let (_, after_open) = STRONG_MODELS[1].1.split_once("(?!").unwrap();
++        let (exclusion, _) = after_open.split_once(')').unwrap();
++        let models = STRONG_MODELS[1]
++            .1
++            .replace(&format!("(?!{exclusion})"), "")
++            .replacen(r"\d{3,4}", r"(\d{3,4})", 1);
++        (
++            model_regex(&models),
++            model_regex(&format!("^(?:{exclusion})")),
++        )
++    });
++    static INTEL: LazyLock<Regex> = LazyLock::new(|| model_regex(STRONG_MODELS[2].1));
++    match vendor_id {
++        vendor if vendor == STRONG_MODELS[0].0 => NVIDIA.is_match(name),
++        vendor if vendor == STRONG_MODELS[1].0 => AMD.0.captures_iter(name).any(|capture| {
++            capture
++                .get(1)
++                .is_none_or(|model| !AMD.1.is_match(&name[model.start()..]))
++        }),
++        vendor if vendor == STRONG_MODELS[2].0 => INTEL.is_match(name),
++        _ => false,
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const NVIDIA: u32 = 0x10de;
++    const AMD: u32 = 0x1002;
++    const INTEL: u32 = 0x8086;
++
++    fn hardware(vendor_id: u32, description: &str) -> Adapter<'_> {
++        Adapter {
++            vendor_id,
++            description,
++            software: false,
++        }
++    }
++
++    #[test]
++    fn matches_the_electron_adapter_cases() {
++        // Keep the names and expectations from tests/unit/glass-verdict.test.ts.
++        let cases = [
++            (NVIDIA, "NVIDIA GeForce RTX 3070", true),
++            (NVIDIA, "NVIDIA GeForce RTX 4060 Ti", true),
++            (NVIDIA, "NVIDIA GeForce RTX 3060 Laptop GPU", true),
++            (NVIDIA, "NVIDIA GeForce RTX 5090", true),
++            (NVIDIA, "NVIDIA GeForce GTX 1650", true),
++            (NVIDIA, "NVIDIA GeForce GTX 1060 6GB", true),
++            (NVIDIA, "NVIDIA GeForce GTX 1660 Ti", true),
++            (NVIDIA, "NVIDIA RTX A2000 12GB", true),
++            (NVIDIA, "Quadro RTX 4000", true),
++            (NVIDIA, "NVIDIA TITAN Xp", true),
++            (AMD, "AMD Radeon RX 6600", true),
++            (AMD, "AMD Radeon RX 580 2048SP", true),
++            (AMD, "AMD Radeon RX 7900 XTX", true),
++            (AMD, "AMD Radeon RX 6600M", true),
++            (AMD, "AMD Radeon Pro W7600", true),
++            (AMD, "AMD Radeon RX 6400", true),
++            (AMD, "AMD Radeon RX 5500M", true),
++            (AMD, "AMD Radeon Pro 5500M", true),
++            (INTEL, "Intel(R) Arc(TM) A770 Graphics", true),
++            (INTEL, "Intel(R) Arc(TM) A370M Graphics", true),
++            (INTEL, "Intel(R) Arc(TM) B580 Graphics", true),
++            (INTEL, "Intel(R) Arc(TM) Pro A40 Graphics", true),
++            (INTEL, "Intel(R) Arc(TM) B390 GPU", true),
++            (NVIDIA, "NVIDIA GeForce GT 750M", false),
++            (NVIDIA, "NVIDIA GeForce GT 1030", false),
++            (NVIDIA, "NVIDIA GeForce MX150", false),
++            (NVIDIA, "NVIDIA GeForce MX450", false),
++            (NVIDIA, "NVIDIA GeForce GTX 960M", false),
++            (NVIDIA, "NVIDIA GeForce GTX 750 Ti", false),
++            (NVIDIA, "NVIDIA Quadro P620", false),
++            (NVIDIA, "NVIDIA GeForce GTX 1010", false),
++            (AMD, "AMD Radeon(TM) Graphics", false),
++            (AMD, "AMD Radeon(TM) Vega 8 Graphics", false),
++            (AMD, "AMD Radeon RX Vega 10 Graphics", false),
++            (AMD, "AMD Radeon 780M Graphics", false),
++            (AMD, "AMD Radeon R7 M340", false),
++            (AMD, "AMD Radeon RX 540", false),
++            (AMD, "AMD Radeon RX 550", false),
++            (AMD, "AMD Radeon RX 550X", false),
++            (AMD, "AMD Radeon RX 640", false),
++            (AMD, "AMD Radeon Pro 450", false),
++            (AMD, "AMD Radeon Pro 555X", false),
++            (AMD, "AMD Radeon Pro WX 3100", false),
++            (INTEL, "Intel(R) HD Graphics 4600", false),
++            (INTEL, "Intel(R) UHD Graphics 620", false),
++            (INTEL, "Intel(R) Iris(R) Xe Graphics", false),
++            (INTEL, "Intel(R) Arc(TM) Graphics", false),
++            (INTEL, "Intel(R) Arc(TM) 140V GPU (16GB)", false),
++            (0x1414, "Microsoft Basic Render Driver", false),
++            (0x15ad, "VMware SVGA 3D", false),
++            (0x4d4f4351, "Qualcomm(R) Adreno(TM) X1-85 GPU", false),
++            (INTEL, "NVIDIA GeForce RTX 4090", false),
++        ];
++        for (vendor, description, expected) in cases {
++            let verdict = judge(Some(hardware(vendor, description)), None);
++            assert_eq!(verdict.enabled, expected, "{description}");
++            assert!(verdict.reason.contains(description), "{verdict:?}");
++        }
++    }
++
++    #[test]
++    fn one_active_adapter_and_hardware_override() {
++        let rtx = || hardware(NVIDIA, "NVIDIA GeForce RTX 3060 Laptop GPU");
++        let vega = || hardware(AMD, "AMD Radeon(TM) Graphics");
++        let dell = || hardware(NVIDIA, "NVIDIA GeForce GT 750M");
++        assert!(!judge(Some(vega()), None).enabled);
++        assert!(judge(Some(rtx()), None).enabled);
++        assert_eq!(
++            judge(Some(dell()), None).reason,
++            "NVIDIA GeForce GT 750M composites, and is not a GPU this trusts with blur"
++        );
++        assert_eq!(
++            judge(Some(hardware(0, "")), None).reason,
++            "vendor 0x0 composites, and is not a GPU this trusts with blur"
++        );
++        assert_eq!(judge(None, None).reason, "no active GPU reported");
++        let software = || Adapter {
++            software: true,
++            ..rtx()
++        };
++        for value in ["1", "on", " ON "] {
++            for adapter in [Some(dell()), Some(software()), None] {
++                assert_eq!(
++                    judge(adapter, Some(value)),
++                    GlassVerdict::new(true, "forced on by SINGZ_GLASS")
++                );
++            }
++        }
++        for value in ["0", "off", " OFF "] {
++            for adapter in [Some(rtx()), Some(software()), None] {
++                assert_eq!(
++                    judge(adapter, Some(value)),
++                    GlassVerdict::new(false, "forced off by SINGZ_GLASS")
++                );
++            }
++        }
++        assert!(judge(Some(rtx()), Some("maybe")).enabled);
++        assert_eq!(
++            judge(Some(software()), None),
++            GlassVerdict::new(false, "compositing is disabled_software")
++        );
++    }
++
++    #[test]
++    fn software_fallback_withdraws_even_a_forced_launch_until_restart() {
++        let hardware = || hardware(NVIDIA, "NVIDIA GeForce RTX 3070");
++        let warp = || Adapter {
++            software: true,
++            ..hardware()
++        };
++        let launch = judge(Some(hardware()), Some("1"));
++        let withdrawn = recover(&launch, Some(warp()), Some("1"));
++        assert!(!withdrawn.enabled);
++        assert_eq!(
++            withdrawn.reason,
++            "compositing fell back to disabled_software"
++        );
++        assert_eq!(recover(&withdrawn, Some(hardware()), Some("1")), withdrawn);
++        assert!(judge(Some(warp()), Some("1")).enabled);
++    }
++}
+diff --git a/src/gpui_renderer_d3d11.rs b/src/gpui_renderer_d3d11.rs
+index ae8cac6..393f03c 100644
+--- a/src/gpui_renderer_d3d11.rs
++++ b/src/gpui_renderer_d3d11.rs
+@@ -1,5 +1,7 @@
+ #![cfg(target_os = "windows")]
+ 
++mod backdrop;
++mod glass_policy;
+ mod directx_atlas;
+ mod directx_devices;
+ mod directx_renderer;
+@@ -92,7 +94,7 @@ impl D3D11Session {
+             // Recreating the device too soon after loss can leave windows blank.
+             std::thread::sleep(Duration::from_millis(350));
+             graphics.devices = try_to_recover_from_device_lost(|| {
+-                DirectXDevices::new()
++                graphics.devices.recreate()
+                     .context("Failed to recreate new DirectX devices after device lost")
+             })?;
+             log::info!("DirectX devices successfully recreated.");
+diff --git a/src/shaders.hlsl b/src/shaders.hlsl
+index ae9484a..fe9eb8c 100644
+--- a/src/shaders.hlsl
++++ b/src/shaders.hlsl
+@@ -1418,3 +1418,74 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
+     color.a *= input.opacity * saturate(0.5 - distance);
+     return color;
+ }
++
++// The backdrop is filtered in premultiplied color, directly from the window
++// target. The output passes use scissors for the padded scratch area and panel.
++struct BackdropVertex {
++    float4 position : SV_Position;
++    float2 uv : TEXCOORD0;
++};
++
++BackdropVertex backdrop_vertex(uint id : SV_VertexID) {
++    BackdropVertex v;
++    v.uv = float2((id & 1) * 2, (id >> 1) * 2);
++    v.position = float4(v.uv * float2(2, -2) + float2(-1, 1), 0, 1);
++    return v;
++}
++
++Texture2D<float4> backdrop_source : register(t4);
++SamplerState backdrop_sampler : register(s1);
++cbuffer BackdropParams : register(b2) {
++    float4 backdrop_params[3];
++};
++
++float4 backdrop_downsample_fragment(BackdropVertex v) : SV_Target {
++    const float2 texel = backdrop_params[0].xy;
++    return (
++        backdrop_source.SampleLevel(backdrop_sampler, v.uv + texel * float2(-1, -1), 0) +
++        backdrop_source.SampleLevel(backdrop_sampler, v.uv + texel * float2( 1, -1), 0) +
++        backdrop_source.SampleLevel(backdrop_sampler, v.uv + texel * float2(-1,  1), 0) +
++        backdrop_source.SampleLevel(backdrop_sampler, v.uv + texel * float2( 1,  1), 0)
++    ) * 0.25;
++}
++
++float4 backdrop_gaussian_fragment(BackdropVertex v) : SV_Target {
++    const float3 params = backdrop_params[0].xyz;
++    const int count = min(24, int(ceil(params.z * 3.0)));
++    const float decay = exp(-0.5 / (params.z * params.z));
++    const float increment = decay * decay;
++    float weight = decay;
++    float ratio = decay * increment;
++    float4 result = backdrop_source.SampleLevel(backdrop_sampler, v.uv, 0);
++    float normalization = 1.0;
++    for (int tap = 1; tap <= count; tap += 2) {
++        const float next = weight * ratio;
++        const float paired = (tap == count) ? 0.0 : next;
++        const float combined = weight + paired;
++        const float2 delta = params.xy * (float(tap) + paired / combined);
++        result += combined * (
++            backdrop_source.SampleLevel(backdrop_sampler, v.uv - delta, 0) +
++            backdrop_source.SampleLevel(backdrop_sampler, v.uv + delta, 0));
++        normalization += 2.0 * combined;
++        ratio *= increment;
++        weight = next * ratio;
++        ratio *= increment;
++    }
++    return result / normalization;
++}
++
++float4 backdrop_composite_fragment(BackdropVertex v) : SV_Target {
++    const float4 bounds = backdrop_params[0];
++    const float4 radii = backdrop_params[1];
++    const float2 mid = (bounds.xy + bounds.zw) * 0.5;
++    const float2 position = v.position.xy;
++    const float radius = position.y < mid.y
++        ? (position.x < mid.x ? radii.x : radii.y)
++        : (position.x < mid.x ? radii.z : radii.w);
++    const float2 edge = min(position - bounds.xy, bounds.zw - position);
++    clip(radius - length(max(radius - edge, 0.0)));
++    float4 color = backdrop_source.SampleLevel(backdrop_sampler, v.uv, 0);
++    const float luminance = dot(color.rgb, float3(0.213, 0.715, 0.072));
++    color.rgb = clamp(lerp(luminance.xxx, color.rgb, backdrop_params[2].y), 0.0, color.a);
++    return color;
++}

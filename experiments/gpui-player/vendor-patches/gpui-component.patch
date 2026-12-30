@@ -1,0 +1,384 @@
+diff --git a/APP_FRAME.md b/APP_FRAME.md
+new file mode 100644
+index 0000000..4e0a9a4
+--- /dev/null
++++ b/APP_FRAME.md
+@@ -0,0 +1,9 @@
++# App-owned Linux frame
++
++Pinned `gpui-component` 1.0.0, published archive SHA-256:
++`9f7120d6584a1008974c4cd47085dc7e3a418db22dc499fa2fac062961300339`.
++
++The optional application global `WindowFrameStyle` overrides the generic
++client-frame shadow and border sizes. Without it, the published defaults and
++explicit `WindowBorder` builder settings apply. SingZ sets both sizes to zero
++on Linux so its own header and resize grips can use the whole viewport.
+diff --git a/src/input/input.rs b/src/input/input.rs
+index aa4a8c2..772acef 100644
+--- a/src/input/input.rs
++++ b/src/input/input.rs
+@@ -19,7 +19,7 @@ use crate::{RoleOverride, Selectable, StyledExt, h_flex};
+ use crate::{Sizable, StyleSized};
+ use gpui_base::InputBase as BaseInput;
+ use gpui_base::input::Editor as BaseEditor;
+-use gpui_base::input::InputContextMenuCapabilities;
++pub use gpui_base::input::InputContextMenuCapabilities;
+ use gpui_base::{LayoutDirection, LogicalStyledExt as _};
+ use rust_i18n::t;
+ 
+@@ -27,6 +27,18 @@ use super::state::{TextInputState, sync_focused_input_registry};
+ use super::{GutterStyle, InputContentType, InputState, sync_native_content_type};
+ use crate::ThemeStyled as _;
+ 
++struct DefaultInputContextMenu(fn(InputContextMenuCapabilities, &mut App) -> NativeMenu);
++impl Global for DefaultInputContextMenu {}
++
++/// Sets the application-wide right-click menu for inputs without a custom
++/// menu builder. Capabilities are calculated by the input at the press.
++pub fn set_default_input_context_menu(
++    builder: fn(InputContextMenuCapabilities, &mut App) -> NativeMenu,
++    cx: &mut App,
++) {
++    cx.set_global(DefaultInputContextMenu(builder));
++}
++
+ /// Set when the platform draws the touch selection UI of a focused input.
+ #[derive(Default)]
+ struct NativeTouchSelection(bool);
+@@ -768,13 +780,17 @@ impl RenderOnce for Input {
+         let misspelling = state.context_menu_misspelling();
+         state.on_context_menu(
+             Rc::new(move |_, capabilities, position, window, cx| {
+-                let menu = match custom.as_ref() {
+-                    Some(custom) => custom(NativeMenu::new(), window, cx),
+-                    None => {
+-                        let misspelling = misspelling(cx);
+-                        let menu = spelling_context_menu(NativeMenu::new(), misspelling.as_ref());
+-                        default_context_menu(menu, capabilities)
+-                    }
++                let menu = if let Some(custom) = custom.as_ref() {
++                    custom(NativeMenu::new(), window, cx)
++                } else if let Some(builder) =
++                    cx.try_global::<DefaultInputContextMenu>()
++                        .map(|builder| builder.0)
++                {
++                    builder(capabilities, cx)
++                } else {
++                    let misspelling = misspelling(cx);
++                    let menu = spelling_context_menu(NativeMenu::new(), misspelling.as_ref());
++                    default_context_menu(menu, capabilities)
+                 };
+                 menu.show(position, window, cx);
+             }),
+diff --git a/src/lib.rs b/src/lib.rs
+index 6d2c558..6e023e7 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -122,7 +122,9 @@ pub use theme::*;
+ pub use time::{calendar, date_picker, time_field};
+ pub use title_bar::*;
+ pub use virtual_list::{VirtualList, VirtualListScrollHandle, h_virtual_list, v_virtual_list};
+-pub use window_border::{WindowBorder, window_border, window_corner_radii, window_paddings};
++pub use window_border::{
++    WindowBorder, WindowFrameStyle, window_border, window_corner_radii, window_paddings,
++};
+ pub use window_ext::WindowExt;
+ 
+ rust_i18n::i18n!("locales", fallback = "en");
+diff --git a/src/menu/popup_menu.rs b/src/menu/popup_menu.rs
+index 235aa01..e7a7e22 100644
+--- a/src/menu/popup_menu.rs
++++ b/src/menu/popup_menu.rs
+@@ -350,6 +350,8 @@ pub struct PopupMenu {
+     /// change where actions are dispatched: they still bubble from the menu's
+     /// own focus path (through the trigger element's ancestors).
+     pub(crate) previous_focus_handle: Option<FocusHandle>,
++    /// The input that owns a drawn native context menu.
++    pub(crate) outside_input: Option<Entity<crate::input::InputState>>,
+     /// A focus handle on the trigger's dispatch path, so shortcut hints can
+     /// resolve against the key contexts the menu's actions bubble through on
+     /// the very frame the menu opens. GPUI looks a handle up in the previously
+@@ -411,6 +413,7 @@ impl PopupMenu {
+             focus_handle,
+             action_context: None,
+             previous_focus_handle: None,
++            outside_input: None,
+             trigger_focus_handle: None,
+             accessibility_label: None,
+             parent_menu: None,
+@@ -1235,6 +1238,15 @@ impl PopupMenu {
+     ///
+     /// The submenu is closed together with its parent, same as macOS menus.
+     fn dismiss(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
++        self.dismiss_with_focus(true, window, cx);
++    }
++
++    fn dismiss_with_focus(
++        &mut self,
++        restore_focus: bool,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) {
+         self.selected_index = None;
+         cx.emit(DismissEvent);
+ 
+@@ -1244,12 +1256,16 @@ impl PopupMenu {
+         let focus_moved_away =
+             window.focused(cx).is_some() && !self.focus_handle.contains_focused(window, cx);
+         if !focus_moved_away {
+-            if let Some(handle) = self
+-                .previous_focus_handle
+-                .as_ref()
+-                .or(self.action_context.as_ref())
+-            {
+-                window.focus(handle, cx);
++            if restore_focus {
++                if let Some(handle) = self
++                    .previous_focus_handle
++                    .as_ref()
++                    .or(self.action_context.as_ref())
++                {
++                    window.focus(handle, cx);
++                }
++            } else {
++                window.blur(cx);
+             }
+         }
+ 
+@@ -1286,7 +1302,23 @@ impl PopupMenu {
+             return;
+         }
+ 
+-        self.dismiss(&Cancel, window, cx);
++        let editor = self.outside_input.take().filter(|input| {
++            !input.read(cx).input_bounds().contains(position)
++        });
++        self.dismiss_with_focus(editor.is_none(), window, cx);
++        if let Some(editor) = editor {
++            // Opening the menu already moved focus away from the editor. Its
++            // owner ignored that Blur while the menu held selection focus.
++            // Deliver the final Blur after the outside press chooses its focus.
++            window.defer(cx, move |window, cx| {
++                if !editor.read(cx).has_selection_focus(window, cx) {
++                    editor.update(cx, |input, cx| {
++                        input.set_selection_focus(None, cx);
++                        cx.emit(crate::input::InputEvent::Blur);
++                    });
++                }
++            });
++        }
+     }
+ 
+     fn on_mouse_down_out(
+@@ -1885,6 +1917,79 @@ mod tests {
+     );
+     const ELEMENT_SHORTCUT_CONTEXT: &str = "popup_menu_test_element_shortcut";
+ 
++    #[gpui::test]
++    fn input_menu_outside_click_blurs_the_edit_and_escape_returns_focus(cx: &mut gpui::TestAppContext) {
++        use crate::input::{Input, InputEvent, InputState};
++        use std::cell::Cell;
++
++        struct Host {
++            input: Entity<InputState>,
++            menu: Entity<PopupMenu>,
++        }
++
++        impl Render for Host {
++            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
++                div().flex().flex_col().items_start()
++                    .child(Input::new(&self.input))
++                    .child(self.menu.clone())
++            }
++        }
++
++        cx.update(crate::init);
++        let (host, cx) = cx.add_window_view(|window, cx| {
++            let input = cx.new(|cx| InputState::new(window, cx));
++            let menu = cx.new(|cx| {
++                let mut menu = PopupMenu::new(cx)
++                    .action_context(input.focus_handle(cx))
++                    .item(PopupMenuItem::new("Copy"));
++                menu.outside_input = Some(input.clone());
++                menu
++            });
++            Host { input, menu }
++        });
++        let (input, menu) = host.read_with(cx, |host, _| (host.input.clone(), host.menu.clone()));
++        let open = |window: &mut Window, cx: &mut App| {
++            let focus = menu.focus_handle(cx);
++            focus.focus(window, cx);
++            input.update(cx, |input, cx| input.set_selection_focus(Some(focus), cx));
++            window.draw(cx).clear(cx);
++        };
++        cx.update(|window, cx| {
++            open(window, cx);
++            menu.update(cx, |menu, cx| menu.dismiss(&Cancel, window, cx));
++            assert!(input.focus_handle(cx).is_focused(window));
++            open(window, cx);
++            let viewport = window.viewport_size();
++            let outside = gpui::point(viewport.width - px(1.), viewport.height - px(1.));
++            // The ordinary popup policy is the old text-menu behavior.
++            menu.update(cx, |menu, cx| {
++                menu.outside_input = None;
++                menu.handle_dismiss(&outside, window, cx);
++            });
++            assert!(input.focus_handle(cx).is_focused(window));
++            menu.update(cx, |menu, _| menu.outside_input = Some(input.clone()));
++            open(window, cx);
++        });
++
++        let blurred = Rc::new(Cell::new(false));
++        let _subscription = cx.update(|_, cx| {
++            let blurred = blurred.clone();
++            cx.subscribe(&input, move |_, event, _| {
++                if matches!(event, InputEvent::Blur) {
++                    blurred.set(true);
++                }
++            })
++        });
++        cx.update(|window, cx| {
++            let viewport = window.viewport_size();
++            let position = gpui::point(viewport.width - px(1.), viewport.height - px(1.));
++            menu.update(cx, |menu, cx| menu.handle_dismiss(&position, window, cx));
++            assert!(!input.focus_handle(cx).is_focused(window));
++        });
++        cx.run_until_parked();
++        assert!(blurred.get());
++    }
++
+     #[test]
+     fn an_item_icon_keeps_the_size_it_was_given() {
+         let given = Icon::new(IconName::Search).with_size(Size::Medium);
+diff --git a/src/native_menu/fallback.rs b/src/native_menu/fallback.rs
+index d41d774..1faff31 100644
+--- a/src/native_menu/fallback.rs
++++ b/src/native_menu/fallback.rs
+@@ -142,10 +142,20 @@ pub(super) fn show(
+     cx: &mut App,
+ ) {
+     let action_context = window.focused(cx);
++    let editor = WindowState::try_update(window, cx, |state, _, _| state.focused_input.clone())
++        .flatten()
++        .and_then(|input| input.as_input().cloned())
++        .filter(|input| {
++            let input = input.read(cx);
++            input.focus_handle(cx).is_focused(window) && input.input_bounds().contains(&position)
++        });
+     let Some(overlay) = WindowState::native_menu_overlay(window, cx) else {
+         return;
+     };
+     overlay.update(cx, |overlay, cx| {
+         overlay.show(items, position, action_context, window, cx);
++        if let Some(active) = &overlay.active {
++            active.menu.update(cx, |menu, _| menu.outside_input = editor);
++        }
+     });
+ }
+diff --git a/src/sheet.rs b/src/sheet.rs
+index 839070b..d3ffcbd 100644
+--- a/src/sheet.rs
++++ b/src/sheet.rs
+@@ -158,7 +158,7 @@ impl RenderOnce for Sheet {
+         let placement = self.placement;
+         let selection_scope = self.selection_scope;
+         let close_focus = self.focus_handle.clone();
+-        let frame_insets = crate::window_border::window_content_insets(window);
++        let frame_insets = crate::window_border::window_content_insets(window, cx);
+         let safe_insets = crate::window_border::window_safe_insets(window);
+         let frame_insets = Edges {
+             top: frame_insets.top.max(safe_insets.top),
+diff --git a/src/window_border.rs b/src/window_border.rs
+index 2799a23..b794b9f 100644
+--- a/src/window_border.rs
++++ b/src/window_border.rs
+@@ -16,6 +16,14 @@ const BORDER_SIZE: Pixels = px(1.0);
+ /// Half-width of the resize hit band on each side of the visible frame (inner border).
+ const RESIZE_HIT_SIZE: Pixels = px(4.0);
+ 
++/// Application-owned chrome can override the generic client frame.
++#[derive(Clone, Copy)]
++pub struct WindowFrameStyle {
++    pub shadow_size: Pixels,
++    pub border_size: Pixels,
++}
++impl gpui::Global for WindowFrameStyle {}
++
+ /// The window's current corner radii: the theme's `window.radius`
+ /// ([`crate::Theme::window_radius`]) for every corner of a client-decorated
+ /// window that isn't next to a tiled edge, zero otherwise.
+@@ -119,23 +127,27 @@ pub fn window_paddings(window: &Window) -> Edges<Pixels> {
+ /// This is [`window_paddings`] plus the frame's own border, which the window
+ /// wrapper draws on every side it is not tiled against. Allows to lay an element
+ /// flush against the inside of the window frame.
+-pub(crate) fn window_content_insets(window: &Window) -> Edges<Pixels> {
+-    let shadow_size = window.client_inset().unwrap_or(SHADOW_SIZE);
++pub(crate) fn window_content_insets(window: &Window, cx: &App) -> Edges<Pixels> {
+     match window.window_decorations() {
+         Decorations::Server => Edges::all(px(0.0)),
+         Decorations::Client { tiling } => {
++            let frame = cx.try_global::<WindowFrameStyle>().copied();
++            let shadow_size = window
++                .client_inset()
++                .unwrap_or_else(|| frame.map_or(SHADOW_SIZE, |frame| frame.shadow_size));
++            let border_size = frame.map_or(BORDER_SIZE, |frame| frame.border_size);
+             let mut insets = client_frame_insets(shadow_size, &tiling);
+             if !tiling.top {
+-                insets.top += BORDER_SIZE;
++                insets.top += border_size;
+             }
+             if !tiling.bottom {
+-                insets.bottom += BORDER_SIZE;
++                insets.bottom += border_size;
+             }
+             if !tiling.left {
+-                insets.left += BORDER_SIZE;
++                insets.left += border_size;
+             }
+             if !tiling.right {
+-                insets.right += BORDER_SIZE;
++                insets.right += border_size;
+             }
+             insets
+         }
+@@ -180,16 +192,23 @@ impl RenderOnce for WindowBorder {
+         let Decorations::Client { tiling } = decorations else {
+             unreachable!("client border requires client decorations");
+         };
++        let frame = cx
++            .try_global::<WindowFrameStyle>()
++            .copied()
++            .unwrap_or(WindowFrameStyle {
++                shadow_size: self.shadow_size,
++                border_size: BORDER_SIZE,
++            });
+ 
+         // Keep the platform client inset stable. When the window is tiled on all sides we stop drawing
+         // shadow padding, but `set_client_inset` must still use the full shadow size. Clearing it
+         // makes the first resize after restore double-count the shadow in `compute_outer_size`, and
+         // the window jumps larger.
+-        let platform_inset = self.shadow_size;
++        let platform_inset = frame.shadow_size;
+         let visual_shadow = if tiling.top && tiling.bottom && tiling.left && tiling.right {
+             px(0.0)
+         } else {
+-            self.shadow_size
++            frame.shadow_size
+         };
+         let resize_hit_size = self.resize_hit_size;
+         window.set_client_inset(platform_inset);
+@@ -256,10 +275,10 @@ impl RenderOnce for WindowBorder {
+                     .rounded_bl(radii.bottom_left)
+                     .rounded_br(radii.bottom_right)
+                     .border_color(border_color)
+-                    .when(!tiling.top, |div| div.border_t(BORDER_SIZE))
+-                    .when(!tiling.bottom, |div| div.border_b(BORDER_SIZE))
+-                    .when(!tiling.left, |div| div.border_l(BORDER_SIZE))
+-                    .when(!tiling.right, |div| div.border_r(BORDER_SIZE))
++                    .when(!tiling.top, |div| div.border_t(frame.border_size))
++                    .when(!tiling.bottom, |div| div.border_b(frame.border_size))
++                    .when(!tiling.left, |div| div.border_l(frame.border_size))
++                    .when(!tiling.right, |div| div.border_r(frame.border_size))
+                     .on_mouse_move(|_e, _, cx| {
+                         cx.stop_propagation();
+                     })

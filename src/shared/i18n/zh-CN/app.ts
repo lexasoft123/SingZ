@@ -1,8 +1,8 @@
 /* 简体中文 — the `app` strings, typed against English. */
-import type { app as en } from '../en/app'
+import type { AppStrings } from '../en/app'
 import type { Translation } from '../types'
 
-export const app: Translation<typeof en> = {
+export const app: Translation<AppStrings> = {
   'app.whatsNew.title': "更新内容",
   'app.whatsNew.fullNotes': "完整更新说明",
   'app.whatsNew.done': "知道了",
@@ -64,6 +64,15 @@ export const app: Translation<typeof en> = {
   'app.update.downloadingTitle': '正在后台下载更新',
   // {percent} is a 0-100 whole number
   'app.update.downloading': '更新 {percent}%',
+
+  // ── native-app offer (C-44; off unless the build enables it) ──
+  "app.nativeOffer.betaTitle": "试用新版 SingZ（测试版）",
+  "app.nativeOffer.stableTitle": "新版 SingZ 来了",
+  "app.nativeOffer.body": "新版 SingZ（{version}）已就绪。你的歌曲保持原位，音频和节拍器设置会在首次启动时一并带过去。你可以继续使用当前版本。",
+  "app.nativeOffer.open": "打开下载页面",
+  "app.nativeOffer.dismiss": "暂不",
+  "app.nativeOffer.chip": "获取新版 SingZ",
+  "app.nativeOffer.chipTitle": "新版 SingZ 已推出——点击打开下载页面",
 
   // ── save / library ──
   'app.save.tooltipProject': '将分轨、歌词和设置保存到此项目文件夹中',

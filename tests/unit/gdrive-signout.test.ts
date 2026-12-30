@@ -28,7 +28,7 @@ describe('persisted Google Drive sign-out', () => {
   it('removes real stored tokens across restart while preserving unrelated settings', async () => {
     fixture.userData = await mkdtemp(join(tmpdir(), 'singz-signout-'))
     vi.stubEnv('SINGZ_GDRIVE_CONFIG', '')
-    const { readSettings, writeSettings } = await import('../../src/main/settings')
+    const { readSettings, settingsBackupIdle, writeSettings } = await import('../../src/main/settings')
     const preferences = { language: 'en' as const, projectsRoot: join(fixture.userData, 'library'), releaseNotesSeen: 'fixture' }
     writeSettings({
       ...preferences,
@@ -42,8 +42,11 @@ describe('persisted Google Drive sign-out', () => {
     expect(Object.hasOwn(readSettings(), 'gdrive')).toBe(false)
     const persisted = JSON.parse(await readFile(join(fixture.userData, 'settings.json'), 'utf8'))
     expect(Object.hasOwn(persisted, 'gdrive')).toBe(false)
-    expect(persisted).toEqual(preferences)
+    expect(persisted).toEqual({ ...preferences, _gen: expect.any(Number) }) // the commit generation lives in the file
 
+    // The backup copy is written in the background; quitting waits for it, and so
+    // must this test, or the write lands in the folder afterEach is deleting.
+    await settingsBackupIdle()
     vi.resetModules()
     const restartedDrive = await import('../../src/main/gdrive')
     const restartedSettings = await import('../../src/main/settings')

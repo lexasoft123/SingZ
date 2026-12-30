@@ -1,8 +1,8 @@
 /* Русский — the `app` strings, typed against English. */
-import type { app as en } from '../en/app'
+import type { AppStrings } from '../en/app'
 import type { Translation } from '../types'
 
-export const app: Translation<typeof en> = {
+export const app: Translation<AppStrings> = {
   'app.whatsNew.title': "Что нового",
   'app.whatsNew.fullNotes': "Все изменения",
   'app.whatsNew.done': "Понятно",
@@ -64,6 +64,15 @@ export const app: Translation<typeof en> = {
   'app.update.downloadingTitle': 'Загрузка обновления в фоне',
   // {percent} is a 0-100 whole number
   'app.update.downloading': 'грузим {percent}%',
+
+  // ── native-app offer (C-44; off unless the build enables it) ──
+  "app.nativeOffer.betaTitle": "Попробуйте новый SingZ (бета)",
+  "app.nativeOffer.stableTitle": "Вышел новый SingZ",
+  "app.nativeOffer.body": "Готова новая версия SingZ ({version}). Ваши песни остаются на месте, а настройки звука и метронома переносятся при первом запуске. Эту версию можно продолжать использовать.",
+  "app.nativeOffer.open": "Открыть загрузку",
+  "app.nativeOffer.dismiss": "Не сейчас",
+  "app.nativeOffer.chip": "Скачать новый SingZ",
+  "app.nativeOffer.chipTitle": "Доступен новый SingZ — откроется страница загрузки",
 
   // ── save / library ──
   'app.save.tooltipProject': 'Сохранить дорожки, текст и настройки в папку проекта',
