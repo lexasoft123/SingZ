@@ -244,6 +244,24 @@ test('classifies kept, deliberately dropped, and open inventory differences', po
   rejects(run('bash', args), /New image file inventory is empty/)
 })
 
+test('committed production keys are unmodified Ed25519 minisign keys named by their key ID', () => {
+  const directory = path.join(root, 'tools/box-image/keys')
+  const names = fs.readdirSync(directory).filter(name => name !== 'README.md')
+  assert.ok(names.length > 0)
+  for (const name of names) {
+    const lines = fs.readFileSync(path.join(directory, name), 'utf8').replace(/\r\n/g, '\n').split('\n')
+    assert.equal(lines.length, 3, `${name} must hold a comment line and a key line`)
+    assert.match(lines[0], /^untrusted comment: /)
+    assert.equal(lines[2], '')
+    const key = Buffer.from(lines[1], 'base64')
+    assert.equal(key.toString('base64'), lines[1], `${name} has characters that are not base64`)
+    assert.equal(key.length, 42)
+    assert.equal(key.subarray(0, 2).toString(), 'Ed')
+    const id = Buffer.from(key.subarray(2, 10)).reverse().toString('hex').toUpperCase()
+    assert.equal(name, `${id}.pub`)
+  }
+})
+
 const workflow = fs.readFileSync(path.join(root, '.github/workflows/linux.yml'), 'utf8').replace(/\r\n/g, '\n')
 const publish = workflow.split(/^  box-image-publish:\n/m)[1]
 const imageJob = workflow.split(/^  box-image:\n/m)[1].split(/^  box-image-publish:\n/m)[0]

@@ -689,7 +689,7 @@ All in `.github/workflows/linux.yml`, after the existing arm64 leg (which alread
 - Nothing is published on a pull request or manual dispatch. Fork pull requests need no secret: the dev key is created in the run and thrown away.
 - A dev manifest has `channel: "dev"`. A production Box refuses it twice: no installed key verifies it, and `dev` is never accepted from the network.
 - The publish job uses the archive built by `box-image` in the same run. It never rebuilds.
-- The production public keys are committed in SingZ as `tools/box-image/keys/<KEYID>.pub` once the owner creates them. Until then `BOX_UPDATE_PUBLISH` stays unset and tags publish nothing for the Box. **Publication and check 3.2 wait for the owner to create the real keys.** M0, M1, M2 and the rest of M3 run on throwaway keys.
+- The production public keys are committed in SingZ as `tools/box-image/keys/<KEYID>.pub`. While `BOX_UPDATE_PUBLISH` is unset, tags publish nothing for the Box. **Publication and check 3.2 wait for the owner to switch it on.** M0, M1, M2 and the rest of M3 run on throwaway keys.
 - The tag's version must equal the normalized Debian version (A.5) and the image label; otherwise the job fails.
 
 ## H. Acceptance tests
