@@ -2210,6 +2210,94 @@ export class IosNativePlaybackCoordinator {
     });
   }
 
+  /**
+   * Run `change` — a category, option or lease change on the iOS session — with
+   * no native generation prepared and no output host open, then prepare the song
+   * again where it was (ADR 0020 decision 5). The host refuses to start against
+   * a different session snapshot even on the same device, and Play re-prepares
+   * only for a moved device, so the generation is released and the shared output
+   * parked BEFORE the change and the song prepared AFTER it, every time, also
+   * when rate and device are the same. The song must not be playing. One that is
+   * already stopped has nothing prepared and is not prepared here: Play does it,
+   * and Training, which stopped it, has the legacy output. Rejects, leaving the
+   * song stopped with the error, if `change` or the prepare fails. Android and a
+   * song that is no longer active: just `change`.
+   */
+  async reopenAroundSessionChange(
+    handle: IosNativePlaybackHandle,
+    change: () => Promise<void>,
+  ): Promise<void> {
+    if (this.deps.platform !== 'ios') return change();
+    return this.withOwnershipLock(async () => {
+      const owned = this.active === handle && handle.isCurrent() && handle.routeIsValid();
+      const phase = handle.snapshot().phase;
+      if (owned && (phase === 'playing' || phase === 'starting' || phase === 'stopping'))
+        throw new Error(`The song is ${phase}; pause it before its audio session changes.`);
+      let operation: NativeStartOperation | null = null;
+      if (owned && (phase === 'paused' || phase === 'prepared')) {
+        // The playhead is kept the way a scrub before Play keeps it: unlike a
+        // recovery snapshot, a seek made after the reopen is not shadowed by it.
+        if (handle.startWasIssued(handle.generation)) {
+          const session = await this.deps.native?.session().catch(() => null);
+          if (
+            session &&
+            session.generation === handle.generation &&
+            session.renderedProjectFrame > 0 &&
+            session.renderedProjectFrame < session.durationFrames
+          )
+            handle.rememberRetryProjectFrame(session.renderedProjectFrame, session.sampleRate);
+        }
+        handle.rememberCountInLandingIfPreRoll();
+        handle.rememberShownLoopBeforeStop();
+        if (!(await this.stopHandleLocked(handle, 'audio session change', 'park')))
+          throw new Error('Native playback could not release its graph before the audio session changed.');
+        // A direct Play during the change finds a start in flight and is refused.
+        operation = handle.tryBeginStart();
+        if (operation === null)
+          throw new Error('Native playback is already starting or is being closed.');
+      }
+      try {
+        try {
+          // Closing the shared host is queued on the bridge queue; the session
+          // read behind it is the barrier that tells us it has run.
+          nativeTrainingOutput()?.parkSharedOutput();
+          await this.deps.native?.session().catch(() => null);
+          await change();
+        } catch (error) {
+          if (operation !== null) handle.update({ phase: 'stopped', error: message(error) });
+          throw error;
+        }
+        if (operation === null) return;
+        let prepared: { ok: true } | { ok: false; error: string };
+        try {
+          prepared = await this.prepareHandle(handle, undefined, () =>
+            this.startIsCurrent(handle, operation!.token),
+          );
+        } catch (error) {
+          // Before the claim the released lease is the recorded one and the
+          // rollback restores the gate; after it a built graph is unloaded.
+          const rollback = this.rollbackPreclaimHandle(handle);
+          if (rollback === null && handle.generation > 0)
+            await this.cleanupGeneration(handle, handle.generation);
+          const detail = `Native playback could not prepare again after the audio session changed: ${message(error)}`;
+          if (rollback === 'leased-stopped') handle.update({ phase: 'stopped', error: detail });
+          else handle.fail(detail);
+          throw new Error(detail);
+        }
+        if (!prepared.ok) {
+          if (prepared.error !== PREPARE_CANCELLED)
+            handle.update({
+              phase: handle.hasCurrentCleanup(this.fallbackLease) ? 'stopped' : 'error',
+              error: prepared.error,
+            });
+          throw new Error(prepared.error);
+        }
+      } finally {
+        if (operation !== null) handle.finishStart(operation.token);
+      }
+    });
+  }
+
   /** One bridge read, so the handle need not hold the native module. */
   readLanePeaks(generation: number): Promise<unknown> {
     const native = this.deps.native;
@@ -6885,6 +6973,10 @@ class IosNativePlaybackHandle implements NativePlaybackHandle {
 
   stop(reason = 'user stopped'): Promise<void> {
     return this.coordinator.stopHandle(this, reason);
+  }
+
+  reopenAroundSessionChange(change: () => Promise<void>): Promise<void> {
+    return this.coordinator.reopenAroundSessionChange(this, change);
   }
 
   async unload(reason = 'player closed'): Promise<void> {

@@ -777,6 +777,8 @@ void SingzNativePlaybackPrepare(NSNumber *generationValue,
   }
 }
 
+dispatch_queue_t SingzPlaybackControlQueue() { return owner().queue; }
+
 void SingzNativePlaybackConfigureOutputSession(NSNumber *generationValue,
                                                RCTPromiseResolveBlock resolve,
                                                RCTPromiseRejectBlock reject) {
@@ -799,6 +801,7 @@ void SingzNativePlaybackConfigureOutputSession(NSNumber *generationValue,
             before.generation == latest ? latest : uint64_t{0};
         const uint64_t cancelled =
             bridge.cancelledThrough.load(std::memory_order_acquire);
+        bridge.preparedAudioSessionIntent.monitor = SingzPlaybackMonitorLeaseHeld();
         SingzPlaybackAudioSessionResult result =
             SingzConfigurePlaybackAudioSession(
                 generation, current, cancelled, before.state,

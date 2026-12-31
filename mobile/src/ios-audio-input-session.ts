@@ -107,6 +107,21 @@ export interface IosAudioInputState {
   error?: string
 }
 
+/** The capture step of a lease-only acquisition, supplied by the caller in
+ * place of the native `startCapture`/`stopCapture` (ADR 0020 decision 4). */
+export interface IosLeaseOnlyCapture {
+  /** Runs after the native lease is held. `ok: false` fails the acquisition. */
+  start(deviceUid: string): Promise<{ ok: boolean; error?: string }>
+  /** Runs before the lease is released, only after a successful `start`. */
+  stop(): Promise<void>
+}
+
+export interface AcquireIosVoiceMonitorOptions extends IosLeaseOnlyCapture {
+  /** True only from the user gesture that is allowed to present the prompt. */
+  requestPermission: boolean
+  shouldContinue?: () => boolean
+}
+
 export interface AcquireIosAudioInputOptions {
   /** Portable `ios:<AVAudioSession port UID>` selected by the user. */
   deviceUid?: string
@@ -204,6 +219,8 @@ interface SessionContext {
   playbackRestored: boolean
   captureGeneration?: number
   captureStopped: boolean
+  /** Set for a lease-only acquisition; absent means native capture. */
+  leaseOnly?: IosLeaseOnlyCapture
 }
 
 type CoordinatorState =
@@ -226,17 +243,43 @@ export class IosAudioInputSessionCoordinator {
   ) {}
 
   async acquire(options: AcquireIosAudioInputOptions = {}): Promise<IosAudioInputLease> {
+    return this.acquireWith(options)
+  }
+
+  /**
+   * The same session, preference and lease steps as `acquire`, with the capture
+   * step supplied by the caller (ADR 0020 decision 4). It never calls the native
+   * `startCapture`/`stopCapture`, so no training `AudioInput` or pitch analyzer is
+   * created, and it takes none of the options that reach the speaker override:
+   * the route's current input is used and a route that would need the fallback
+   * is a refusal.
+   */
+  acquireVoiceMonitor(options: AcquireIosVoiceMonitorOptions): Promise<IosAudioInputLease> {
+    const { start, stop } = options
+    return this.acquireWith(
+      { requestPermission: options.requestPermission, shouldContinue: options.shouldContinue },
+      { start, stop }
+    )
+  }
+
+  private async acquireWith(
+    options: AcquireIosAudioInputOptions,
+    leaseOnly?: IosLeaseOnlyCapture
+  ): Promise<IosAudioInputLease> {
     try {
-      return await this.acquireOnce(options)
+      return await this.acquireOnce(options, leaseOnly)
     } catch (error) {
       if (options.shouldContinue?.() === false || !options.fallbackToBuiltIn || options.preferBuiltIn ||
           !(error instanceof RecoverableIosRouteError)) throw error
       log('mic', 'audio route unavailable · switching to built-in microphone and speaker')
-      return this.acquireOnce({ ...options, deviceUid: undefined, preferBuiltIn: true, preferCarPlay: false })
+      return this.acquireOnce({ ...options, deviceUid: undefined, preferBuiltIn: true, preferCarPlay: false }, leaseOnly)
     }
   }
 
-  private acquireOnce(options: AcquireIosAudioInputOptions): Promise<IosAudioInputLease> {
+  private acquireOnce(
+    options: AcquireIosAudioInputOptions,
+    leaseOnly?: IosLeaseOnlyCapture
+  ): Promise<IosAudioInputLease> {
     return this.exclusive(async () => {
       if (this.state?.kind === 'recovery')
         throw new Error('The previous iOS audio session restoration must be retried')
@@ -263,7 +306,8 @@ export class IosAudioInputSessionCoordinator {
         inputRestored: false,
         playbackTransitionAttempted: false,
         playbackRestored: false,
-        captureStopped: true
+        captureStopped: true,
+        leaseOnly
       }
       let transitionStarted = false
       try {
@@ -396,12 +440,14 @@ export class IosAudioInputSessionCoordinator {
           minimumChannels
         )
         context.leaseReleased = false
-        const started = await this.native.startCapture(
-          context.leaseToken,
-          portableUid,
-          channel,
-          context.captureGeneration ?? 0
-        )
+        const started = context.leaseOnly
+          ? await context.leaseOnly.start(portableUid)
+          : await this.native.startCapture(
+              context.leaseToken,
+              portableUid,
+              channel,
+              context.captureGeneration ?? 0
+            )
         if (!started.ok)
           throw new Error(started.error ?? 'Could not start iOS audio input')
         return
@@ -434,7 +480,8 @@ export class IosAudioInputSessionCoordinator {
     let restorationRetryRequired = false
     if (!context.captureStopped) {
       try {
-        if (context.captureGeneration)
+        if (context.leaseOnly) await context.leaseOnly.stop()
+        else if (context.captureGeneration)
           await this.native.stopCapture(context.captureGeneration)
         context.captureStopped = true
       } catch (error) {
@@ -633,6 +680,13 @@ const coordinator = new IosAudioInputSessionCoordinator(AudioManager, nativeLeas
 export const acquireIosAudioInputSession = (
   options?: AcquireIosAudioInputOptions
 ): Promise<IosAudioInputLease> => coordinator.acquire(options)
+
+/** Lease-only entry for the voice monitor (ADR 0020): the session, preference and
+ * lease steps of `acquireIosAudioInputSession`, with the caller's `start`/`stop`
+ * in place of native capture. Accepts no device, built-in or CarPlay option. */
+export const acquireIosVoiceMonitorSession = (
+  options: AcquireIosVoiceMonitorOptions
+): Promise<IosAudioInputLease> => coordinator.acquireVoiceMonitor(options)
 
 export const retryIosAudioInputSessionRelease = (): Promise<void> =>
   coordinator.retryRelease()

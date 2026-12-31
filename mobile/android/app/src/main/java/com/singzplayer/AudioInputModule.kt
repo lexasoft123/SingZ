@@ -87,9 +87,9 @@ class AudioInputModule(private val ctx: ReactApplicationContext) :
       postControl {
         if (ownership.isInvalidated()) return@postControl
         for (device in removedDevices) {
-          val held = ownership.removeDevice(device.id) ?: continue
-          bestEffortStopNative()
-          emitState(held, "error", "Android audio input was disconnected")
+          val held = ownership.current()?.takeIf { it.deviceId == device.id } ?: continue
+          val stopped = ownership.releaseAfterTeardown(held) { bestEffortStopNative() } ?: continue
+          emitState(stopped, "error", "Android audio input was disconnected")
         }
         runCatching { refreshRegistry() }
       }
@@ -107,16 +107,17 @@ class AudioInputModule(private val ctx: ReactApplicationContext) :
   override fun invalidate() {
     // Close the gate synchronously so a start already running on `control`
     // cannot publish success after React has begun tearing the module down.
-    ownership.invalidate()
+    val held = ownership.invalidate()
     if (callbackRegistered) {
-      audioManager.unregisterAudioDeviceCallback(deviceCallback)
+      runCatching { audioManager.unregisterAudioDeviceCallback(deviceCallback) }
       callbackRegistered = false
     }
     val stopped = CountDownLatch(1)
     try {
       control.execute {
         try {
-          bestEffortStopNative()
+          val released = held?.let { ownership.releaseAfterTeardown(it) { bestEffortStopNative() } }
+          if (released == null) bestEffortStopNative()
         } finally {
           stopped.countDown()
         }
@@ -126,6 +127,7 @@ class AudioInputModule(private val ctx: ReactApplicationContext) :
       control.shutdown()
       stopped.await(3, TimeUnit.SECONDS)
     } catch (_: RejectedExecutionException) {
+      if (held != null) ownership.release(held.owner, held.generation)
       stopped.countDown()
     } catch (_: InterruptedException) {
       Thread.currentThread().interrupt()
@@ -472,9 +474,11 @@ class AudioInputModule(private val ctx: ReactApplicationContext) :
         if (!ownership.isCurrent(held)) return@poll
         val state = runCatching { SingzCore.audioInputState() }.getOrDefault("error")
         if (state != "error" && state != "unsupported") return@poll
-        val current = ownership.release(held.owner, held.generation) ?: return@poll
-        val error = runCatching { SingzCore.audioInputLastError() }.getOrDefault("")
-        bestEffortStopNative()
+        var error = ""
+        val current = ownership.releaseAfterTeardown(held) {
+          error = runCatching { SingzCore.audioInputLastError() }.getOrDefault("")
+          bestEffortStopNative()
+        } ?: return@poll
         emitState(
           current,
           "error",

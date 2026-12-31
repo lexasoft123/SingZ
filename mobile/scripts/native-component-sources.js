@@ -68,6 +68,14 @@ const nativePlaybackSessionFiles = [
   'playback/lane_measure.h',
 ]
 
+const nativePlaybackMonitorFiles = [
+  'playback/phone_monitor_policy.h',
+  'playback/voice_monitor_client.cpp',
+  'playback/voice_monitor_client.h',
+  'playback/voice_monitor_source.cpp',
+  'playback/voice_monitor_source.h',
+]
+
 const signalsmithTimePitchFiles = [
   'playback/signalsmith_time_pitch.cpp',
   'playback/signalsmith_time_pitch.h',
@@ -123,6 +131,7 @@ const zcoreDeviceCallbackSupportFiles = [
 module.exports = {
   iosAudioHostCallbackFiles,
   nativePlaybackCallbackFiles,
+  nativePlaybackMonitorFiles,
   nativePlaybackSessionFiles,
   nativePlaybackSessionSupportFiles,
   signalsmithTimePitchFiles,

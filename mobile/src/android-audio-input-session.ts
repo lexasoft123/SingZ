@@ -279,7 +279,9 @@ export class AndroidAudioInputSessionCoordinator {
   }
 }
 
-const productionPermission: AndroidMicrophonePermission = {
+/** The app's one Android microphone permission path: Training's coordinator and
+ * the voice monitor's switch both ask through it. */
+export const androidMicrophonePermission: AndroidMicrophonePermission = {
   check: async () =>
     Platform.OS === 'android' &&
     PermissionsAndroid.check(PermissionsAndroid.PERMISSIONS.RECORD_AUDIO),
@@ -299,7 +301,7 @@ const coordinator = (): AndroidAudioInputSessionCoordinator => {
   if (!productionCoordinator)
     productionCoordinator = new AndroidAudioInputSessionCoordinator(
       NativeModules.AudioInput as AndroidAudioInputNative,
-      productionPermission,
+      androidMicrophonePermission,
       subscribeState
     )
   return productionCoordinator

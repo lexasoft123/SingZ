@@ -2655,7 +2655,7 @@ SPEC CHECKSUMS:
   SingzCore: 866426ab85db8e88dda8b9ce476d096b36a3c30c
   SingzDeviceCallback: 34dbf61665b0e42edc7880f58f18fd01a7c6cc17
   SingzDspRuntime: edd3662e17eea69477fa9ee2dd2b3abcb54e8df8
-  SingzPlaybackSession: 13519bcf87d36889c81aa7ae9c445d54206b1029
+  SingzPlaybackSession: 5050662ab4ee0d4a87a739c9ec833245a365febb
   SingzTorrent: c7438a4fbf2f0016c6a26ae75fb2938f83be82ce
   Yoga: 9891cfb1c680f64de9c41b09e7453dea33454d2b
 

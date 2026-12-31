@@ -11,6 +11,7 @@ class SingZPackage : ReactPackage {
       FolderAccessModule(ctx),
       AudioRouteInfoModule(ctx),
       AudioInputModule(ctx),
+      VoiceMonitorModule(ctx),
       NativeAudioRuntimeModule(ctx),
       NowPlayingModule(ctx),
       TorrentModule(ctx),

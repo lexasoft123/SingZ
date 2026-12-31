@@ -2,6 +2,7 @@ import { useQuickStart } from './QuickStart'
 import { tabModalListeners } from './tab-modal-dismissal'
 import { AudioDiagnosticsScreen } from './AudioDiagnosticsScreen'
 import { nativePlayback } from '../playback/native'
+import { sharedVoiceMonitor } from '../playback/voice-monitor'
 import { createNativeStackNavigator } from '@react-navigation/native-stack'
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { Alert, AppState, StyleSheet, View } from 'react-native'
@@ -79,6 +80,9 @@ export function PlayerRoute({
 }): React.JSX.Element {
   const ownedProject = useRef(project)
   ownedProject.current = project
+  // Built only while the release flag shows the switch; null, and so nothing
+  // constructed and no prop passed, while it is off.
+  const [voiceMonitor] = useState(() => sharedVoiceMonitor())
   // The native pre-start fallback replaces the buffer-free project in place.
   // Route ownership ends only on unmount; cleaning on every prop replacement
   // would mark the still-visible fallback player closed and release its PCM.
@@ -94,6 +98,7 @@ export function PlayerRoute({
       onTrainingFacts={onTrainingFacts}
       onBack={onBack}
       onFallback={onFallback}
+      voiceMonitor={voiceMonitor ?? undefined}
     />
   )
 }

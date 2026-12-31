@@ -1,5 +1,6 @@
 import {
   IosAudioInputSessionCoordinator,
+  acquireIosVoiceMonitorSession,
   subscribeIosAudioInputFrames,
   subscribeIosAudioInputState,
   type IosAudioInputLeaseNative,
@@ -860,4 +861,121 @@ test('a CarPlay route that disappears during return falls back to built-in audio
   expect(lease.routeKind).toBe('built-in')
   expect(h.native.selectBuiltInRoute).toHaveBeenCalledTimes(1)
   await lease.release()
+})
+
+describe('lease-only acquisition for the voice monitor (ADR 0020 decision 4)', () => {
+  const nativeWithCapture = (h: ReturnType<typeof harness>) => {
+    const startCapture = jest.fn(async () => ({ ok: true, sampleRate: 48000 }))
+    const stopCapture = jest.fn(async () => undefined)
+    h.native.startCapture = startCapture
+    h.native.stopCapture = stopCapture
+    h.native.selectBuiltInRoute = jest.fn(async () => 'ios:built-in')
+    h.native.selectCarPlayRoute = jest.fn(async () => 'ios:car')
+    return { startCapture, stopCapture }
+  }
+
+  test('runs the caller start after the lease and its stop before the release, never native capture', async () => {
+    const h = harness()
+    const { startCapture, stopCapture } = nativeWithCapture(h)
+    const coordinator = new IosAudioInputSessionCoordinator(h.owner, h.native)
+    const start = jest.fn(async (uid: string) => {
+      h.calls.push(`monitor:start:${uid}`)
+      return { ok: true }
+    })
+    const stop = jest.fn(async () => {
+      h.calls.push('monitor:stop')
+    })
+    const lease = await coordinator.acquireVoiceMonitor({ requestPermission: false, start, stop })
+    expect(h.calls.indexOf('lease:acquire:ios:built-in:1')).toBeGreaterThanOrEqual(0)
+    expect(h.calls.indexOf('lease:acquire:ios:built-in:1')).toBeLessThan(h.calls.indexOf('monitor:start:ios:built-in'))
+    expect(start).toHaveBeenCalledTimes(1)
+    await lease.release()
+    expect(stop).toHaveBeenCalledTimes(1)
+    expect(h.calls.indexOf('monitor:stop')).toBeLessThan(h.calls.indexOf('lease:release:7'))
+    expect(startCapture).not.toHaveBeenCalled()
+    expect(stopCapture).not.toHaveBeenCalled()
+    // the session is playback again
+    expect(h.calls).toContain('verify:playback')
+  })
+
+  test('the same coordinator still starts native capture for an ordinary acquire', async () => {
+    const h = harness()
+    const { startCapture, stopCapture } = nativeWithCapture(h)
+    const coordinator = new IosAudioInputSessionCoordinator(h.owner, h.native)
+    const monitor = await coordinator.acquireVoiceMonitor({
+      requestPermission: false,
+      start: async () => ({ ok: true }),
+      stop: async () => undefined
+    })
+    await monitor.release()
+    expect(startCapture).not.toHaveBeenCalled()
+    const training = await coordinator.acquire({ requestPermission: false })
+    expect(startCapture).toHaveBeenCalledTimes(1)
+    await training.release()
+    expect(stopCapture).toHaveBeenCalledTimes(1)
+  })
+
+  test('a start that is refused restores the playback session and never runs stop', async () => {
+    const h = harness()
+    const { startCapture } = nativeWithCapture(h)
+    const stop = jest.fn(async () => undefined)
+    const coordinator = new IosAudioInputSessionCoordinator(h.owner, h.native)
+    await expect(
+      coordinator.acquireVoiceMonitor({
+        requestPermission: false,
+        start: async () => ({ ok: false, error: 'monitor refused' }),
+        stop
+      })
+    ).rejects.toThrow('monitor refused')
+    expect(stop).not.toHaveBeenCalled()
+    expect(startCapture).not.toHaveBeenCalled()
+    expect(h.calls).toContain('verify:playback')
+    // the coordinator is free again
+    const again = await coordinator.acquireVoiceMonitor({
+      requestPermission: false,
+      start: async () => ({ ok: true }),
+      stop: async () => undefined
+    })
+    await again.release()
+  })
+
+  test('never takes the built-in or CarPlay route: a route failure is the monitor failure', async () => {
+    const h = harness()
+    nativeWithCapture(h)
+    const coordinator = new IosAudioInputSessionCoordinator(h.owner, h.native)
+    // A message a restored route failure turns into the recoverable error the
+    // built-in fallback listens for, were the fallback ever asked for.
+    const start = jest.fn(async () => {
+      throw new Error('iOS audio route unavailable')
+    })
+    await expect(
+      coordinator.acquireVoiceMonitor({
+        requestPermission: false,
+        start,
+        stop: async () => undefined,
+        // Options the lease-only entry has no way to carry.
+        ...({ fallbackToBuiltIn: true, preferBuiltIn: true, preferCarPlay: true } as object)
+      })
+    ).rejects.toThrow('iOS audio route unavailable')
+    expect(start).toHaveBeenCalledTimes(1)
+    expect(h.native.selectBuiltInRoute).not.toHaveBeenCalled()
+    expect(h.native.selectCarPlayRoute).not.toHaveBeenCalled()
+    expect(h.calls.filter(call => call.startsWith('lease:acquire'))).toHaveLength(1)
+  })
+
+  test('a held monitor lease refuses an ordinary acquire, and the lease-only entry is exported', async () => {
+    expect(typeof acquireIosVoiceMonitorSession).toBe('function')
+    const h = harness()
+    nativeWithCapture(h)
+    const coordinator = new IosAudioInputSessionCoordinator(h.owner, h.native)
+    const monitor = await coordinator.acquireVoiceMonitor({
+      requestPermission: false,
+      start: async () => ({ ok: true }),
+      stop: async () => undefined
+    })
+    await expect(coordinator.acquire({ requestPermission: false })).rejects.toThrow(
+      'An iOS audio input session is already active'
+    )
+    await monitor.release()
+  })
 })

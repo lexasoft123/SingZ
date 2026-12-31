@@ -828,6 +828,7 @@ on-screen clock remains compact.
 | `mobile/scripts/test-swift-currency.sh` | Swift's half — swiftc only, no simulator, no Pods |
 | `mobile/scripts/test-swift-project-paths.sh` | Swift's half of `tests/shared/project-name-cases.json` — how a phone-added song's folder is named (no leading dot: iOS lists the library without hidden folders) and which project paths are refused; Kotlin runs it in `ProjectPathsTest`, vitest against the reference writer and the desktop's own `safeName` |
 | `bash mobile/scripts/test-native-playback-bridge-schema.sh` | the iOS bridge's request/result validators — one `clang++` call over the real `.mm` sources, no Xcode, no Pods, no simulator; run by the iOS native canary |
+| `bash mobile/scripts/test-voice-monitor-session-policy.sh` | the iOS voice monitor's route mapping, lease lifetime, session configuration and route-change teardown with fake audio hardware |
 | `bash zdsp/run-sanitizer-gates.sh` | the native gate, three presets (strict, asan/ubsan, tsan): the playback session and its two injected-failure runs, the bridge-contract test against `tests/shared/`, the graph and analysis suites, the realtime-source policies. What each preset runs is the `filter.include.name` regex in `CMakePresets.json` — a new `add_test` is NOT picked up until it is added there and to the build preset's `targets`, which is why `playback_cue_plan_tests` still runs only under the unfiltered Windows job |
 
 After a desktop-only bootstrap, generate the mobile shared modules imported by
@@ -841,6 +842,24 @@ npm test
 
 These generators use the root build dependencies and write ignored outputs in
 this worktree; installing the mobile app dependencies is not required.
+
+The iOS "Hear my voice" drivers (ADR 0020) are not part of any of these; they
+need a simulator or a phone. `mobile/tests/voice-monitor-ios-sim.cjs` needs a
+simulator you booted yourself (`SIM_UDID`) and Metro from this worktree on a free
+port (`METRO_PORT`); it drives the hidden, speaker-refused and legacy-song rows
+and never opens a capture (a simulator has no input).
+`mobile/tests/voice-monitor-ios-device.cjs` needs one dedicated test iPhone
+(`IOS_DEVICE`), **a wired headset plugged in** (without one it stops at its
+precondition with exit 11, visibly, and never passes), and a Debug build
+installed under its own bundle id (`IOS_BUNDLE_ID`, built with
+`PRODUCT_BUNDLE_IDENTIFIER=<id>`; it refuses SingZ's own id, so the installed
+app is never replaced), with Metro from this worktree on `METRO_PORT` reachable
+from the phone, and the phone unlocked and awake for the whole run. A fresh install needs a person to tap Allow on the Local Network
+prompt, then on the microphone prompt (both exit 12; run again after each). The
+runs are silent: song master 0, monitor at its minimum, and the voice peak is read
+before gain. The hooks they use (`__test.voiceMonitor`) exist in Debug bundles
+only; the shipping flags stay off. Exit codes: 10 phone locked, 11 no wired
+headset, 12 waiting for Allow.
 
 The three-language agreement fixtures under `tests/shared/` are read by more
 than one of these at once — `native-playback-bridge-manifest.json` by jest,

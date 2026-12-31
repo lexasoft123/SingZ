@@ -8,6 +8,8 @@ namespace {
 
 constexpr const char* kPlaybackCategory = "AVAudioSessionCategoryPlayback";
 constexpr const char* kDefaultMode = "AVAudioSessionModeDefault";
+constexpr const char* kCaptureCategory = "AVAudioSessionCategoryPlayAndRecord";
+constexpr const char* kMeasurementMode = "AVAudioSessionModeMeasurement";
 
 SingzPlaybackAudioSessionResult failure(
     SingzPlaybackAudioSessionError error, uint64_t generation,
@@ -121,7 +123,14 @@ SingzPlaybackAudioSessionResult SingzVerifyPlaybackAudioSession(
   };
   if (!snapshot.active)
     return reject("The iOS playback session is not active");
-  if (snapshot.category != kPlaybackCategory ||
+  if (intent.monitor) {
+    if (snapshot.category != kCaptureCategory ||
+        snapshot.mode != kMeasurementMode ||
+        snapshot.categoryOptions != kSingzMonitorCaptureOptions) {
+      return reject(
+          "The iOS monitor capture category, mode or options do not match the lease");
+    }
+  } else if (snapshot.category != kPlaybackCategory ||
       snapshot.mode != kDefaultMode || snapshot.categoryOptions != 0) {
     return reject(
         "The iOS playback category, mode or options were not applied exactly");

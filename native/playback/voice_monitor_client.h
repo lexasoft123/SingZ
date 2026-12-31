@@ -3,6 +3,7 @@
 #include "shared_audio_service.h"
 #include <array>
 #include <bit>
+#include <mutex>
 
 namespace singz {
 struct VoiceMonitorAvailability {
@@ -122,10 +123,14 @@ struct CommonVoiceMonitorRender {
 // lifecycle tests with exactly the production callback and capture transport.
 VoiceMonitorAvailability classifyCommonVoiceMonitorRoute(const AudioHostInventory&,
     const std::string& input, uint32_t channel, const std::string& output, bool permission);
+using VoiceMonitorRouteVeto = bool (*)(void* context) noexcept; // true = refuse
 class CommonVoiceMonitor final {
  public:
   CommonVoiceMonitor(SharedAudioService&, VoiceMonitorCapture&);
   ~CommonVoiceMonitor();
+  // Admission can call the veto under the service lock on its route watcher.
+  // Keep the context alive until cleared, and read route facts without re-entering the service.
+  void setRouteVeto(VoiceMonitorRouteVeto, void* context) noexcept;
   VoiceMonitorAvailability availability(const std::string&, uint32_t, bool permission) const;
   VoiceMonitorResult begin(const std::string&, uint32_t, bool permission, float gainDb,
                            uint64_t generation, uint32_t queueFrames = 0);
@@ -140,11 +145,16 @@ class CommonVoiceMonitor final {
  private:
   SharedAudioService& service_;
   VoiceMonitorCapture& capture_;
+  mutable std::mutex routeVetoMutex_;
+  VoiceMonitorRouteVeto routeVeto_{nullptr};
+  void* routeVetoContext_{nullptr};
+  mutable std::atomic<bool> admissionVetoed_{false};
   CommonVoiceMonitorRender render_;
   bool retained_{false}, lost_{false};
   uint64_t generation_{0}, route_{0};
   uint32_t channel_{0};
   std::string input_, reason_;
+  bool routeVetoed() const noexcept;
   VoiceMonitorLatency latency();
 };
 }

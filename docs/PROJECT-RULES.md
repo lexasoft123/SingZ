@@ -32,6 +32,7 @@ cd mobile/android && ./gradlew :app:testDebugUnitTest   # Kotlin cache-currency 
 mobile/scripts/test-swift-currency.sh                   # Swift cache-currency table
 mobile/scripts/test-swift-project-paths.sh              # Swift project name/path table
 bash mobile/scripts/test-native-playback-bridge-schema.sh  # iOS bridge validators (clang only, no Xcode)
+bash mobile/scripts/test-voice-monitor-session-policy.sh  # iOS voice monitor route and session policy (host only)
 bash zdsp/run-sanitizer-gates.sh                        # the phase-4 native ctest gate (3 presets)
 ```
 

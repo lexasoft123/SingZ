@@ -23,11 +23,12 @@ cmake -S "$ROOT" -B "$BUILD"
 # Four fixed edges is the measured ceiling for these ordinary CMake targets:
 # never multiply by the machine's logical CPU count. The machine-wide lock
 # prevents a sibling worktree from adding another compiler family beside it.
-cmake --build "$BUILD" --target core_host_tests flac_roundtrip --parallel 4
+cmake --build "$BUILD" --target core_host_tests flac_roundtrip android_voice_monitor_tests --parallel 4
 
 "$BUILD/core_host_tests"
 # Run somewhere writable: the test writes and deletes two .flac files.
 (cd "$BUILD" && ./flac_roundtrip)
+(cd "$BUILD" && ctest -R '^android_voice_monitor_tests$' --output-on-failure)
 
 # The Beat This! postprocessor against the shipped python runner's own answer.
 # Stage 1 only here — the full replay needs a recording made with the models,

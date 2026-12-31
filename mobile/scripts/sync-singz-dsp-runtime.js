@@ -16,6 +16,7 @@ const { execFileSync } = require('node:child_process')
 const {
   iosAudioHostCallbackFiles,
   nativePlaybackCallbackFiles,
+  nativePlaybackMonitorFiles,
   nativePlaybackSessionFiles,
   nativePlaybackSessionSupportFiles,
   signalsmithTimePitchFiles,
@@ -69,9 +70,14 @@ const callbackFiles = [
   ...iosAudioHostCallbackFiles,
   ...zcoreDeviceCallbackSupportFiles,
 ]
+const playbackSessionFiles = [
+  ...nativePlaybackSessionFiles,
+  ...nativePlaybackSessionSupportFiles,
+  ...nativePlaybackMonitorFiles,
+  ...signalsmithTimePitchFiles,
+]
 const totalFiles = files.length + zcoreFiles.length + callbackFiles.length +
-  nativePlaybackCallbackFiles.length + nativePlaybackSessionFiles.length +
-  nativePlaybackSessionSupportFiles.length + signalsmithTimePitchFiles.length +
+  nativePlaybackCallbackFiles.length + playbackSessionFiles.length +
   signalsmithVendorFiles.length + signalsmithComplianceFiles.length
 
 execFileSync(process.execPath, [
@@ -126,8 +132,7 @@ if (check) {
   verify(
     nativeSourceRoot,
     playbackSessionDestinationRoot,
-    [...nativePlaybackSessionFiles, ...nativePlaybackSessionSupportFiles,
-      ...signalsmithTimePitchFiles],
+    playbackSessionFiles,
     'native playback session'
   )
   verify(
@@ -165,8 +170,7 @@ materialize(
 materialize(
   nativeSourceRoot,
   playbackSessionDestinationRoot,
-  [...nativePlaybackSessionFiles, ...nativePlaybackSessionSupportFiles,
-    ...signalsmithTimePitchFiles]
+  playbackSessionFiles
 )
 materialize(
   signalsmithSourceRoot,

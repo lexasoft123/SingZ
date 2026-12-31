@@ -289,7 +289,11 @@ describe('every E2E driver arms the watchdog', () => {
     'mobile/tests/player-session/ios-device.cjs',
     'mobile/tests/player-session/ios.cjs',
     'mobile/tests/player-session/scenario.cjs',
-    'mobile/tests/player-session/seed.cjs'
+    'mobile/tests/player-session/seed.cjs',
+    'mobile/tests/voice-monitor/device.cjs',
+    'mobile/tests/voice-monitor/lib.cjs',
+    'mobile/tests/voice-monitor/logic.cjs',
+    'mobile/tests/voice-monitor/songs.cjs'
   ])
   const roots = ['tests/e2e', 'mobile/tests']
   const drivers = roots.flatMap(root =>

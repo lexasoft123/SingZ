@@ -165,7 +165,7 @@ export function AudioDiagnosticsScreen({ engine, active, onBack, onSoundLab }: {
     <GlassHeader title={t('phone.app.diagnostics.title')} onBack={onBack} backLabel={t('phone.training.kit.back')} />
     {!running && onSoundLab && <Pressable onPress={onSoundLab}><Text style={styles.button}>Instrument sound lab</Text></Pressable>}
     <Text style={styles.text}>Connect CarPlay while parked. Keep the phone microphone near a speaker and stay quiet during the tone test. Use moderate volume.</Text>
-    <Text style={styles.text}>This measures speaker → microphone → pitch detection, including analysis and screen delivery. It is not isolated hardware latency. Reference tones use the selected instrument as training. Microphone audio is never played back. Record sample explicitly saves up to 30 seconds of microphone audio; sharing is manual.</Text>
+    <Text style={styles.text}>This measures speaker → microphone → pitch detection, including analysis and screen delivery. It is not isolated hardware latency. Reference tones use the selected instrument as training. Microphone audio is played back only while “Hear my voice” is on in the Player’s Song output and wired headphones are connected. Record sample explicitly saves up to 30 seconds of microphone audio; sharing is manual.</Text>
     <Text style={styles.text}>{route}</Text>
     <Text style={styles.text}>{status}</Text>
     <Text selectable style={styles.reading}>{reading}</Text>

@@ -138,6 +138,7 @@ add_subdirectory(${SINGZ_NATIVE_ROOT} ${CMAKE_CURRENT_BINARY_DIR}/singz-native)
 add_library(singzcore SHARED
     ${SINGZ_NATIVE_ROOT}/mobile/native/bindings/android/singz_core_jni.cpp
     ${SINGZ_NATIVE_ROOT}/mobile/native/bindings/android/native_playback_jni.cpp
+    ${SINGZ_NATIVE_ROOT}/mobile/native/bindings/android/voice_monitor_jni.cpp
     ${SINGZ_NATIVE_ROOT}/mobile/native/bindings/android/zdsp_compile_smoke.cpp)
 option(SINGZ_CODEC_TARGET_PROOF
     "Compile the debug/instrumentation-only packaged codec fixture proof" OFF)
@@ -195,6 +196,7 @@ target_link_options(singzcore PRIVATE "LINKER:--exclude-libs,ALL")
 target_compile_definitions(singzcore PRIVATE _FILE_OFFSET_BITS=64)
 target_link_libraries(singzcore PRIVATE
     SingZ::native_playback_session
+    singz_voice_monitor_client
     SingZ::zdsp_runtime
     SingZ::zdsp_analysis
     SingZ::zcore_ml
