@@ -13,12 +13,34 @@ import type {
   SyncStatus
 } from '../shared/types'
 
+/** Numbers this page's activity reports, so main never lets an older one override a newer one. */
+let activitySeq = 0
+const activityPage = `${Date.now()}-${Math.random()}`
 const box: BoxAPI = {
   ...(process.env.SINGZ_BOX_METER_TRACE === '1' ? { meterTraceEnabled: true as const } : {}),
   getState: () => ipcRenderer.invoke('box:state-get'),
   setPreferences: (preferences) => ipcRenderer.invoke('box:preferences-set', preferences),
   saveQueue: (queue) => ipcRenderer.invoke('box:queue-save', queue),
-  platformSnapshot: () => ipcRenderer.invoke('box:platform-snapshot'),
+  platformSnapshot: (options) => ipcRenderer.invoke('box:platform-snapshot', options),
+  reportInput: (source) => ipcRenderer.send('box:report-input', source === 'notice' ? 'notice' : undefined),
+  reportActivity: (context) => ipcRenderer.send('box:report-activity', context, ++activitySeq, activityPage),
+  reportReady: (surface) => ipcRenderer.invoke('box:update-ready', surface),
+  reportAlive: () => ipcRenderer.invoke('box:update-alive'),
+  updateWatch: (active) => ipcRenderer.send('box:update-watch', active),
+  updateAgentState: () => ipcRenderer.invoke('box:update-state'),
+  updateNoticeAction: (action, version) => ipcRenderer.invoke('box:update-notice-action', action, ...(version === undefined ? [] : [version])),
+  noticeShown: (id) => ipcRenderer.send('box:update-notice-shown', id),
+  onQuietCheck: (callback) => {
+    const listener = (_event: IpcRendererEvent, request: number, notice: number): void => callback(request, notice)
+    ipcRenderer.on('box:update-quiet-check', listener)
+    return () => ipcRenderer.removeListener('box:update-quiet-check', listener)
+  },
+  answerQuietCheck: (request, quiet) => ipcRenderer.send('box:update-quiet-answer', request, quiet),
+  onUpdateAgentState: (callback) => {
+    const listener = (_event: IpcRendererEvent, state: import('../shared/box-contract').BoxUpdateAgentState): void => callback(state)
+    ipcRenderer.on('box:update-agent-state', listener)
+    return () => ipcRenderer.removeListener('box:update-agent-state', listener)
+  },
   platformCommand: (command) => ipcRenderer.invoke('box:platform-command', command),
   storageSnapshot: () => ipcRenderer.invoke('box:storage-snapshot'),
   removeCachedProject: (dir) => ipcRenderer.invoke('box:cache-remove', dir),

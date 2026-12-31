@@ -1,0 +1,11 @@
+{
+  "contract": 2,
+  "type": "command",
+  "command": {
+    "type": "update-install",
+    "requestId": "r-1",
+    "version": "0.27.0",
+    "source": "auto",
+    "idleMs": 1800000
+  }
+}

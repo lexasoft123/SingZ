@@ -17,12 +17,14 @@ const ipc = vi.hoisted(() => {
     handle: (channel: string, handler: (event: unknown, ...args: unknown[]) => unknown): void => {
       handlers.set(channel, handler)
     },
-    removeHandler: (channel: string): void => { handlers.delete(channel) }
+    removeHandler: (channel: string): void => { handlers.delete(channel) },
+    on: (): void => undefined,
+    removeAllListeners: (): void => undefined
   }
 })
 vi.mock('electron', async (importOriginal) => {
   const actual = await importOriginal<Record<string, unknown>>()
-  return { ...actual, ipcMain: { handle: ipc.handle, removeHandler: ipc.removeHandler } }
+  return { ...actual, ipcMain: { handle: ipc.handle, removeHandler: ipc.removeHandler, on: ipc.on, removeAllListeners: ipc.removeAllListeners } }
 })
 
 import { registerBoxIpc } from '../../src/main/box/ipc'
@@ -164,7 +166,9 @@ async function registerWithStorageSource(storageSource: string): Promise<Registe
         compilation.onLoad({ filter: /.*/, namespace: 'box-test-electron' }, () => ({ contents: `
           export const ipcMain = {
             handle(channel, handler) { globalThis.__boxCacheGuardTestIpc.handle(channel, handler) },
-            removeHandler(channel) { globalThis.__boxCacheGuardTestIpc.removeHandler(channel) }
+            removeHandler(channel) { globalThis.__boxCacheGuardTestIpc.removeHandler(channel) },
+            on() {},
+            removeAllListeners() {}
           }
         ` }))
         compilation.onResolve({ filter: /^\.\/storage$/ }, args => args.importer === ipcPath

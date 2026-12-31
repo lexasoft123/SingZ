@@ -1,0 +1,6 @@
+{
+  "ok": false,
+  "contract": 2,
+  "code": "invalid-request",
+  "error": "Invalid platform request."
+}

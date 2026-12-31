@@ -20,6 +20,8 @@ import { useDiagnostics } from './useDiagnostics'
 import { useInventory } from './useInventory'
 import { usePhones } from './usePhones'
 import { usePlatform } from './usePlatform'
+import { updateScreen } from './update-text'
+import { getBoxApi } from './api'
 import { usePreferences } from './usePreferences'
 import { useStorage } from './useStorage'
 import type { JourneyHubHandle, JourneyHubProps, JourneyPage } from './types'
@@ -53,18 +55,32 @@ export const JourneyHub = forwardRef<JourneyHubHandle, JourneyHubProps>(function
   const page = model.page
   const activity = journeyActivity(props.active !== false, page)
   const preferences = usePreferences(latest)
-  const platform = usePlatform(activity.platform, visible, latest)
-  const authoritativePlatform = useRef(platform.snapshot)
-  authoritativePlatform.current = platform.snapshot
+  const platform = usePlatform(activity.platform, visible, latest, activity.platform && page === 'system')
   const inventory = useInventory(activity.audio, activity.drive, props.onSignOut)
   const phones = usePhones(activity.phones, visible)
   const storage = useStorage(activity.storage, latest)
   const diagnostics = useDiagnostics(activity.diagnostics)
   const now = useClock(activity.clock)
 
+  // The lock is main's: it stays while the updater says installing or rollback and ends after a minute without a valid answer.
+  const committedByMain = props.committed ?? null
+  useEffect(() => { dispatch({ type: 'lock', committed: committedByMain }) }, [dispatch, committedByMain])
+
+  const hubVisible = props.active !== false
+  const networkFlow = page === 'network' && (platform.snapshot?.network.state === 'connecting' || platform.snapshot?.network.handoff !== undefined)
+  const hubScreen = hubVisible && (model.confirmation !== null || model.committed !== null || page === 'setup' || networkFlow)
+  const hubBackground = hubVisible && (storage.busy !== null || inventory.signingOut)
+  const onActivity = props.onActivity
+  const recoveryShown = hubVisible && page === 'system' && updateScreen(platform.snapshot) === 'recovery'
+  useEffect(() => { if (recoveryShown) void getBoxApi()?.updateNoticeAction('rollback-shown') }, [recoveryShown])
+  // S25 can appear after the hub already put the focus on Back (the host answer arrives a moment later): Continue is the primary action.
   useEffect(() => {
-    if (platform.snapshot) dispatch({ type: 'platform', snapshot: platform.snapshot })
-  }, [dispatch, platform.snapshot])
+    if (!recoveryShown) return
+    const active = document.activeElement
+    if (active && active !== document.body && !active.hasAttribute('data-journey-back')) return
+    root.current?.querySelector<HTMLElement>('[data-update-view="recovery"] ~ .system-actions [data-journey-primary]:not(:disabled)')?.focus({ preventScroll: true })
+  }, [recoveryShown])
+  useEffect(() => { onActivity?.({ screen: hubScreen, background: hubBackground }) }, [onActivity, hubScreen, hubBackground])
 
   const interactionBusy = useRef({ preferences: false, platform: false, phones: false, storage: false, drive: false })
   interactionBusy.current = {
@@ -75,7 +91,7 @@ export const JourneyHub = forwardRef<JourneyHubHandle, JourneyHubProps>(function
     drive: inventory.signingOut
   }
   const isInteractionLocked = useCallback((): boolean =>
-    journeyInteractionLocked(state.current, interactionBusy.current, authoritativePlatform.current), [])
+    journeyInteractionLocked(state.current, interactionBusy.current), [])
 
   const back = useCallback((): boolean => {
     if (isInteractionLocked() && !state.current.confirmation && !state.current.committed) return true
@@ -192,7 +208,7 @@ export const JourneyHub = forwardRef<JourneyHubHandle, JourneyHubProps>(function
       onFinish={() => { void preferences.finishSetup() }} onBack={back}
     />}
     {page === 'network' && <NetworkPage
-      snapshot={platform.snapshot} loading={platform.loading} error={platform.error} busy={platform.busy} now={now}
+      snapshot={platform.snapshot} locked={committedByMain !== null} loading={platform.loading} error={platform.error} busy={platform.busy} now={now}
       onRefresh={() => { void platform.refresh() }} onCommand={networkCommand} onBack={back}
     />}
     {page === 'phones' && <PhonesPage
@@ -213,9 +229,9 @@ export const JourneyHub = forwardRef<JourneyHubHandle, JourneyHubProps>(function
       onSetup={() => dispatch({ type: 'open-setup' })} onBack={back}
     />}
     {page === 'system' && <SystemPage
-      snapshot={platform.snapshot} playbackActive={props.playbackActive} loading={platform.loading} error={platform.error} busy={platform.busy}
+      snapshot={platform.snapshot} playbackActive={props.playbackActive} songLoaded={props.songLoaded ?? props.playbackActive} installIssue={props.installIssue ?? null} locked={committedByMain !== null} loading={platform.loading} error={platform.error} busy={platform.busy}
       onRefresh={() => { void platform.refresh() }} onCommand={command => { void platform.run(command) }}
-      onConfirm={kind => requestConfirmation({ kind })} onBack={back}
+      onConfirm={requestConfirmation} onBack={back}
     />}
     {page === 'privacy' && <PrivacyPage
       drive={inventory.drive} phones={phones.state} storage={storage.snapshot} platform={platform.snapshot}

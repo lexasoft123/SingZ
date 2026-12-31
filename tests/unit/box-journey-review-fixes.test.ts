@@ -29,7 +29,7 @@ function services(reset: boolean) {
     revokePhone: vi.fn(async () => true),
     revokeAllPhones: vi.fn(async () => true),
     signOut: vi.fn(async () => true),
-    runPlatform: vi.fn(async command => { calls.push(command); return command === 'reset' ? reset : true }),
+    runPlatform: vi.fn(async command => { calls.push(command.type); return command.type === 'reset' ? reset : true }),
     refreshAfterReset: vi.fn(async () => { calls.push('refresh') }),
     onLibraryChanged: vi.fn(() => { calls.push('library') }),
     onAccountChanged: vi.fn(() => { calls.push('account') })

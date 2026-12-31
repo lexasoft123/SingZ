@@ -274,7 +274,7 @@ function assertInstalled(f, result) {
   assert.ok(recovery?.includes(`e2e=${path.join(f.boxRoot, 'singz-box')}`), 'installed Box retained recovery must use the installed UI executable')
   assert.ok(recovery?.includes(`boxhost=${path.join(f.boxRoot, 'singz-box')}`), 'installed Box retained recovery must use the installed host executable')
   assert.ok(result.calls.includes('PLAYWRIGHT|install --only-shell chromium'), 'headless browser must be installed')
-  for (const driver of ['box-smoke', 'box-cjm-smoke', 'box-lyrics', 'box-catalog-metadata', 'box-microphone-persistence']) {
+  for (const driver of ['box-smoke', 'box-cjm-smoke', 'box-lyrics', 'box-catalog-metadata', 'box-microphone-persistence', 'box-updates']) {
     const line = nodes.find(entry => entry.includes(`tests/e2e/${driver}.cjs`))
     assert.ok(line, `${driver} must run in Box CI`)
     assert.ok(line.includes('hidden=1') && line.includes('driverless=1'), `${driver} needs hidden driverless mode`)
@@ -449,7 +449,7 @@ test('shadow negative controls reject deleted Box dist, launch, audio-host, CEC 
   const provisionFixture = fixture(t, withoutProvision)
   assert.throws(() => assertInstalled(provisionFixture, provisionFixture.run('installed-test')), /Electron sandbox provision/)
 
-  for (const driver of ['box-smoke', 'box-cjm-smoke', 'box-lyrics', 'box-catalog-metadata', 'box-microphone-persistence']) {
+  for (const driver of ['box-smoke', 'box-cjm-smoke', 'box-lyrics', 'box-catalog-metadata', 'box-microphone-persistence', 'box-updates']) {
     const withoutDriver = source.replace(new RegExp(` ${driver}(?=[ ;])`), '')
     assert.notEqual(withoutDriver, source)
     const driverFixture = fixture(t, withoutDriver)

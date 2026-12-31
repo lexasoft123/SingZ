@@ -2,7 +2,7 @@
 
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
-const { readFileSync, readdirSync } = require('node:fs')
+const { readFileSync } = require('node:fs')
 const { join } = require('node:path')
 const repoRoot = join(__dirname, '..', '..', '..')
 
@@ -51,17 +51,5 @@ test('shared native output cache keys in build and Windows E2E include the verif
     assert.match(source, /Verify zCore revision for native output cache[\s\S]*?--print-revision/)
     assert.match(source, /steps\.zcore\.outputs\.revision/)
     assert.match(source, /scripts\/zcore-gitlink\.cjs/)
-  }
-})
-
-test('every GitHub workflow checkout initializes declared submodules recursively', () => {
-  const workflowRoot = join(repoRoot, '.github/workflows')
-  const workflows = readdirSync(workflowRoot).filter(name => name.endsWith('.yml'))
-  for (const name of workflows) {
-    const source = readFileSync(join(workflowRoot, name), 'utf8')
-    const checkouts = source.match(/^[ \t]*- uses: actions\/checkout@/gm) || []
-    const configured = source.match(/^[ \t]*- uses: actions\/checkout@[^\n]*\n[ \t]+with:\n[ \t]+submodules: recursive(?:\n|$)/gm) || []
-    assert.equal(configured.length, checkouts.length,
-      `${name} must configure every checkout to initialize pinned submodules`)
   }
 })

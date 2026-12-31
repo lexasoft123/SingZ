@@ -106,7 +106,7 @@ research. Screen IDs are defined in section 5.
 | J12 Pair a phone/guest | Scan a remote pairing QR and approve access | S16, P03 | Scoped pairing, expiration, revocation; guest can control allowed functions | Pairing must not grant account tokens or owner-only settings | A16 |
 | J13 Finish and return | Finish a song; replay, choose next or browse | S10/S15/S07 | Stop at end; show controls; no autoplay; focus "`Next: <song>`" with Replay beside it, or Replay alone with a disabled Next when the queue is empty; Next starts the next queued song and removes the finished one from the queue; retain song settings | Song ended—what next? Focus on an enabled action | A17 |
 | J14 Use offline and recover | Lose network/device, restart UI or power cycle | S07, S21, S22 | Verified songs remain usable; persist approved state; truthful degraded indicators | Do not lose collection or switch to an unexpected audible route | A18, A19 |
-| J15 Maintain and update | Inspect update; automatic check/stage; accept idle install | S23–S25 | Verify signed image; avoid active session; reboot with health check and rollback | Power loss/bad image; retain data and previous bootable system | A20, A21 |
+| J15 Maintain and update | Inspect update; automatic check/stage; accept idle install | S23–S25 | Verify signed version; avoid active session; restart with a health trial and rollback | Power loss/bad version; retain data and the previous version | A20, A21a |
 | J16 Next session | Turn on and resume browsing | S01 → S07 | Restore preferences, collection and valid sign-in; playback stays stopped | No repeated sign-in for a valid session; stale authorization offers reapproval | A18 |
 | J17 Account/device handoff | Unpair a guest, sign out or reset box deliberately | S20, S26, P03 | Confirm scope; revoke pairing/authorization; distinguish local cache from cloud data | Never delete cloud projects as a side effect of local cleanup | A22 |
 
@@ -230,9 +230,9 @@ A screen is not complete until its entry, exit, focus and failure states are cov
 | S20 Account | Actual account state, reconnect, sign out, cached-library scope | Connect or manage authorization | Settings; local/offline access stays coherent |
 | S21 Offline/storage recovery | Network unavailable, no space, corruption, offline-ready alternatives | Retry, storage management or offline songs | Return to originating song/context |
 | S22 Audio/UI recovery | Missing device, service error/restarting, UI reconnection | Reconnect/retry; no surprise playback | Last valid catalog/player context |
-| S23 System/update summary | Current/previous versions, checking, update ready, staged, deferred | Check or schedule idle install | Settings; postpone active-session disruption |
-| S24 Update confirmation/progress | Scope, restart warning, verifying, installing, rebooting, failed | Install only if eligible; Cancel before commit | Safe cancellation; after commit explain waiting/recovery |
-| S25 Rollback/recovery | Boot health failure, automatic rollback, restored version | Continue/retry after known good boot | Data and auth remain usable |
+| S23 Version/update summary | Current/previous versions, checking, new version ready, staged, deferred, install policy; a version that will not be installed (blocked, with the reason); updates unavailable (not set up, no keys, unsafe storage) with a readable reason | Check, prepare, install or postpone; switch the install policy; no update action while a version is blocked or updates are unavailable | Settings; postpone active-session disruption |
+| S24 Update confirmation/progress | Scope, restart warning, 60 s install notice, verifying, installing, restarting, checking the new version, failed | Install only if eligible; Cancel before commit | Safe cancellation; after commit explain waiting/recovery |
+| S25 Rollback/recovery | New version failed its trial, automatic rollback, restored version | Continue, or try again after the previous version was restored; the failed version is never installed automatically, whatever the install policy | Data and auth remain usable |
 | S27 Lyrics recovery | Missing, empty, timing unavailable or visibly out of sync | Return, retry lyrics preparation; instrumental continuation needs explicit product approval | Song details; no fabricated timings |
 | S26 Ownership/privacy reset | Sign out, revoke phones, clear local cache, factory reset | Least destructive action; explicit confirmation | Cancel is initial safe choice |
 | P01 Phone network setup | Discover box, choose network, submit secret, verify result | Connect, retry or cancel | Never require password entry on TV |
@@ -261,7 +261,8 @@ A screen is not complete until its entry, exit, focus and failure states are cov
 | STORE-01 | Persist effective audio routes, approved account state, verified project availability and per-project stem preferences atomically. Queue persistence is proposed on the same box; no cloud queue sync implied. |
 | NET-01 | Network status reflects service results; choosing Wi-Fi is not equivalent to successful connection. Preserve a recovery link or offline continuation. |
 | UPDATE-01 | Automatic checking/staging uses signed, target-matched images; installation/reboot waits until idle or owner confirmation. Active singing/monitoring prevents an unannounced reboot. |
-| UPDATE-02 | Failed installation/boot must recover the known good system and retain user data. Proposed implementation: A/B boot health validation selects the new image only after success and rolls back automatically on failure. Reject rollback-incompatible data migration before installation. |
+| UPDATE-02a | A new app version that fails its trial, or an install interrupted by power loss, must restore the previous version and retain user data; the TV explains what happened. The updater switches the version, starts a trial and rolls back automatically when the new app does not report `ready` and stay alive in time. Reject rollback-incompatible data migration before installation. |
+| UPDATE-02b | Failed installation/boot of the appliance base system must recover the known good system and retain user data by A/B boot health validation. Deferred: not part of version updates. |
 
 ### Proposed application boundaries
 
@@ -309,7 +310,8 @@ prove a service or hardware scenario. Audit case IDs and evidence live separatel
 | A18 Restart/offline | Prepared song, effective routes/stems/auth saved | Restart with network absent | Verified song and preferences survive; no autoplay; expiry offers reapproval | STORE-01, S01/07/20/21 |
 | A19 Audio/UI recovery | Native service playing | UI restarts or audio device drops | Reattach truthful state or expose safe recovery; no uncontrolled level restoration; microphone meters stay live across a UI restart with no input, and return unattended after an interface replug | AUDIO-01–03, S22 |
 | A20 Update integrity/idle | Update staged, active song | Check/install requested or image invalid | Invalid image rejected; singing defers reboot; idle install reports progress | UPDATE-01, S23/24 |
-| A21 Rollback | New image fails health check or power interrupted | Reboot/recover | Known good boot selected, data retained, TV explains recovery | UPDATE-02, S25 |
+| A21a Version rollback | New app version fails its trial or power is cut | Restart/recover | Previous version restored, data kept, TV explains recovery | UPDATE-02a, S25 |
+| A21b Boot rollback | New base image fails health check or power interrupted | Reboot/recover | Known good boot selected, data retained, TV explains recovery (deferred) | UPDATE-02b |
 | A23 Lyrics recovery | Song has missing, empty or unsynchronized lyrics | Open or detect bad timing | Explain the state, offer return/retry; no fabricated synchronized lyrics; instrumental option follows the resolved policy | LIB-01, S27 |
 | A24 Shared behavior | Desktop and Box use the shared project services | Round-trip project metadata/track edits and invoke preparation/splitting through their supported entry points | Same shared invariants and stem/lyrics results; no duplicated Box-only domain implementation; desktop behavior preserved | BOX-02, LIB-01 |
 | A22 Owner handoff | Phones/accounts/cached projects exist | Sign out/clear cache/reset | Confirmed scope only; cloud collection untouched; phones revoked when requested | PREP-03, AUTH-01, S26 |

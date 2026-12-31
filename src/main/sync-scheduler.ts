@@ -106,6 +106,11 @@ export class SyncScheduler {
     this.deps = deps
   }
 
+  /** True while a sync run is actually in flight, whatever `status()` shows (a signed-out account reads `off` but its run goes on). */
+  busy(): boolean {
+    return this.current !== null
+  }
+
   status(): SyncStatus {
     const d = this.deps
     return {
@@ -305,4 +310,12 @@ export class SyncScheduler {
     }
     return report
   }
+}
+
+/**
+ * The phase the Box update gate reads: a run that is still in flight is `syncing` even when the account was disabled
+ * under it (the presentation phase then says `off`), so an install cannot slip in while files are still being moved.
+ */
+export function effectiveSyncPhase(scheduler: Pick<SyncScheduler, 'busy' | 'status'>): SyncPhase {
+  return scheduler.busy() ? 'syncing' : scheduler.status().phase
 }

@@ -2,7 +2,7 @@ import PlaybackFailurePanel from '../components/PlaybackFailurePanel'
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { flushSync } from 'react-dom'
 import { applyPlatformClasses } from '@singz/ui'
-import type { BoxAPI, BoxMetronomeOverride, BoxControllerEnvelope, BoxControllerResponse, BoxQueueRef } from '../../../shared/box-contract'
+import type { BoxAPI, BoxMetronomeOverride, BoxControllerEnvelope, BoxQueueRef } from '../../../shared/box-contract'
 import type { DesktopAudioHostInventoryResult, ProjectListItem } from '../../../shared/types'
 import { MultitrackEngine } from '../audio/engine'
 import { boxNativePlaybackPolicy } from './playback-policy'
@@ -27,6 +27,8 @@ import { tSettings } from './settings-i18n'
 import { BoxSettingsNavigator, accountReturnFromHub, detailsReturnRoute, overlayReturnRoute, routeAfterFailedOpen, routeWhileOpening, type BoxRoute } from './settings-navigation'
 import { SongDetails } from './SongDetails'
 import { StartupOverlay } from './StartupOverlay'
+import { UpdateNotice } from './UpdateNotice'
+import { noteScreenInput, ReadyBeacon, useBoxUpdates } from './update-client'
 import { SwitchDialog, type SwitchMode } from './SwitchDialog'
 import { BoxTransport } from './transport'
 import { cancelPreviewStart } from './preview-start'
@@ -35,16 +37,18 @@ import { useFixedTvFrame } from './useFixedTvFrame'
 import { JourneyHub, type JourneyHubHandle, type JourneyPage } from './journeys/JourneyHub'
 import { BoxCollectionController } from './collection/BoxCollectionController'
 import { Account } from './collection/Account'
-import { BoxPhoneProjection, sanitizeControllerCommand } from './collection/phone'
+import { BoxPhoneProjection } from './collection/phone'
 import {
   addQueueEntry, BOX_QUEUE_LIMIT, boxCloseWork, BoxQueueStore, entriesWithQueueRefs, moveQueueViewDir,
-  projectQueue, queueEntryForViewDir, queueHasEntry, queueRefForEntry, removeQueueViewDir
+  projectQueue, queueEntryForViewDir, queueHasEntry, removeQueueViewDir
 } from './collection/queue'
 import { parseSongName } from './song-identity'
-import { moveQueueRefInView } from './queue-model'
 import { endedFocusControl, switchNeedsConfirmation, nextSwitchMode, nextQueued, queueAfterAdvance, waitingCount } from './next-song'
 import { resolveCollectionSelection, type CollectionEntry } from './collection/types'
 import { hydrateBoxLocally } from './collection/startup'
+import { interactionLockedFor } from './input-lock'
+import { handlePhoneEnvelope } from './phone-actions'
+import { intakeKey } from './key-intake'
 import './collection/collection.css'
 
 applyPlatformClasses()
@@ -92,6 +96,7 @@ export default function BoxApp(): React.JSX.Element {
   const viewportRef = useRef<HTMLDivElement>(null)
   const tvRef = useRef<HTMLDivElement>(null)
   const hubRef = useRef<JourneyHubHandle>(null)
+  const [hubActivity, setHubActivity] = useState({ screen: false, background: false })
   const frame = useFixedTvFrame(viewportRef)
   const [route, setRoute] = useState<BoxRoute>('catalog')
   const [hydrated, setHydrated] = useState(false)
@@ -182,6 +187,17 @@ export default function BoxApp(): React.JSX.Element {
   const selectedEntry = resolveCollectionSelection(allEntries, selectedId, previousSelected.current, route === 'details')
   if (selectedEntry && !selectedEntry.unavailable) previousSelected.current = selectedEntry
   const active = snapshot.active
+  // What the screen shows, for the install policy (interface F.1); the main process owns input time and the decision.
+  const [retainedShown, setRetainedShown] = useState(false)
+  const updates = useBoxUpdates(boxApi, useMemo(() => ({
+    session: snapshot.starting || snapshot.loadingName ? 'starting' as const : !active ? 'none' as const : snapshot.playing ? 'playing' as const : 'paused' as const,
+    screen: !hydrated || pendingSwitch !== null || signOutConfirm || signOutBusy || route === 'account' || hubActivity.screen || retainedShown,
+    background: collectionSnapshot.download !== null || hubActivity.background
+  }), [snapshot.starting, snapshot.loadingName, snapshot.playing, active, hydrated, pendingSwitch, signOutConfirm, signOutBusy, route, hubActivity, collectionSnapshot.download, retainedShown]))
+  const actOnUpdate = updates.act
+  const onUpdateSeen = useCallback(() => actOnUpdate('seen'), [actOnUpdate])
+  const updateRefs = useRef({ notice: updates.notice, rollback: updates.rollbackAttention, lock: updates.inputLock })
+  updateRefs.current = { notice: updates.notice, rollback: updates.rollbackAttention, lock: updates.inputLock }
   const latest = useRef({ route, mixOpen, pendingSwitch, signOutConfirm, signOutBusy, controlsVisible, snapshot, selectedId, hydrated })
   latest.current = { route, mixOpen, pendingSwitch, signOutConfirm, signOutBusy, controlsVisible, snapshot, selectedId, hydrated }
   const latestPhone = useRef({ entries: allEntries, refs: queueRefs, rows: collectionSnapshot.rows, snapshot })
@@ -213,8 +229,12 @@ export default function BoxApp(): React.JSX.Element {
   }, [])
 
   const interactionLocked = useCallback((): boolean => {
-    return !latest.current.hydrated || metronomePending.current || transport.getSnapshot().applyingOutput || latest.current.pendingSwitch !== null ||
-      latest.current.signOutConfirm || latest.current.signOutBusy || hubInteractionLocked()
+    // An install or rollback under way locks every input path on every screen: keys, the phone and the pointer.
+    return interactionLockedFor({
+      committed: updateRefs.current.lock, hydrated: latest.current.hydrated, metronomePending: metronomePending.current,
+      applyingOutput: transport.getSnapshot().applyingOutput, pendingSwitch: latest.current.pendingSwitch !== null,
+      signOutConfirm: latest.current.signOutConfirm, signOutBusy: latest.current.signOutBusy, hubLocked: hubInteractionLocked()
+    })
   }, [hubInteractionLocked, transport])
 
   const settingsNavigatorRef = useRef<BoxSettingsNavigator | null>(null)
@@ -662,6 +682,9 @@ export default function BoxApp(): React.JSX.Element {
 
   useEffect(() => {
     const keyDown = (event: KeyboardEvent): void => {
+      // Any key is a person at the TV for the install policy, mapped or not (see key-intake.ts for the order of the steps).
+      const noticeOpen = updateRefs.current.notice?.kind === 'countdown'
+      if (intakeKey({ noticeOpen, committed: updateRefs.current.lock !== null, report: source => { noteScreenInput(); boxApi.reportInput(source) } }, event) === 'blocked') return
       if (event.altKey || event.ctrlKey || event.metaKey) return
       const current = latest.current
       const recoveryScope = tvRef.current ? remoteScope(tvRef.current) : null
@@ -674,6 +697,13 @@ export default function BoxApp(): React.JSX.Element {
       const result = gate.current.keyDown(event.key, event.repeat, wakeRequired)
       if (!result.consumed) return
       noteInput()
+      // After a rollback the recovery view opens at the next input (S25) and shows until acknowledged.
+      if (updateRefs.current.rollback && latest.current.hydrated && !interactionLocked()) {
+        event.preventDefault()
+        event.stopPropagation()
+        goHub('system')
+        return
+      }
       if (result.wake) {
         setControlsVisible(true)
         setFocusVersion(version => version + 1)
@@ -740,10 +770,31 @@ export default function BoxApp(): React.JSX.Element {
       setFocusVersion(version => version + 1)
     }
     // Mouse use counts as activity, so visible controls do not hide under the pointer.
-    const pointerDown = (): void => noteInput()
+    const pointerDown = (event: PointerEvent): void => {
+      noteScreenInput()
+      if (updateRefs.current.lock !== null) {
+        boxApi.reportInput()
+        event.preventDefault()
+        event.stopPropagation()
+        return
+      }
+      noteInput()
+      const insideNotice = event.target instanceof Element && event.target.closest('[data-surface="update-notice"]') !== null
+      boxApi.reportInput(insideNotice ? 'notice' : undefined)
+      if (!insideNotice && updateRefs.current.rollback && latest.current.hydrated && !interactionLocked()) {
+        goHub('system')
+      }
+    }
     window.addEventListener('keydown', keyDown, true)
     window.addEventListener('keyup', keyUp, true)
     window.addEventListener('pointerdown', pointerDown, true)
+    // A press that was swallowed must not click either.
+    const click = (event: MouseEvent): void => {
+      if (updateRefs.current.lock === null) return
+      event.preventDefault()
+      event.stopPropagation()
+    }
+    window.addEventListener('click', click, true)
     window.addEventListener('blur', recover)
     window.addEventListener('focus', recover)
     document.addEventListener('visibilitychange', recover)
@@ -751,11 +802,12 @@ export default function BoxApp(): React.JSX.Element {
       window.removeEventListener('keydown', keyDown, true)
       window.removeEventListener('keyup', keyUp, true)
       window.removeEventListener('pointerdown', pointerDown, true)
+      window.removeEventListener('click', click, true)
       window.removeEventListener('blur', recover)
       window.removeEventListener('focus', recover)
       document.removeEventListener('visibilitychange', recover)
     }
-  }, [goHub, interactionLocked, noteInput, transport])
+  }, [boxApi, goHub, interactionLocked, noteInput, transport])
 
   useEffect(() => {
     gate.current.recover()
@@ -848,66 +900,21 @@ export default function BoxApp(): React.JSX.Element {
     target?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
   }, [route, hydrated, mixOpen, pendingSwitch, signOutConfirm, controlsVisible, focusVersion, snapshot.routingBlocked, endedWithNext, metronomeError, metronomeBusy, playEnabled])
 
-  phoneActionsRef.current = async (envelope: BoxControllerEnvelope): Promise<void> => {
-    let response: BoxControllerResponse = { ok: false, error: 'The command could not be completed.' }
-    try {
-      const activity = await boxApi.isControllerCommandActive(envelope.id)
-      if (!activity?.ok || !activity.value || interactionLocked()) {
-        await boxApi.respondControllerCommand(envelope.id, response)
-        return
-      }
-      const command = sanitizeControllerCommand(envelope.command, transport.getSnapshot().duration)
-      if (!command) {
-        await boxApi.respondControllerCommand(envelope.id, response)
-        return
-      }
-      if (command.type === 'seek') {
-        response = { ok: false, error: 'Seek is not supported by this playback backend yet.' }
-      } else if (command.type === 'select') {
-        const entry = phoneProjection.projectForId(latestPhone.current.entries, queueStore.getRefs(), command.projectId)
-        if (entry) {
-          flushSync(() => { openDetails(entry) })
-          response = latest.current.route === 'details' && latest.current.selectedId === entry.id
-            ? { ok: true }
-            : response
-        }
-      } else if (command.type === 'queue-add') {
-        const entry = phoneProjection.projectForId(latestPhone.current.entries, queueStore.getRefs(), command.projectId)
-        const ref = entry ? queueRefForEntry(entry) : null
-        if (entry && ref && queueStore.getRefs().length < BOX_QUEUE_LIMIT) {
-          response = await commitQueue(addQueueEntry(latestPhone.current.entries, queueStore.getRefs(), entry))
-            ? { ok: true }
-            : response
-        }
-      } else if (command.type === 'queue-remove' || command.type === 'queue-move') {
-        const refs = queueStore.getRefs()
-        const ref = phoneProjection.queueRefForId(refs, command.entryId)
-        if (ref) {
-          const next = command.type === 'queue-remove'
-            ? refs.filter(candidate => candidate !== ref)
-            : moveQueueRefInView(latestPhone.current.entries, refs, ref, command.delta)
-          response = next !== refs && await commitQueue(next) ? { ok: true } : response
-        }
-      } else if (command.type === 'play-pause') {
-        if (metronomeBlocked.current) throw new Error('Metronome policy is unresolved.')
-        await transport.controllerPlayPause()
-        response = { ok: true }
-      } else if (command.type === 'volume' || command.type === 'mute' || command.type === 'solo') {
-        const target = phoneProjection.stemTarget(transport.getSnapshot().active?.item.dir ?? null, command.target)
-        if (target) {
-          await transport.controllerMix({ ...command, target })
-          response = { ok: true }
-        }
-      }
-    } catch {
-      response = { ok: false, error: 'The command could not be completed.' }
-    }
-    try {
-      await boxApi.respondControllerCommand(envelope.id, response)
-    } catch {
-      // Main owns expiry and does not receive a false success from this path.
-    }
-  }
+  phoneActionsRef.current = (envelope: BoxControllerEnvelope): Promise<void> => handlePhoneEnvelope({
+    api: boxApi,
+    locked: interactionLocked,
+    transport,
+    projection: phoneProjection,
+    entries: () => latestPhone.current.entries,
+    refs: () => queueStore.getRefs(),
+    // The details screen opens in the same tick, so the answer can say whether it did.
+    openDetails: entry => {
+      flushSync(() => { openDetails(entry) })
+      return latest.current.route === 'details' && latest.current.selectedId === entry.id
+    },
+    commitQueue,
+    metronomeBlocked: () => metronomeBlocked.current
+  }, envelope)
 
   useEffect(() => {
     const unsubscribe = boxApi.onControllerCommand(envelope => {
@@ -941,7 +948,7 @@ export default function BoxApp(): React.JSX.Element {
         <p role={metronomeError ? 'alert' : 'status'}>{metronomeError ?? tSettings('box.settings.metronomeChecking')}</p>
         {metronomeError && <button className="pill" disabled={metronomeBusy} onClick={() => { void hydrate(false) }}>{tSettings('box.settings.metronomeRetry')}</button>}
       </section>}
-      {!active && window.singz.boxAudioPersistent && <RetainedPlayback onRestore={hydrated ? restoreRetained : undefined} onStopped={() => {
+      {!active && window.singz.boxAudioPersistent && <RetainedPlayback onShown={setRetainedShown} onRestore={hydrated ? restoreRetained : undefined} onStopped={() => {
         goCatalog()
         setFocusVersion(version => version + 1)
       }} />}
@@ -954,6 +961,9 @@ export default function BoxApp(): React.JSX.Element {
             initialPage={initialHubPage.current}
             activeProjectDir={active?.item.dir ?? null}
             playbackActive={snapshot.playing || snapshot.starting}
+            songLoaded={active !== null || snapshot.starting}
+            installIssue={updates.manualInstall.ok ? null : updates.manualInstall.code}
+            committed={updates.committed}
             onBack={() => {
               const target = hubReturn.current
               if (target === 'player' && !latest.current.snapshot.active) setRoute('catalog')
@@ -971,6 +981,7 @@ export default function BoxApp(): React.JSX.Element {
             onLibraryChanged={() => { void collection.refreshLocal().catch(() => undefined) }}
             onAccountChanged={() => { void collection.refreshAccount().catch(() => undefined) }}
             onSafeAreaChange={setSafeArea}
+            onActivity={setHubActivity}
           />
         </div>}
         {showNavigation && <BoxNavigation
@@ -987,6 +998,7 @@ export default function BoxApp(): React.JSX.Element {
           onSettings={() => goHub('home')}
           onAccount={() => goAccount()}
         />}
+        {hydrated && route === 'catalog' && <ReadyBeacon surface="catalog" />}
         {route === 'catalog' && <Catalog
           status={collectionSnapshot.localStatus}
           error={collectionSnapshot.localError}
@@ -1089,6 +1101,15 @@ export default function BoxApp(): React.JSX.Element {
           {!queueSnapshot.loaded && !queueSnapshot.loading && <button type="button" onClick={() => { void hydrate(false) }}>{t('app.retry')}</button>}
         </div>}
       </div>
+      <UpdateNotice
+        notice={updates.notice}
+        postponeError={updates.postponeError}
+        installFailure={updates.installFailure}
+        onRetryLater={() => updates.act('retry-later')}
+        onLater={() => updates.act('later', updates.notice?.version ?? updates.postponeError?.version)}
+        onInstallNow={() => updates.act('install-now', updates.notice?.version)}
+        onSeen={onUpdateSeen}
+      />
       <StartupOverlay hydrated={hydrated} failed={metronomeError !== null} />
     </div>
   </div>

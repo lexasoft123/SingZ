@@ -100,3 +100,5 @@
 .journey-diagnostic-rates { grid-template-columns: repeat(2, minmax(0, 1fr)); margin: 8px 0 0; padding: 12px 4px; border-top: 0; }
 .journey-diagnostic-rates dt { color: var(--sz-dim); font-size: var(--box-meta-size); line-height: var(--box-meta-line); }
 .journey-diagnostic-rates dd { margin: 0; font-size: var(--box-row-size); line-height: var(--box-row-line); font-weight: 550; overflow-wrap: anywhere; }
+.journey-progress { height: 10px; margin: 6px 0 2px; background: var(--sz-line); border-radius: 5px; overflow: hidden; }
+.journey-progress > div { height: 100%; background: var(--sz-accent, var(--sz-text)); }

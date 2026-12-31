@@ -1,0 +1,5 @@
+.box-update-notice { position: absolute; z-index: 36; left: 50%; bottom: 130px; transform: translateX(-50%); width: 1100px; max-width: calc(100% - 80px); padding: 24px 30px; border: 1px solid var(--sz-control-rim); border-radius: 12px; background: var(--sz-panel); color: var(--sz-text); display: flex; align-items: center; justify-content: space-between; gap: 30px; }
+.box-update-notice h2 { margin: 0 0 8px; font-size: var(--box-title-size, 26px); line-height: var(--box-title-line, 32px); font-weight: 700; }
+.box-update-notice p { margin: 0; color: var(--sz-dim); font-size: var(--box-body-size, 18px); line-height: var(--box-body-line, 26px); }
+.box-update-notice .box-update-notice-actions { display: flex; gap: 14px; flex: none; }
+.box-update-toast { position: absolute; z-index: 35; left: 50%; top: 18px; transform: translateX(-50%); max-width: 1000px; padding: 10px 18px; border: 1px solid var(--sz-control-rim); border-radius: 10px; background: var(--sz-panel); color: var(--sz-text); font-size: 18px; }

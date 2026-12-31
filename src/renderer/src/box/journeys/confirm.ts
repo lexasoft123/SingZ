@@ -1,12 +1,12 @@
+import type { BoxPlatformCommand } from '../../../../shared/box-contract'
 import type { Confirmation } from './model'
-import type { PlatformCommand } from './usePlatform'
 
 export interface JourneyConfirmationServices {
   removeCache(dir: string, requireIdle: boolean): Promise<unknown>
   revokePhone(sessionId: string): Promise<unknown>
   revokeAllPhones(): Promise<unknown>
   signOut(): Promise<unknown>
-  runPlatform(command: PlatformCommand): Promise<boolean>
+  runPlatform(command: BoxPlatformCommand): Promise<boolean>
   /** Re-read the Hub's own authoritative views after a reset. */
   refreshAfterReset(): Promise<unknown>
   /** Tell the collection owner that local downloads changed outside it. */
@@ -22,12 +22,12 @@ export async function runJourneyConfirmation(confirmation: Confirmation, service
     case 'phone-revoke': await services.revokePhone(confirmation.sessionId); return
     case 'phone-stop': await services.revokeAllPhones(); return
     case 'drive-signout': await services.signOut(); return
-    case 'update-install': await services.runPlatform('update-install'); return
-    case 'rollback': await services.runPlatform('rollback'); return
-    case 'reboot': await services.runPlatform('reboot'); return
-    case 'wifi-switch': await services.runPlatform('wifi-start'); return
+    case 'update-install': await services.runPlatform({ type: 'update-install', version: confirmation.version }); return
+    case 'rollback': await services.runPlatform({ type: 'rollback', version: confirmation.version }); return
+    case 'reboot': await services.runPlatform({ type: 'reboot' }); return
+    case 'wifi-switch': await services.runPlatform({ type: 'wifi-start' }); return
     case 'factory-reset': {
-      if (!await services.runPlatform('reset')) return
+      if (!await services.runPlatform({ type: 'reset' })) return
       // Reset erases preferences and downloads below the collection owner's caches.
       services.onLibraryChanged()
       services.onAccountChanged?.()
